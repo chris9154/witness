@@ -8,6 +8,27 @@ while [ ! -e \"$$D/enough\" ]; do sleep 0.05; done
 exit 6
 "
 
+priv fn place(name: str) -> str
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError }
+{
+    let d = "${program_tests.stage.dir()}/page-${name}-files"
+    std.sys.Fs.make_dir_all("${d}/tools")?
+    program_tests.stage.write("${d}/tools/curl", CURL)?
+    program_tests.proc.chmod("${d}/tools/curl", 493)
+    d
+}
+
+priv fn around(d: str) -> Vec<(str, str)> needs { program_tests.stage.Machine } {
+    [
+        ("PATH", "${d}/tools:${std.sys.Env.var("PATH") ?? ""}"),
+        ("WITNESS_MODELS", "${d}/models"),
+        ("HF_HUB_CACHE", "${d}/hub"),
+        ("HF_HUB_OFFLINE", "0"),
+        ("D", d.clone()),
+    ]
+}
+
 priv fn download(p: Page) -> std.json.Value
     needs { std.sys.Net, std.os.Libc }
     fails { std.sys.IoError, std.json.Bad }
@@ -48,17 +69,8 @@ priv fn has_ended(d: str) -> bool needs { std.sys.Fs, program_tests.proc.C } {
 
 test "page: a model is downloaded, one at a time, and goes on after a stop" {
     provide { program_tests.stage.Host } {
-        let d = "${program_tests.stage.dir()}/page-download-files"
-        std.sys.Fs.make_dir_all("${d}/tools")?
-        program_tests.stage.write("${d}/tools/curl", CURL)?
-        program_tests.proc.chmod("${d}/tools/curl", 493)
-        let p = open("download", [
-            ("PATH", "${d}/tools:${std.sys.Env.var("PATH") ?? ""}"),
-            ("WITNESS_MODELS", "${d}/models"),
-            ("HF_HUB_CACHE", "${d}/hub"),
-            ("HF_HUB_OFFLINE", "0"),
-            ("D", d.clone()),
-        ])?
+        let d = place("download")?
+        let p = open("download", around(d))?
         let part = "${d}/models/.get/tokenizer.part"
         let english = "/api/download?model=english"
         let (left, bytes) = to_load(p, "english")?
@@ -92,5 +104,21 @@ test "page: a model is downloaded, one at a time, and goes on after a stop" {
         let o = close(move p, program_tests.proc.TERM)?
         assert o.code == 0 && o.err.contains("Stopping the download. The next one goes on from there")
         assert std.sys.Fs.read(part)?.len() == 3000 && has_ended(d)
+    }
+}
+
+test "page: an answer ends even if a program that starts at that moment inherits the connection" {
+    provide { program_tests.stage.Host } {
+        let d = place("inherited")?
+        let env = around(d)
+        env.push(("STANDIN_ACCEPT_US", "5000"))
+        let p = open("inherited", env)?
+        for _ in 0..5 {
+            assert ask(p, "POST", "/api/download?model=english", [])?.status == 200
+            for _ in 0..10 { assert field(download(p)?, "state") == "running" }
+            assert ask(p, "POST", "/api/download/stop", [])?.status == 200
+            assert field(until_download(p, "state", "idle")?, "note").is_empty()
+        }
+        assert close(move p, program_tests.proc.TERM)?.code == 0
     }
 }

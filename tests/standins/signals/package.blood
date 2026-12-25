@@ -15,6 +15,7 @@ Package {
             "standin_clock_gettime",
             "standin_clock_gettime_nsec_np",
             "standin_readlink",
+            "standin_accept",
             "standin_begin",
             "standin_started",
             "standin_sleeps",

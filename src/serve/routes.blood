@@ -8,6 +8,7 @@ fn Server.answer_connections(server: Server, connections: std.sync.Channel<std.o
         let c = Connection { fd: move fd }
         server.answer(c)
         let Connection { fd } = move c
+        std.sys.Net.shutdown_write(fd) ?? ()
         std.sys.Net.close_quiet(move fd)
     }
 }

@@ -15,6 +15,7 @@ INTERPOSE(unlinkat)
 INTERPOSE(clock_gettime)
 INTERPOSE(clock_gettime_nsec_np)
 INTERPOSE(readlink)
+INTERPOSE(accept)
 .section __DATA,__mod_init_func,mod_init_funcs
 .p2align 3
 .quad S(standin_begin)

@@ -29,6 +29,7 @@ pub shareable extern service Sys {
     @indirect fn clock(f: u64, id: i32, t: u64) -> i32
     @indirect fn nano(f: u64, id: i32) -> u64
     @indirect fn link(f: u64, path: u64, to: u64, n: u64) -> i64
+    @indirect fn accept(f: u64, listener: i32, from: u64, n: u64) -> i32
 }
 
 bundle Host = { Sys, std.Unsafe }
@@ -52,6 +53,7 @@ fn size(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
 priv const CARD_IN_USE: u64 = 0
 priv const SECONDS_SLEPT: u64 = 1
 priv const FAILING_CALL: u64 = 2
+priv const ACCEPT_US: u64 = 3
 priv const READ_AHEAD_IS_SLOW: u64 = 4
 priv const READ_AHEAD_US: u64 = 5
 priv const RENAME_MS: u64 = 6
@@ -85,10 +87,11 @@ priv const UNLINKAT: u64 = 7
 priv const CLOCK_GETTIME: u64 = 8
 priv const CLOCK_NANOSECONDS: u64 = 9
 priv const READLINK: u64 = 10
+priv const ACCEPT: u64 = 11
 
-priv const NAMES: [std.ffi.CStr; 11] = [
+priv const NAMES: [std.ffi.CStr; 12] = [
     c"pthread_sigmask", c"sigaction", c"sigpending", c"pread", c"rename", c"renameat", c"unlink",
-    c"unlinkat", c"clock_gettime", c"clock_gettime_nsec_np", c"readlink",
+    c"unlinkat", c"clock_gettime", c"clock_gettime_nsec_np", c"readlink", c"accept",
 ]
 
 fn real(k: u64) -> u64 needs { Host } {
@@ -133,6 +136,7 @@ fn begin() -> () needs { Host } {
     if Sys.getenv(c"STANDIN_READ_AHEAD_US") != 0 { set(READ_AHEAD_IS_SLOW, 1) }
     set(READ_AHEAD_US, number(c"STANDIN_READ_AHEAD_US"))
     set(RENAME_MS, number(c"STANDIN_RENAME_MS"))
+    set(ACCEPT_US, number(c"STANDIN_ACCEPT_US"))
     if text_at(Sys.getenv(c"STANDIN_ASLEEP")) == "disk" { set(SLEEPS_WHILE_READING, 1) }
     let tester = number(c"STANDIN_END_WITH_PARENT")
     let started_by_the_test = tester != 0 && tester == Sys.getppid().to_u64()
@@ -352,5 +356,18 @@ fn link(path: u64, to: u64, n: u64) -> i64 needs { Host } {
 pub fn c_link(path: u64, to: u64, n: u64) -> i64 {
     provide { std.Unsafe } {
         provide { Sys } { link(path, to, n) }
+    }
+}
+
+fn accept(listener: i32, from: u64, n: u64) -> i32 needs { Host } {
+    let connection = Sys.accept(real(ACCEPT), listener, from, n)
+    if connection >= 0 && get(ACCEPT_US) != 0 { let _ = Sys.usleep(get(ACCEPT_US).to_u32()) }
+    connection
+}
+
+@export("standin_accept")
+pub fn c_accept(listener: i32, from: u64, n: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { accept(listener, from, n) }
     }
 }
