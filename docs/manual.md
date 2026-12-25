@@ -1085,7 +1085,8 @@ other than
 `original`.
 With a voice file it does if Chatterbox made the file.
 
-The Windows program has not been tested on Windows itself, nor any graphics card
-from NVIDIA or Intel.
+On Windows, the program has only been tested on the processor, under Windows
+Server 2025.
+No graphics card from NVIDIA or Intel has been tested.
 
 Use somebody's voice only with their consent.

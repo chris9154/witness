@@ -32,7 +32,7 @@ It speaks 23 languages, in a built-in voice or in the voice of a short recording
 |---|---|
 | macOS 15 or later | Apple silicon (M1 or later) |
 | Linux x86-64 | glibc 2.34 or later (Ubuntu 22.04, Debian 12, Fedora 35), an x86-64-v3 processor (most since 2015), and `curl` |
-| Windows x86-64 | Windows 10 version 1803 or later, an x86-64-v3 processor. Not yet tested on Windows itself |
+| Windows x86-64 | Windows 10 version 1803 or later, an x86-64-v3 processor. Tested on Windows Server 2025, without a graphics card |
 
 **1. Open a terminal**, a window where you type commands.
 

@@ -32,6 +32,6 @@ Metal has fewer cases because it does not run `convert`.
 
 ### Known limits
 
-- The Windows program has not been tested on Windows itself. No NVIDIA or Intel graphics card has been tested.
+- On Windows, the program has only been tested on the processor, under Windows Server 2025. No NVIDIA or Intel graphics card has been tested.
 
 [0.1.0]: https://github.com/chris9154/witness/releases/tag/v0.1.0
