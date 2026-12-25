@@ -30,7 +30,9 @@ blood lint
 blood test --skip-tag models --skip-tag gpu --skip-tag slow
 ```
 
-`blood test TEXT` runs the tests with TEXT in their names. A tag says what a test needs:
+A test fails if it takes longer than 30 seconds, and the first ones also wait until the program is built. If that is too short on your computer, put `BLOOD_TEST_TIMEOUT_MS=180000` before `blood test`.
+
+`blood test -k TEXT` runs the tests with TEXT in their names. A tag says what a test needs:
 
 | Tag | Needs |
 |---|---|

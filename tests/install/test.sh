@@ -103,7 +103,7 @@ test_new_and_again() {
 
     path="$home/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin" install_as "/bin/$shell" \
         || die "the third run failed"
-    says "Now type these two commands"
+    says "Now type this:"
 }
 
 test_new_terminal() {
