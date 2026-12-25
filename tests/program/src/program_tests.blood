@@ -1,0 +1,19 @@
+namespace program_tests.program
+
+priv fn stand_ins_outside(options: Options) -> str {
+    let env = program_tests.stage.around("/stage", "/run", "/log")
+    program_tests.stage.value_of(environment_outside(env, options), program_tests.stage.PRELOAD)
+}
+
+test "program: the system's own programs do not load the stand-ins" {
+    let args: Vec<str> = ["Hello."]
+    let stand_ins = program_tests.stage.standins("/stage")
+    let loads = "${program_tests.stage.PRELOAD}=${stand_ins}"
+    let shell = Options { args: args.clone(), shell: "umask 022" }
+    let nohup = Options { args: args.clone(), nohup: true }
+    for options in [shell, nohup] {
+        assert stand_ins_outside(options).is_empty()
+        assert command("/stage", options).contains(loads)
+    }
+    assert stand_ins_outside(Options { args: args }) == stand_ins
+}

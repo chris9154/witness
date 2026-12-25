@@ -86,6 +86,7 @@ pub fn on_load() -> () {
                 set(TAPE, (Sys.open(to, TRUNCATE, 420) + 1).to_u64())
                 line("device metal")
             }
+            if Sys.getenv(c"STANDIN_ALONE") != 0 { let _ = Sys.unsetenv(c"DYLD_INSERT_LIBRARIES") }
             set(TOKENS, setting(c"STANDIN_TOKENS"))
             set(EXTRA_TOKENS, setting(c"STANDIN_EXTRA_TOKENS"))
             set(LAUNCH_US, setting(c"STANDIN_LAUNCH_US"))

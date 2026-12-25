@@ -39,6 +39,7 @@ priv fn around(d: str, way: str) -> Vec<(str, str)> needs { program_tests.stage.
                 ""
             },
         ),
+        ("STANDIN_ALONE", "1"),
         ("XDG_RUNTIME_DIR", d.clone()),
         ("HF_HUB_CACHE", "${d}/hub"),
         ("HF_HUB_OFFLINE", "0"),
@@ -151,6 +152,25 @@ test "get: continues a partial load and refuses a second one" {
         assert c.code() != 0 && packs(d).is_empty() && length(part) == 2001
         let r = get(d, "english", "cut")?
         assert r.code == 1 && r.err.contains(", of which 1 MB are there\n") && length(part) == 3001
+    }
+}
+
+test "get: curl does not load the stand-ins" {
+    provide { program_tests.stage.Host } {
+        if !program_tests.stage.has_metal() { return () }
+        let s = program_tests.stage.dir()
+        let d = place("curl")?
+        let program = "${s}/bin/witness"
+        program_tests.proc.remove("${d}/tools/curl")
+        std.os.symlink(program, "${d}/tools/curl")?
+        let env = around(d, "")
+        env.push(("DYLD_PRINT_LIBRARIES", "1"))
+        env.push(("DYLD_PRINT_TO_FILE", "${d}/loaded"))
+        let r = program_tests.proc.run(command(d, "english"), env, "", d, 120000)?
+        assert r.code == 1 && r.err.contains("(its error 2)")
+        let loaded = program_tests.proc.text("${d}/loaded").lines()
+        assert [l.clone() for l in loaded if l.ends_with("/bin/witness")].len() == 2
+        assert [l.clone() for l in loaded if l.ends_with("/libmetal.dylib")].len() == 1
     }
 }
 

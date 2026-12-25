@@ -71,6 +71,11 @@ priv fn command(s: str, options: Options) -> Vec<str> {
     out
 }
 
+fn environment_outside(env: Vec<(str, str)>, options: Options) -> Vec<(str, str)> {
+    if !options.nohup && options.shell.is_empty() { return env.clone() }
+    [(k.clone(), v.clone()) for (k, v) in env if k != program_tests.stage.PRELOAD]
+}
+
 pub fn start(name: str, options: Options) -> Run
     needs { program_tests.stage.Machine }
     fails { program_tests.proc.Failed, std.sys.IoError }
@@ -92,7 +97,7 @@ pub fn start(name: str, options: Options) -> Run
     if options.args.contains("--check") { program_tests.stage.vouch_packs(env)? }
     let child = program_tests.proc.start(program_tests.proc.Start {
         argv: command(s, options),
-        env: env,
+        env: environment_outside(env, options),
         dir: if options.cwd.is_empty() { s.clone() } else { options.cwd.clone() },
         out: "${s}/${name}.out",
         err: "${s}/${name}.err",

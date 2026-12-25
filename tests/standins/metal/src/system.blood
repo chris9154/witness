@@ -6,6 +6,7 @@ pub shareable extern service Sys {
     fn dlopen(path: u64, how: i32) -> u64 = "dlopen"
     fn dladdr(at: u64, @ptr mut info: [u64]) -> i32 = "dladdr"
     fn getenv(name: std.ffi.CStr) -> u64 = "getenv"
+    fn unsetenv(name: std.ffi.CStr) -> i32 = "unsetenv"
     fn strdup(text: u64) -> u64 = "strdup"
     fn strlen(text: u64) -> std.ffi.CSize = "strlen"
     fn strcmp(a: u64, b: u64) -> i32 = "strcmp"
