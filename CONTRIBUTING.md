@@ -4,14 +4,25 @@ A bug report is most useful with the seed and the command that reproduce it. Ope
 
 ## Build and check
 
-The [README](README.md#build) lists what you need. The build needs exactly Blood 0.0.19, which this installs:
+You need macOS or Linux and [Blood](https://github.com/anomalyco/blood), on Linux with Clang 16 or later. A Mac needs Xcode for the GPU, and from Xcode 26 on also `xcodebuild -downloadComponent MetalToolchain`. Without them, the program is built for the processor only, and `witness get v3 --device cpu` downloads the files it needs.
+
+It has to be exactly Blood 0.0.19, which this installs:
 
 ```sh
 curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh | sh -s -- --version 0.0.19
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-`tools/build.sh` then creates `build/witness`. Before you open a pull request, run:
+Then build the program and try it:
+
+```sh
+git clone https://github.com/chris9154/witness
+cd witness
+tools/build.sh
+build/witness --version
+```
+
+Before you open a pull request, run these. They need neither the models nor a graphics card:
 
 ```sh
 blood check
@@ -55,7 +66,7 @@ The sums in `tests/golden/cases` for `--exact` at the usual pace come from Chatt
 
 ## Releases
 
-1. Set the new version in `package.blood`, `src/cli/version.blood`, `python/witness/__init__.py` and the file names in `README.md`. In `CHANGELOG.md`, replace "unreleased" with the date. Commit.
+1. Set the new version in `package.blood`, `src/cli/version.blood`, `python/witness/__init__.py` and the file names in `docs/install.md`. In `CHANGELOG.md`, replace "unreleased" with the date. Commit.
 2. Run `tests/golden` on the processor and on a graphics card. Update the table of results in the change log.
 3. On a Mac with Xcode, LLVM and `lld`, run `tools/release.sh`. It builds the last commit, checks it, and writes three archives and `SHA256SUMS` to `build/release`.
 4. Publish a release on GitHub with the tag `v` and the version, and attach those four files. Don't mark it as a pre-release, because the installers only look at the latest full release.

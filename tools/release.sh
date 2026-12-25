@@ -39,7 +39,7 @@ check_sources() {
     [ "$(quoted "$source/package.blood" 'version: ')" = "$version" ] \
         && [ "$(quoted "$source/python/witness/__init__.py" '__version__ = ')" = "$version" ] \
         || die "package.blood, version.blood and the Python package name different versions"
-    check_readme_version "$source/README.md"
+    check_install_version "$source/docs/install.md"
     check_no_open_marks "$source/README.md" "$source/CHANGELOG.md"
     cmp "$source/LICENSE" "$source/python/LICENSE"
     cmp "$source/licenses/Chatterbox.txt" "$source/python/licenses/Chatterbox.txt"
@@ -54,12 +54,12 @@ check_sources() {
     grep -qF "## [$version]" "$source/CHANGELOG.md" || die "CHANGELOG.md does not name $version"
 }
 
-check_readme_version() {
+check_install_version() {
     local named
     named="$(grep -oE '(witness-|WITNESS_VERSION=)[0-9]+\.[0-9]+\.[0-9]+' "$1" \
         | sed 's/.*[-=]//' | sort -u)"
     [ "$named" = "$version" ] \
-        || die "README.md names the archives of version $(tr '\n' ' ' <<< "$named")and this is $version"
+        || die "docs/install.md names the archives of version $(tr '\n' ' ' <<< "$named")and this is $version"
 }
 
 check_no_open_marks() {
