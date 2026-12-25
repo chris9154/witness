@@ -253,53 +253,49 @@ test "speech address: twenty callers get their own speech" {
     }
 }
 
-priv fn full(p: Page, n: u64) -> (u64, bool)
+priv fn close_all(move callers: Vec<std.os.Fd>) -> () needs { std.sys.Net } {
+    for caller in move callers { std.sys.Net.close_quiet(move caller) }
+}
+
+priv fn wait_for_takes(p: Page, wanted: u64) -> ()
     needs { std.sys.Net, std.os.Libc, program_tests.proc.C }
     fails { std.sys.IoError }
 {
-    let fd = connect(LOCALHOST, p.port)?
-    defer std.sys.Net.close_quiet(move fd)
-    if n == 0 {
-        program_tests.proc.sleep_ms(500)
-        std.sys.Net.send(
-            fd, std.bytes.of_str("GET / HTTP/1.1\r\nHost: 127.0.0.1:${p.port}\r\n\r\n").view_of()
-        )?
-        let got = std.bytes.Bytes.new()
-        return (
-            0,
-            (try {
-                std.sys.read_fd_within(
-                    fd.borrow().raw_fd(), "the page", mut got, 10000000000, false
-                )?
-            } catch {
-                std.sys.IoError { .. } => 0,
-            })
-                > 0,
-        )
+    let began = program_tests.proc.now_ms()
+    while program_tests.proc.now_ms() - began < 120000 {
+        if text(get(p, "/api/takes")?).split("\"id\":").len() > wanted { return () }
+        program_tests.proc.sleep_ms(10)
     }
-    let body = order("english", MANY, "")
-    std.sys.Net.send(fd, std.bytes.of_str(request(p, body)).view_of())?
-    let (told, page) = full(p, n - 1)?
-    if std.sys.Net.readable(fd)? == 0 { return (told, page) }
-    let got = std.bytes.Bytes.new()
-    read_to_end(fd, mut got)?
-    let r = reply(got.view_of())
-    (
-        told
-            + if r.status == 429 && text(r).contains("40 programs wait for their speech already") {
-                1
-            } else {
-                0
-            },
-        page,
-    )
 }
 
+priv fn refused_beside(p: Page, waiting: u64, more: u64) -> (u64, bool)
+    needs { std.sys.Net, std.os.Libc, program_tests.proc.C }
+    fails { std.sys.IoError }
+{
+    let long = order("english", std.text.join([MANY.clone() for _ in 0..12], " "), "")
+    let callers: Vec<std.os.Fd> = []
+    defer close_all(move callers)
+    for i in 0..waiting {
+        callers.push(connect(LOCALHOST, p.port)?)
+        std.sys.Net.send(callers[i], std.bytes.of_str(request(p, long)).view_of())?
+    }
+    wait_for_takes(p, waiting)?
+    let refused = 0u64
+    for _ in 0..more {
+        let r = post_speech(p, long)?
+        if r.status == 429 && text(r).contains("40 programs wait for their speech already") {
+            refused += 1
+        }
+    }
+    (refused, get(p, "/")?.status == 200)
+}
+
+@timeout(secs: 300)
 test "speech address: more than forty waiting callers are sent away" {
     provide { program_tests.stage.Host } {
         let p = open("full", [("STANDIN_LAUNCH_US", "20000")])?
-        let (told, page) = full(p, 70)?
-        assert page && told == 30
+        let (refused, page_comes) = refused_beside(p, 40, 30)?
+        assert refused == 30 && page_comes
         assert keeps_nothing(p)?
         assert close(move p, program_tests.proc.TERM)?.code == 0
     }

@@ -130,21 +130,26 @@ priv fn at_it(before: Vec<str>, after: Vec<str>) -> u64 {
     n
 }
 
+priv fn are_at_work(busy: u64, asked: u64, cores: u64) -> bool {
+    busy >= std.num.min(asked, cores) && busy <= asked
+}
+
 test "processor: needs no lock, and --threads goes before its variable" {
     provide { program_tests.stage.Host } {
         let many = at_work("processor-6", ["--threads", "6"], "all")?
         let r = at_work("processor", [], "2")?
-        let (more, fewer) = (0u64, 0u64)
+        let cores = std.os.cpu_count()
+        let as_asked = false
         for _ in 0..60 {
             let (a, b) = (worked(many.child.pid)?, worked(r.child.pid)?)
             program_tests.proc.sleep_ms(1000)
-            more = at_it(a, worked(many.child.pid)?)
-            fewer = at_it(b, worked(r.child.pid)?)
-            if more == 6 && fewer == 2 { break }
+            let (more, fewer) = (at_it(a, worked(many.child.pid)?), at_it(b, worked(r.child.pid)?))
+            as_asked = are_at_work(more, 6, cores) && are_at_work(fewer, 2, cores)
+            if as_asked { break }
         }
         many.child.signal(program_tests.proc.TERM)
         assert program_tests.program.Run.end(move many)?.code == 143
-        assert more == 6 && fewer == 2
+        assert as_asked
         let wrong = program_tests.program.run(
             "processor-all",
             ["Hello.", "--device", "cpu", "-o", program_tests.stage.out("processor-all")],
