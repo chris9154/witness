@@ -1,6 +1,7 @@
 namespace witness.cli
 
 priv fn run_get(args: Vec<str>) -> () needs { Commands } fails { Stop, witness.device.Error } {
+    witness.os.accept_signals()
     let line = command_line(args)?
     let r = Request { command: .Get, models: usual_models() }
     set_options(mut r, line.options, mut [])?

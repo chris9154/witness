@@ -1,0 +1,22 @@
+namespace witness.get
+
+test "what has arrived is counted, also after it was made into a pack" {
+    provide { std.sys.Host } {
+        let folder = "${std.sys.temp_dir()}/witness-arrival-${std.os.current_pid()}"
+        std.sys.Fs.make_dir_all("${folder}/.get")?
+        let a = arrival("nano", .Cpu, folder, "")
+        let i = a.files.len() - 1
+        let bytes = a.files[i].bytes
+        assert a.loaded() == 0 && a.bytes() > bytes && bytes > 1000000
+        let part = "${folder}/.get/${a.files[i].id}.part"
+        std.sys.Fs.write(part, Vec.filled(1000, 0))?
+        a.look()
+        assert a.loaded() == 1000 && arrival("nano", .Cpu, folder, "").loaded() == 1000
+        std.sys.Fs.remove(part)?
+        a.look()
+        assert a.loaded() == bytes
+        a.look()
+        assert a.loaded() == bytes
+        remove_tree(folder)
+    }
+}

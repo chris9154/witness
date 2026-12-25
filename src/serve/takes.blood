@@ -241,7 +241,9 @@ pub fn TakeRequest.refusal(r: TakeRequest) -> Option<str> {
 
 pub fn in_words_of_the_page(message: str) -> str {
     if message.starts_with("--") { return message[2..message.len()].clone() }
-    message.replace("--exact", "the exact way").replace(" (--fast)", "")
+    message.replace("--exact", "the exact way").replace(" (--fast)", "").replace(
+        "The same command goes on", "Press Download to go on"
+    ).replace("give the same command again", "press Download again")
 }
 
 pub fn failure_reason(error: str, unexpected: Vec<str>, names: Vec<(str, str)>) -> str {

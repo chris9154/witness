@@ -13,13 +13,16 @@ fn original(id: str) -> witness.get.list.File fails { witness.get.file.Failed } 
 fn cached(f: witness.get.list.File, near: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let places: Vec<str> = []
     if !near.is_empty() { places.push("${near}/${f.name}") }
-    if !f.revision.is_empty() {
-        let cache = witness.os.places.hugging_face_cache()
-        let model = "${cache}/models--ResembleAI--${f.home}"
-        places.push("${model}/blobs/${f.sum}")
-        places.push("${model}/snapshots/${f.revision}/${f.name}")
+    for place in places_in_cache(f, witness.os.places.hugging_face_cache()) {
+        places.push(place.clone())
     }
     [p.clone() for p in places if length(p) == f.bytes]
+}
+
+fn places_in_cache(f: witness.get.list.File, cache: str) -> Vec<str> {
+    if f.revision.is_empty() { return [] }
+    let model = "${cache}/models--ResembleAI--${f.home}"
+    ["${model}/blobs/${f.sum}", "${model}/snapshots/${f.revision}/${f.name}"]
 }
 
 fn find(f: witness.get.list.File, work: str, near: str) -> Option<str>

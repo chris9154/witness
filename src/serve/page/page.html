@@ -52,6 +52,8 @@
     <div class="act-row">
       <button class="primary" id="speak-button"><span>Speak</span></button>
       <button class="primary" id="convert-button" disabled hidden><span>Change the voice</span></button>
+      <button class="primary" id="download-button" aria-describedby="missing-text" hidden><span>Download</span></button>
+      <div class="primary filling" id="filling" role="progressbar" aria-labelledby="missing-text" aria-valuemin="0" aria-valuemax="100" hidden><span></span></div>
       <form class="settings" id="settings" autocomplete="off">
         <p class="phrase">
           <span id="phrase-lead">Read</span><span
@@ -60,9 +62,8 @@
             id="way-group">, using <button type="button" class="pick" id="pick-way" popovertarget="panel-way">Fast</button> mode</span>.
         </p>
         <p class="missing" id="missing" hidden>
-          <span id="missing-name"></span>
-          <span class="command"><code id="missing-command"></code>
-          <button type="button" class="text-button" id="copy-command">Copy</button></span>
+          <span id="missing-text"></span>
+          <button type="button" class="text-button" id="stop-download" hidden>Stop</button>
           <button type="button" class="text-button" id="use-other" hidden></button>
         </p>
         <p class="links">
@@ -74,7 +75,6 @@
           <button type="button" class="text-button" id="pick-sounds" popovertarget="panel-sounds" hidden>Add a sound</button>
           <button type="button" class="text-button" id="edit-button" hidden>Edit the text</button>
           <span class="note" id="speak-hint"></span>
-          <span class="note" id="convert-hint" hidden></span>
         </p>
 
         <div class="panel" id="panel-voice" popover role="dialog" aria-labelledby="voice-label">

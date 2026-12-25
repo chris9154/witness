@@ -1,0 +1,54 @@
+namespace witness.get
+
+struct Arriving { id: str, bytes: u64, loaded: u64 }
+
+pub struct Arrival { work: str, files: Vec<Arriving> }
+
+pub fn arrival(model: str, device: witness.device.Kind, folder: str, cache: str) -> Arrival
+    needs { std.sys.Fs }
+{
+    let wanted: Set<str> = Set.new()
+    for name in witness.get.list.of(model, device) ?? [] { let _ = wanted.insert(name.clone()) }
+    let packs = [
+        p.clone()
+        for p in witness.get.list.packs()
+        if wanted.contains(p.name) && !exists("${folder}/${p.place()}")
+    ]
+    for p in packs_along(packs, folder) { packs.push(p.clone()) }
+    let exact = "${folder}/${EXACT_V3}"
+    let jobs = all_jobs(packs, wanted, folder, if exists(exact) { exact } else { "" })
+    let a = Arrival { work: work_folder(folder), files: [] }
+    for id in ids_of(jobs) {
+        let f = original(id) ?? continue
+        if !places_in_cache(f, cache).any({ p => length(p) == f.bytes }) {
+            a.files.push(Arriving { id: id.clone(), bytes: f.bytes, loaded: 0 })
+        }
+    }
+    a.look()
+    a
+}
+
+pub fn Arrival.look(mut a: Arrival) -> () needs { std.sys.Fs } {
+    for f in mut a.files {
+        let path = "${a.work}/${f.id}"
+        let now = std.num.max(length(path), length("${path}.part"))
+        let was_made_into_a_pack = now == 0 && f.loaded > 0
+        f.loaded = if was_made_into_a_pack {
+            f.bytes
+        } else {
+            std.num.min(std.num.max(now, f.loaded), f.bytes)
+        }
+    }
+}
+
+pub fn Arrival.bytes(a: Arrival) -> u64 {
+    let sum = 0u64
+    for f in a.files { sum += f.bytes }
+    sum
+}
+
+pub fn Arrival.loaded(a: Arrival) -> u64 {
+    let sum = 0u64
+    for f in a.files { sum += f.loaded }
+    sum
+}

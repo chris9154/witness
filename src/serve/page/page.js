@@ -294,16 +294,101 @@ function showSettings() {
   describeSettings();
 }
 
+const CONVERT = "convert";
+const DOWNLOAD_MS = 500;
+const RATE_OVER_MS = 30000;
+const LEAST_MS_FOR_A_RATE = 5000;
+let download = { model: "", state: "idle", loaded: 0, bytes: 0, note: "" };
+let downloadTimer = null;
+let arrivals = [];
+
+const isDownloading = () => download.state === "running";
+const shareLoaded = () => (download.bytes ? download.loaded / download.bytes : 1);
+const gigabytes = (bytes, digits) => (bytes / 1e9).toFixed(digits);
+const showFull = (share) => byId("filling").style.setProperty("--full", share.toFixed(4));
+
+function sizeText(bytes) {
+  return bytes < 1e9 ? `${Math.ceil(bytes / 1e6)}\u00a0MB` : `${gigabytes(bytes, 1)}\u00a0GB`;
+}
+
+function missingFiles() {
+  if (tab === "speak") {
+    const { id, name, there, loads } = model();
+    return there ? null : { id, name: `${name} isn’t`, loads };
+  }
+  const name = "The files for changing a voice aren’t";
+  return catalog.converts ? null : { id: CONVERT, name, loads: catalog.converting };
+}
+
+function textAboutMissing({ name, loads }) {
+  if (!loads?.left) {
+    return `${name} set up yet. What it needs is already on this computer.`;
+  }
+  return loads.left < loads.bytes
+    ? `${name} all here yet. ${sizeText(loads.left)} to go.`
+    : `${name} on this computer yet. The download is ${sizeText(loads.bytes)}.`;
+}
+
+function minutesLeft() {
+  const first = arrivals[0];
+  const last = arrivals.at(-1);
+  if (!last || last.at - first.at < LEAST_MS_FOR_A_RATE || last.loaded === first.loaded) {
+    return "";
+  }
+  const rate = (last.loaded - first.loaded) / (last.at - first.at);
+  const minutes = Math.ceil((download.bytes - last.loaded) / rate / 60000);
+  return minutes === 1 ? " About a minute left." : ` About ${minutes} minutes left.`;
+}
+
+function textAboutDownload() {
+  const name =
+    catalog.models.find((m) => m.id === download.model)?.name ?? "What changing a voice needs";
+  return shareLoaded() < 1 ? `${name} is coming in.${minutesLeft()}` : `${name} is being set up.`;
+}
+
+function showFilling() {
+  const { loaded, bytes } = download;
+  const filling = byId("filling");
+  const isLoaded = shareLoaded() === 1;
+  const amount =
+    bytes < 1e9
+      ? `${Math.floor(loaded / 1e6)} of ${sizeText(bytes)}`
+      : `${gigabytes(loaded, 2)} of ${gigabytes(bytes, 2)} GB`;
+  setText(filling.firstElementChild, isLoaded ? "Setting up" : amount);
+  filling.setAttribute("aria-valuenow", Math.floor(100 * shareLoaded()));
+  filling.setAttribute("aria-valuetext", isLoaded ? "Setting up" : amount);
+  if (liquid) {
+    liquid.wake();
+  } else {
+    showFull(shareLoaded());
+  }
+}
+
 function showWhatIsMissing() {
   const speaks = tab === "speak";
-  const isMissing = speaks && !model().there;
+  const missing = missingFiles();
+  const isComing = Boolean(missing) && isDownloading();
   const other = catalog.models.find((m) => m.there);
-  byId("missing").hidden = !isMissing;
-  setText(byId("missing-name"), `${model().name} isn’t installed yet. Type this in a terminal:`);
-  byId("use-other").hidden = !other;
+  const shown = primaryButton();
+  byId("speak-button").hidden = !speaks || Boolean(missing);
+  byId("convert-button").hidden = speaks || Boolean(missing);
+  byId("download-button").hidden = !missing || isComing;
+  byId("filling").hidden = !isComing;
+  byId("missing").hidden = !missing;
+  byId("stop-download").hidden = !isComing;
+  if (isComing) {
+    setText(byId("missing-text"), textAboutDownload());
+    showFilling();
+  } else if (missing) {
+    setText(byId("missing-text"), textAboutMissing(missing));
+    setText(byId("download-button").firstElementChild, missing.loads?.left ? "Download" : "Set up");
+  }
+  if (primaryButton() !== shown) {
+    placeLiquid();
+  }
+  byId("use-other").hidden = !speaks || !missing || !other;
   setText(byId("use-other"), other ? `Use ${other.name} instead` : "");
-  byId("speak-hint").hidden = !speaks || isMissing;
-  byId("convert-hint").hidden = speaks;
+  byId("speak-hint").hidden = !speaks || Boolean(missing);
   byId("pick-sounds").hidden = !speaks || !model().small || !byId("spoken-text").hidden;
 }
 
@@ -404,7 +489,7 @@ function showVoices(value = byId("voice").value) {
 
 function showModels(value) {
   const choices = catalog.models
-    .filter((m) => m.there || m.get)
+    .filter((m) => m.there || m.loads)
     .map((m) => ({
       id: m.id,
       name: m.name,
@@ -421,7 +506,6 @@ function showModel() {
   const languages = catalog.languages
     .filter((l) => m.languages.includes(l.code))
     .map((l) => ({ id: l.code, name: l.name, isMissing: m.lacks.includes(l.code) }));
-  setText(byId("missing-command"), m.get);
   fillSelect(byId("language"), languages, lastLanguage);
   showWhatIsMissing();
   byId("ways").hidden = !m.both;
@@ -1511,8 +1595,6 @@ function showTab(name) {
     byId(`tab-${other}`).setAttribute("aria-selected", isShown);
     byId(`tab-${other}`).tabIndex = isShown ? 0 : -1;
   }
-  byId("speak-button").hidden = !speaks;
-  byId("convert-button").hidden = speaks;
   byId("main-dials").hidden = !speaks;
   (speaks ? byId("more-settings") : byId("reset").parentElement).insertBefore(
     byId("seed-box"),
@@ -1604,6 +1686,13 @@ async function refresh() {
   showTakes();
 }
 
+function showTitle() {
+  const running = takes.find((take) => take.state === "running");
+  const share = running ? shareSpoken(running) : shareLoaded();
+  const percent = running || isDownloading() ? `${Math.floor(100 * share)} % \u2013 ` : "";
+  document.title = `${percent}Witness`;
+}
+
 function leaveTake() {
   player.close();
   showTextInput();
@@ -1625,9 +1714,7 @@ function showTakes() {
   }
   listTakes();
   requestPaint();
-  const running = takes.find((other) => other.state === "running");
-  const percent = running ? `${Math.floor(100 * shareSpoken(running))} % \u2013 ` : "";
-  document.title = `${percent}Witness`;
+  showTitle();
   if (takes.some(isActive)) {
     refreshLater(REFRESH_MS);
   }
@@ -2062,18 +2149,55 @@ function listenToSettings() {
   byId("seed").addEventListener("input", describeSettings);
   byId("settings").addEventListener("submit", (event) => event.preventDefault());
   byId("reset").addEventListener("click", resetSettings);
-  byId("copy-command").addEventListener("click", copyCommand);
+  byId("download-button").addEventListener("click", showingErrors(startDownload));
+  byId("stop-download").addEventListener(
+    "click",
+    showingErrors(() => call("POST", "/api/download/stop")),
+  );
   byId("use-other").addEventListener("click", () => {
     showModels(catalog.models.find((m) => m.there).id);
   });
   document.querySelectorAll(".panel").forEach(listenToPanel);
 }
 
-async function copyCommand() {
-  const button = byId("copy-command");
-  await navigator.clipboard.writeText(byId("missing-command").textContent);
-  setText(button, "Copied");
-  setTimeout(() => setText(button, "Copy"), CONFIRMATION_MS);
+async function startDownload() {
+  const { id, loads } = missingFiles();
+  await call("POST", `/api/download?model=${encodeURIComponent(id)}`);
+  const bytes = loads?.bytes ?? 0;
+  download = { model: id, state: "running", loaded: bytes - (loads?.left ?? 0), bytes, note: "" };
+  showWhatIsMissing();
+  await followDownload();
+}
+
+function followDownloadLater(ms) {
+  clearTimeout(downloadTimer);
+  downloadTimer = setTimeout(followDownload, ms);
+}
+
+async function followDownload() {
+  const wasDownloading = isDownloading();
+  try {
+    download = await call("GET", "/api/download");
+  } catch {
+    followDownloadLater(REFRESH_AFTER_FAILURE_MS);
+    return;
+  }
+  if (isDownloading()) {
+    arrivals.push({ at: performance.now(), loaded: download.loaded });
+    arrivals = arrivals.filter(({ at }) => at > performance.now() - RATE_OVER_MS);
+    showWhatIsMissing();
+    followDownloadLater(DOWNLOAD_MS);
+  } else if (wasDownloading) {
+    arrivals = [];
+    await lookForNewModels();
+    showWhatIsMissing();
+    showError(download.note);
+    if (!missingFiles()) {
+      setText(byId("player-status"), "Ready to speak");
+      letDropFall();
+    }
+  }
+  showTitle();
 }
 
 const PANEL_GAP = 14;
@@ -2286,8 +2410,9 @@ function listenToWindow() {
   addEventListener("focus", () => {
     isListStale = true;
     refreshLater(0);
-    if (!model().there || !catalog.converts) {
+    if (!isDownloading() && (!model().there || !catalog.converts)) {
       lookForNewModels().catch(() => {});
+      followDownload();
     }
   });
   setInterval(() => player.scheduleAhead(), SCHEDULE_IN_BACKGROUND_MS);
@@ -2315,12 +2440,6 @@ async function lookForNewModels() {
 function showHints() {
   const key = /Mac/.test(navigator.platform) ? "⌘" : "Ctrl";
   setText(byId("speak-hint"), `${key} Enter to speak`);
-  setText(
-    byId("convert-hint"),
-    catalog.converts
-      ? ""
-      : "The files for this aren’t on this computer yet. Type witness get v3 in a terminal, then come back here.",
-  );
   byId("footnote").replaceChildren(
     element("p", { textContent: "Recordings stay on this computer." }),
     element(
@@ -2357,6 +2476,7 @@ async function start() {
   showLight();
   fitText();
   await refresh();
+  await followDownload();
   const active = takes.find(isActive);
   if (active) {
     selectTake(active, false);

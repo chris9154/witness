@@ -1,5 +1,8 @@
 namespace witness.serve
 
+@derive(Copy, std.Json)
+struct ToLoad { left: u64, bytes: u64 }
+
 @derive(std.Json)
 struct Model {
     id: str,
@@ -7,6 +10,7 @@ struct Model {
     about: str,
     there: bool,
     get: str,
+    loads: Option<ToLoad> = .None,
     small: bool,
     both: bool,
     languages: Vec<str>,
@@ -43,6 +47,7 @@ struct Catalog {
     folder: str,
     models: Vec<Model>,
     converts: bool,
+    converting: Option<ToLoad>,
     languages: Vec<Language>,
     voices: Vec<Voice>,
     how: UsualSettings,
@@ -74,7 +79,17 @@ fn Config.can_convert(s: Config) -> bool needs { std.sys.Fs } {
     true
 }
 
+fn Config.arrival(s: Config, id: str) -> witness.get.Arrival needs { std.sys.Fs } {
+    witness.get.arrival(witness.get.list.short(id), s.kind, s.models, s.cache)
+}
+
+fn Config.to_load(s: Config, id: str) -> ToLoad needs { std.sys.Fs } {
+    let a = s.arrival(id)
+    ToLoad { left: a.bytes() - a.loaded(), bytes: a.bytes() }
+}
+
 fn Config.catalog(s: Config) -> Catalog needs { std.sys.Fs } {
+    let converts = s.can_convert()
     Catalog {
         devices: s.devices.clone(),
         takes_itself: s.chosen_device.clone(),
@@ -84,8 +99,9 @@ fn Config.catalog(s: Config) -> Catalog needs { std.sys.Fs } {
             fastest: witness.speech.text.pace.FASTEST,
         },
         folder: s.folder_to_show.clone(),
-        models: s.models_to_choose(),
-        converts: s.can_convert(),
+        models: s.models_with_sizes(),
+        converts: converts,
+        converting: if converts { .None } else { .Some(s.to_load(CONVERT)) },
         languages: [
             Language {
                 code: l.0.clone(),
@@ -124,6 +140,16 @@ fn usual_settings_of_small_models() -> UsualSettings {
         top_p: s.top_p,
         top_k: s.top_k.to_f64(),
     }
+}
+
+fn Config.models_with_sizes(s: Config) -> Vec<Model> needs { std.sys.Fs } {
+    let models = s.models_to_choose()
+    for i in 0..models.len() {
+        if !models[i].there && !models[i].get.is_empty() {
+            models[i].loads = .Some(s.to_load(models[i].id))
+        }
+    }
+    models
 }
 
 fn Config.models_to_choose(s: Config) -> Vec<Model> needs { std.sys.Fs } {
@@ -178,6 +204,10 @@ fn Config.speaks_only_fast(s: Config, m: witness.speech.text.multilingual.Model)
 const LANGUAGE_FILES: str = "zh.cbw ja.cbw"
 const FILES_FOR_NEW_VOICES: str = "detector.cbw positions.cbw voice.cbw"
 
+fn can_be_loaded(id: str) -> bool {
+    witness.get.list.MODELS.split(", ").contains(witness.get.list.short(id))
+}
+
 fn Config.model(s: Config, id: str, name: str, about: str) -> Model needs { std.sys.Fs } {
     let short = witness.get.list.short(id)
     let is_small = witness.speech.turbo.t3.size(id) is .Some(_)
@@ -199,13 +229,12 @@ fn Config.model(s: Config, id: str, name: str, about: str) -> Model needs { std.
         .Some(m) => m.language.clone(),
         .None => "en",
     }
-    let can_be_loaded = witness.get.list.MODELS.split(", ").contains(short)
     Model {
         id: id.clone(),
         name: name.clone(),
         about: about.clone(),
         there: is_there,
-        get: if can_be_loaded { "witness get ${short}" } else { "" },
+        get: if can_be_loaded(id) { "witness get ${short}" } else { "" },
         small: is_small,
         both: !is_small || s.kind == .Cpu && witness.get.list.small_speaks("${short}-small"),
         languages: if only_language.is_empty() {

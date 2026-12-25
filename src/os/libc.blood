@@ -16,6 +16,7 @@ pub shareable extern service Libc {
         bytes: std.ffi.CSize,
     ) -> i64 = "readlink"
     @target(os: "linux", os: "macos") fn posix_getuid() -> u32 = "getuid"
+    @target(os: "linux", os: "macos") fn posix_kill(pid: i32, signal: i32) -> i32 = "kill"
     @target(os: "linux", os: "macos")
     fn posix_open(
         path: std.ffi.CStr,

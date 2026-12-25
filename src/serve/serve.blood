@@ -17,6 +17,7 @@ struct Config {
     folder: str,
     folder_to_show: str,
     models: str,
+    cache: str,
     saved_voices: str,
     kind: witness.device.Kind,
     hardware: Hardware,
@@ -33,6 +34,8 @@ fn Config.is_exact_by_default(s: Config) -> bool { s.way == "exact" }
 struct Server {
     config: Config,
     takes: std.sync.Mutex<TakeList>,
+    download: std.sync.Mutex<Downloading>,
+    wanted_models: std.sync.Channel<str>,
     waiting_ids: std.sync.Channel<str>,
     ending: std.sync.Atomic<bool>,
     voice_check: std.sync.Mutex<()>,
@@ -122,6 +125,8 @@ pub fn run(args: Vec<str>) -> ()
     std.sys.Process.ignore_sigpipe()
     let server = Server {
         takes: std.sync.Mutex.new(TakeList.of(config.kept_takes(), token)),
+        download: std.sync.Mutex.new(Downloading {}),
+        wanted_models: std.sync.Channel.unbounded(),
         waiting_ids: std.sync.Channel.unbounded(),
         ending: std.sync.Atomic.new(false),
         voice_check: std.sync.Mutex.new(()),
@@ -129,8 +134,11 @@ pub fn run(args: Vec<str>) -> ()
     }
     server.serve_until_stopped(listener, signals)
     std.sys.Net.close_quiet(move listener)
-    let Server { config, takes, waiting_ids, voice_check, .. } = move server
+    let Server { config, takes, waiting_ids, voice_check, download, wanted_models, .. } =
+        move server
     std.sync.Mutex.into_inner(move voice_check)
+    let _ = std.sync.Mutex.into_inner(move download)
+    std.sync.Channel.release(move wanted_models)
     std.sync.Channel.release(move waiting_ids)
     let TakeList { takes, .. } = std.sync.Mutex.into_inner(move takes)
     config.remove_unfinished(takes)
@@ -167,6 +175,7 @@ fn Server.serve_until_stopped(server: Server, listener: std.os.Fd, signals: witn
     let connections: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(MOST_CONNECTIONS_WAITING)
     scope {
         let making = fork { server.make_takes() }
+        let downloading = fork { server.make_downloads() }
         let answering = fork {
             std.tasks.parallel_for(CONNECTIONS_AT_ONCE, { _ =>
                 server.answer_connections(connections)
@@ -177,10 +186,15 @@ fn Server.serve_until_stopped(server: Server, listener: std.os.Fd, signals: witn
         if server.takes.with({ mut l => l.pid > 0 }) {
             std.sys.Stdio.eprintln("Stopping the speech in the making")
         }
+        if server.download.with({ mut d => d.is_running() }) {
+            std.sys.Stdio.eprintln("Stopping the download. The next one goes on from there")
+        }
         std.sync.Channel.close(connections)
         std.sync.Channel.close(server.waiting_ids)
+        std.sync.Channel.close(server.wanted_models)
         let _ = std.tasks.Task.join(move answering)
         let _ = std.tasks.Task.join(move making)
+        let _ = std.tasks.Task.join(move downloading)
     }
     std.sync.Channel.close_drain(move connections) { move fd => std.sys.Net.close_quiet(move fd) }
 }
@@ -224,6 +238,7 @@ fn config_for(o: Options) -> Config
         folder_to_show: with_tilde(folder, witness.os.places.home()),
         folder: folder,
         models: witness.os.places.models(),
+        cache: witness.os.places.hugging_face_cache(),
         saved_voices: witness.os.places.voices(),
         kind: chosen.kind,
         hardware: Hardware { device: o.device.clone(), card: card.clone() },

@@ -72,6 +72,11 @@ priv fn restore(mask: u64) -> () needs { Libc } {
     let _ = Libc.sigmask(SET_MASK, set, mut replaced)
 }
 
+pub fn accept_signals() -> () needs { Libc } {
+    if std.os.target() is .Windows { return () }
+    restore(0)
+}
+
 priv fn is_ignored(signal: i32) -> bool needs { Libc } fails { witness.os.Refused } {
     let action = [0u64; 32]
     let code = Libc.sigaction(signal, 0, mut action)

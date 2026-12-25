@@ -1,0 +1,83 @@
+namespace program_tests.page
+
+priv const CURL: str = "#!/bin/sh
+for a in \"$$@\"; do [ \"$$last\" != --output ] || part=$$a; last=$$a; done
+head -c 1000 /dev/zero >> \"$$part\"
+while [ ! -e \"$$D/enough\" ]; do sleep 0.05; done
+exit 6
+"
+
+priv fn download(p: Page) -> std.json.Value
+    needs { std.sys.Net, std.os.Libc }
+    fails { std.sys.IoError, std.json.Bad }
+{
+    std.json.Value.parse(text(get(p, "/api/download")?))?
+}
+
+priv fn until_download(p: Page, key: str, wanted: str) -> std.json.Value
+    needs { std.sys.Net, std.os.Libc, program_tests.proc.C }
+    fails { std.sys.IoError, std.json.Bad }
+{
+    let began = program_tests.proc.now_ms()
+    loop {
+        let d = download(p)?
+        if field(d, key) == wanted || program_tests.proc.now_ms() - began > 60000 { return d }
+        program_tests.proc.sleep_ms(5)
+    }
+}
+
+priv fn to_load(p: Page, id: str) -> (u64, u64)
+    needs { std.sys.Net, std.os.Libc }
+    fails { std.sys.IoError, std.json.Bad }
+{
+    let m = model(std.json.Value.parse(text(get(p, "/api/state")?))?, id)?
+    let loads = std.json.Value.parse(field(m, "loads"))?
+    (std.num.parse_u64(field(loads, "left")) ?? 0, std.num.parse_u64(field(loads, "bytes")) ?? 0)
+}
+
+test "page: a model is downloaded, one at a time, and goes on after a stop" {
+    provide { program_tests.stage.Host } {
+        let d = "${program_tests.stage.dir()}/page-download-files"
+        std.sys.Fs.make_dir_all("${d}/tools")?
+        program_tests.stage.write("${d}/tools/curl", CURL)?
+        program_tests.proc.chmod("${d}/tools/curl", 493)
+        let p = open("download", [
+            ("PATH", "${d}/tools:${std.sys.Env.var("PATH") ?? ""}"),
+            ("WITNESS_MODELS", "${d}/models"),
+            ("HF_HUB_CACHE", "${d}/hub"),
+            ("HF_HUB_OFFLINE", "0"),
+            ("D", d.clone()),
+        ])?
+        let part = "${d}/models/.get/tokenizer.part"
+        let english = "/api/download?model=english"
+        let (left, bytes) = to_load(p, "english")?
+        assert left == bytes && bytes > 3000000000
+        for wrong in ["toaster", "", "../x"] {
+            assert ask(p, "POST", "/api/download?model=${wrong}", [])?.status == 404
+        }
+        assert ask(p, "POST", english, [])?.status == 200
+        let now = until_download(p, "loaded", "1000")?
+        assert field(now, "model") == "english"
+            && field(now, "state") == "running"
+            && field(now, "bytes") == "${bytes}"
+        assert ask(p, "POST", "/api/download?model=turbo", [])?.status == 409
+            && ask(p, "POST", english, [])?.status == 200
+        assert ask(p, "POST", "/api/download/stop", [])?.status == 200
+        assert field(until_download(p, "state", "idle")?, "note").is_empty()
+        assert to_load(p, "english")? == (bytes - 1000, bytes)
+        assert std.sys.Fs.read(part)?.len() == 1000
+        program_tests.stage.write("${d}/enough", "")?
+        assert ask(p, "POST", english, [])?.status == 200
+        let failed = until_download(p, "state", "failed")?
+        assert field(failed, "note").starts_with("curl could not load https://huggingface.co/")
+            && field(failed, "note").ends_with(
+                "(its error 6). Press Download to go on where it stopped"
+            )
+        program_tests.proc.remove("${d}/enough")
+        assert ask(p, "POST", english, [])?.status == 200
+        assert field(until_download(p, "loaded", "3000")?, "state") == "running"
+        let o = close(move p, program_tests.proc.TERM)?
+        assert o.code == 0 && o.err.contains("Stopping the download. The next one goes on from there")
+        assert std.sys.Fs.read(part)?.len() == 3000
+    }
+}

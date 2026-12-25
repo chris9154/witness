@@ -1,0 +1,151 @@
+namespace witness.serve
+
+const CONVERT: str = "convert"
+const LOOK_AT_THE_FILES_MS: u64 = 250
+
+@derive(Copy, std.Eq, std.Json) @std .Json(rename_all: "lowercase")
+enum DownloadState { Idle, Running, Failed }
+
+@derive(std.Json)
+struct Download {
+    model: str = "",
+    state: DownloadState = .Idle,
+    loaded: u64 = 0,
+    bytes: u64 = 0,
+    note: str = "",
+}
+
+struct Downloading { told: Download = Download {}, stop_requested: bool = false }
+
+fn Downloading.is_running(d: Downloading) -> bool { d.told.state == .Running }
+
+fn Downloading.start(mut d: Downloading, model: str) -> bool {
+    if d.is_running() { return d.told.model == model }
+    d.told = Download { model: model.clone(), state: .Running }
+    d.stop_requested = false
+    true
+}
+
+fn Downloading.finish(mut d: Downloading, note: str) -> () {
+    d.told = if note.is_empty() {
+        Download {}
+    } else {
+        Download { model: d.told.model.clone(), state: .Failed, note: note.clone() }
+    }
+}
+
+fn Server.download_model(server: Server, id: str) -> Answer {
+    if id != CONVERT && !can_be_loaded(id) { return plain_text(404, NOTHING_HERE) }
+    let was_running = false
+    let is_started = server.download.with { mut d =>
+        was_running = d.is_running()
+        d.start(id)
+    }
+    if !is_started { return plain_text(409, "One download at a time") }
+    if !was_running { let _ = server.wanted_models.try_send(id.clone()) }
+    json("true")
+}
+
+fn Server.stop_download(server: Server) -> Answer {
+    server.download.with { mut d => d.stop_requested = true }
+    json("true")
+}
+
+fn Server.make_downloads(server: Server) -> ()
+    needs {
+        witness.os.Libc,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Process,
+    }
+{
+    loop {
+        let id = try {
+            server.wanted_models.recv()?
+        } catch {
+            std.sync.ChannelClosed { .. } => return (),
+        }
+        if server.ending.load(.SeqCst) { return () }
+        let note = server.get_model(id)
+        server.download.with { mut d => d.finish(note) }
+    }
+}
+
+fn Config.arguments_of_get(s: Config, id: str) -> Vec<str> {
+    let a: Vec<str> = ["get", "--events", witness.get.list.short(id)]
+    let device = if s.hardware.device.is_empty() && !s.hardware.card.is_empty() {
+        s.kind.name()
+    } else {
+        s.hardware.device.clone()
+    }
+    if !device.is_empty() { a.push("--device=${device}") }
+    a
+}
+
+fn Server.get_model(server: Server, id: str) -> str
+    needs {
+        witness.os.Libc,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Process,
+    }
+{
+    let arrival = server.config.arrival(id)
+    let .Some(child) = server.config.spawn(server.config.arguments_of_get(id)) else {
+        return "Cannot start ${server.config.program}"
+    }
+    let pid = child.pid().to_u64()
+    let report = Report {}
+    let unread = std.bytes.Bytes.new()
+    let looked_at = 0u64
+    loop {
+        let now = now_ms()
+        if now >= looked_at + LOOK_AT_THE_FILES_MS {
+            looked_at = now
+            arrival.look()
+            server.download.with { mut d =>
+                d.told.loaded = arrival.loaded()
+                d.told.bytes = arrival.bytes()
+            }
+        }
+        let wants_stop = server.download.with { mut d => d.stop_requested }
+        if !report.is_stopped && (wants_stop || server.ending.load(.SeqCst)) {
+            report.is_stopped = true
+            if !witness.os.stop_group(pid) {
+                std.sys.IoChild.abort(move child)
+                return ""
+            }
+        }
+        let received: Option<u64> = try {
+            .Some(child.read_stderr_within(mut unread, PROGRESS_INTERVAL_NS)?)
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) },
+        }
+        let has_ended = received is .Some(0)
+        let end = if has_ended { unread.len() } else { end_of_last_line(unread.view_of()) }
+        if end > 0 {
+            report.take_in(std.text.from_utf8_lossy(unread.view_of()[0..end]))
+            unread.consume(end)
+        }
+        if has_ended { break }
+    }
+    let exit = try {
+        std.sys.IoChild.wait(move child)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Exit.Unknown,
+    }
+    let outcome = report.outcome(exit, [])
+    if outcome.state == .Failed { outcome.note.clone() } else { "" }
+}
+
+fn Report.take_in(mut r: Report, lines: str) -> () {
+    for said in lines.split("\n") {
+        let line = said.trim()
+        if line.is_empty() { continue }
+        let .Some(e) = event_of(line) else {
+            if r.unexpected.len() < MOST_UNEXPECTED_LINES { r.unexpected.push(line.clone()) }
+            continue
+        }
+        if e.event == "error" { r.error = e.message.clone() }
+    }
+}

@@ -21,7 +21,10 @@ let waves = [];
 const press = { size: 1, speed: 0, wanted: 1 };
 let liquid = null;
 
-const primaryButton = () => byId(tab === "speak" ? "speak-button" : "convert-button");
+const PRIMARY = ["speak-button", "convert-button", "download-button", "filling"];
+const FILLS_PER_SECOND = 3;
+const MOST_FULL = 0.999;
+const primaryButton = () => PRIMARY.map(byId).find((button) => !button.hidden);
 
 function startLiquid() {
   try {
@@ -36,7 +39,7 @@ function startLiquid() {
   byId("liquid").addEventListener("webglcontextlost", dryUp);
   liquid.beforeFrame = moveLiquid;
   const layout = new ResizeObserver(placeLiquid);
-  for (const box of [byId("pool"), byId("settings"), byId("speak-button"), byId("convert-button")]) {
+  for (const box of ["pool", "settings", ...PRIMARY].map(byId)) {
     layout.observe(box);
   }
   listenToTouches();
@@ -47,6 +50,10 @@ function startLiquid() {
 }
 
 function dryUp() {
+  if (liquid) {
+    liquid.beforeFrame = null;
+    liquid.button.full = 1;
+  }
   liquid = null;
   document.documentElement.classList.add("dry");
   bars.key = "";
@@ -72,6 +79,11 @@ function placeLiquid() {
   liquid.look.night = isDark() ? 1 : 0;
   liquid.look.rise = pool.top - button.bottom + 2;
   liquid.button.isShown = !primaryButton().disabled;
+  if (byId("filling").hidden) {
+    liquid.button.full = 1;
+  } else if (liquid.button.full === 1) {
+    liquid.button.full = 0;
+  }
   liquid.button.rect = [
     button.left + button.width / 2,
     button.top + button.height / 2 - pool.top + above,
@@ -257,9 +269,22 @@ function moveDrop(passed) {
   return drop.isFalling || waves.length > 0 || !isResting;
 }
 
+function moveFilling(passed) {
+  const { button } = liquid;
+  if (byId("filling").hidden) {
+    return false;
+  }
+  const missing = shareLoaded() - button.full;
+  button.full += missing * (calmly.matches ? 1 : Math.min(1, passed * FILLS_PER_SECOND));
+  button.full = Math.min(button.full, MOST_FULL);
+  showFull(button.full);
+  return Math.abs(missing) > 0.002 && button.full < MOST_FULL;
+}
+
 function moveLiquid(seconds, passed) {
   const isDropMoving = moveDrop(passed);
-  return moveVoice(seconds, passed) || isDropMoving;
+  const isFilling = moveFilling(passed);
+  return moveVoice(seconds, passed) || isDropMoving || isFilling;
 }
 
 function letDropFall() {

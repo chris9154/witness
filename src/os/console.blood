@@ -105,3 +105,9 @@ pub fn stop_other(pid: u64) -> bool needs { Libc, std.sys.Process } {
         true
     }
 }
+
+pub fn stop_group(leader: u64) -> bool needs { Libc } {
+    if std.os.target() is .Windows { return false }
+    let _ = Libc.posix_kill(-leader.to_i32(), TERM)
+    true
+}

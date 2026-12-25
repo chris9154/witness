@@ -27,12 +27,9 @@ fn plan_for(
 {
     let work = work_folder(folder)
     let packs = missing.clone()
-    for p in along(witness.get.list.packs(), missing) {
-        if !exists("${folder}/${p.place()}") { packs.push(p.clone()) }
-    }
-    let passing = [p.clone() for p in exact_for_voices(packs, wanted, folder)]
-    let jobs = jobs_for(packs, folder, folder)
-    for j in jobs_for(passing, work, folder) { jobs.push(j.clone()) }
+    for p in packs_along(missing, folder) { packs.push(p.clone()) }
+    let exact = if packs.any({ p => p.is_sixteen() }) { verified_exact_v3(folder) } else { "" }
+    let jobs = all_jobs(packs, wanted, folder, exact)
     let kept: Vec<str> = [j.large.clone() for j in jobs if keep && j.pack.is_for_metal()]
     let found: Map<str, str> = Map.new()
     for id in ids_of(jobs) {
@@ -47,6 +44,30 @@ fn plan_for(
         kept,
         found,
     }
+}
+
+fn all_jobs(
+    packs: Vec<witness.get.list.Pack>,
+    wanted: Set<str>,
+    folder: str,
+    exact: str,
+) -> Vec<Job>
+    needs { std.sys.Fs }
+{
+    let jobs = jobs_for(packs, folder, exact)
+    let passing = exact_for_voices(packs, wanted, folder)
+    for j in jobs_for(passing, work_folder(folder), exact) { jobs.push(j.clone()) }
+    jobs
+}
+
+fn packs_along(missing: Vec<witness.get.list.Pack>, folder: str) -> Vec<witness.get.list.Pack>
+    needs { std.sys.Fs }
+{
+    [
+        p.clone()
+        for p in along(witness.get.list.packs(), missing)
+        if !exists("${folder}/${p.place()}")
+    ]
 }
 
 fn along(
@@ -92,13 +113,7 @@ fn verified_exact_v3(folder: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-fn jobs_for(packs: Vec<witness.get.list.Pack>, to: str, folder: str) -> Vec<Job>
-    needs { std.sys.Fs }
-{
-    let exact = ""
-    for p in packs {
-        if p.is_sixteen() { exact = verified_exact_v3(folder) }
-    }
+fn jobs_for(packs: Vec<witness.get.list.Pack>, to: str, exact: str) -> Vec<Job> {
     let used: Set<str> = Set.new()
     for p in packs {
         if p.large.len() == 1 && !(p.is_sixteen() && !exact.is_empty()) {

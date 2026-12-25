@@ -91,10 +91,9 @@ fn bring(wanted: Set<str>, what: str, folder: str, near: str, keep: bool = false
     plan.tell(what)
     let free = free_bytes(folder)?
     let most = plan.most_bytes_on_disk()
-    std.sys.Stdio.eprintln(
-        "While it works it needs ${size(most)} of the disk; ${size(free)} are free"
-    )
-    if !enough(free, most) { fail stop("That is not enough room. Nothing was loaded") }
+    let room = "While it works it needs ${size(most)} of the disk; ${size(free)} are free"
+    if !enough(free, most) { fail stop("${room}. That is not enough room. Nothing was loaded") }
+    std.sys.Stdio.eprintln(room)
     plan.load_small()?
     for large in plan.order { plan.make_all_of(large)? }
     plan.make_voices()

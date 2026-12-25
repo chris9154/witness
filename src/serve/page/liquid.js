@@ -136,7 +136,7 @@ void main() {
 
 const DROP = `#version 300 es
 precision highp float;
-in vec2 uv; uniform vec2 size; uniform vec4 button; uniform vec4 ball; uniform float swell, shore, heard, live; uniform vec2 lean; out vec4 color;
+in vec2 uv; uniform vec2 size; uniform vec4 button; uniform vec4 ball; uniform float swell, shore, heard, live, full, clock; uniform vec2 lean; out vec4 color;
 ${LIGHT}
 float pill(vec2 p, vec2 half_, float r) { vec2 q = abs(p) - half_ + r; return length(max(q, 0.)) + min(max(q.x, q.y), 0.) - r; }
 float join(float a, float b, float k) { float h = max(k - abs(a - b), 0.) / k; return min(a, b) - h * h * h * k / 6.; }
@@ -144,6 +144,10 @@ float shape(vec2 p) {
   vec2 half_ = button.zw * swell, q = p - button.xy;
   q.y -= (button.w - half_.y) * -1.;
   float d = pill(q, half_, half_.y);
+  if (full < 1.) {
+    float level = button.y + button.w * (1. - 2. * full) + .9 * sin(p.x * .052 + clock * 1.7) + .5 * sin(p.x * .097 - clock * 2.3);
+    return -join(-d - 4., p.y - level, 7.);
+  }
   if (ball.z > 0.) {
     float out_ = ball.y - button.y - button.w, long_ = max(ball.w - 1., 0.);
     float bead = (length((p - ball.xy) * vec2(sqrt(ball.w), 1. / sqrt(ball.w))) - ball.z);
@@ -180,6 +184,7 @@ const MOST_HITS = 8;
 const RIDGE = 40;
 const DEEPEST = 420;
 const SIMMER_MS = 80;
+const FILLING_MS = 30;
 
 function makeLiquid(canvas) {
   const gl = canvas.getContext("webgl2", {
@@ -266,7 +271,7 @@ function makeLiquid(canvas) {
   let fields = [];
   let heights = null;
   const look = { left: 0, width: 0, rise: 90, live: 0, heard: 0, front: 0, making: 0, count: 0, paper: [.95, .93, .94], bottom: [.235, .0196, .0588], night: 0 };
-  const button = { rect: [0, 0, 0, 0], swell: 1, ball: [0, 0, 0, 1], lean: [0, 0], isShown: false };
+  const button = { rect: [0, 0, 0, 0], swell: 1, ball: [0, 0, 0, 1], lean: [0, 0], full: 1, isShown: false };
   const waiting = [];
   let calmAt = 0;
   let last = 0;
@@ -347,6 +352,11 @@ function makeLiquid(canvas) {
     fields.reverse();
   }
 
+  function reflected() {
+    const [x, middle, across, half] = button.rect;
+    return button.isShown ? [x, view.shore - middle - half * (1 - button.full), across, half * button.full] : [0, 0, 0, 0];
+  }
+
   function draw(seconds) {
     if (!view.width) {
       return;
@@ -364,13 +374,13 @@ function makeLiquid(canvas) {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     onto(null, grid);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, order);
-    useSurface({ height: heights.made, size: [view.width, view.height], world, shore: view.shore, heard: look.heard, front: look.front, making: look.making, clock: seconds % 1000, shown_depth: (view.height - view.shore) / .42, paper: look.paper, night: look.night, ridge: RIDGE, rise: look.rise, bottom: look.bottom, button: button.isShown ? [button.rect[0], view.shore - button.rect[1], button.rect[2], button.rect[3]] : [0, 0, 0, 0] });
+    useSurface({ height: heights.made, size: [view.width, view.height], world, shore: view.shore, heard: look.heard, front: look.front, making: look.making, clock: seconds % 1000, shown_depth: (view.height - view.shore) / .42, paper: look.paper, night: look.night, ridge: RIDGE, rise: look.rise, bottom: look.bottom, button: reflected() });
     gl.drawElements(gl.TRIANGLES, triangles, gl.UNSIGNED_INT, 0);
     if (button.isShown) {
       onto(null, square);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      useDrop({ size: [view.width, view.height], button: button.rect, ball: button.ball, swell: button.swell, shore: view.shore, heard: look.heard, live: look.live, lean: button.lean, paper: look.paper, night: look.night });
+      useDrop({ size: [view.width, view.height], button: button.rect, ball: button.ball, swell: button.swell, shore: view.shore, heard: look.heard, live: look.live, full: button.full, clock: seconds % 1000, lean: button.lean, paper: look.paper, night: look.night });
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
   }
@@ -394,9 +404,9 @@ function makeLiquid(canvas) {
     draw(seconds);
     if (isBusy || seconds < calmAt) {
       wake();
-    } else if (look.making) {
+    } else if (look.making || button.full < 1) {
       last = 0;
-      setTimeout(wake, SIMMER_MS);
+      setTimeout(wake, button.full < 1 ? FILLING_MS : SIMMER_MS);
     } else {
       last = 0;
     }

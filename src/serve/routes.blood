@@ -44,6 +44,9 @@ fn Server.answer_to(server: Server, r: witness.serve.http.Request, body: std.byt
             json(std.json.encode(server.takes.with { mut l => l.active_at(now) }))
         },
         "GET /api/takes" => json(std.json.encode(server.takes_now())),
+        "GET /api/download" => json(std.json.encode(server.download.with { mut d => d.told.clone() })),
+        "POST /api/download" => server.download_model(r.parameter("model")),
+        "POST /api/download/stop" => server.stop_download(),
         "POST /api/takes" => server.speak(body),
         "POST /api/conversions" => server.convert(r, body),
         "POST /api/voices" => server.add_voice(r, body),
