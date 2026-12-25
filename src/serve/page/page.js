@@ -2175,9 +2175,15 @@ function followDownloadLater(ms) {
 }
 
 async function followDownload() {
-  const wasDownloading = isDownloading();
+  const wasMissing = Boolean(missingFiles());
+  let isOver = false;
   try {
-    download = await call("GET", "/api/download");
+    const news = await call("GET", "/api/download");
+    isOver = isDownloading() && news.state !== "running";
+    if (isOver) {
+      await lookForNewModels();
+    }
+    download = news;
   } catch {
     followDownloadLater(REFRESH_AFTER_FAILURE_MS);
     return;
@@ -2187,12 +2193,11 @@ async function followDownload() {
     arrivals = arrivals.filter(({ at }) => at > performance.now() - RATE_OVER_MS);
     showWhatIsMissing();
     followDownloadLater(DOWNLOAD_MS);
-  } else if (wasDownloading) {
+  } else if (isOver) {
     arrivals = [];
-    await lookForNewModels();
     showWhatIsMissing();
     showError(download.note);
-    if (!missingFiles()) {
+    if (tab === "speak" && wasMissing && !missingFiles()) {
       setText(byId("player-status"), "Ready to speak");
       letDropFall();
     }
@@ -2427,11 +2432,12 @@ function showDevices() {
 async function lookForNewModels() {
   const hadModels = catalog.models.some((m) => m.there);
   const latest = await call("GET", "/api/state");
+  const isFirst = !hadModels && latest.models.some((m) => m.there);
   if (JSON.stringify(latest) === JSON.stringify(catalog)) {
     return;
   }
   catalog = latest;
-  showModels(hadModels ? byId("model").value : "");
+  showModels(isFirst ? "" : byId("model").value);
   showHints();
   byId("convert-button").disabled = !recording || !catalog.converts;
   placeLiquid();

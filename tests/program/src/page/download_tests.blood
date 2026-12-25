@@ -2,6 +2,7 @@ namespace program_tests.page
 
 priv const CURL: str = "#!/bin/sh
 for a in \"$$@\"; do [ \"$$last\" != --output ] || part=$$a; last=$$a; done
+echo $$$$ > \"$$D/pid\"
 head -c 1000 /dev/zero >> \"$$part\"
 while [ ! -e \"$$D/enough\" ]; do sleep 0.05; done
 exit 6
@@ -35,6 +36,16 @@ priv fn to_load(p: Page, id: str) -> (u64, u64)
     (std.num.parse_u64(field(loads, "left")) ?? 0, std.num.parse_u64(field(loads, "bytes")) ?? 0)
 }
 
+priv fn has_ended(d: str) -> bool needs { std.sys.Fs, program_tests.proc.C } {
+    let pid = (std.num.parse_u64(program_tests.proc.text("${d}/pid").trim()) ?? 1).to_i32()
+    let began = program_tests.proc.now_ms()
+    while program_tests.proc.C.kill(pid, 0) == 0 {
+        if program_tests.proc.now_ms() - began > 10000 { return false }
+        program_tests.proc.sleep_ms(5)
+    }
+    true
+}
+
 test "page: a model is downloaded, one at a time, and goes on after a stop" {
     provide { program_tests.stage.Host } {
         let d = "${program_tests.stage.dir()}/page-download-files"
@@ -56,14 +67,16 @@ test "page: a model is downloaded, one at a time, and goes on after a stop" {
             assert ask(p, "POST", "/api/download?model=${wrong}", [])?.status == 404
         }
         assert ask(p, "POST", english, [])?.status == 200
+        let first = download(p)?
         let now = until_download(p, "loaded", "1000")?
+        assert field(first, "bytes") == "${bytes}"
         assert field(now, "model") == "english"
             && field(now, "state") == "running"
             && field(now, "bytes") == "${bytes}"
         assert ask(p, "POST", "/api/download?model=turbo", [])?.status == 409
             && ask(p, "POST", english, [])?.status == 200
         assert ask(p, "POST", "/api/download/stop", [])?.status == 200
-        assert field(until_download(p, "state", "idle")?, "note").is_empty()
+        assert field(until_download(p, "state", "idle")?, "note").is_empty() && has_ended(d)
         assert to_load(p, "english")? == (bytes - 1000, bytes)
         assert std.sys.Fs.read(part)?.len() == 1000
         program_tests.stage.write("${d}/enough", "")?
@@ -78,6 +91,6 @@ test "page: a model is downloaded, one at a time, and goes on after a stop" {
         assert field(until_download(p, "loaded", "3000")?, "state") == "running"
         let o = close(move p, program_tests.proc.TERM)?
         assert o.code == 0 && o.err.contains("Stopping the download. The next one goes on from there")
-        assert std.sys.Fs.read(part)?.len() == 3000
+        assert std.sys.Fs.read(part)?.len() == 3000 && has_ended(d)
     }
 }

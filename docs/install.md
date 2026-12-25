@@ -15,7 +15,7 @@ A graphics card is optional. Witness uses a Mac's GPU, and on Linux and Windows 
 
 The installer downloads less than 10 MB, verifies it, and puts everything in your home folder. It needs no password or administrator rights.
 
-The voice model comes with the Download button on the page, or with `witness get v3` in a terminal. It downloads 3.3 GB, which takes about five minutes at 100 Mbit/s, and then converts the model for your computer. Have about 6 GB of disk space free. When it's done, the model takes up 3.2 GB if Witness can use your GPU, or 4.8 GB if it runs on the processor. If the download is interrupted, press Download or run the command again, and it picks up where it left off.
+The voice model comes with the Download button on the page, or with `witness get v3` in a terminal. It downloads 3.3 GB, which takes about five minutes at 100 Mbit/s, and then converts the model for your computer. Have about 7 GB of disk space free. When it's done, the model takes up 3.2 GB if Witness can use your GPU, or 4.8 GB if it runs on the processor. If the download is interrupted, press Download or run the command again, and it picks up where it left off.
 
 ## Update
 

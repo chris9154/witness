@@ -241,8 +241,8 @@ To speak a single word that is also a command, put it after
   A text that takes longer than 40 seconds is spoken in parts, and a message says
   so.
   Each part then takes the next seed and is what Chatterbox makes of it.
-  Turbo and Nano can skip much of a text of more than 500 characters, as
-  Chatterbox does, and a message says so.
+  Turbo and Nano can skip much of a text of several sentences and more than 500
+  characters, as Chatterbox does, and a message says so.
 
 - `--fast`<br>
   Speak the same text in the same voice with less computation.

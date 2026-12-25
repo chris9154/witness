@@ -19,9 +19,14 @@ struct Downloading { told: Download = Download {}, stop_requested: bool = false 
 
 fn Downloading.is_running(d: Downloading) -> bool { d.told.state == .Running }
 
-fn Downloading.start(mut d: Downloading, model: str) -> bool {
+fn Downloading.start(mut d: Downloading, model: str, loads: ToLoad) -> bool {
     if d.is_running() { return d.told.model == model }
-    d.told = Download { model: model.clone(), state: .Running }
+    d.told = Download {
+        model: model.clone(),
+        state: .Running,
+        loaded: loads.bytes - loads.left,
+        bytes: loads.bytes,
+    }
     d.stop_requested = false
     true
 }
@@ -34,12 +39,13 @@ fn Downloading.finish(mut d: Downloading, note: str) -> () {
     }
 }
 
-fn Server.download_model(server: Server, id: str) -> Answer {
+fn Server.download_model(server: Server, id: str) -> Answer needs { std.sys.Fs } {
     if id != CONVERT && !can_be_loaded(id) { return plain_text(404, NOTHING_HERE) }
+    let loads = server.config.to_load(id)
     let was_running = false
     let is_started = server.download.with { mut d =>
         was_running = d.is_running()
-        d.start(id)
+        d.start(id, loads)
     }
     if !is_started { return plain_text(409, "One download at a time") }
     if !was_running { let _ = server.wanted_models.try_send(id.clone()) }
