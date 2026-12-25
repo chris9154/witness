@@ -165,7 +165,7 @@ test "default model: missing V3 names two ways out" {
         assert r.code == 1
             && r.started_no_device()
             && r.err.ends_with(
-                "The model v3 is not in ${none}. This loads the original's files and makes it: witness get v3\n",
+                "The model v3 is not in ${none}. This downloads it: witness get v3\n",
             )
     }
 }
@@ -290,7 +290,7 @@ test "default model: a missing small file comes from the model that is there" {
             assert r.code == 1
                 && r.started_no_device()
                 && r.last_line()
-                    == "positions.cbw is not in ${dir}. This loads the original's files and makes it: witness get ${bring}"
+                    == "positions.cbw is not in ${dir}. This downloads it: witness get ${bring}"
         }
     }
 }

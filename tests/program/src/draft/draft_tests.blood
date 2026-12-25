@@ -69,7 +69,7 @@ test "draft: without its pack V3 speaks step by step" {
         let r = run_with_models("draft-neither", d, ["--check"], [("WITNESS_DEVICE", "vulkan")])?
         assert r.code == 1
             && r.err.ends_with(
-                "The model v3 is not in ${d}. This loads the original's files and makes it: witness get v3\n",
+                "The model v3 is not in ${d}. This downloads it: witness get v3\n",
             )
             && r.started_no_device()
         program_tests.packs.write_pack("${d}/t3-v3.cbw", program_tests.packs.t3_like("f32", 704))?

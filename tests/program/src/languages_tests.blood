@@ -28,7 +28,7 @@ test "languages: German with a line for each sentence" {
 test "languages: missing data or models are named" {
     provide { program_tests.stage.Host } {
         let models = "${program_tests.stage.dir()}/models"
-        let make = "is not in ${models}. This loads the original's files and makes it: witness get"
+        let make = "is not in ${models}. This downloads it: witness get"
         for (name, args, said) in [
             ("no-ja", "--model multilingual --language ja", "ja.cbw ${make} v2"),
             ("no-v3", "--model multilingual-v3 --language de", "The model v3 ${make} v3"),

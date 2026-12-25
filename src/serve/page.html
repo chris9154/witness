@@ -1134,7 +1134,11 @@ function showModel() {
   const m = model();
   const about = m.there
     ? [m.about]
-    : ["This loads it: ", element("code", { textContent: m.get })];
+    : [
+        "To download it, open a terminal and type ",
+        element("code", { textContent: m.get }),
+        ". Then come back here.",
+      ];
   const lastLanguage = byId("language").value || remembered("language") || "en";
   const languages = catalog.languages
     .filter((l) => m.languages.includes(l.code))
@@ -2630,6 +2634,7 @@ function listenToWindow() {
   addEventListener("focus", () => {
     isListStale = true;
     refreshLater(0);
+    if (!model().there || !catalog.converts) lookForNewModels().catch(() => {});
   });
   setInterval(() => player.scheduleAhead(), SCHEDULE_IN_BACKGROUND_MS);
 }
@@ -2640,15 +2645,27 @@ function showDevices() {
   byId("device-group").hidden = catalog.devices.length < 2;
 }
 
+async function lookForNewModels() {
+  const known = JSON.stringify(catalog);
+  const hadModels = catalog.models.some((m) => m.there);
+  const latest = await call("GET", "/api/state");
+  if (JSON.stringify(latest) === known) return;
+  catalog = latest;
+  showModels(hadModels ? byId("model").value : "");
+  showHints();
+  byId("convert-button").disabled = !recording || !catalog.converts;
+}
+
 function showHints() {
   const key = /Mac/.test(navigator.platform) ? "Command" : "Ctrl";
   setText(byId("speak-hint"), `Or press ${key} + Enter.`);
-  if (!catalog.converts) {
-    setText(
-      byId("convert-hint"),
-      "The files for this are not on this computer yet. witness get v3 loads them.",
-    );
-  }
+  setText(
+    byId("convert-hint"),
+    catalog.converts
+      ? ""
+      : "The files for this are not on this computer yet. To download them, open a terminal and " +
+          "type witness get v3. Then come back here.",
+  );
   byId("footnote").replaceChildren(
     "Everything stays on this computer, in ",
     element("code", { textContent: catalog.folder }),
