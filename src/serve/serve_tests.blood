@@ -17,11 +17,34 @@ fn waiting(id: str) -> Take {
     Take { id: id.clone(), wish: heard_request("Hi", "english", ""), state: .Waiting }
 }
 
-test "page.blood is page.html" {
+const PARTS_OF_THE_PAGE: [str; 8] = [
+    "page.css",
+    "page.js",
+    "liquid.js",
+    "voice.js",
+    "wordmark.svg",
+    "fonts/anek-latin.woff2",
+    "fonts/newsreader-400.woff2",
+    "fonts/newsreader-500.woff2",
+]
+
+fn filled(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "src/serve/page/${name}"
+    if name.ends_with(".woff2") {
+        return std.enc.base64_str(std.sys.Fs.read(path)?.view_of(), .Standard)
+    }
+    let text = std.sys.Fs.read_text(path)?.trim_end().clone()
+    for part in PARTS_OF_THE_PAGE {
+        if text.contains("@${part}@") { text = text.replace("@${part}@", filled(part)?) }
+    }
+    text
+}
+
+test "page.blood is made from the folder page" {
     provide { std.sys.Host } {
-        let file = std.sys.Fs.read_text("src/serve/page.html")?
-        assert witness.serve.page.TEXT == file
-        assert !inside(file, "script").is_empty() && !inside(file, "style").is_empty()
+        let page = filled("page.html")?
+        assert witness.serve.page.TEXT == "${page}\n"
+        assert !inside(page, "script").is_empty() && !inside(page, "style").is_empty()
     }
 }
 

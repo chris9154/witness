@@ -61,7 +61,7 @@ The sums in `tests/golden/cases` for `--exact` at the usual pace come from Chatt
 - The program is written in Blood, except for its web page and a few lines of assembly that start it. The Python package and the scripts in `tools` stand beside it.
 - There are no comments. Use a better name or a smaller function instead.
 - `--exact` keeps its bytes. A change that is faster but alters the bytes belongs in `--fast`.
-- `src/serve/page.blood` is made from `page.html` by `tools/page.sh`, and `docs/manual.md` from `man/witness.1` by `tools/manual.sh`. Commit both sides.
+- `src/serve/page.blood` is made from the files in `src/serve/page` by `tools/page.sh`, and `docs/manual.md` from `man/witness.1` by `tools/manual.sh`. Commit both sides.
 - Code that follows another project is named in [licenses/NOTICE.md](licenses/NOTICE.md).
 
 ## Releases

@@ -157,6 +157,7 @@ fn policy_of(page: str) -> str {
             "script-src 'sha256-${hash_of(page, "script")}'",
             "connect-src 'self'",
             "img-src data:",
+            "font-src data:",
             "base-uri 'none'",
             "form-action 'none'",
             "frame-ancestors 'none'",

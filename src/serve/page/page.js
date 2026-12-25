@@ -1,811 +1,4 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<title>Witness</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath fill='%23EE3349' d='M38 1.5C41 10 56 18 56 33.5 56 47 45 55 32 55S8 47 8 33.5C8 20 26 13 34 1.5c1.5-2 3.2-2 4 0z'/%3E%3Cpath fill='%232B1724' d='M23 24h2a3 3 0 0 1 3 3v2a3 3 0 0 1-3 3h-2a3 3 0 0 1-3-3v-2a3 3 0 0 1 3-3zM39 24h2a3 3 0 0 1 3 3v2a3 3 0 0 1-3 3h-2a3 3 0 0 1-3-3v-2a3 3 0 0 1 3-3zM24 38h16v1a7 7 0 0 1-7 7h-2a7 7 0 0 1-7-7z'/%3E%3Cpath fill='%23FFF4EA' d='M24 36h16v4H24z'/%3E%3Cpath stroke='%23F3B04B' stroke-width='5' stroke-linecap='round' d='M6 49 2.5 42M58 49 61.5 42'/%3E%3Cpath fill='%23F3B04B' d='M4 48h56v12a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z'/%3E%3C/svg%3E">
-<style>
-:root {
-  --background: #eceef2;
-  --paper: #fbfbfd;
-  --text: #211a26;
-  --muted-text: #5f5968;
-  --border: #cfd1da;
-  --field: #ffffff;
-  --made: #44638f;
-  --accent: #b3122e;
-  --on-accent: #ffffff;
-  --playing-background: #f6e4e7;
-  --waveform-made: #8fabd8;
-  --waveform-heard: #ff6377;
-  --player-background: var(--text);
-  --player-text: var(--background);
-  --player-focus: var(--background);
-  --reading-font:
-    Charter,
-    "Bitstream Charter",
-    "Iowan Old Style",
-    "Noto Serif",
-    "Palatino Linotype",
-    Palatino,
-    Georgia,
-    serif;
-  --interface-font:
-    Seravek,
-    "Gill Sans Nova",
-    Ubuntu,
-    Calibri,
-    "Noto Sans",
-    "DejaVu Sans",
-    system-ui,
-    sans-serif;
-}
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #1b141e;
-    --paper: #241b28;
-    --text: #eee8f0;
-    --muted-text: #aa9fb0;
-    --border: #43374a;
-    --field: #2c2231;
-    --made: #8fabd8;
-    --accent: #ff6377;
-    --on-accent: #25070c;
-    --playing-background: #45202c;
-    --player-background: #0f0a11;
-    --player-text: var(--text);
-    --player-focus: var(--made);
-  }
-}
-
-* {
-  box-sizing: border-box;
-}
-
-html {
-  background: var(--background);
-}
-
-body {
-  margin: 0;
-  color: var(--text);
-  font: 1rem/1.45 var(--interface-font);
-  -webkit-text-size-adjust: 100%;
-}
-
-[hidden] {
-  display: none !important;
-}
-
-button,
-input,
-select,
-textarea {
-  font: inherit;
-  color: inherit;
-}
-
-:focus-visible {
-  outline: 3px solid var(--made);
-  outline-offset: 2px;
-}
-
-.top-bar {
-  display: flex;
-  align-items: baseline;
-  gap: 2rem;
-  max-width: 76rem;
-  margin: 0 auto;
-  padding: 1.4rem 1.5rem 1rem;
-}
-
-.top-bar h1 {
-  margin: 0;
-  font: 700 1.35rem/1.2 var(--reading-font);
-}
-
-.tabs {
-  display: flex;
-  gap: 1.25rem;
-}
-
-.tabs button {
-  background: none;
-  border: 0;
-  border-bottom: 3px solid transparent;
-  padding: .3rem 0;
-  color: var(--muted-text);
-  cursor: pointer;
-}
-
-.tabs button[aria-selected=true] {
-  color: var(--text);
-  border-color: var(--accent);
-}
-
-.tabs button:hover {
-  color: var(--text);
-}
-
-.layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 19rem;
-  grid-template-rows: auto 1fr;
-  gap: 0 2.5rem;
-  max-width: 76rem;
-  margin: 0 auto;
-  padding: 0 1.5rem 2rem;
-  align-items: start;
-}
-
-.paper {
-  background: var(--paper);
-  border-radius: 3px;
-}
-
-.paper textarea,
-.spoken-text {
-  display: block;
-  width: 100%;
-  min-height: 19rem;
-  margin: 0;
-  padding: 2rem 2.25rem;
-  font: 1.45rem/1.6 var(--reading-font);
-  white-space: pre-wrap;
-  overflow-wrap: break-word;
-  max-height: 70vh;
-  overflow-y: auto;
-}
-
-.paper textarea {
-  border: 0;
-  background: none;
-  resize: vertical;
-  border-radius: 3px;
-  field-sizing: content;
-}
-
-.spoken-text {
-  position: relative;
-}
-
-.paper textarea:focus-visible {
-  outline-offset: -3px;
-}
-
-.paper textarea::placeholder {
-  color: var(--muted-text);
-  opacity: 1;
-}
-
-.spoken-text span {
-  border-radius: 3px;
-  cursor: pointer;
-  color: var(--muted-text);
-  transition: color .2s, background-color .2s;
-}
-
-.spoken-text span.made {
-  color: var(--text);
-  text-decoration-line: underline;
-  text-decoration-color: var(--made);
-  text-decoration-thickness: 2px;
-  text-underline-offset: .3em;
-}
-
-.spoken-text span.heard {
-  text-decoration-color: transparent;
-}
-
-.spoken-text span.playing {
-  color: var(--accent);
-  background: var(--playing-background);
-  text-decoration-color: transparent;
-}
-
-.sounds {
-  display: flex;
-  flex-wrap: wrap;
-  gap: .4rem;
-  padding: 0 2.25rem 1.25rem;
-}
-
-.sounds button {
-  border: 1px solid var(--border);
-  background: none;
-  border-radius: 1rem;
-  padding: .15rem .75rem;
-  cursor: pointer;
-}
-
-.sounds button:hover {
-  border-color: var(--text);
-}
-
-.action-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: .75rem 1.25rem;
-  margin: 1rem 0 0;
-  min-height: 3rem;
-}
-
-.primary {
-  background: var(--accent);
-  color: var(--on-accent);
-  border: 0;
-  border-radius: 3px;
-  padding: .65rem 1.6rem;
-  font-size: 1.1rem;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.primary:hover {
-  filter: brightness(1.1);
-}
-
-.primary:disabled {
-  filter: grayscale(1);
-  opacity: .55;
-  cursor: default;
-}
-
-.secondary {
-  background: none;
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  padding: .4rem .9rem;
-  cursor: pointer;
-  color: var(--text);
-  text-decoration: none;
-  display: inline-block;
-}
-
-.secondary:hover {
-  border-color: var(--text);
-}
-
-.text-button {
-  background: none;
-  border: 0;
-  padding: 0;
-  color: var(--text);
-  text-decoration-line: underline;
-  text-decoration-color: var(--border);
-  text-decoration-thickness: 2px;
-  text-underline-offset: .25em;
-  cursor: pointer;
-}
-
-.text-button:hover {
-  text-decoration-color: var(--text);
-}
-
-.note {
-  color: var(--muted-text);
-  flex: 1 1 14rem;
-}
-
-.error {
-  color: var(--text);
-  border-left: 4px solid var(--accent);
-  padding: .1rem 0 .1rem .8rem;
-  margin: 1rem 0 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.settings {
-  display: grid;
-  gap: 1.4rem;
-  grid-column: 2;
-  grid-row: 1 / span 2;
-}
-
-.settings label,
-.settings .label {
-  display: block;
-  font-weight: 600;
-  margin-bottom: .3rem;
-}
-
-.settings p {
-  margin: .35rem 0 0;
-  color: var(--muted-text);
-  font-size: .93rem;
-}
-
-select,
-.settings input[type=text] {
-  width: 100%;
-  background: var(--field);
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  padding: .5rem .6rem;
-}
-
-.button-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: .4rem 1.1rem;
-  margin-top: .6rem;
-}
-
-.dial {
-  display: grid;
-  grid-template-columns: 1fr 4.2rem;
-  gap: 0 .75rem;
-  align-items: center;
-  margin-bottom: .9rem;
-}
-
-.dial label {
-  margin: 0;
-}
-
-.dial p {
-  grid-column: 1 / -1;
-}
-
-.dial input[type=range] {
-  grid-column: 1 / -1;
-  width: 100%;
-  accent-color: var(--made);
-  margin: .3rem 0 0;
-}
-
-.settings .dial input[type=text] {
-  padding: .2rem .5rem;
-  text-align: right;
-}
-
-.choice {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 0 .6rem;
-  align-items: baseline;
-}
-
-.choice + .choice {
-  margin-top: .6rem;
-}
-
-.choice input {
-  accent-color: var(--made);
-  margin: 0;
-}
-
-.settings .choice label {
-  font-weight: 400;
-  margin: 0;
-}
-
-.settings .choice p {
-  grid-column: 2;
-  margin: .1rem 0 0;
-}
-
-.visually-hidden {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
-
-.check {
-  display: flex;
-  gap: .6rem;
-  align-items: baseline;
-  margin-bottom: .6rem;
-}
-
-.settings .check label {
-  font-weight: 400;
-  margin: 0;
-}
-
-summary {
-  cursor: pointer;
-  font-weight: 600;
-}
-
-details[open] > summary {
-  margin-bottom: .9rem;
-}
-
-.drop-zone {
-  display: grid;
-  place-content: center;
-  justify-items: center;
-  gap: 1rem;
-  min-height: 19rem;
-  padding: 2rem;
-  text-align: center;
-  border: 2px dashed var(--border);
-  border-radius: 3px;
-  background: var(--paper);
-  font: 1.3rem/1.5 var(--reading-font);
-}
-
-.drop-zone.filled {
-  border-style: solid;
-}
-
-.drop-zone > * {
-  font-family: var(--interface-font);
-  font-size: 1rem;
-}
-
-.drop-zone > .name {
-  font: 1.45rem/1.5 var(--reading-font);
-  overflow-wrap: anywhere;
-}
-
-.dragging .drop-zone,
-.dragging .paper {
-  outline: 3px solid var(--made);
-  outline-offset: 3px;
-}
-
-.player {
-  position: sticky;
-  bottom: 0;
-  z-index: 2;
-  background: var(--player-background);
-  color: var(--player-text);
-}
-
-.player > div {
-  max-width: 76rem;
-  margin: 0 auto;
-  padding: .8rem 1.5rem;
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  gap: .2rem 1.1rem;
-  align-items: center;
-}
-
-.play-button {
-  width: 3rem;
-  height: 3rem;
-  border-radius: 50%;
-  border: 0;
-  background: var(--player-text);
-  color: var(--player-background);
-  cursor: pointer;
-  display: grid;
-  place-content: center;
-}
-
-.play-button svg {
-  width: 1.3rem;
-  height: 1.3rem;
-  fill: currentColor;
-}
-
-.waveform {
-  width: 100%;
-  height: 3.6rem;
-  display: block;
-  cursor: pointer;
-  touch-action: none;
-  border-radius: 3px;
-}
-
-.time {
-  font-variant-numeric: tabular-nums;
-  min-width: 6.4rem;
-  text-align: right;
-}
-
-.player-notes {
-  grid-column: 2 / -1;
-  display: flex;
-  flex-wrap: wrap;
-  gap: .2rem 1.2rem;
-  font-size: .93rem;
-}
-
-.player-notes .note {
-  color: inherit;
-  opacity: .8;
-}
-
-.player .text-button {
-  color: inherit;
-  text-decoration-color: currentColor;
-}
-
-.player :focus-visible {
-  outline-color: var(--player-focus);
-}
-
-.earlier {
-  padding: 2.5rem 0 1rem;
-}
-
-.earlier h2 {
-  font: 700 1.2rem/1.3 var(--reading-font);
-  margin: 0 0 .5rem;
-}
-
-.earlier ol {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.earlier li {
-  display: grid;
-  grid-template-columns: 2.4rem minmax(0, 1fr) auto;
-  gap: 0 .9rem;
-  align-items: center;
-  padding: .55rem 0;
-  border-top: 1px solid var(--border);
-}
-
-.earlier .play-button {
-  width: 2.4rem;
-  height: 2.4rem;
-  background: none;
-  border: 1px solid var(--border);
-  color: var(--text);
-}
-
-.earlier .play-button svg {
-  width: .95rem;
-  height: .95rem;
-}
-
-.earlier .play-button:hover {
-  border-color: var(--text);
-}
-
-.earlier .play-button:disabled {
-  visibility: hidden;
-}
-
-.earlier .title {
-  font: 1.08rem/1.4 var(--reading-font);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.earlier .details {
-  color: var(--muted-text);
-  font-size: .93rem;
-}
-
-.earlier .actions {
-  display: flex;
-  gap: 1.1rem;
-}
-
-.footnote {
-  color: var(--muted-text);
-  font-size: .93rem;
-  max-width: 46rem;
-  margin: 1.5rem 0 0;
-  overflow-wrap: anywhere;
-}
-
-.ended {
-  background: var(--accent);
-  color: var(--on-accent);
-  padding: .7rem 1.5rem;
-  text-align: center;
-}
-
-code {
-  font: .95em ui-monospace, "SF Mono", Menlo, "DejaVu Sans Mono", monospace;
-  background: var(--field);
-  border: 1px solid var(--border);
-  padding: .05rem .35rem;
-  border-radius: 3px;
-  user-select: all;
-  overflow-wrap: anywhere;
-  -webkit-box-decoration-break: clone;
-  box-decoration-break: clone;
-}
-
-@media (max-width: 52rem) {
-  .top-bar {
-    padding: 1rem 1rem .8rem;
-    gap: 1.25rem;
-    flex-wrap: wrap;
-  }
-  .layout {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 1.75rem;
-    padding: 0 1rem 1.5rem;
-  }
-  .settings {
-    grid-column: 1;
-    grid-row: auto;
-  }
-  #speak-hint {
-    display: none;
-  }
-  .paper textarea,
-  .spoken-text {
-    padding: 1.1rem 1.15rem;
-    font-size: 1.25rem;
-    min-height: 13rem;
-  }
-  .sounds {
-    padding: 0 1.15rem 1rem;
-  }
-  .drop-zone {
-    min-height: 13rem;
-  }
-  .player > div {
-    padding: .6rem 1rem .7rem;
-    gap: .2rem .8rem;
-  }
-  .time {
-    min-width: 0;
-  }
-  .earlier {
-    padding: .5rem 0 1rem;
-  }
-  .earlier li {
-    grid-template-columns: 2.4rem minmax(0, 1fr);
-  }
-  .earlier .actions {
-    grid-column: 2;
-    margin-top: .2rem;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  * {
-    transition: none !important;
-  }
-}
-</style>
-</head>
-<body>
-<div class="ended" id="ended" role="alert" hidden>
-  The program has ended, so nothing can be made here now. This starts it again: witness serve
-</div>
-<header class="top-bar">
-  <h1>Witness</h1>
-  <div class="tabs" role="tablist" aria-label="What to do">
-    <button role="tab" id="tab-speak" aria-controls="speak" aria-selected="true">
-      Speak a text
-    </button>
-    <button role="tab" id="tab-convert" aria-controls="convert" aria-selected="false" tabindex="-1">
-      Change a voice
-    </button>
-  </div>
-</header>
-
-<main class="layout">
-  <div>
-    <section id="speak" role="tabpanel" aria-labelledby="tab-speak">
-      <div class="paper">
-        <textarea id="text-input" dir="auto" spellcheck="true" aria-label="Text to speak"
-          placeholder="Type or paste what should be spoken."></textarea>
-        <div class="spoken-text" id="spoken-text" dir="auto" tabindex="0" role="group"
-          aria-label="The text as it is spoken. Up and down go from sentence to sentence, space plays and pauses."
-          hidden></div>
-        <div class="sounds" id="sounds" role="group" aria-label="Sounds that this model can make"
-          hidden></div>
-      </div>
-      <div class="action-row">
-        <button class="primary" id="speak-button">Speak</button>
-        <button class="secondary" id="edit-button" hidden>Edit the text</button>
-        <span class="note" id="speak-hint"></span>
-      </div>
-    </section>
-    <section id="convert" role="tabpanel" aria-labelledby="tab-convert" hidden>
-      <div class="drop-zone" id="drop-zone">
-        <span class="name" id="recording-name">
-          Drop a recording here. Its words stay, the voice changes.
-        </span>
-        <div class="button-row">
-          <button class="secondary" id="choose-recording">Choose a recording</button>
-          <button class="secondary" id="record-recording">Record</button>
-        </div>
-      </div>
-      <div class="action-row">
-        <button class="primary" id="convert-button" disabled>Change the voice</button>
-        <span class="note" id="convert-hint"></span>
-      </div>
-    </section>
-    <p class="error" id="error" role="alert" hidden></p>
-  </div>
-
-  <form class="settings" id="settings" autocomplete="off">
-    <div>
-      <label for="voice" id="voice-label">Voice</label>
-      <select id="voice"></select>
-      <div class="button-row">
-        <button type="button" class="text-button" id="add-voice">Add a recording</button>
-        <button type="button" class="text-button" id="record-voice">Record one</button>
-        <button type="button" class="text-button" id="remove-voice"
-          hidden>Remove this voice</button>
-      </div>
-      <p id="voice-note" role="status"></p>
-    </div>
-    <div id="model-group">
-      <label for="model">Model</label>
-      <select id="model"></select>
-      <p id="model-note"></p>
-    </div>
-    <div id="way-group" role="radiogroup" aria-labelledby="way-label">
-      <span class="label" id="way-label">Exact or fast</span>
-      <div id="ways">
-        <div class="choice">
-          <input type="radio" name="way" id="exact" value="exact" aria-describedby="exact-note">
-          <label for="exact">Exact</label>
-          <p id="exact-note"></p>
-        </div>
-        <div class="choice">
-          <input type="radio" name="way" id="fast" value="fast" aria-describedby="fast-note">
-          <label for="fast">Fast</label>
-          <p id="fast-note">
-            The same words in the same voice, ready sooner; only English is spoken this way.
-          </p>
-        </div>
-      </div>
-      <p id="only-way" hidden>This model has one way to speak, and it is the exact one.</p>
-    </div>
-    <div id="language-group">
-      <label for="language">Language</label>
-      <select id="language"></select>
-    </div>
-    <div id="device-group" hidden>
-      <label for="device">Calculated by</label>
-      <select id="device"></select>
-    </div>
-    <div id="main-dials"></div>
-    <details id="more-settings">
-      <summary>More settings</summary>
-      <div id="more-dials"></div>
-      <div>
-        <label for="seed">Seed</label>
-        <input type="text" id="seed" inputmode="numeric" placeholder="A new one each time">
-        <p>The same seed with the same text, voice and settings gives the same sound again.</p>
-      </div>
-    </details>
-    <button type="button" class="text-button" id="reset" hidden>Back to the usual settings</button>
-  </form>
-
-  <section class="earlier" aria-labelledby="earlier-heading">
-    <h2 id="earlier-heading">Made here</h2>
-    <ol id="take-list"></ol>
-    <button class="text-button" id="show-all" hidden>Show all</button>
-    <p class="footnote" id="footnote"></p>
-  </section>
-</main>
-
-<div class="player" id="player" role="region" aria-label="Player" hidden>
-  <div>
-    <button class="play-button" id="play-button" aria-label="Play"></button>
-    <canvas class="waveform" id="waveform" role="slider" tabindex="0"
-      aria-label="Place in the speech" aria-valuemin="0"></canvas>
-    <span class="time" id="time"></span>
-    <div class="player-notes">
-      <span class="note" id="player-note"></span>
-      <span class="visually-hidden" id="player-status" role="status"></span>
-      <button class="text-button" id="stop-button" hidden>Stop making it</button>
-      <button class="text-button" id="keep-seed" hidden>Keep this seed</button>
-      <a class="text-button" id="download" hidden>Download</a>
-    </div>
-  </div>
-</div>
-<input type="file" id="file-input" hidden>
-
-<script>
 "use strict";
 
 const byId = (id) => document.getElementById(id);
@@ -825,6 +18,7 @@ function setText(target, text) {
 const SVG = "http://www.w3.org/2000/svg";
 const PLAY_ICON = "M5 2.5v15L17.5 10z";
 const PAUSE_ICON = "M4 2.5h4.2v15H4zM11.8 2.5H16v15h-4.2z";
+const DROP_ICON = "M10 1.500C10 1.500 4 8.600 4 12.500a6 6 0 0 0 12 0C16 8.600 10 1.500 10 1.500z";
 
 function icon(shape) {
   const svg = document.createElementNS(SVG, "svg");
@@ -958,13 +152,14 @@ const DIALS = {
     {
       name: "cfg-weight",
       title: "Guidance",
+      isRare: true,
       low: 0,
       high: 1,
       step: 0.05,
       about:
         "How closely to follow the text. 0 keeps the accent of the voice out of another language.",
     },
-    TEMPERATURE,
+    { ...TEMPERATURE, isRare: true },
     REPETITION_PENALTY,
     {
       name: "min-p",
@@ -1088,6 +283,19 @@ function showSettings() {
   describeSettings();
 }
 
+function showWhatIsMissing() {
+  const speaks = tab === "speak";
+  const isMissing = speaks && !model().there;
+  const other = catalog.models.find((m) => m.there);
+  byId("missing").hidden = !isMissing;
+  setText(byId("missing-name"), `${model().name} isn’t installed.`);
+  byId("use-other").hidden = !other;
+  setText(byId("use-other"), other ? `Use ${other.name} instead` : "");
+  byId("speak-hint").hidden = !speaks || isMissing;
+  byId("convert-hint").hidden = speaks;
+  byId("pick-sounds").hidden = !speaks || !model().small || !byId("spoken-text").hidden;
+}
+
 function describeSettings() {
   const kind = settingsKind();
   const changed = changedSettings[kind];
@@ -1096,13 +304,42 @@ function describeSettings() {
   setText(
     byId("exact-note"),
     Number(pace) === 1
-      ? "With the built-in voice, the text as Chatterbox itself speaks it, byte for byte. " +
-          "It is made in one piece, so it is heard later. More than 40 seconds, " +
-          "where Chatterbox stops, comes in parts."
-      : `Chatterbox's own way, but at the pace ${pace}. Set the pace to 1, and with the ` +
-          "built-in voice the text is as Chatterbox itself speaks it, byte for byte.",
+      ? "Chatterbox’s own output, bit for bit, with the built-in voice. Takes longer to start."
+      : `Chatterbox’s own way at the pace ${pace}. At 1 it is its own output, bit for bit, ` +
+          "with the built-in voice.",
   );
   byId("reset").hidden = !Object.keys(changed).length && !byId("seed").value;
+  describePhrase();
+}
+
+function optionRow(select, choice) {
+  const input = element("input", {
+    type: "radio",
+    name: `pick-${select.id}`,
+    value: choice.id,
+    checked: select.value === choice.id,
+    disabled: Boolean(choice.isMissing),
+  });
+  input.addEventListener("change", () => {
+    select.value = choice.id;
+    select.dispatchEvent(new Event("change"));
+  });
+  input.addEventListener("click", (event) => {
+    if (event.detail) {
+      byId(`panel-${select.id}`).hidePopover();
+    }
+  });
+  const row = element("label", { className: "option" }, input, element("span", { textContent: choice.name }));
+  if (choice.about) {
+    row.append(element("small", { textContent: choice.about }));
+  }
+  return row;
+}
+
+function markOption(select) {
+  for (const input of document.querySelectorAll(`[name="pick-${select.id}"]`)) {
+    input.checked = input.value === select.value;
+  }
 }
 
 function fillSelect(select, choices, value) {
@@ -1114,17 +351,54 @@ function fillSelect(select, choices, value) {
   if (choices.some((choice) => choice.id === value && !choice.isMissing)) {
     select.value = value;
   }
+  document
+    .querySelector(`[data-of="${select.id}"]`)
+    .replaceChildren(...choices.map((choice) => optionRow(select, choice)));
+}
+
+const chosenName = (id) => byId(id).selectedOptions[0]?.textContent ?? "";
+
+function describePhrase() {
+  const speaks = tab === "speak";
+  const voice = byId("voice").value ? chosenName("voice") : "the built-in voice";
+  const changes = Object.keys(changedSettings[settingsKind()]).length + (byId("seed").value ? 1 : 0);
+  setText(byId("phrase-lead"), speaks ? "Read" : "Said again");
+  setText(byId("pick-voice"), voice);
+  setText(byId("pick-language"), chosenName("language"));
+  setText(byId("pick-way"), (chosenWay || usualWay()) === "fast" ? "Fast" : "Exact");
+  setText(byId("pick-model"), model().name);
+  setText(byId("pick-device"), (byId("device").value ? shortDevice() : catalog.takes_itself).replace("'", "’"));
+  setText(byId("pick-tune"), changes ? `Fine-tune (${changes} changed)` : "Fine-tune");
+  byId("way-group").hidden = !speaks || !model().both;
+  byId("language-group").hidden = !speaks || !hasLanguageChoice();
+  byId("model-group").hidden = !speaks;
+  setText(byId("device-lead"), speaks ? "on" : "On");
+  for (const id of ["voice", "language", "model", "device"]) {
+    markOption(byId(id));
+  }
+}
+
+function shortDevice() {
+  const name = chosenName("device");
+  return name === "Processor" ? "the processor" : name.replace(/^This /, "this ");
 }
 
 function showVoices(value = byId("voice").value) {
   fillSelect(byId("voice"), [{ id: "", name: "Built-in" }, ...catalog.voices], value);
   byId("remove-voice").hidden = !byId("voice").value.startsWith("own/");
+  if (byId("model").value) {
+    describePhrase();
+  }
 }
 
 function showModels(value) {
   const choices = catalog.models
     .filter((m) => m.there || m.get)
-    .map((m) => ({ id: m.id, name: m.there ? m.name : `${m.name} (not on this computer yet)` }));
+    .map((m) => ({
+      id: m.id,
+      name: m.name,
+      about: m.there ? m.about : `${m.about}. Not on this computer yet.`,
+    }));
   const first = catalog.models.find((m) => m.there) || catalog.models[0];
   fillSelect(byId("model"), choices, value || first.id);
   showModel();
@@ -1132,18 +406,15 @@ function showModels(value) {
 
 function showModel() {
   const m = model();
-  const about = m.there
-    ? [m.about]
-    : ["This loads it: ", element("code", { textContent: m.get })];
   const lastLanguage = byId("language").value || remembered("language") || "en";
   const languages = catalog.languages
     .filter((l) => m.languages.includes(l.code))
     .map((l) => ({ id: l.code, name: l.name, isMissing: m.lacks.includes(l.code) }));
-  byId("model-note").replaceChildren(...about);
+  setText(byId("missing-command"), m.get);
   fillSelect(byId("language"), languages, lastLanguage);
-  byId("language-group").hidden = tab !== "speak" || !hasLanguageChoice();
-  byId("sounds").hidden = !m.small || !byId("spoken-text").hidden;
+  showWhatIsMissing();
   byId("ways").hidden = !m.both;
+  byId("long-note").hidden = !m.both;
   byId("only-way").hidden = m.both;
   byId("speak-button").disabled = !m.there;
   showSettings();
@@ -1532,6 +803,11 @@ function sentenceSpan(text, index) {
   return span;
 }
 
+function hasOtherDraft(take) {
+  const draft = byId("text-input").value.trim();
+  return draft !== "" && draft !== take.wish.text.trim();
+}
+
 function showSpokenText(take) {
   if (take.wish.kind !== "speak") {
     showTextInput();
@@ -1561,7 +837,9 @@ function showSpokenText(take) {
   byId("spoken-text").hidden = false;
   byId("text-input").hidden = true;
   byId("edit-button").hidden = false;
-  byId("sounds").hidden = true;
+  setText(byId("edit-button"), hasOtherDraft(take) ? "Back to my text" : "Edit the text");
+  showWhatIsMissing();
+  fitText();
   colorSentences();
 }
 
@@ -1571,7 +849,35 @@ function showTextInput() {
   byId("spoken-text").hidden = true;
   byId("text-input").hidden = false;
   byId("edit-button").hidden = true;
-  byId("sounds").hidden = !model().small;
+  showWhatIsMissing();
+  fitText();
+}
+
+const TEXT_SIZES = [5, 4.5, 4, 3.5, 3, 2.6, 2.25, 2, 1.75, 1.55, 1.375];
+const READING_SIZE = 1.375;
+let fittedText = "";
+
+function fitText() {
+  const input = byId("text-input");
+  const spoken = byId("spoken-text");
+  const box = spoken.hidden ? input : spoken;
+  const sheet = byId("sheet");
+  const text = spoken.hidden ? input.value : spoken.textContent;
+  const key = [box.id, text, sheet.clientWidth, sheet.clientHeight].join();
+  if (!sheet.clientHeight || key === fittedText) {
+    return;
+  }
+  fittedText = key;
+  const largest = Math.max(2.25, Math.min(sheet.clientWidth / 256, sheet.clientHeight / 80));
+  const sizes = TEXT_SIZES.filter((size) => size <= largest);
+  const isTooLong = text.length > 4000;
+  for (const size of isTooLong ? sizes.slice(-1) : sizes) {
+    sheet.style.setProperty("--text-size", `${size}rem`);
+    sheet.classList.toggle("long", size <= READING_SIZE);
+    if (box.scrollHeight <= box.clientHeight + 1) {
+      break;
+    }
+  }
 }
 
 function colorSentences() {
@@ -1594,35 +900,104 @@ function colorSentences() {
     span.classList.toggle("playing", isPlaying);
     span.classList.toggle("heard", !isPlaying && (index < playing || isOver));
   });
-  if (isHeard && playing !== lastPlayedSentence) {
-    scrollAlong(sentenceSpans[lastPlayedSentence], sentenceSpans[playing]);
-  }
   lastPlayedSentence = playing;
 }
 
-function scrollAlong(previous, current) {
+const ink = { key: "", lines: [], width: 0 };
+let readerScrolledAt = -Infinity;
+const FOLLOW_AGAIN_MS = 4000;
+
+function linesOf(span) {
   const box = byId("spoken-text");
-  const top = box.scrollTop;
-  const bottom = top + box.clientHeight;
-  const bottomOf = (span) => span.offsetTop + span.offsetHeight;
-  const readerIsElsewhere =
-    previous && (bottomOf(previous) < top || previous.offsetTop > bottom);
-  const isVisible = current && current.offsetTop >= top && bottomOf(current) <= bottom;
-  if (!current || readerIsElsewhere || isVisible) {
+  const frame = box.getBoundingClientRect();
+  const lines = [];
+  for (const rect of span.getClientRects()) {
+    const last = lines[lines.length - 1];
+    const top = rect.top - frame.top + box.scrollTop;
+    const left = rect.left - frame.left;
+    if (last && Math.abs(last.top - top) < rect.height / 2) {
+      const right = Math.max(last.left + last.width, left + rect.width);
+      last.left = Math.min(last.left, left);
+      last.width = right - last.left;
+    } else {
+      lines.push({ top, left, width: rect.width, height: rect.height });
+    }
+  }
+  return lines;
+}
+
+function pourInk(span) {
+  const box = byId("spoken-text");
+  const key = span ? [shownTakeId, sentenceSpans.indexOf(span), box.clientWidth, fittedText].join() : "";
+  if (key === ink.key) {
     return;
   }
-  const isCalm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  ink.key = key;
+  for (const { bar } of ink.lines) {
+    bar.remove();
+  }
+  ink.lines = span ? linesOf(span) : [];
+  ink.width = ink.lines.reduce((sum, line) => sum + line.width, 0);
+  const isRightToLeft = span && getComputedStyle(span).direction === "rtl";
+  for (const line of ink.lines) {
+    line.fill = element("i");
+    line.bar = element("i", { className: isRightToLeft ? "ink backwards" : "ink" }, line.fill);
+    for (const side of ["top", "left", "width", "height"]) {
+      line.bar.style[side] = `${line[side]}px`;
+    }
+    box.append(line.bar);
+  }
+}
+
+function soakSentence() {
+  const current = sentenceSpans[lastPlayedSentence];
+  const span = current?.classList.contains("playing") ? current : null;
+  pourInk(span);
+  if (!span) {
+    return;
+  }
+  const starts = sentenceStarts();
+  const from = starts[lastPlayedSentence];
+  const to = starts[lastPlayedSentence + 1] ?? Math.max(player.samples, from + 1);
+  const share = Math.min(1, Math.max(0, (player.now() - from) / (to - from)));
+  const shown = calmly.matches ? 1 : share;
+  span.style.setProperty("--soaked", shown.toFixed(4));
+  let before = 0;
+  let readLine = ink.lines[0];
+  for (const line of ink.lines) {
+    line.fill.style.setProperty("--soaked", `${(shown * ink.width - before).toFixed(1)}px`);
+    readLine = share * ink.width >= before ? line : readLine;
+    before += line.width;
+  }
+  followLine(readLine);
+}
+
+function followLine(line) {
+  const box = byId("spoken-text");
+  const isFollowed = performance.now() - readerScrolledAt > FOLLOW_AGAIN_MS;
+  if (!line || !isFollowed || box.scrollHeight <= box.clientHeight + 1) {
+    return;
+  }
+  const height = parseFloat(getComputedStyle(box).lineHeight);
+  const lineOf = (top) => Math.round((top - sentenceSpans[0].offsetTop) / height);
+  const first = Math.round(box.scrollTop / height);
+  const shown = Math.floor(box.clientHeight / height);
+  const current = lineOf(line.top);
+  if (current >= first && current < first + Math.max(1, shown - 1)) {
+    return;
+  }
+  readerScrolledAt = performance.now() - FOLLOW_AGAIN_MS + 400;
   box.scrollTo({
-    top: current.offsetTop - box.clientHeight / 4,
-    behavior: isCalm ? "auto" : "smooth",
+    top: Math.max(0, current - Math.floor(shown / 3)) * height,
+    behavior: calmly.matches ? "auto" : "smooth",
   });
 }
 
 const PHASES = {
-  starting: "Starting",
+  starting: "Preparing",
   checking: "Checking the graphics card, once",
   voice: "Getting to know the voice",
-  speaking: "Speaking",
+  speaking: "Making the speech",
   card: "Waiting for the graphics card",
   memory: "Waiting for memory on the graphics card",
 };
@@ -1672,7 +1047,7 @@ function speakingText(take, seconds) {
   const reason = isPreparingMany
     ? ". Many are prepared at once, so the first one takes a moment"
     : "";
-  return `Speaking sentence ${Math.min(take.line, count)} of ${count}${timeLeft(take)}${reason}`;
+  return `Making sentence ${Math.min(take.line, count)} of ${count}${timeLeft(take)}${reason}`;
 }
 
 function runningText(take) {
@@ -1728,9 +1103,6 @@ function facts(take) {
   if ((take.way || wish.way) && m?.both) {
     parts.push(take.way || wish.way);
   }
-  if (take.speech) {
-    parts.push(`${clock(take.speech)} long`);
-  }
   return parts.join(", ");
 }
 
@@ -1745,15 +1117,15 @@ function resultText(take) {
 
 const withNote = (text, take) => [text, take.note].filter(Boolean).join(". ");
 
+const SOON_SECONDS = 3;
+
 function playerNote(take) {
   if (isActive(take)) {
+    const isLong = take.state === "waiting" || take.since > SOON_SECONDS * 1000;
     const afterwards = take.temporary
-      ? "goes once it has been sent to the program that asked for it"
-      : "is here next time";
-    return (
-      `${stateText(take)}. You can close this page. ` +
-      `The speech is finished all the same, and ${afterwards}.`
-    );
+      ? "It goes once it has been sent to the program that asked for it."
+      : "You can close this page, the speech will be saved here.";
+    return isLong ? `${stateText(take)}. ${afterwards}` : stateText(take);
   }
   return take.state === "done" ? withNote(resultText(take), take) : stateText(take);
 }
@@ -1780,58 +1152,9 @@ function expectedSamples(take) {
   return Math.max(player.samples, (player.samples * all) / Math.max(1, made));
 }
 
-const BAR_SPACING = 4;
-const BAR_WIDTH = 2.5;
-const bars = { key: "", heights: [] };
+@liquid.js@
 
-function loudestBetween(from, to) {
-  const size = catalog.samples_per_peak;
-  let loudest = 0;
-  for (let peak = Math.floor(from / size); peak <= (to - 1) / size; peak += 1) {
-    loudest = Math.max(loudest, player.peaks[peak]);
-  }
-  return loudest;
-}
-
-function barHeights(count, length) {
-  const key = [player.id, player.samples, count, length].join();
-  if (key !== bars.key) {
-    bars.key = key;
-    bars.heights = Array.from({ length: count }, (_, i) => {
-      const from = (i / count) * length;
-      const to = Math.min(((i + 1) / count) * length, player.samples);
-      return from < player.samples ? loudestBetween(from, to) / 32768 : 0;
-    });
-  }
-  return bars.heights;
-}
-
-function paintWaveform(length, position) {
-  const canvas = byId("waveform");
-  const ratio = devicePixelRatio || 1;
-  const width = canvas.clientWidth;
-  const height = canvas.clientHeight;
-  const pixels = [Math.round(width * ratio), Math.round(height * ratio)];
-  if (canvas.width !== pixels[0] || canvas.height !== pixels[1]) {
-    [canvas.width, canvas.height] = pixels;
-  }
-  const style = getComputedStyle(canvas);
-  const heard = style.getPropertyValue("--waveform-heard");
-  const made = style.getPropertyValue("--waveform-made");
-  const count = Math.floor(width / BAR_SPACING);
-  const drawing = canvas.getContext("2d");
-  drawing.setTransform(ratio, 0, 0, ratio, 0, 0);
-  drawing.clearRect(0, 0, width, height);
-  barHeights(count, length).forEach((loudness, i) => {
-    const start = (i / count) * length;
-    const size = Math.max(2, loudness ** 0.7 * height);
-    const isMade = start < player.samples;
-    const color = start < position ? heard : made;
-    drawing.fillStyle = isMade ? color : style.color;
-    drawing.globalAlpha = isMade ? 1 : 0.3;
-    drawing.fillRect(i * BAR_SPACING, (height - size) / 2, BAR_WIDTH, size);
-  });
-}
+@voice.js@
 
 let paintRequest = null;
 
@@ -1842,13 +1165,38 @@ function requestPaint() {
   });
 }
 
+const PLAYER_ICONS = { Pause: PAUSE_ICON, Play: PLAY_ICON, Preparing: DROP_ICON };
+
 function paintPlayButton() {
   const button = byId("play-button");
-  const label = player.isPlaying || player.wantsToPlay ? "Pause" : "Play";
+  const isPreparing = !player.samples && player.wantsToPlay;
+  const label = isPreparing ? "Preparing" : player.isPlaying || player.wantsToPlay ? "Pause" : "Play";
   if (button.dataset.label !== label) {
     button.dataset.label = label;
-    button.replaceChildren(icon(label === "Pause" ? PAUSE_ICON : PLAY_ICON));
+    button.replaceChildren(icon(PLAYER_ICONS[label]));
     button.setAttribute("aria-label", label);
+  }
+}
+
+let markedRow = "";
+
+function markPlayedRow() {
+  const wanted = `${listedTakes.length} ${player.id} ${player.isPlaying}`;
+  if (wanted === markedRow) {
+    return;
+  }
+  markedRow = wanted;
+  for (const row of byId("take-list").children) {
+    const button = row.querySelector(".play-button");
+    const isPlaying = row.dataset.id === player.id && player.isPlaying;
+    const label = isPlaying ? "Pause" : "Play";
+    if (button.dataset.label !== label) {
+      button.dataset.label = label;
+      button.title = label;
+      button.replaceChildren(icon(PLAYER_ICONS[label]));
+      button.setAttribute("aria-label", `${label}: ${row.dataset.title}`);
+    }
+    row.classList.toggle("played", row.dataset.id === player.id);
   }
 }
 
@@ -1858,9 +1206,12 @@ function paintTime(position) {
   const isGrowing = player.isComplete ? "" : " so far";
   const slider = byId("waveform");
   setText(byId("time"), player.samples ? `${place}${isGrowing}` : "");
-  slider.setAttribute("aria-valuemax", Math.round(player.samples / rate));
-  slider.setAttribute("aria-valuenow", Math.round(position / rate));
+  slider.setAttribute("aria-valuemax", Math.floor(player.samples / rate));
+  slider.setAttribute("aria-valuenow", Math.floor(position / rate));
   slider.setAttribute("aria-valuetext", place);
+  const share = position / Math.max(1, expectedSamples(playedTake()));
+  byId("place").hidden = !player.samples;
+  byId("place").style.transform = `translateX(${(share * slider.clientWidth).toFixed(1)}px)`;
 }
 
 function paintNotes(take) {
@@ -1876,12 +1227,19 @@ function paintNotes(take) {
 }
 
 function paint() {
-  byId("player").hidden = !player.id;
-  if (player.id) {
+  const isShown = Boolean(player.id);
+  if (byId("player").hidden === isShown) {
+    byId("player").hidden = !isShown;
+    placeLiquid();
+  }
+  byId("verse").hidden = isShown || takes.length > 0;
+  if (!isShown) {
+    showVoice(0, 0);
+  } else {
     player.scheduleAhead();
     const take = playedTake();
     const position = player.now();
-    paintWaveform(expectedSamples(take), position);
+    showVoice(expectedSamples(take), position);
     paintPlayButton();
     paintTime(position);
     if (take) {
@@ -1889,6 +1247,8 @@ function paint() {
     }
   }
   colorSentences();
+  soakSentence();
+  markPlayedRow();
   if (player.isPlaying) {
     requestPaint();
   }
@@ -1925,34 +1285,115 @@ function takeActions(take) {
   return actions;
 }
 
+const DAY_AND_TIME = { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" };
+const ONLY_TIME = { hour: "numeric", minute: "2-digit" };
+
+function madeAt(take) {
+  const date = new Date(parseInt(take.id, 10));
+  const isToday = date.toDateString() === new Date().toDateString();
+  return isToday
+    ? date.toLocaleTimeString([], ONLY_TIME)
+    : date.toLocaleString([], DAY_AND_TIME);
+}
+
 function takeDetails(take) {
-  const text = take.state === "done" ? facts(take) : stateText(take);
-  const separator = take.state === "failed" ? ": " : ". ";
-  return take.note && !isActive(take) ? `${text}${separator}${take.note}` : text;
+  if (take.state !== "done") {
+    const separator = take.state === "failed" ? ": " : ". ";
+    return take.note && !isActive(take)
+      ? `${stateText(take)}${separator}${take.note}`
+      : stateText(take);
+  }
+  const length = take.speech < 100 ? `${Number(take.speech).toFixed(1)} s` : clock(take.speech);
+  const seed = take.seed ? `, seed ${take.seed}` : "";
+  return withNote(`${madeAt(take)}, ${length}${seed}`, take);
+}
+
+const SIGNATURE = { width: 120, height: 26, step: 3, longest: 1800 };
+const signatures = new Map();
+
+async function signatureOf(take) {
+  const values = [];
+  await player.readNumbers(`${take.id}/shape?from=0`, undefined, (buffer) => {
+    for (const value of new Uint16Array(buffer)) {
+      if (value < catalog.last_peak_length) {
+        values.push(value);
+      }
+    }
+  });
+  return shapeOf(values, 32768, SIGNATURE);
+}
+
+function shapeOf(values, loudest, { width, height, step }) {
+  const count = Math.floor(width / step);
+  const middle = height / 2;
+  const size = values.length / count;
+  const tops = Array.from({ length: count }, (_, i) => {
+    const some = values.slice(Math.floor(i * size), Math.max(Math.floor(i * size) + 1, (i + 1) * size));
+    const most = some.reduce((largest, value) => Math.max(largest, value), 0);
+    return Math.max(0.7, Math.min(1, (most / loudest) * 1.25) ** 0.8 * middle);
+  });
+  const bars = tops.map((top, i) => {
+    const x = i * step;
+    return `M${x} ${(middle - top).toFixed(1)}h${step - 1}v${(2 * top).toFixed(1)}h${1 - step}z`;
+  });
+  const shape = icon(bars.join(""));
+  shape.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  shape.setAttribute("preserveAspectRatio", "none");
+  shape.classList.add("signature");
+  return shape;
+}
+
+async function sign(take, box) {
+  if (take.state !== "done" || take.speech > SIGNATURE.longest) {
+    return;
+  }
+  if (!signatures.has(take.id)) {
+    signatures.set(take.id, signatureOf(take).catch(() => null));
+  }
+  const shape = await signatures.get(take.id);
+  if (shape) {
+    box.replaceChildren(shape);
+  }
 }
 
 function takeRow(take) {
   const { kind, source, text } = take.wish;
   const title = kind === "convert" ? source : text.trim().replace(/\s+/g, " ");
-  const play = element(
-    "button",
-    { className: "play-button", disabled: take.state !== "done", title: "Play" },
-    icon(PLAY_ICON),
-  );
-  play.setAttribute("aria-label", `Play: ${title.slice(0, 60)}`);
+  const play = element("button", {
+    className: "play-button",
+    disabled: take.state !== "done",
+  });
   play.addEventListener("click", () => {
     player.allowSound();
-    selectTake(take, true);
+    if (player.id === take.id && player.isPlaying) {
+      player.pause();
+      requestPaint();
+    } else {
+      const before = play.getBoundingClientRect().top;
+      selectTake(take, true);
+      paint();
+      scrollBy({ top: play.getBoundingClientRect().top - before, behavior: "instant" });
+    }
   });
   const shortTitle = title.slice(0, MOST_TITLE_LETTERS);
   const words = element(
     "div",
-    {},
+    { className: "words" },
     element("div", { className: "title", textContent: shortTitle, dir: "auto" }),
-    element("div", { className: "details", textContent: takeDetails(take) }),
+    element(
+      "div",
+      { className: "details" },
+      takeDetails(take),
+      element("span", { className: "more-facts", textContent: take.state === "done" ? facts(take) : "" }),
+    ),
   );
+  const shape = element("div", { className: "shape" });
+  sign(take, shape);
   const actions = element("div", { className: "actions" }, ...takeActions(take));
-  return element("li", {}, play, words, actions);
+  const row = element("li", {}, play, words, shape, actions);
+  row.dataset.id = take.id;
+  row.dataset.title = title.slice(0, 60);
+  return row;
 }
 
 function listTakes() {
@@ -1969,6 +1410,8 @@ function listTakes() {
   byId("earlier-heading").hidden = !others.length;
   byId("show-all").hidden = others.length === shown.length;
   byId("take-list").replaceChildren(...shown.map(takeRow));
+  markedRow = "";
+  markPlayedRow();
 }
 
 function selectTake(take, plays) {
@@ -1998,12 +1441,21 @@ function restoreSettings(wish) {
   }
 }
 
+function writeText(text) {
+  const input = byId("text-input");
+  input.focus();
+  input.select();
+  if (input.value !== text && !document.execCommand("insertText", false, text)) {
+    input.value = text;
+  }
+}
+
 function useAgain(take) {
   const { wish } = take;
   const missing = [];
   showTextInput();
   showTab("speak");
-  byId("text-input").value = wish.text;
+  writeText(wish.text);
   byId("seed").value = take.seed;
   if (catalog.models.some((m) => m.id === wish.model && m.there)) {
     showModels(wish.model);
@@ -2047,11 +1499,19 @@ function showTab(name) {
     byId(`tab-${other}`).setAttribute("aria-selected", isShown);
     byId(`tab-${other}`).tabIndex = isShown ? 0 : -1;
   }
-  for (const id of ["model-group", "way-group", "main-dials", "more-dials"]) {
-    byId(id).hidden = !speaks;
-  }
-  byId("language-group").hidden = !speaks || !hasLanguageChoice();
+  byId("speak-button").hidden = !speaks;
+  byId("convert-button").hidden = speaks;
+  byId("main-dials").hidden = !speaks;
+  (speaks ? byId("more-settings") : byId("reset").parentElement).insertBefore(
+    byId("seed-box"),
+    byId(speaks ? "more-dials" : "reset"),
+  );
+  byId("more-settings").hidden = !speaks;
+  byId("edit-button").hidden = !speaks || byId("spoken-text").hidden;
   setText(byId("voice-label"), speaks ? "Voice" : "New voice");
+  showWhatIsMissing();
+  describePhrase();
+  placeLiquid();
   showError("");
 }
 
@@ -2141,7 +1601,7 @@ function showTakes() {
   clearTimeout(refreshTimer);
   const take = playedTake();
   if (take && ["failed", "stopped"].includes(take.state)) {
-    if (shownTakeId === take.id) {
+    if (shownTakeId === take.id && !hasOtherDraft(take)) {
       byId("text-input").value = take.wish.text;
     }
     leaveTake();
@@ -2163,7 +1623,7 @@ function showTakes() {
 
 async function stopTake(take, button) {
   const isLong = take.state === "running" && take.since > MS_WITHOUT_QUESTION;
-  if (isLong && !isConfirmed(button, take.id, "Really stop? What is ready is lost")) {
+  if (isLong && !isConfirmed(button, take.id, "Really cancel? What is ready is lost")) {
     return;
   }
   await call("POST", `/api/takes/${take.id}/stop`);
@@ -2210,6 +1670,7 @@ async function speak() {
     throw new Error("Type something first.");
   }
   player.allowSound();
+  letDropFall();
   for (const name of ["model", "voice", "language"]) {
     remember(name, byId(name).value);
   }
@@ -2218,6 +1679,7 @@ async function speak() {
 
 async function convert() {
   player.allowSound();
+  letDropFall();
   const query = new URLSearchParams({
     name: recording.name,
     voice: byId("voice").value,
@@ -2230,10 +1692,10 @@ async function convert() {
 
 function editText() {
   const take = takeOf(shownTakeId);
-  showTextInput();
-  if (take) {
+  if (take && !hasOtherDraft(take)) {
     byId("text-input").value = take.wish.text;
   }
+  showTextInput();
   byId("text-input").focus();
 }
 
@@ -2275,12 +1737,26 @@ async function removeVoice() {
   setText(byId("voice-note"), `${voice.name} is removed.`);
 }
 
-function useRecording(file) {
+async function useRecording(file) {
   checkSize(file);
   recording = file;
   setText(byId("recording-name"), file.name);
   byId("drop-zone").classList.add("filled");
+  setText(byId("choose-recording"), "Choose another");
   byId("convert-button").disabled = !catalog.converts;
+  byId("recording-shape").hidden = true;
+  placeLiquid();
+  const sound = await decodeRecording([file]).catch(() => null);
+  if (sound && recording === file) {
+    const samples = sound.getChannelData(0).map(Math.abs);
+    const loudest = samples.reduce((most, value) => Math.max(most, value), 0.05);
+    const shape = shapeOf(samples, loudest, { width: 1200, height: 100, step: 5 });
+    byId("recording-shape").replaceChildren(
+      shape,
+      element("span", { className: "time", textContent: clock(sound.duration) }),
+    );
+    byId("recording-shape").hidden = false;
+  }
 }
 
 const takeDroppedFile = showingErrors((file) =>
@@ -2448,6 +1924,7 @@ function seekToPointer(event) {
   const box = byId("waveform").getBoundingClientRect();
   const share = (event.clientX - box.left) / box.width;
   player.seek(share * expectedSamples(playedTake()));
+  touchLiquid(event.clientX);
 }
 
 const isPlayKey = (event) => event.key === " " || event.key === "Enter";
@@ -2490,7 +1967,6 @@ function onSpokenTextKey(event) {
 
 function keepSeed() {
   byId("seed").value = playedTake().seed;
-  byId("more-settings").open = true;
   describeSettings();
   requestPaint();
 }
@@ -2524,6 +2000,7 @@ const SOUNDS = [
 function soundButton(sound) {
   const button = element("button", { type: "button", textContent: sound });
   button.addEventListener("click", () => {
+    byId("panel-sounds").hidePopover();
     const input = byId("text-input");
     input.focus();
     input.setRangeText(`[${sound}]`, input.selectionStart, input.selectionEnd, "end");
@@ -2561,6 +2038,78 @@ function listenToSettings() {
   byId("seed").addEventListener("input", describeSettings);
   byId("settings").addEventListener("submit", (event) => event.preventDefault());
   byId("reset").addEventListener("click", resetSettings);
+  byId("copy-command").addEventListener("click", copyCommand);
+  byId("use-other").addEventListener("click", () => {
+    showModels(catalog.models.find((m) => m.there).id);
+  });
+  document.querySelectorAll(".panel").forEach(listenToPanel);
+}
+
+async function copyCommand() {
+  const button = byId("copy-command");
+  await navigator.clipboard.writeText(byId("missing-command").textContent);
+  setText(button, "Copied");
+  setTimeout(() => setText(button, "Copy"), CONFIRMATION_MS);
+}
+
+const PANEL_GAP = 14;
+const PANEL_EDGE = 32;
+
+function placePanel(panel) {
+  const opener = document.querySelector(`[popovertarget="${panel.id}"]`);
+  const edge = innerWidth < 600 ? PANEL_GAP : PANEL_EDGE;
+  const settings = byId("settings").getBoundingClientRect();
+  const at = opener.getClientRects()[0] ?? settings;
+  panel.style.maxHeight = `${innerHeight - 2 * edge}px`;
+  const { width, height } = panel.getBoundingClientRect();
+  const room = document.documentElement.clientWidth;
+  const above = settings.top - height - PANEL_GAP;
+  const fitsAbove = above >= edge;
+  const left = fitsAbove ? Math.min(at.left - 28, room - width - edge) : (room - width) / 2;
+  panel.style.left = `${Math.max(edge, left)}px`;
+  panel.style.top = `${fitsAbove ? above : (innerHeight - height) / 2}px`;
+}
+
+function placeOpenPanel() {
+  const panel = document.querySelector(".panel:popover-open");
+  if (panel) {
+    placePanel(panel);
+  }
+}
+
+const panelSizes = new ResizeObserver(placeOpenPanel);
+
+function listenToPanel(panel) {
+  const opener = document.querySelector(`[popovertarget="${panel.id}"]`);
+  opener.setAttribute("aria-haspopup", "dialog");
+  panelSizes.observe(panel);
+  panel.addEventListener("toggle", (event) => {
+    const isOpen = event.newState === "open";
+    opener.setAttribute("aria-expanded", isOpen);
+    if (isOpen) {
+      placePanel(panel);
+      const body = panel.querySelector(".panel-body");
+      const first = body.querySelector("input:checked, input[type=range]") ?? body.querySelector("button, input");
+      first?.focus({ preventScroll: true });
+    }
+  });
+}
+
+const AIM_REACH = 4;
+
+function showAim(event) {
+  const box = byId("waveform").getBoundingClientRect();
+  const share = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
+  const place = Math.min(player.samples, share * expectedSamples(playedTake()));
+  const x = share * box.width;
+  const middle = Math.floor(share * bars.heights.length);
+  const near = bars.heights.slice(Math.max(0, middle - AIM_REACH), middle + AIM_REACH + 1);
+  const rise = byId("pool").getBoundingClientRect().top - primaryButton().getBoundingClientRect().bottom;
+  const aim = byId("aim");
+  aim.hidden = !player.samples;
+  setText(aim.firstElementChild, clock(place / catalog.sample_rate));
+  aim.style.transform = `translateX(${x.toFixed(1)}px)`;
+  aim.style.height = `${Math.round(Math.min(rise - 6, Math.max(24, rise * Math.max(0, ...near)) + 10))}px`;
 }
 
 function listenToPlayer() {
@@ -2570,12 +2119,25 @@ function listenToPlayer() {
     waveform.setPointerCapture(event.pointerId);
     seekToPointer(event);
   });
+  waveform.addEventListener("pointerleave", () => {
+    byId("aim").hidden = true;
+  });
   waveform.addEventListener("pointermove", (event) => {
+    showAim(event);
     if (event.buttons) {
       seekToPointer(event);
     }
   });
   waveform.addEventListener("keydown", onWaveformKey);
+  for (const type of ["wheel", "touchmove", "pointerdown"]) {
+    byId("spoken-text").addEventListener(
+      type,
+      () => {
+        readerScrolledAt = performance.now();
+      },
+      { passive: true },
+    );
+  }
   byId("spoken-text").addEventListener("keydown", onSpokenTextKey);
   byId("keep-seed").addEventListener("click", keepSeed);
   byId("stop-button").addEventListener(
@@ -2616,6 +2178,7 @@ function listenToTextAndList() {
       byId("speak-button").click();
     }
   });
+  byId("text-input").addEventListener("input", fitText);
   byId("sounds").append(...SOUNDS.map(soundButton));
   byId("show-all").addEventListener("click", () => {
     showsAllTakes = true;
@@ -2625,8 +2188,70 @@ function listenToTextAndList() {
 
 const SCHEDULE_IN_BACKGROUND_MS = 500;
 
+const MOON = "M8 1.6A8.5 8.5 0 1 0 18.4 12 7 7 0 0 1 8 1.6z";
+const SUN =
+  "M10 5.6a4.4 4.4 0 1 0 0 8.800 4.400 4.400 0 0 0 0-8.800zM9 .8h2v3H9zM9 16.200h2v3H9z" +
+  "M.8 9h3v2h-3zM16.200 9h3v2h-3zM2.800 4.200l1.400-1.400 2.100 2.100-1.400 1.400z" +
+  "M13.700 15.100l1.400-1.400 2.100 2.100-1.400 1.400zM4.200 17.200l-1.400-1.400 2.100-2.100 1.400 1.400z" +
+  "M15.100 6.300l-1.400-1.400 2.100-2.100 1.400 1.400z";
+
+const isDark = () => (remembered("light") || (nightOutside.matches ? "dark" : "light")) === "dark";
+
+function showLight() {
+  document.documentElement.style.colorScheme = isDark() ? "dark" : "light";
+  byId("lamp").replaceChildren(icon(isDark() ? SUN : MOON));
+  placeLiquid();
+}
+
+const TIDE = { ms: 700, points: 32, steps: 12, crest: 0.022, height: 0.016 };
+
+function tideKeyframes(rises, keepsBelow, ahead) {
+  const shore = Math.min(1, Math.max(0.3, byId("pool").getBoundingClientRect().top / innerHeight));
+  const percent = (share) => `${(100 * share).toFixed(2)}%`;
+  return Array.from({ length: TIDE.steps + 1 }, (_, step) => {
+    const passed = step / TIDE.steps;
+    const eased = passed * passed * (3 - 2 * passed);
+    const height = shore - (rises ? eased : 1 - eased) * (shore + 0.06);
+    const swing = Math.sin(Math.PI * passed);
+    const edge = Array.from({ length: TIDE.points + 1 }, (_unused, point) => {
+      const x = point / TIDE.points;
+      const wave = Math.sin(7 * x + 5 * passed) + 0.6 * Math.sin(15 * x - 8 * passed + ahead * 40);
+      return `${percent(x)} ${percent(height + swing * (TIDE.height * wave - ahead))}`;
+    });
+    const far = keepsBelow ? "105%" : "-15%";
+    return { clipPath: `polygon(${edge.join(",")},100% ${far},0% ${far})` };
+  });
+}
+
+async function switchLight() {
+  const wanted = isDark() ? "light" : "dark";
+  const rises = wanted === "dark";
+  remember("light", wanted === (nightOutside.matches ? "dark" : "light") ? "" : wanted);
+  if (!document.startViewTransition || calmly.matches) {
+    showLight();
+    return;
+  }
+  const transition = document.startViewTransition(showLight);
+  await transition.ready;
+  const move = (name, frames) =>
+    document.documentElement.animate(frames, {
+      duration: TIDE.ms,
+      fill: "both",
+      pseudoElement: `::view-transition-${name}(root)`,
+    });
+  move("new", tideKeyframes(rises, rises, rises ? 0 : TIDE.crest));
+  move("old", tideKeyframes(rises, !rises, rises ? TIDE.crest : 0));
+}
+
 function listenToWindow() {
-  addEventListener("resize", requestPaint);
+  byId("lamp").addEventListener("click", switchLight);
+  nightOutside.addEventListener("change", showLight);
+  addEventListener("resize", () => {
+    placeOpenPanel();
+    fitText();
+    placeLiquid();
+    requestPaint();
+  });
   addEventListener("focus", () => {
     isListStale = true;
     refreshLater(0);
@@ -2641,8 +2266,8 @@ function showDevices() {
 }
 
 function showHints() {
-  const key = /Mac/.test(navigator.platform) ? "Command" : "Ctrl";
-  setText(byId("speak-hint"), `Or press ${key} + Enter.`);
+  const key = /Mac/.test(navigator.platform) ? "⌘" : "Ctrl";
+  setText(byId("speak-hint"), `${key} Enter to speak`);
   if (!catalog.converts) {
     setText(
       byId("convert-hint"),
@@ -2650,10 +2275,19 @@ function showHints() {
     );
   }
   byId("footnote").replaceChildren(
-    "Everything stays on this computer, in ",
-    element("code", { textContent: catalog.folder }),
-    ". If the speech there grows to more than 1 GB, the oldest goes. All of it carries the " +
-      "inaudible watermark of Resemble AI that marks sound as made by a machine.",
+    element("p", { textContent: "Recordings stay on this computer." }),
+    element(
+      "details",
+      {},
+      element("summary", { textContent: "Where, and for how long" }),
+      element("p", {}, "They are in ", element("code", { textContent: catalog.folder }), "."),
+      element("p", { textContent: "Above 1 GB, the oldest are removed." }),
+      element("p", {
+        textContent:
+          "Each one carries the inaudible watermark of Resemble AI, " +
+          "which marks sound as made by a machine.",
+      }),
+    ),
   );
 }
 
@@ -2672,6 +2306,9 @@ async function start() {
   listenToRecordings();
   listenToTextAndList();
   listenToWindow();
+  startLiquid();
+  showLight();
+  fitText();
   await refresh();
   const active = takes.find(isActive);
   if (active) {
@@ -2682,6 +2319,3 @@ async function start() {
 }
 
 showingErrors(start)();
-</script>
-</body>
-</html>

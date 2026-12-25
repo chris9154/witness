@@ -46,7 +46,7 @@ check_sources() {
     cp "$source/src/serve/page.blood" "$work/page.blood"
     "$source/tools/page.sh"
     cmp "$work/page.blood" "$source/src/serve/page.blood" \
-        || die "src/serve/page.blood is not made from page.html: run tools/page.sh and commit it"
+        || die "src/serve/page.blood is not made from src/serve/page: run tools/page.sh and commit it"
     cp "$source/docs/manual.md" "$work/manual.md"
     "$source/tools/manual.sh"
     cmp "$work/manual.md" "$source/docs/manual.md" \

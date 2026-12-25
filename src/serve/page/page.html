@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Witness</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath fill='%23EE3349' d='M38 1.5C41 10 56 18 56 33.5 56 47 45 55 32 55S8 47 8 33.5C8 20 26 13 34 1.5c1.5-2 3.2-2 4 0z'/%3E%3Cpath fill='%232B1724' d='M23 24h2a3 3 0 0 1 3 3v2a3 3 0 0 1-3 3h-2a3 3 0 0 1-3-3v-2a3 3 0 0 1 3-3zM39 24h2a3 3 0 0 1 3 3v2a3 3 0 0 1-3 3h-2a3 3 0 0 1-3-3v-2a3 3 0 0 1 3-3zM24 38h16v1a7 7 0 0 1-7 7h-2a7 7 0 0 1-7-7z'/%3E%3Cpath fill='%23FFF4EA' d='M24 36h16v4H24z'/%3E%3Cpath stroke='%23F3B04B' stroke-width='5' stroke-linecap='round' d='M6 49 2.5 42M58 49 61.5 42'/%3E%3Cpath fill='%23F3B04B' d='M4 48h56v12a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z'/%3E%3C/svg%3E">
+<style>
+@page.css@
+</style>
+</head>
+<body>
+<div class="ended" id="ended" role="alert" hidden>
+  The program has ended, so nothing can be made here now. This starts it again: <code>witness serve</code>
+</div>
+<div class="desk">
+  <header class="top">
+    <h1>@wordmark.svg@</h1>
+    <div class="top-right">
+      <div class="tabs" role="tablist" aria-label="What to do">
+        <button role="tab" id="tab-speak" aria-controls="speak" aria-selected="true">Speak a text</button>
+        <button role="tab" id="tab-convert" aria-controls="convert" aria-selected="false" tabindex="-1">Change a voice</button>
+      </div>
+      <button class="lamp" id="lamp" aria-label="Light or dark" title="Light or dark"></button>
+    </div>
+  </header>
+
+  <main class="sheet" id="sheet">
+    <section id="speak" role="tabpanel" aria-labelledby="tab-speak">
+      <textarea id="text-input" dir="auto" spellcheck="true" aria-label="Text to speak"
+        placeholder="Type or paste what should be spoken."></textarea>
+      <div class="spoken-text" id="spoken-text" dir="auto" tabindex="0" role="group"
+        aria-label="The text as it is spoken. Up and down go from sentence to sentence, space plays and pauses."
+        hidden></div>
+    </section>
+    <section id="convert" role="tabpanel" aria-labelledby="tab-convert" hidden>
+      <div class="drop-zone" id="drop-zone">
+        <p class="name" id="recording-name"><span class="for-mice">Drop a recording here.</span><span class="for-fingers">Choose a recording.</span></p>
+        <p class="promise">Keep the words. Change the voice.</p>
+        <div class="recording" id="recording-shape" hidden></div>
+        <div class="chooser">
+          <button class="pill" id="choose-recording">Choose a recording</button>
+          <button class="pill" id="record-recording">Record one</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="act">
+    <p class="error" id="error" role="alert" hidden></p>
+    <div class="act-row">
+      <button class="primary" id="speak-button"><span>Speak</span></button>
+      <button class="primary" id="convert-button" disabled hidden><span>Change the voice</span></button>
+      <form class="settings" id="settings" autocomplete="off">
+        <p class="phrase">
+          <span id="phrase-lead">Read</span><span
+            id="language-group"> in <button type="button" class="pick" id="pick-language" popovertarget="panel-language">English</button></span>
+          by <button type="button" class="pick" id="pick-voice" popovertarget="panel-voice">the built-in voice</button><span
+            id="way-group">, using <button type="button" class="pick" id="pick-way" popovertarget="panel-way">Fast</button> mode</span>.
+        </p>
+        <p class="missing" id="missing" hidden>
+          <span id="missing-name"></span>
+          <span class="command"><code id="missing-command"></code>
+          <button type="button" class="text-button" id="copy-command">Copy</button></span>
+          <button type="button" class="text-button" id="use-other" hidden></button>
+        </p>
+        <p class="links">
+          <span class="made-by">
+            <span id="model-group"><button type="button" class="pick" id="pick-model" popovertarget="panel-model">Multilingual V3</button></span>
+            <span id="device-group" hidden><span id="device-lead">on</span> <button type="button" class="pick" id="pick-device" popovertarget="panel-device">the GPU</button></span>
+          </span>
+          <button type="button" class="text-button" id="pick-tune" popovertarget="panel-tune">Fine-tune</button>
+          <button type="button" class="text-button" id="pick-sounds" popovertarget="panel-sounds" hidden>Add a sound</button>
+          <button type="button" class="text-button" id="edit-button" hidden>Edit the text</button>
+          <span class="note" id="speak-hint"></span>
+          <span class="note" id="convert-hint" hidden></span>
+        </p>
+
+        <div class="panel" id="panel-voice" popover role="dialog" aria-labelledby="voice-label">
+          <div class="panel-head">
+            <h2 id="voice-label">Voice</h2>
+            <button type="button" class="text-button" popovertarget="panel-voice" popovertargetaction="hide">Done</button>
+          </div>
+          <div class="panel-body">
+            <select id="voice" hidden></select>
+            <div class="options" data-of="voice"></div>
+            <div class="links">
+              <button type="button" class="text-button" id="add-voice">Add a recording</button>
+              <button type="button" class="text-button" id="record-voice">Record one</button>
+              <button type="button" class="text-button" id="remove-voice" hidden>Remove this voice</button>
+            </div>
+            <p id="voice-note" role="status"></p>
+          </div>
+        </div>
+        <div class="panel wide" id="panel-language" popover role="dialog" aria-labelledby="language-label">
+          <div class="panel-head">
+            <h2 id="language-label">Language</h2>
+            <button type="button" class="text-button" popovertarget="panel-language" popovertargetaction="hide">Done</button>
+          </div>
+          <div class="panel-body">
+            <select id="language" hidden></select>
+            <div class="options columns" data-of="language"></div>
+          </div>
+        </div>
+        <div class="panel" id="panel-way" popover role="dialog" aria-labelledby="way-label">
+          <div class="panel-head">
+            <h2 id="way-label">Fast or Exact</h2>
+            <button type="button" class="text-button" popovertarget="panel-way" popovertargetaction="hide">Done</button>
+          </div>
+          <div class="panel-body">
+            <div class="options" id="ways">
+              <label class="option"><input type="radio" name="way" id="fast" value="fast"><span>Fast</span>
+                <small id="fast-note">Starts speaking sooner. English only.</small></label>
+              <label class="option"><input type="radio" name="way" id="exact" value="exact"><span>Exact</span>
+                <small id="exact-note"></small></label>
+            </div>
+            <p id="long-note">Chatterbox stops after 40 seconds. A longer text is spoken in parts here.</p>
+            <p id="only-way" hidden>This model has one way to speak, and it is the exact one.</p>
+          </div>
+        </div>
+        <div class="panel wide" id="panel-model" popover role="dialog" aria-labelledby="model-label">
+          <div class="panel-head">
+            <h2 id="model-label">Model</h2>
+            <button type="button" class="text-button" popovertarget="panel-model" popovertargetaction="hide">Done</button>
+          </div>
+          <div class="panel-body">
+            <select id="model" hidden></select>
+            <div class="options columns two" data-of="model"></div>
+          </div>
+        </div>
+        <div class="panel" id="panel-device" popover role="dialog" aria-labelledby="device-label">
+          <div class="panel-head">
+            <h2 id="device-label">Calculated by</h2>
+            <button type="button" class="text-button" popovertarget="panel-device" popovertargetaction="hide">Done</button>
+          </div>
+          <div class="panel-body">
+            <select id="device" hidden></select>
+            <div class="options" data-of="device"></div>
+          </div>
+        </div>
+        <div class="panel" id="panel-sounds" popover role="dialog" aria-labelledby="sounds-label">
+          <div class="panel-head">
+            <h2 id="sounds-label">Add a sound</h2>
+            <button type="button" class="text-button" popovertarget="panel-sounds" popovertargetaction="hide">Done</button>
+          </div>
+          <div class="panel-body">
+            <div class="sounds" id="sounds"></div>
+          </div>
+        </div>
+        <div class="panel wide" id="panel-tune" popover role="dialog" aria-labelledby="tune-label">
+          <div class="panel-head">
+            <h2 id="tune-label">Fine-tune</h2>
+            <button type="button" class="text-button" popovertarget="panel-tune" popovertargetaction="hide">Done</button>
+          </div>
+          <div class="panel-body">
+            <div class="dials" id="main-dials"></div>
+            <details id="more-settings">
+              <summary>More</summary>
+              <div class="seed" id="seed-box">
+                <label for="seed">Seed</label>
+                <input type="text" id="seed" inputmode="numeric" placeholder="A new one each time">
+                <p>The same seed, text, voice and settings give the same sound again.</p>
+              </div>
+              <div class="dials" id="more-dials"></div>
+            </details>
+            <button type="button" class="text-button" id="reset" hidden>Back to the usual settings</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<div class="pool" id="pool">
+  <canvas class="liquid" id="liquid" aria-hidden="true"></canvas>
+  <blockquote class="verse" id="verse" hidden>
+    And they overcame him by the blood of the Lamb, and by the word of their testimony.
+    <cite>Revelation 12:11</cite>
+  </blockquote>
+  <div class="player" id="player" role="region" aria-label="Player" hidden>
+    <canvas class="waveform" id="waveform" role="slider" tabindex="0"
+      aria-label="Place in the speech" aria-valuemin="0"></canvas>
+    <span class="place" id="place" aria-hidden="true"></span>
+    <span class="aim" id="aim" aria-hidden="true" hidden><span></span></span>
+    <button class="play-button" id="play-button" aria-label="Play"></button>
+    <span class="time" id="time"></span>
+    <div class="player-notes">
+      <span class="note" id="player-note"></span>
+      <span class="visually-hidden" id="player-status" role="status"></span>
+      <div class="player-links">
+        <button class="text-button" id="stop-button" hidden>Cancel</button>
+        <button class="text-button" id="keep-seed" hidden>Keep this seed</button>
+        <a class="text-button" id="download" hidden>Download</a>
+      </div>
+    </div>
+  </div>
+  <section class="earlier" aria-labelledby="earlier-heading">
+    <h2 id="earlier-heading">Made here</h2>
+    <ol id="take-list"></ol>
+    <button class="text-button" id="show-all" hidden>Show all</button>
+    <div class="footnote" id="footnote"></div>
+  </section>
+</div>
+<input type="file" id="file-input" hidden>
+<script>
+@page.js@
+</script>
+</body>
+</html>

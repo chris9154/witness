@@ -50,6 +50,8 @@ These parts are written in Blood after the source of the other project, or add a
 
 | Source | Used in | License |
 |---|---|---|
+| Anek Latin by the Anek Project Authors, cut down to the letters of the page | `src/serve/page/fonts/anek-latin.woff2` | OFL 1.1: [text](fonts.txt) |
+| Newsreader by the Newsreader Project Authors | `src/serve/page/fonts/newsreader-400.woff2`, `src/serve/page/fonts/newsreader-500.woff2` | OFL 1.1: [text](fonts.txt) |
 | Unicode character database | `src/speech/lang/tables.blood`, `src/speech/text/pychars.blood`, `src/speech/turbo/letters.blood`, `src/speech/text/text.blood` | [Unicode](Unicode.txt) |
 | vo-aacenc 0.1.3 by VisualOn: tables of the AAC standard | `src/sound/aac/tables.blood` | Apache 2.0: [notice](vo-aacenc.txt), [text](Apache-2.0.txt) |
 | [LibriSpeech](https://www.openslr.org/12) by Vassil Panayotov, Guoguo Chen, Daniel Povey and Sanjeev Khudanpur, in the subset [`dev-clean-2`](https://www.openslr.org/31), utterances 84-121550-0013, 174-168635-0002, 251-136532-0003, 1272-135031-0024, 1462-170145-0000, 1988-147956-0000, 1993-147964-0010, 2035-147961-0000, 2412-153948-0006, 2428-83699-0000, 2803-154320-0001, 3000-15664-0010, 3536-23268-0001, 3576-138058-0000, 3752-4944-0022 and 6241-61943-0027: speech tokens and voice vectors computed from recordings, not the recordings | `src/get/lines.blood` | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
