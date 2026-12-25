@@ -24,6 +24,7 @@ priv fn around(d: str) -> Vec<(str, str)> needs { program_tests.stage.Machine } 
         ("PATH", "${d}/tools:${std.sys.Env.var("PATH") ?? ""}"),
         ("WITNESS_MODELS", "${d}/models"),
         ("HF_HUB_CACHE", "${d}/hub"),
+        ("STANDIN_ALONE", "1"),
         ("HF_HUB_OFFLINE", "0"),
         ("D", d.clone()),
     ]
@@ -43,7 +44,8 @@ priv fn until_download(p: Page, key: str, wanted: str) -> std.json.Value
     let began = program_tests.proc.now_ms()
     loop {
         let d = download(p)?
-        if field(d, key) == wanted || program_tests.proc.now_ms() - began > 60000 { return d }
+        let is_over = field(d, key) == wanted || field(d, "state") == "failed"
+        if is_over || program_tests.proc.now_ms() - began > 60000 { return d }
         program_tests.proc.sleep_ms(5)
     }
 }
@@ -81,14 +83,13 @@ test "page: a model is downloaded, one at a time, and goes on after a stop" {
         assert ask(p, "POST", english, [])?.status == 200
         let first = download(p)?
         let now = until_download(p, "loaded", "1000")?
+        assert ended(now) == "running"
         assert field(first, "bytes") == "${bytes}"
-        assert field(now, "model") == "english"
-            && field(now, "state") == "running"
-            && field(now, "bytes") == "${bytes}"
+        assert field(now, "model") == "english" && field(now, "bytes") == "${bytes}"
         assert ask(p, "POST", "/api/download?model=turbo", [])?.status == 409
             && ask(p, "POST", english, [])?.status == 200
         assert ask(p, "POST", "/api/download/stop", [])?.status == 200
-        assert field(until_download(p, "state", "idle")?, "note").is_empty() && has_ended(d)
+        assert ended(until_download(p, "state", "idle")?) == "idle" && has_ended(d)
         assert to_load(p, "english")? == (bytes - 1000, bytes)
         assert std.sys.Fs.read(part)?.len() == 1000
         program_tests.stage.write("${d}/enough", "")?
@@ -100,7 +101,7 @@ test "page: a model is downloaded, one at a time, and goes on after a stop" {
             )
         program_tests.proc.remove("${d}/enough")
         assert ask(p, "POST", english, [])?.status == 200
-        assert field(until_download(p, "loaded", "3000")?, "state") == "running"
+        assert ended(until_download(p, "loaded", "3000")?) == "running"
         let o = close(move p, program_tests.proc.TERM)?
         assert o.code == 0 && o.err.contains("Stopping the download. The next one goes on from there")
         assert std.sys.Fs.read(part)?.len() == 3000 && has_ended(d)
@@ -115,9 +116,9 @@ test "page: an answer ends even if a program that starts at that moment inherits
         let p = open("inherited", env)?
         for _ in 0..5 {
             assert ask(p, "POST", "/api/download?model=english", [])?.status == 200
-            for _ in 0..10 { assert field(download(p)?, "state") == "running" }
+            for _ in 0..10 { assert ended(download(p)?) == "running" }
             assert ask(p, "POST", "/api/download/stop", [])?.status == 200
-            assert field(until_download(p, "state", "idle")?, "note").is_empty()
+            assert ended(until_download(p, "state", "idle")?) == "idle"
         }
         assert close(move p, program_tests.proc.TERM)?.code == 0
     }
