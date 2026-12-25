@@ -26,10 +26,13 @@ priv fn folder_with_voice_weights(name: str) -> str
     let s = "${program_tests.stage.dir()}/models"
     for f in [
         "voices/default.cbv", "voices/turbo/default.cbv", "voice.cbw", "voice_turbo.cbw", "t3.cbw",
-        "turbo.cbw", "turbo_words.cbw", "nano.cbw", "nano_words.cbw", "flow_turbo.cbw",
+        "t3-v2.cbw", "turbo.cbw", "turbo_words.cbw", "nano.cbw", "nano_words.cbw", "flow_turbo.cbw",
+        "positions.cbw",
     ] {
         std.os.symlink("${s}/${f}", "${d}/${f}")?
     }
+    std.os.symlink("${s}/t3-v2.cbw", "${d}/t3-pt-br.cbw")?
+    std.os.symlink("${s}/vocoder.cbw", "${d}/vocoder-v3.cbw")?
     d
 }
 
@@ -38,11 +41,18 @@ priv fn speaks(name: str, d: str, options: str, voices: Voices, text: str, token
     fails { std.sys.IoError, program_tests.proc.Failed }
 {
     let to = program_tests.stage.out(name)
-    let args: Vec<str> = [text.clone(), "--device", "vulkan", "--seed", "63", "-o", to.clone()]
-    for o in options.split(" ") {
-        args.push(if o == "new" { "--voice=${voices.recording}" } else { o.clone() })
-    }
-    let r = program_tests.program.run(name, args, [
+    let args: Vec<str> = if options.starts_with("convert") { [] } else { [text.clone()] }
+    args.append_move(["--device", "vulkan", "--seed", "63", "-o", to.clone()].to_vec())
+    let own: Vec<str> = [
+        match o {
+            "new" => "--voice=${voices.recording}",
+            "recording" => voices.recording.clone(),
+            _ => o.clone(),
+        }
+        for o in options.split(" ")
+    ]
+    own.append_move(move args)
+    let r = program_tests.program.run(name, own, [
         ("WITNESS_MODELS", d.clone()),
         ("WITNESS_EXACT", ""),
         BLOCKS_OF_4_GB,
@@ -114,6 +124,26 @@ test "count: the other models never take more memory than was counted" {
             ["--model english --fast", "--model english --exact", "--model turbo", "--model nano"],
             ["One is here now.", TWO.clone()],
         )?
+        if !short.is_empty() { std.sys.Stdio.eprintln(short) }
+        assert short.is_empty()
+    }
+}
+
+test "count: V2 and a model for one language never take more memory than was counted" {
+    provide { program_tests.stage.Host } {
+        let short = short_of_memory(
+            "count-v2",
+            ["--model v2 --language de", "--model pt-br"],
+            ["One is here now.", TWO.clone()],
+        )?
+        if !short.is_empty() { std.sys.Stdio.eprintln(short) }
+        assert short.is_empty()
+    }
+}
+
+test "count: a conversion never takes more memory than was counted" {
+    provide { program_tests.stage.Host } {
+        let short = short_of_memory("count-convert", ["convert recording"], [""])?
         if !short.is_empty() { std.sys.Stdio.eprintln(short) }
         assert short.is_empty()
     }

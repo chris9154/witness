@@ -103,6 +103,19 @@ pub fn Gpu.alloc(g: Gpu, bytes: u64) -> witness.device.DevPtr fails { witness.de
     }
 }
 
+pub fn Gpu.planned_and_left(g: Gpu) -> (u64, u64) {
+    let from = get(g.allocating_from)
+    if from == IN_ARENA { return (g.arena.cap, g.arena.left()) }
+    let of = if from == witness.device.OF_PLACES { witness.device.OF_MORE } else { from }
+    let (planned, left) = (0u64, 0u64)
+    for i in 0..g.extra_blocks.len() {
+        if g.extra_blocks[i].of != of || !g.extra_blocks[i].is_in_use() { continue }
+        planned = planned + g.extra_blocks[i].arena.cap
+        left = std.num.max(left, g.extra_blocks[i].arena.left())
+    }
+    (planned, left)
+}
+
 pub fn Gpu.spare_bytes(g: Gpu) -> Vec<u64> { g.spare.clone() }
 
 pub fn Gpu.allocate_from(g: Gpu, now: u64) -> () {

@@ -1,0 +1,14 @@
+namespace witness.cli
+
+test "a wrong count in the middle of a text leaves the rest to the processor" {
+    let witness.device.Error { op, code, msg, kind } =
+        witness.device.miscounted("the Some Card", (4096, 1024), 2048)
+    let e = device_stop(op, code, msg, kind)
+    let left: Option<Written> = .None
+    let r = outcome(.Ok(Written { samples: 48000, lines: 2 }), .Some(e.clone()), 5, true, mut left)
+    assert r is .Err(stop) && stop.another_device_can() && stop.msg == msg
+    assert left is .Some(w) && w.lines == 2 && w.samples == 48000
+    let said = fallback(msg, witness.device.choice.Seen { kind: .Cpu }, Request { models: Models { folder: "models" } }, 3).message
+    assert said
+        == "Witness planned 4096 bytes on the Some Card and needs 1024 more. This is a fault in Witness: please report this line. So the processor does this from sentence 3 on, which takes longer. The sound is the same"
+}

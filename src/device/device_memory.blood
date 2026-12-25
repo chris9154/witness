@@ -3,18 +3,24 @@ namespace witness.device
 pub fn Device.alloc(d: Device, bytes: u64) -> DevPtr fails { Error } {
     match d.kind {
         .Vulkan => try { d.vulkan[0].alloc(bytes)? } catch {
-            Error { .. } => fail too_small("the ${d.vulkan[0].card.name}"),
+            Error { .. } => fail miscounted(
+                "the ${d.vulkan[0].card.name}", d.vulkan[0].planned_and_left(), bytes
+            ),
         },
         .Metal => try { d.metal[0].arena.alloc(bytes)? } catch {
-            Error { .. } => fail too_small("this Mac's GPU"),
+            Error { .. } => fail miscounted(
+                "this Mac's GPU", (d.metal[0].arena.cap, d.metal[0].arena.left()), bytes
+            ),
         },
         .Cpu => d.cpu[0].arena.alloc(bytes)?,
     }
 }
 
-priv fn too_small(card: str) -> Error {
+pub fn miscounted(card: str, planned_and_left: (u64, u64), bytes: u64) -> Error {
+    let (planned, left) = planned_and_left
+    let more = round_up(bytes, ARENA_ALIGN).saturating_sub(left)
     refused(
-        "The memory that is reserved on ${card} is too small for this. Close a program that uses the GPU and try again. ${witness.device.guard.WITHOUT}",
+        "Witness planned ${planned} bytes on ${card} and needs ${more} more. This is a fault in Witness: please report this line",
         witness.os.NO_ROOM,
     )
 }

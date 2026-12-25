@@ -67,24 +67,20 @@ priv fn refused_memory(d: Device, bytes: u64) -> Error {
     } catch { Error { op, code, msg, kind } => Error { op, code, msg, kind } }
 }
 
-test "a card without memory left lets another device do the work, in words for people" {
+test "a wrong count is told as a fault of the program, with its numbers" {
     let gpu = Device {
         kind: .Vulkan,
         beside: [],
         vulkan: [witness.vulkan.card_with_arena("Some Card", 4096)],
     }
-    assert refused_memory(gpu, 1024).msg.is_empty()
-    for bytes in [3584u64, 8192] {
+    assert refused_memory(gpu, 1000).msg.is_empty()
+    for (bytes, more) in [(3500u64, 512u64), (8192, 5120)] {
         let e = refused_memory(gpu, bytes)
         assert e.kind is .DeviceCannot
             && e.format()
-                == "The memory that is reserved on the Some Card is too small for this. Close a program that uses the GPU and try again. Or speak without it: --device cpu"
-        assert witness.device.choice.sentence(
-            e.msg, witness.device.choice.Seen { kind: .Cpu }, 0, true
-        )
-            == "The memory that is reserved on the Some Card is too small for this. So the processor does this, which takes longer. The sound is the same"
+                == "Witness planned 4096 bytes on the Some Card and needs ${more} more. This is a fault in Witness: please report this line"
     }
-    assert refused_memory(gpu, 1024).msg.is_empty()
+    assert refused_memory(gpu, 3072).msg.is_empty()
 }
 
 test "all threads make the sound after the last line" {

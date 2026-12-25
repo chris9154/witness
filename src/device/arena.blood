@@ -35,6 +35,10 @@ pub fn Arena.alloc(a: Arena, bytes: u64) -> DevPtr fails { Error } {
     DevPtr { raw: a.base + at }
 }
 
+pub fn Arena.left(a: Arena) -> u64 {
+    a.end.load(std.sync.Ordering.Relaxed).saturating_sub(a.mark())
+}
+
 pub fn Arena.mark(a: Arena) -> u64 { a.used.load(std.sync.Ordering.Relaxed) }
 
 pub fn Arena.within(a: Arena, from: u64, bytes: u64) -> () {

@@ -170,11 +170,9 @@ pub fn Files.least_arena(f: Files, kind: witness.device.Kind) -> u64
     } else {
         conversion_workspace(f.recording.len())
     }
-    let (kept, encoder) = if f.voice is .NewOnDevice { .. } {
-        (witness.speech.voice.kept_bytes(), witness.speech.voice.ROOM)
-    } else {
-        (0u64, 0u64)
-    }
+    let is_new = f.voice is .NewOnDevice { .. }
+    let encoder = if is_new { witness.speech.voice.ROOM } else { 0 }
+    let kept = if is_new || !f.recording.is_empty() { witness.speech.voice.kept_bytes() } else { 0 }
     f.arena_beside_line(kind)
         + f.t3_extra_room(kind)
         + f.way.room(f.voice_frames(), kind)
