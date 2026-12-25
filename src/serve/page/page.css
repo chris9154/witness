@@ -21,7 +21,7 @@
   color-scheme: light dark;
   --paper: light-dark(#f6f3f5, #27060e);
   --ink: light-dark(#220a11, #ffe9e6);
-  --faint: light-dark(#876a72, #cf9ba0);
+  --faint: light-dark(#80636b, #cf9ba0);
   --waiting: light-dark(#a08790, #9a5e67);
   --line: light-dark(#d9ccd1, #5c1a27);
   --fresh: light-dark(#c4102c, #ff5a69);
@@ -127,8 +127,10 @@ code {
 }
 
 .lamp {
-  width: 1.7rem;
-  height: 1.7rem;
+  width: 2.75rem;
+  height: 2.75rem;
+  margin: -.5rem;
+  padding: .52rem;
   color: var(--faint);
 }
 
@@ -197,6 +199,10 @@ code {
   overflow-wrap: break-word;
   scrollbar-width: thin;
   scrollbar-color: var(--line) transparent;
+}
+
+.long {
+  --waiting: light-dark(#80636b, #b87a83);
 }
 
 .long :is(#text-input, .spoken-text) {
@@ -693,6 +699,11 @@ code {
   cursor: pointer;
 }
 
+.dial input[type=range]:focus-visible {
+  outline-width: 2px;
+  outline-offset: -2px;
+}
+
 .dial input[type=range]::-webkit-slider-thumb {
   appearance: none;
   width: 1.25rem;
@@ -800,6 +811,7 @@ details .seed {
 .aim span {
   position: absolute;
   top: calc(100% + 1.6rem);
+  white-space: nowrap;
   translate: -50%;
   color: var(--bone);
   font: 500 1.15rem/1 var(--reading);
@@ -964,7 +976,7 @@ details .seed {
 
 .more-facts {
   margin-left: 1.4rem;
-  color: #b9777b;
+  color: #e3b0af;
 }
 
 .actions {
@@ -1015,7 +1027,7 @@ details .seed {
   white-space: nowrap;
 }
 
-@media (max-width: 61rem) {
+@media (max-width: 69rem) {
   .earlier li {
     grid-template-columns: 3rem minmax(0, 1fr) 5rem;
   }
@@ -1085,9 +1097,7 @@ details .seed {
     position: absolute;
     top: .55rem;
     right: -.55rem;
-    width: 2.75rem;
-    height: 2.75rem;
-    padding: .55rem;
+    margin: 0;
   }
 
   .made-by {

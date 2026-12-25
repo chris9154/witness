@@ -1,4 +1,4 @@
-# Speed
+# Speed and size
 
 Seconds from starting the program to the finished WAV, on an Apple M4 Pro with `v3`, in English:
 
@@ -20,3 +20,15 @@ On the GPU, `--exact` takes longer for 25 seconds than for 61. It speaks the sho
 ## With Chatterbox kept loaded
 
 In a Python program that keeps Chatterbox loaded, each further sentence of five seconds takes about 6 s on this GPU. With the [Python package](manual.md#python) of Witness it takes about 1 s, even though the program starts anew each time.
+
+## Size
+
+What you download before the voice model, which both need:
+
+| System | Chatterbox | Witness |
+|---|---:|---:|
+| Linux | 3,325 MB | 5 MB |
+| Windows | 442 MB | 5 MB |
+| Mac | 285 MB | 7 MB |
+
+Chatterbox is `pip install chatterbox-tts` on 25 December 2026, with the 123 packages it asks for. Python itself isn't counted. On Linux, PyTorch is 767 MB of this, and NVIDIA's libraries for it are about 2,031 MB. On Windows, pip gets a PyTorch without them.

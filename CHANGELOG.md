@@ -13,7 +13,7 @@ The first version.
 - Voices from a short recording, `convert` for the words of a recording in another voice, and `voice` for a file that Chatterbox reads too.
 - Fine-tuned models with `--weights` and `get --from`.
 - Graphics cards through Vulkan, the GPU of a Mac through Metal, and processors: Apple silicon and x86-64-v3.
-- `serve`: a page in the browser, and a server for programs that use OpenAI's speech request.
+- `serve`: a page in the browser, in light and in dark, and a server for programs that use OpenAI's speech request.
 - A Python package with Chatterbox's classes.
 - Resemble AI's watermark in all speech, and `watermark` to look for it.
 

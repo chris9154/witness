@@ -6,7 +6,7 @@
 Revelation 12:11
 
 **Text to speech that runs on your own computer.**<br>
-[Chatterbox](https://github.com/resemble-ai/chatterbox), rewritten in [Blood](https://github.com/anomalyco/blood). One small program, no Python.
+[Chatterbox](https://github.com/resemble-ai/chatterbox), rewritten in [Blood](https://github.com/anomalyco/blood). One small program. No Python needed.
 
 [Install](#install) · [Hear it](docs/ferry.mp3) · [Manual](docs/manual.md)
 
@@ -44,7 +44,10 @@ witness serve
 
 Your browser opens this page. Type something and press Speak.
 
-<img src="docs/page.png" alt="The Witness page with a text, the voice and model settings, and a player">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/page-dark.jpg">
+  <img src="docs/page-light.jpg" alt="The Witness page. The sentence being read is filled with red, and the voice rises out of a red pool.">
+</picture>
 
 You need a Mac with Apple silicon and macOS 15 or later, or an Intel or AMD PC from about 2015 or later with Windows 10 or later, or a recent Linux. A graphics card helps, but you don't need one. [Exact requirements, updating, removing and troubleshooting](docs/install.md)
 
@@ -52,7 +55,7 @@ You need a Mac with Apple silicon and macOS 15 or later, or an Intel or AMD PC f
 
 - **Fast.** Five seconds of speech take 1.2 seconds on an M4 Pro. Chatterbox takes 17 seconds, or about 6 once it's loaded.
 - **Private.** Your text, your voice and your recordings stay on your computer. No account, no key.
-- **Small.** The program is under 10 MB. No Python, no PyTorch, no CUDA.
+- **Small.** The download is under 10 MB, and you don't need Python, PyTorch or CUDA. Chatterbox comes with 285 MB of packages on a Mac and 3.3 GB on Linux. The voice model is extra [for both](docs/speed.md#size).
 - **Your voice.** Record ten seconds of clear speech, and Witness can read in your voice.
 - **True to Chatterbox.** With `--exact`, the built-in voice gives you the same bytes as our run of Chatterbox in PyTorch. [Check it yourself](docs/manual.md#examples).
 

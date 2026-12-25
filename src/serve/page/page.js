@@ -41,6 +41,17 @@ function clock(seconds) {
   return hours ? `${hours}:${twoDigits(minutes)}:${rest}` : `${minutes}:${rest}`;
 }
 
+const SHORT_SECONDS = 10;
+
+function placeText(position, length, expected) {
+  return expected < SHORT_SECONDS
+    ? `${position.toFixed(1)} of ${length.toFixed(1)} s`
+    : `${clock(position)} of ${clock(length)}`;
+}
+
+const lengthText = (seconds, whole = seconds) =>
+  whole < SHORT_SECONDS ? `${seconds.toFixed(1)} s` : clock(seconds);
+
 let catalog = null;
 let takes = [];
 let tab = "speak";
@@ -288,7 +299,7 @@ function showWhatIsMissing() {
   const isMissing = speaks && !model().there;
   const other = catalog.models.find((m) => m.there);
   byId("missing").hidden = !isMissing;
-  setText(byId("missing-name"), `${model().name} isn’t installed.`);
+  setText(byId("missing-name"), `${model().name} isn’t installed yet. Type this in a terminal:`);
   byId("use-other").hidden = !other;
   setText(byId("use-other"), other ? `Use ${other.name} instead` : "");
   byId("speak-hint").hidden = !speaks || isMissing;
@@ -1202,14 +1213,15 @@ function markPlayedRow() {
 
 function paintTime(position) {
   const rate = catalog.sample_rate;
-  const place = `${clock(position / rate)} of ${clock(player.samples / rate)}`;
+  const expected = expectedSamples(playedTake());
+  const place = placeText(position / rate, player.samples / rate, expected / rate);
   const isGrowing = player.isComplete ? "" : " so far";
   const slider = byId("waveform");
   setText(byId("time"), player.samples ? `${place}${isGrowing}` : "");
-  slider.setAttribute("aria-valuemax", Math.floor(player.samples / rate));
-  slider.setAttribute("aria-valuenow", Math.floor(position / rate));
+  slider.setAttribute("aria-valuemax", (player.samples / rate).toFixed(1));
+  slider.setAttribute("aria-valuenow", (position / rate).toFixed(1));
   slider.setAttribute("aria-valuetext", place);
-  const share = position / Math.max(1, expectedSamples(playedTake()));
+  const share = position / Math.max(1, expected);
   byId("place").hidden = !player.samples;
   byId("place").style.transform = `translateX(${(share * slider.clientWidth).toFixed(1)}px)`;
 }
@@ -1630,10 +1642,22 @@ async function stopTake(take, button) {
   await refresh();
 }
 
+const ROOM_BELOW_PLAYER = 24;
+
+function bringPlayerIntoView() {
+  paint();
+  const button = byId("play-button").getBoundingClientRect();
+  const hidden = button.bottom + ROOM_BELOW_PLAYER - innerHeight;
+  if (button.height && hidden > 0) {
+    scrollBy({ top: hidden, behavior: calmly.matches ? "instant" : "smooth" });
+  }
+}
+
 async function requestTake(path, body) {
   try {
     requestedTakeId = await call("POST", path, body);
     await refresh();
+    bringPlayerIntoView();
   } catch (error) {
     if (!(error instanceof LostConnection)) {
       throw error;
@@ -1753,7 +1777,7 @@ async function useRecording(file) {
     const shape = shapeOf(samples, loudest, { width: 1200, height: 100, step: 5 });
     byId("recording-shape").replaceChildren(
       shape,
-      element("span", { className: "time", textContent: clock(sound.duration) }),
+      element("span", { className: "time", textContent: lengthText(sound.duration) }),
     );
     byId("recording-shape").hidden = false;
   }
@@ -2100,16 +2124,20 @@ const AIM_REACH = 4;
 function showAim(event) {
   const box = byId("waveform").getBoundingClientRect();
   const share = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
-  const place = Math.min(player.samples, share * expectedSamples(playedTake()));
+  const expected = expectedSamples(playedTake());
+  const place = Math.min(player.samples, share * expected);
   const x = share * box.width;
   const middle = Math.floor(share * bars.heights.length);
   const near = bars.heights.slice(Math.max(0, middle - AIM_REACH), middle + AIM_REACH + 1);
   const rise = byId("pool").getBoundingClientRect().top - primaryButton().getBoundingClientRect().bottom;
   const aim = byId("aim");
   aim.hidden = !player.samples;
-  setText(aim.firstElementChild, clock(place / catalog.sample_rate));
+  setText(
+    aim.firstElementChild,
+    lengthText(place / catalog.sample_rate, expected / catalog.sample_rate),
+  );
   aim.style.transform = `translateX(${x.toFixed(1)}px)`;
-  aim.style.height = `${Math.round(Math.min(rise - 6, Math.max(24, rise * Math.max(0, ...near)) + 10))}px`;
+  aim.style.height = `${Math.round(Math.min(rise - 16, Math.max(24, rise * Math.max(0, ...near)) + 10))}px`;
 }
 
 function listenToPlayer() {
@@ -2200,6 +2228,9 @@ const isDark = () => (remembered("light") || (nightOutside.matches ? "dark" : "l
 function showLight() {
   document.documentElement.style.colorScheme = isDark() ? "dark" : "light";
   byId("lamp").replaceChildren(icon(isDark() ? SUN : MOON));
+  const label = isDark() ? "Switch to light mode" : "Switch to dark mode";
+  byId("lamp").setAttribute("aria-label", label);
+  byId("lamp").title = label;
   placeLiquid();
 }
 
@@ -2255,6 +2286,9 @@ function listenToWindow() {
   addEventListener("focus", () => {
     isListStale = true;
     refreshLater(0);
+    if (!model().there || !catalog.converts) {
+      lookForNewModels().catch(() => {});
+    }
   });
   setInterval(() => player.scheduleAhead(), SCHEDULE_IN_BACKGROUND_MS);
 }
@@ -2265,15 +2299,28 @@ function showDevices() {
   byId("device-group").hidden = catalog.devices.length < 2;
 }
 
+async function lookForNewModels() {
+  const hadModels = catalog.models.some((m) => m.there);
+  const latest = await call("GET", "/api/state");
+  if (JSON.stringify(latest) === JSON.stringify(catalog)) {
+    return;
+  }
+  catalog = latest;
+  showModels(hadModels ? byId("model").value : "");
+  showHints();
+  byId("convert-button").disabled = !recording || !catalog.converts;
+  placeLiquid();
+}
+
 function showHints() {
   const key = /Mac/.test(navigator.platform) ? "⌘" : "Ctrl";
   setText(byId("speak-hint"), `${key} Enter to speak`);
-  if (!catalog.converts) {
-    setText(
-      byId("convert-hint"),
-      "The files for this are not on this computer yet. witness get v3 loads them.",
-    );
-  }
+  setText(
+    byId("convert-hint"),
+    catalog.converts
+      ? ""
+      : "The files for this aren’t on this computer yet. Type witness get v3 in a terminal, then come back here.",
+  );
   byId("footnote").replaceChildren(
     element("p", { textContent: "Recordings stay on this computer." }),
     element(
