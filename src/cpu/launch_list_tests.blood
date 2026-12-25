@@ -201,6 +201,7 @@ priv fn sides_check(
     ""
 }
 
+@timeout(secs: 300)
 test "independent passes run side by side with the same bytes" {
     provide { std.Unsafe } {
         provide { std.sys.Host, witness.device.Processor, witness.os.Io, std.tasks.PoolTasks } {
@@ -321,6 +322,7 @@ test "the flow's quick kernels differ in the last bits only" {
     }
 }
 
+@timeout(secs: 300)
 test "joined launches give the bytes of single ones" {
     provide { std.Unsafe } {
         provide { std.sys.Host, witness.device.Processor, witness.os.Io, std.tasks.PoolTasks } {

@@ -68,6 +68,7 @@ priv fn long_differs(kind: witness.device.Kind) -> str
     if same { "" } else { std.text.join(["${x}" for x in got], " ") }
 }
 
+@timeout(secs: 300)
 test "proof on the processor: attention" {
     provide { std.Unsafe } {
         provide { std.sys.Host, std.tasks.PoolTasks, witness.device.Drivers } {

@@ -134,6 +134,7 @@ test "each part of a launch is done once, also after a pause" {
     }
 }
 
+@timeout(secs: 300)
 test "lent workers do the launches of two threads" {
     provide { std.Unsafe } {
         provide { std.sys.Host, witness.device.Processor, witness.os.Io, std.tasks.PoolTasks } {

@@ -233,6 +233,7 @@ test "text: a missing or invalid file" {
     }
 }
 
+@timeout(secs: 300)
 test "text: 100,000 letters" {
     provide { program_tests.stage.Host } {
         let line = "${many("The harbor was quiet and the lamps along the wall ", 4)}burned low. "

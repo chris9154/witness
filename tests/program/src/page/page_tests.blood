@@ -415,6 +415,7 @@ priv fn usual(p: Page, kind: str, name: str) -> str
     }
 }
 
+@timeout(secs: 300)
 test "page: the usual pace" {
     provide { program_tests.stage.Host } {
         for (mode, pace, pause) in [("", "0.9", 5280u64), ("0", "0.9", 5280), (

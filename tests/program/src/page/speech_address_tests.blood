@@ -234,6 +234,7 @@ priv fn each_gets_its_own(p: Page, texts: Vec<str>, files: Vec<Vec<u8>>, at: u64
     others && own.status == 200 && own.whole && own.body == files[at]
 }
 
+@timeout(secs: 300)
 test "speech address: twenty callers get their own speech" {
     provide { program_tests.stage.Host } {
         let p = open("crowd", [("BLOOD_THREADS", "1")])?

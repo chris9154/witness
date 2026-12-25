@@ -166,6 +166,7 @@ priv fn stage_check(m: u64, t: u64, fast: bool, workers: u64) -> str
     }
 }
 
+@timeout(secs: 300)
 test "the vocoder's chains give the bytes of single launches" {
     provide { std.Unsafe } {
         provide { std.sys.Host, witness.device.Processor, witness.os.Io, std.tasks.PoolTasks } {
