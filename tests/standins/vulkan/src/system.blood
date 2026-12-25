@@ -5,6 +5,7 @@ pub shareable extern service Sys {
     fn munmap(at: u64, n: std.ffi.CSize) -> i32 = "munmap"
     fn getenv(name: std.ffi.CStr) -> u64 = "getenv"
     fn getpid() -> i32 = "getpid"
+    fn this_thread() -> u64 = "pthread_self"
     fn kill(pid: i32, sig: i32) -> i32 = "kill"
     fn usleep(us: u32) -> i32 = "usleep"
     fn open(path: u64, flags: i32, ...mode: u32) -> i32 = "open"

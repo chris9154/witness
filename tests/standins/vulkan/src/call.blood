@@ -35,6 +35,8 @@ fn call(name: str, n: u64) -> i32 needs { Host } {
     if get(LAUNCHED) < get(FAIL_AFTER) || setting(c"STANDIN_FAIL").split(":")[0] != name {
         return 0
     }
+    let is_ahead = get(DEVICE_THREAD) != Sys.this_thread()
+    if setting(c"STANDIN_FAIL_AHEAD") == "1" && !is_ahead { return 0 }
     if add(FAIL_SEEN, 1) != get(FAIL_NTH) { return 0 }
     let code = 0 - get(FAIL_CODE).to_i32()
     if code == DEVICE_LOST { set(LOST, 1) }

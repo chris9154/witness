@@ -42,9 +42,11 @@ test "driver: a call fails during the start" {
 test "driver: a kernel that fails ahead of its launch is made at its launch" {
     provide { program_tests.stage.Host } {
         let sounds: Vec<Vec<u8>> = []
+        let failing = with(program_tests.program.slow_card(), "vkCreateShaderModule:1:-1")
+        failing.push(("STANDIN_FAIL_AHEAD", "1"))
         for (name, env) in [("shader", program_tests.program.slow_card()), (
             "shader-again",
-            with(program_tests.program.slow_card(), "vkCreateShaderModule:2:-1"),
+            failing,
         )] {
             let r = program_tests.program.run(
                 name, ["Hello.", "--seed", "1", "-o", program_tests.stage.out(name)], env

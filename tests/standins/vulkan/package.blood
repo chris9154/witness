@@ -55,6 +55,7 @@ Package {
             "munmap",
             "getenv",
             "getpid",
+            "pthread_self",
             "kill",
             "usleep",
             "open",

@@ -38,6 +38,7 @@ const BEGAN: u64 = 28
 const SAMPLER_HASH: u64 = 29
 const NOT_YET: u64 = 30
 const SIGTERM_AT: u64 = 31
+const DEVICE_THREAD: u64 = 32
 const RECORDS: u64 = 4096
 
 const HASH_START: u64 = 14695981039346656037

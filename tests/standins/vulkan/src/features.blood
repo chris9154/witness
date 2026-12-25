@@ -93,6 +93,7 @@ pub fn vk_extensions(card: u64, layer: u64, n: u64, to: u64) -> i32 {
 
 fn device(info: u64, to: u64) -> i32 needs { Host } {
     let r = call("vkCreateDevice", 0)
+    set(DEVICE_THREAD, Sys.this_thread())
     started()
     let _ = Sys.usleep((1000 * count(c"STANDIN_DEVICE_MS")).to_u32())
     if r != 0 { return r }
