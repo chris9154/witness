@@ -4,7 +4,6 @@ pub const IN_PARTS: str = "it is spoken in "
 
 priv const SHORT_TEXT_BYTES: u64 = 130
 priv const SMALL_MODEL_LETTERS: u64 = 500
-priv const SMALL_MODEL_MOST_LETTERS: u64 = 1000
 priv const LARGE_MODEL_TOKENS: u64 = 300
 
 pub struct Reading {
@@ -67,7 +66,7 @@ priv fn may_end_in_one_piece(r: Request) -> bool
     fails { witness.pack.PackError }
 {
     if r.is_small() {
-        return witness.speech.lang.unicode.points(r.text).len() <= SMALL_MODEL_MOST_LETTERS
+        return witness.speech.lang.unicode.points(r.text).len() <= SMALL_MODEL_LETTERS
     }
     length_and_limit(r)?.0 <= witness.speech.t3.max_text(4)
 }

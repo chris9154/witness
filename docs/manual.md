@@ -238,8 +238,8 @@ To speak a single word that is also a command, put it after
   [Caveats](#caveats)
   for what is not covered.
   The text is spoken in one piece.
-  A text that takes longer than 40 seconds is spoken in parts, and a message says
-  so.
+  A text that takes longer than 40 seconds, or has more than 500 characters for
+  Turbo and Nano, is spoken in parts, and a message says so.
   Each part then takes the next seed and is what Chatterbox makes of it.
 
 - `--fast`<br>
