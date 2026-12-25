@@ -39,6 +39,7 @@ const SAMPLER_HASH: u64 = 29
 const NOT_YET: u64 = 30
 const SIGTERM_AT: u64 = 31
 const DEVICE_THREAD: u64 = 32
+const LEAST_SUBGROUP: u64 = 33
 const RECORDS: u64 = 4096
 
 const HASH_START: u64 = 14695981039346656037
@@ -152,6 +153,8 @@ priv fn begin() -> () needs { Host } {
     set(SIGTERM_AT, count(c"STANDIN_SIGTERM_AT_LAUNCH"))
     set(LAUNCH_US, count(c"STANDIN_LAUNCH_US"))
     set(TOKENS, count(c"STANDIN_TOKENS"))
+    let least_subgroup = count(c"STANDIN_LEAST_SUBGROUP")
+    set(LEAST_SUBGROUP, if least_subgroup == 0 { USUAL_LEAST_SUBGROUP } else { least_subgroup })
     set(EXTRA_TOKENS, count(c"STANDIN_EXTRA_TOKENS"))
     set(LIBRARY, Sys.dlopen(Sys.getenv(c"WITNESS_VULKAN_LIB"), 1))
     make_cards()

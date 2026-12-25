@@ -1,6 +1,6 @@
 namespace vulkan_standin
 
-const LEAST_SUBGROUP: u32 = 32
+const USUAL_LEAST_SUBGROUP: u64 = 32
 const MOST_SUBGROUP: u32 = 64
 const USUAL_SUBGROUP: u32 = 64
 
@@ -95,7 +95,7 @@ priv fn put_more(card: u64, to: u64) -> () needs { Host } {
             put_text(to + 276, "tests/standins/vulkan", 256)
         },
         VULKAN_1_3_PROPERTIES | SUBGROUP_SIZE_PROPERTIES => {
-            w32(to + 16, LEAST_SUBGROUP)
+            w32(to + 16, get(LEAST_SUBGROUP).to_u32())
             w32(to + 20, MOST_SUBGROUP)
             w32(to + 24, std.u32.MAX)
             w32(to + 28, COMPUTE_STAGE)

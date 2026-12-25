@@ -3,6 +3,7 @@ namespace witness.vulkan
 const MAX_SUBMISSIONS: u64 = 32
 pub const MOST_LAUNCHES: u64 = 64
 const FIRST_LAUNCHES: u64 = 8
+priv const FIRST_SUBMISSIONS: u64 = 4
 const ARGUMENT_BYTES: u64 = 0x4000
 priv const BIND_POINT_COMPUTE: u32 = 1
 priv const ARGUMENT_ALIGN: u64 = 16
@@ -53,11 +54,19 @@ priv fn Gpu.wait_for_free_buffer(g: Gpu) -> ()
     needs { witness.device.Drivers }
     fails { witness.device.Error }
 {
-    loop {
-        let next = get(g.submitted) + 1
-        if next <= MAX_SUBMISSIONS || g.reached(next - MAX_SUBMISSIONS)? { return () }
-        g.wait_until(next - MAX_SUBMISSIONS)?
-    }
+    while !g.has_free_buffer()? { g.wait_until(get(g.completed) + 1)? }
+}
+
+fn Gpu.has_free_buffer(g: Gpu) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let (next, most) = (get(g.submitted) + 1, g.most_submissions())
+    next <= most || g.reached(next - most)?
+}
+
+priv fn Gpu.most_submissions(g: Gpu) -> u64 {
+    std.num.clamp(get(g.quick_launches) / 2, FIRST_SUBMISSIONS, MAX_SUBMISSIONS)
 }
 
 fn Gpu.submit(g: Gpu) -> () needs { witness.device.Drivers } fails { witness.device.Error } {

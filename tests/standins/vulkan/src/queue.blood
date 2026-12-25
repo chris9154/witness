@@ -206,7 +206,9 @@ fn submit(n: u32, infos: u64) -> i32 needs { Host } {
         for k in 0..r32(info + 40).to_u64() {
             launches = launches + run_list(q, r64(r64(info + 48) + 8 * k))
         }
-        w64(q + SUBMIT_ENDS, end_after(launches))
+        let end = end_after(launches)
+        w64(q + SUBMIT_ENDS, end)
+        note("work-ahead-ms", (end - std.num.min(std.perf.now_ns(), end)) / 1000000)
         let timeline = timeline_of(info)
         if timeline == 0 {
             wrong(MALFORMED)
