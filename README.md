@@ -1,9 +1,6 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/banner-dark.svg">
-  <img src="docs/banner-light.svg" alt="Witness" width="436">
-</picture>
+<img src="docs/banner.png" alt="Witness" width="436">
 
 *And they overcame him by the blood of the Lamb, and by the word of their testimony.*<br>
 Revelation 12:11
@@ -25,10 +22,7 @@ Five seconds of speech take 1.2 s on an Apple M4 Pro. Chatterbox takes 17 s ther
 
 It speaks 23 languages, in a built-in voice or in the voice of a short recording. Python scripts written for Chatterbox can [use it instead](#from-python-in-place-of-chatterbox), and so can programs that send [OpenAI's speech request](#as-a-page-and-a-speech-endpoint). `witness serve` opens a page in the browser:
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/page-dark.png">
-  <img src="docs/page.png" alt="The Witness page with a text, the voice and model settings, and a player">
-</picture>
+<img src="docs/page.png" alt="The Witness page with a text, the voice and model settings, and a player">
 
 [Listen to the speech in this picture](docs/ferry.mp3)
 
