@@ -14,7 +14,10 @@ test "a proven chip has a note of its own" {
             }
             assert at != place(dir, ["/models/t3.cbw"]) && read_note(at) is .None
             assert place_on(dir, 20, ["/models/t3.cbw"]).contains("_20-cores_")
-            if std.os.target() is .MacOs { assert witness.metal.gpu_cores() > 0 }
+            if std.os.target() is .MacOs {
+                let is_virtual = witness.cpu.sysctl_number(b"kern.hv_vmm_present\0") == 1
+                assert witness.metal.gpu_cores() > 0 || is_virtual
+            }
             assert write_note(at, Known { wrong: "expf" })
                 && (read_note(at) ?? Known { wrong: "" }).wrong == "expf"
             assert write_note(at, Known { wrong: "", slow: 4 })
