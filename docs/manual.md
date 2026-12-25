@@ -241,6 +241,8 @@ To speak a single word that is also a command, put it after
   A text that takes longer than 40 seconds is spoken in parts, and a message says
   so.
   Each part then takes the next seed and is what Chatterbox makes of it.
+  Turbo and Nano can skip much of a text of more than 500 characters, as
+  Chatterbox does, and a message says so.
 
 - `--fast`<br>
   Speak the same text in the same voice with less computation.
@@ -725,6 +727,8 @@ is the page.
 The paths below
 `/api/`
 belong to the page, and may change with every version.
+The page can download a missing model.
+A download goes on when the page is closed, and stops when the server ends.
 Recordings can have up to 64 MiB there, and one that is added as a voice can
 last up to ten minutes.
 An added voice cannot be deleted there while unfinished speech needs it.

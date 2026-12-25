@@ -115,9 +115,10 @@ function Install-Witness {
         Add-ToPath
         Test-OtherPrograms
         Write-Host ''
-        Write-Host 'Now type these two commands, one at a time:'
-        Write-Host '  witness get v3     downloads the voice model (3.3 GB, only once)'
-        Write-Host '  witness serve      opens a page where you type text and hear it spoken'
+        Write-Host 'Now type this:'
+        Write-Host '  witness serve'
+        Write-Host ''
+        Write-Host 'It opens a page. Download the voice model there (3.3 GB, only once), type a text and press Speak.'
         $global:LASTEXITCODE = 0
     } catch {
         Write-Host "install: $($_.Exception.Message)" -ForegroundColor Red

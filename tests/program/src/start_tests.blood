@@ -186,7 +186,7 @@ test "start: missing or damaged weights are named" {
                 assert how == "--check" || r.err.lines().len() == 1
                 assert if case == "missing" {
                     r.last_line()
-                        == "${file} is not in ${m}. This loads the original's files and makes it: ${said}"
+                        == "${file} is not in ${m}. This downloads it: ${said}"
                 } else {
                     r.last_line().starts_with("${m}/${file}: ${said}")
                         && r.last_line().ends_with(

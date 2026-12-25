@@ -401,7 +401,7 @@ test "get: a missing model names the command that brings it" {
             assert r.code == 1
                 && r.started_no_device()
                 && r.err.ends_with(
-                    "The model ${model} is not in ${d}. This loads the original's files and makes it: witness get ${bring}\n",
+                    "The model ${model} is not in ${d}. This downloads it: witness get ${bring}\n",
                 )
         }
     }
@@ -437,7 +437,7 @@ test "get: a first try with no files at all names the one command" {
             assert r.code == 1
                 && r.started_no_device()
                 && r.last_line()
-                    == "${said}. This loads the original's files and makes it: witness get v3"
+                    == "${said}. This downloads it: witness get v3"
         }
         let r = program_tests.program.run(
             "get-bare-hindi",
@@ -447,7 +447,7 @@ test "get: a first try with no files at all names the one command" {
         assert r.code == 1
             && r.started_no_device()
             && r.err.ends_with(
-                "The model hi is not in ${bare}. This loads the original's files and makes it: witness get hi\n",
+                "The model hi is not in ${bare}. This downloads it: witness get hi\n",
             )
     }
 }

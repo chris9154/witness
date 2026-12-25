@@ -96,7 +96,7 @@ priv fn missing_pack(r: Request, path: str, msg: str) -> Stop needs { std.sys.Fs
         } else {
             [p.clone() for p in ["watermark", "detector"] if !exists(r.models.pack(p))]
         }
-        return bring(file, dir, "file", there, path, msg, std.text.join(packs, " "))
+        return bring(file, dir, there, path, msg, std.text.join(packs, " "))
     }
     let owners = witness.get.list.models_with(file)
     if owners.is_empty() { return pack_stop(path, msg) }
@@ -121,7 +121,7 @@ priv fn missing_pack(r: Request, path: str, msg: str) -> Stop needs { std.sys.Fs
         && !r.models.has(model)
     {
         return Stop {
-            msg: "The model ${short} is not in ${dir}. This loads the original's files and makes it: witness get ${short}${device}",
+            msg: "The model ${short} is not in ${dir}. This downloads it: witness get ${short}${device}",
         }
     }
     let wanted = if owners.contains(short) {
@@ -131,15 +131,15 @@ priv fn missing_pack(r: Request, path: str, msg: str) -> Stop needs { std.sys.Fs
     } else {
         owners[0].clone()
     }
-    bring(file, dir, "files", there, path, msg, "${wanted}${device}")
+    bring(file, dir, there, path, msg, "${wanted}${device}")
 }
 
-priv fn bring(file: str, dir: str, what: str, there: bool, path: str, msg: str, get: str) -> Stop {
+priv fn bring(file: str, dir: str, there: bool, path: str, msg: str, get: str) -> Stop {
     Stop {
         msg: if there {
             "${path}: ${msg}. If the file is damaged, this makes it again: witness get ${get}"
         } else {
-            "${file} is not in ${dir}. This loads the original's ${what} and makes it: witness get ${get}"
+            "${file} is not in ${dir}. This downloads it: witness get ${get}"
         },
     }
 }

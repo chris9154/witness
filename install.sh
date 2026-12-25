@@ -184,7 +184,7 @@ append_line() {
 }
 
 make_findable() {
-    next="Now type these two commands, one at a time:"
+    next="Now type this:"
     case ":$PATH:" in
         *":$links:"*)
             first="$(command -v witness)" || first=""
@@ -194,7 +194,7 @@ make_findable() {
             return 0
             ;;
     esac
-    next="Close this window, open a new one, and type these two commands, one at a time:"
+    next="Close this window, open a new one, and type this:"
     choose_start_file
     if [ -e "$start" ] && grep -qxF "$line" "$start"; then return 0; fi
     if append_line 2> /dev/null; then
@@ -240,8 +240,9 @@ main() {
     make_findable
     say ""
     say "$next"
-    say "  witness get v3     downloads the voice model (3.3 GB, only once)"
-    say "  witness serve      opens a page where you type text and hear it spoken"
+    say "  witness serve"
+    say ""
+    say "It opens a page. Download the voice model there (3.3 GB, only once), type a text and press Speak."
 }
 
 main < /dev/null

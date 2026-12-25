@@ -246,7 +246,7 @@ test "Turbo: --check names missing weights" {
         assert r.code == 1
             && r.started_no_device()
             && r.err.ends_with(
-                "nano_words.cbw is not in ${d}. This loads the original's files and makes it: witness get nano\n",
+                "nano_words.cbw is not in ${d}. This downloads it: witness get nano\n",
             )
     }
 }

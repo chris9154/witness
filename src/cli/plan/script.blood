@@ -5,6 +5,7 @@ pub const IN_PARTS: str = "it is spoken in "
 priv const SHORT_TEXT_BYTES: u64 = 130
 priv const SMALL_MODEL_LETTERS: u64 = 500
 priv const SMALL_MODEL_MOST_LETTERS: u64 = 1000
+priv const SKIPS_TEXT: str = "Like Chatterbox, this model can skip much of a text of more than ${SMALL_MODEL_LETTERS} characters in one piece. Without --exact it speaks every sentence"
 priv const LARGE_MODEL_TOKENS: u64 = 300
 
 pub struct Reading {
@@ -38,6 +39,12 @@ priv fn reading_of(r: Request) -> Reading
     if has_parts && !may_end_in_one_piece(r)? {
         say_in_parts(r, script, "This text is longer than one piece can be")
         return Reading { script: move script }
+    }
+    if has_parts
+        && r.is_small()
+        && witness.speech.lang.unicode.points(r.text).len() > SMALL_MODEL_LETTERS
+    {
+        Report.tell(notice(witness.base.CUT, SKIPS_TEXT))
     }
     Reading { script: witness.speech.text.sentences.whole(r.text), must_end: has_parts }
 }

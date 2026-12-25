@@ -57,7 +57,7 @@ priv fn require_published(r: Request, sample: witness.device.proof.Sample) -> ()
 {
     try { require_files(sentence_request(sample, r)?)? } catch {
         witness.pack.PackError { .. } => fail Stop {
-            msg: "This graphics card has not shown yet that it gives the original's bytes. It shows that with the published model, which is not in ${r.models.folder}. This loads it: witness get ${witness.get.list.short(sample.model)}. Or the processor speaks: --device cpu",
+            msg: "This graphics card has not shown yet that it gives the original's bytes. It shows that with the published model, which is not in ${r.models.folder}. This downloads it: witness get ${witness.get.list.short(sample.model)}. Or the processor speaks: --device cpu",
             reason: .DeviceCannot,
         },
         _ => ?,

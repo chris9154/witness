@@ -124,6 +124,14 @@ priv fn exact_cases(somebody: str) -> Vec<(str, str, str, str, str, str)> {
             "This text is longer than one piece can be, ${parts}26 parts, each exactly as Chatterbox would\n",
         ),
         (
+            "long-nano",
+            many("Nobody had seen the ship since the storm. ", 13),
+            "24",
+            "--model nano",
+            "Speaking 1 line",
+            "Like Chatterbox, this model can skip much of a text of more than 500 characters in one piece. Without --exact it speaks every sentence\n",
+        ),
+        (
             "no-end",
             two.clone(),
             "1000",

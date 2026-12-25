@@ -28,21 +28,17 @@ Windows (open PowerShell from the Start menu):
 irm https://raw.githubusercontent.com/chris9154/witness/main/install.ps1 | iex
 ```
 
-**2. Download the voice model.** You do this once. The download is 3.3 GB. Allow 7 GB of free disk space.
-
-```sh
-witness get v3
-```
-
-If the terminal doesn't know `witness` yet, open a new window and try again.
-
-**3. Start Witness.** Leave the terminal open.
+**2. Start Witness.** Leave the terminal open.
 
 ```sh
 witness serve
 ```
 
-Your browser opens this page. Type something and press Speak.
+If the terminal doesn't know `witness` yet, open a new window and try again.
+
+**3. Press Download** on the page that opens in your browser. You do this once. The voice model is 3.3 GB. Allow 7 GB of free disk space.
+
+Then type something and press Speak.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/page-dark.jpg">
