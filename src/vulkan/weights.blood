@@ -47,9 +47,7 @@ priv fn Gpu.can_record_without_waiting(g: Gpu) -> bool
     needs { witness.device.Drivers }
     fails { witness.device.Error }
 {
-    if get(g.recording) != 0 { return true }
-    get(g.submitted) < get(g.completed) + MAX_SUBMISSIONS
-        || g.reached(get(g.submitted) + 1 - MAX_SUBMISSIONS)?
+    get(g.recording) != 0 || g.has_free_buffer()?
 }
 
 pub fn Gpu.feed_until(g: Gpu, count: u64) -> ()

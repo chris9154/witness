@@ -265,7 +265,7 @@ priv fn Gpu.has_subgroups_of_32(g: Gpu) -> bool needs { witness.cpu.Memory } {
         && read_u32(subgroups + SUBGROUP_STAGES) & SHADER_STAGE_COMPUTE != 0
         && g.on(SUBGROUP_SIZE_CONTROL)
         && g.on(FULL_SUBGROUPS)
-        && read_u32(sizes + MIN_SUBGROUP_SIZE) <= 32
+        && read_u32(sizes + MIN_SUBGROUP_SIZE) == 32
         && read_u32(sizes + MAX_SUBGROUP_SIZE) >= 32
         && read_u32(sizes + REQUIRED_SIZE_STAGES) & SHADER_STAGE_COMPUTE != 0
         && read_u32(sizes + MAX_SUBGROUPS_IN_GROUP) >= witness.kernels.Can.least().threads / 32

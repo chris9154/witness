@@ -130,7 +130,10 @@ fn side_by_side(stage: u64, threads: u64) -> () needs { Host } {
         wrong(NOT_ENABLED)
     }
     if named
-        && (asked < LEAST_SUBGROUP || asked > MOST_SUBGROUP || asked & asked - 1 != 0 || chosen)
+        && (asked < get(LEAST_SUBGROUP).to_u32()
+            || asked > MOST_SUBGROUP
+            || asked & asked - 1 != 0
+            || chosen)
     {
         wrong(SUBGROUP_SIZE)
         return ()

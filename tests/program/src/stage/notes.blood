@@ -10,6 +10,7 @@ priv fn abilities(env: Vec<(str, str)>) -> witness.kernels.Can {
     let only_software = [c.clone() for c in cards if !c.starts_with("cpu:")].is_empty()
     let can = witness.kernels.Can.least()
     can.subgroups_of_32 = !only_software
+        && ["", "32"].to_vec().contains(value_of(env, "STANDIN_LEAST_SUBGROUP"))
         && !missing.contains("subgroupSizeControl")
         && !missing.contains("computeFullSubgroups")
     can.float16 = !missing.contains("shaderFloat16")

@@ -107,6 +107,33 @@ test "start: progress and the time at the end" {
     }
 }
 
+test "start: a slow card gets little work ahead" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.speak("slow-card", "Hello.", [
+            ("STANDIN_TOKENS", "24"),
+            ("STANDIN_LAUNCH_US", "5000"),
+            ("STANDIN_SIGTERM_AT_LAUNCH", "600"),
+        ])?
+        assert r.code == 143
+        let ahead = [l.n for l in r.lines if l.what == "work-ahead-ms"]
+        assert !ahead.is_empty() && !ahead.any(|ms| ms > 200)
+    }
+}
+
+test "start: a card with narrow subgroups may keep them" {
+    provide { program_tests.stage.Host } {
+        for (least, wants_32) in [("8", false), ("16", false), ("32", true)] {
+            let r = program_tests.program.speak("subgroups-of-${least}", "Hello.", [
+                ("STANDIN_TOKENS", "24"),
+                ("STANDIN_LEAST_SUBGROUP", least.clone()),
+            ])?
+            assert r.code == 0
+            let asked = [l.n for l in r.lines if l.what == "subgroup-size"]
+            assert !asked.is_empty() && asked.any(|n| n == 32) == wants_32
+        }
+    }
+}
+
 test "start: --timeline" {
     provide { program_tests.stage.Host } {
         let r = program_tests.program.run(
