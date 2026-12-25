@@ -115,6 +115,13 @@ priv fn card(name: str, uuid: str) -> Found {
     Found { name: name.clone(), kind: 2, uuid: uuid.clone(), ..no_card() }
 }
 
+pub fn card_with_arena(name: str, bytes: u64) -> Gpu {
+    let g = none(witness.os.Held { before: 0, watch: 0 })
+    g.card = card(name, "")
+    g.arena = witness.device.Arena.over(65536, bytes)
+    move g
+}
+
 test "card choice" {
     let cards: Vec<Found> = [card("One", "1"), card("Two", "2"), card("Two", "3")]
     assert best(cards, "two")?.uuid == "2" && best(cards, "")?.uuid == "1"

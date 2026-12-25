@@ -2,10 +2,21 @@ namespace witness.device
 
 pub fn Device.alloc(d: Device, bytes: u64) -> DevPtr fails { Error } {
     match d.kind {
-        .Vulkan => d.vulkan[0].alloc(bytes)?,
-        .Metal => d.metal[0].arena.alloc(bytes)?,
+        .Vulkan => try { d.vulkan[0].alloc(bytes)? } catch {
+            Error { .. } => fail too_small("the ${d.vulkan[0].card.name}"),
+        },
+        .Metal => try { d.metal[0].arena.alloc(bytes)? } catch {
+            Error { .. } => fail too_small("this Mac's GPU"),
+        },
         .Cpu => d.cpu[0].arena.alloc(bytes)?,
     }
+}
+
+priv fn too_small(card: str) -> Error {
+    refused(
+        "The memory that is reserved on ${card} is too small for this. Close a program that uses the GPU and try again. ${witness.device.guard.WITHOUT}",
+        witness.os.NO_ROOM,
+    )
 }
 
 pub const OF_T3: u64 = 1

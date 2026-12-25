@@ -60,6 +60,33 @@ test "sound beside the lines needs a second thread" {
     }
 }
 
+priv fn refused_memory(d: Device, bytes: u64) -> Error {
+    try {
+        let _ = d.alloc(bytes)?
+        Error { op: "", code: 0, msg: "" }
+    } catch { Error { op, code, msg, kind } => Error { op, code, msg, kind } }
+}
+
+test "a card without memory left lets another device do the work, in words for people" {
+    let gpu = Device {
+        kind: .Vulkan,
+        beside: [],
+        vulkan: [witness.vulkan.card_with_arena("Some Card", 4096)],
+    }
+    assert refused_memory(gpu, 1024).msg.is_empty()
+    for bytes in [3584u64, 8192] {
+        let e = refused_memory(gpu, bytes)
+        assert e.kind is .DeviceCannot
+            && e.format()
+                == "The memory that is reserved on the Some Card is too small for this. Close a program that uses the GPU and try again. Or speak without it: --device cpu"
+        assert witness.device.choice.sentence(
+            e.msg, witness.device.choice.Seen { kind: .Cpu }, 0, true
+        )
+            == "The memory that is reserved on the Some Card is too small for this. So the processor does this, which takes longer. The sound is the same"
+    }
+    assert refused_memory(gpu, 1024).msg.is_empty()
+}
+
 test "all threads make the sound after the last line" {
     provide { std.Unsafe } {
         provide { std.sys.Host, Drivers } {
