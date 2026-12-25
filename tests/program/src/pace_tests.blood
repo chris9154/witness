@@ -73,7 +73,7 @@ priv fn file(name: str, n: u64, model: str, mode: str, more: str) -> Vec<u8>
 }
 
 @timeout(secs: 300)
-test "pace: usually 0.9, and 1 with --exact" {
+test "pace: usually 1" {
     provide { program_tests.stage.Host } {
         for (name, model) in [
             ("v2", "--model v2 --language de"),
@@ -82,12 +82,12 @@ test "pace: usually 0.9, and 1 with --exact" {
             ("turbo", "--model turbo"),
         ] {
             for n in [1u64, 3] {
-                let (original, normal) = (
+                let (original, slower) = (
                     file(name, n, model, "1", "--pace 1")?,
                     file(name, n, model, "1", "--pace 0.9")?,
                 )
-                assert original.len() < normal.len()
-                    && (original.len().to_f64() / normal.len().to_f64() - 0.9).abs() < 0.03
+                assert original.len() < slower.len()
+                    && (original.len().to_f64() / slower.len().to_f64() - 0.9).abs() < 0.03
                 for (mode, more) in [("1", ""), ("", "--exact"), ("0", "--exact"), (
                     "",
                     "--exact --pace 1",
@@ -95,24 +95,27 @@ test "pace: usually 0.9, and 1 with --exact" {
                     assert file(name, n, model, mode, more)? == original
                 }
                 for (mode, more) in [("1", "--exact --pace 0.9"), ("", "--exact --pace 0.9")] {
-                    assert file(name, n, model, mode, more)? == normal
+                    assert file(name, n, model, mode, more)? == slower
                 }
-                let (fast, own) = (
-                    file(name, n, model, "0", "--pace 0.9")?,
+                let (fast, slower_fast) = (
                     file(name, n, model, "0", "--pace 1")?,
+                    file(name, n, model, "0", "--pace 0.9")?,
                 )
-                assert file(name, n, model, "0", "")? == fast && own != fast
+                assert file(name, n, model, "0", "")? == fast && slower_fast != fast
                 for mode in ["", "0", "1"] {
-                    for more in ["--fast", "--fast --pace 0.9"] {
+                    for more in ["--fast", "--fast --pace 1"] {
                         assert file(name, n, model, mode, more)?
-                            == (if name == "v2" { normal } else { fast })
+                            == (if name == "v2" { original } else { fast })
                     }
+                    assert file(name, n, model, mode, "--fast --pace 0.9")?
+                        == (if name == "v2" { slower } else { slower_fast })
                 }
-                assert file(name, n, model, "", "--fast --pace 1")?
-                    == (if name == "v2" { original } else { own })
-                assert file(name, n, model, "", "")? == (if name == "v2" { normal } else { fast })
-                assert file(name, n, model, "", "--pace 1")?
-                    == (if name == "v2" { original } else { own })
+                for more in ["", "--pace 1"] {
+                    assert file(name, n, model, "", more)?
+                        == (if name == "v2" { original } else { fast })
+                }
+                assert file(name, n, model, "", "--pace 0.9")?
+                    == (if name == "v2" { slower } else { slower_fast })
             }
         }
     }

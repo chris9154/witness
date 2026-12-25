@@ -987,16 +987,14 @@ const DIALS = {
 const changedSettings = { how: {}, small: {} };
 
 function paceDial() {
-  const { slowest, fastest, fast } = catalog.pace;
+  const { slowest, fastest } = catalog.pace;
   return {
     name: "pace",
     title: "Pace",
     low: slowest,
     high: fastest,
     step: 0.05,
-    about:
-      "1 is Chatterbox's own pace, lower is slower. Chatterbox speaks fast, " +
-      `so the normal pace here is ${fast}. Far from 1 it sounds less natural.`,
+    about: "1 is Chatterbox's own pace, lower is slower. Far from 1 it sounds less natural.",
   };
 }
 
@@ -1011,15 +1009,8 @@ function usualWay() {
 }
 
 function usualSetting(kind, name) {
-  if (name === "pace") {
-    const way = (model().both && chosenWay) || "neither";
-    return String(catalog.pace[way]);
-  }
   return String(catalog[kind][name.replace(/-/g, "_")]);
 }
-
-const currentPace = () =>
-  changedSettings[settingsKind()].pace ?? usualSetting(settingsKind(), "pace");
 
 function dialElement(kind, dial) {
   const changed = changedSettings[kind];
@@ -1036,8 +1027,7 @@ function dialElement(kind, dial) {
   range.setAttribute("aria-label", dial.title);
   const apply = (typed) => {
     const text = typed.trim();
-    const isUsual = dial.name !== "pace" && text === usualSetting(kind, dial.name);
-    if (text === "" || isUsual) {
+    if (text === "" || text === usualSetting(kind, dial.name)) {
       delete changed[dial.name];
     } else {
       changed[dial.name] = text;
@@ -1099,11 +1089,10 @@ function showSettings() {
 }
 
 function describeSettings() {
-  const way = chosenWay || usualWay();
-  const changed = changedSettings[settingsKind()];
-  const usualPaceOfExact = catalog.pace[chosenWay || way === "fast" ? "exact" : "neither"];
-  const pace = changed.pace ?? String(usualPaceOfExact);
-  byId(way).checked = true;
+  const kind = settingsKind();
+  const changed = changedSettings[kind];
+  const pace = changed.pace ?? usualSetting(kind, "pace");
+  byId(chosenWay || usualWay()).checked = true;
   setText(
     byId("exact-note"),
     Number(pace) === 1
@@ -2199,8 +2188,7 @@ async function requestTake(path, body) {
 }
 
 function requestedSpeech(text) {
-  const kind = settingsKind();
-  const settings = { pace: currentPace(), ...changedSettings[kind] };
+  const settings = changedSettings[settingsKind()];
   return {
     kind: "speak",
     text,
@@ -2511,7 +2499,7 @@ function chooseWay(way) {
   if (chosenWay !== way) {
     chosenWay = way;
     remember("way", way);
-    showSettings();
+    describeSettings();
   }
 }
 
@@ -2565,7 +2553,7 @@ function listenToSettings() {
   });
   byId("model").addEventListener("change", showModel);
   byId("device").addEventListener("change", () => remember("device", byId("device").value));
-  byId("language").addEventListener("change", showSettings);
+  byId("language").addEventListener("change", describeSettings);
   for (const way of ["exact", "fast"]) {
     byId(way).addEventListener("click", () => chooseWay(way));
     byId(way).addEventListener("change", () => chooseWay(way));

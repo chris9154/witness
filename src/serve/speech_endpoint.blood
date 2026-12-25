@@ -115,7 +115,7 @@ fn Server.speech_job(server: Server, body: std.bytes.Bytes) -> SpeechJob
         device: o.device.clone(),
     }
     SpeechJob {
-        request: request.with_pace(server.config.is_exact_by_default()),
+        request: request,
         format: move format,
         more_headers: "X-Witness-Model: ${short}\r\n${voice_header}",
     }

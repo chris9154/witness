@@ -201,14 +201,6 @@ pub fn TakeRequest.is_exact(r: TakeRequest, by_default: bool) -> bool {
     r.way == "exact" || r.way.is_empty() && by_default
 }
 
-pub fn TakeRequest.with_pace(r: TakeRequest, exact_by_default: bool) -> TakeRequest {
-    let out = r.clone()
-    if r.kind != .Speak || r.setting("pace") is .Some(_) { return out }
-    let pace = witness.speech.text.pace.usual(r.is_exact(exact_by_default))
-    out.settings.push(Setting { name: "pace", value: "${pace}" })
-    out
-}
-
 const NUMBERS: str = "pace exaggeration cfg-weight temperature repetition-penalty min-p top-p top-k"
 const SWITCHES: str = "no-norm-loudness whole"
 

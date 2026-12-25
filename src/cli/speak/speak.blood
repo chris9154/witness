@@ -126,7 +126,7 @@ priv fn speak(
     }
     tl.add(witness.base.timeline.FILES, at)
     let pauses = [
-        witness.speech.text.pace.samples(q, r.speaking_pace())
+        witness.speech.text.pace.samples(q, r.pace)
         for q in job.reading.script.quiet
     ]
     let out = Output {

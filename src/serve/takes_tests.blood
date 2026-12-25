@@ -115,23 +115,6 @@ test "refused requests" {
     }
 }
 
-test "the usual pace is filled in" {
-    let normal = witness.speech.text.pace.NORMAL
-    for (way, exact_by_default, want) in [
-        ("", false, normal), ("", true, 1.0), ("exact", false, 1.0), ("exact", true, 1.0),
-        ("fast", false, normal), ("fast", true, normal),
-    ] {
-        let without = TakeRequest { way: way.clone(), ..speech_request() }.with_pace(
-            exact_by_default
-        )
-        assert std.num.parse_f64(without.setting("pace") ?? "")? == want
-        let given = TakeRequest { way: way.clone(), ..speech_request([setting("pace", "1.2")]) }
-        assert given.with_pace(exact_by_default).setting("pace") == .Some("1.2")
-    }
-    let conversion = TakeRequest { kind: .Convert, ..speech_request() }
-    assert conversion.with_pace(false).settings.is_empty()
-}
-
 test "failure reasons name files as the user knows them" {
     let names: Vec<(str, str)> = [("/t/1.input", "Anna.wav"), ("", "nothing")]
     assert failure_reason("The recording /t/1.input is empty", ["ignored"], names)

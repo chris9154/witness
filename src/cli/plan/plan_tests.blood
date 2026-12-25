@@ -76,11 +76,6 @@ test "English is spoken the fast way, and an option counts more than the environ
                 ] {
                     witness.device.fake.Desk.put_env("WITNESS_EXACT", environment)
                     let r = provide { std.sys.Host } { asked("none", "${options} ${way}")? }
-                    let pace = if was_asked && !is_fast {
-                        1.0
-                    } else {
-                        witness.speech.text.pace.NORMAL
-                    }
                     let sound = if r.is_small() {
                         "turbo"
                     } else if is_fast {
@@ -89,7 +84,7 @@ test "English is spoken the fast way, and an option counts more than the environ
                         "original"
                     }
                     assert r.mode.is_exact() != is_fast && r.mode.was_asked_for == was_asked
-                    assert r.speaking_pace() == pace && r.flow_way().name == sound
+                    assert r.pace == 1.0 && r.flow_way().name == sound
                     assert r.chooses_way_itself() == !was_asked
                 }
             }
@@ -102,7 +97,7 @@ test "a conversion keeps the original's sound and pace" {
         provide { witness.device.fake.Desk.Fake, witness.os.Libc, Report.ForPeople } {
             let args: Vec<str> = ["convert", "a.wav", "-o", "x.wav"]
             let r = resolved(request_of(args, Models { folder: "none" })?)
-            assert r.flow_way().name == "original" && r.speaking_pace() == 1.0
+            assert r.flow_way().name == "original" && r.pace == 1.0
             assert !r.chooses_way_itself() && r.mode.is_exact()
         }
     }

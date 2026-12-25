@@ -97,8 +97,7 @@ fn Server.speak(server: Server, body: std.bytes.Bytes) -> Answer
     }
     if r.kind != .Speak { return plain_text(400, "A recording comes to /api/conversions") }
     if r.refusal() is .Some(why) { return plain_text(400, why) }
-    let request = r.with_pace(server.config.is_exact_by_default())
-    let entered = server.enter(request, std.bytes.of_str(r.text), false)
+    let entered = server.enter(r, std.bytes.of_str(r.text), false)
     answer_to_entry(entered, server.config.folder)
 }
 

@@ -29,7 +29,7 @@ pub struct Request {
     pub mode: witness.speech.mode.Mode = witness.speech.mode.Mode {},
     pub sound: str = "",
     pub sound_named: bool = false,
-    pub pace: Option<f64> = .None,
+    pub pace: f64 = witness.speech.text.pace.ORIGINAL,
     pub device: str = "",
     pub card: str = "",
     pub threads: u64 = 0,
@@ -56,8 +56,6 @@ pub fn Request.is_small(r: Request) -> bool { is_small_model(r.model) }
 
 pub fn Request.is_raw(r: Request) -> bool { std.text.lower(r.output).ends_with(".f32") }
 
-pub fn Request.speaking_pace(r: Request) -> f64 { r.pace ?? 1.0 }
-
 pub fn Request.small_pack(r: Request) -> str { model_files(r.model).small }
 
 pub fn Request.chooses_way_itself(r: Request) -> bool {
@@ -71,7 +69,7 @@ pub fn Request.names_other_sound(r: Request) -> bool {
 }
 
 pub fn Request.promises_original_bytes(r: Request) -> bool {
-    !r.uses_own_voice() && r.speaking_pace() == 1.0 && r.language != "ja" && !r.names_other_sound()
+    !r.uses_own_voice() && r.pace == 1.0 && r.language != "ja" && !r.names_other_sound()
 }
 
 pub fn Request.flow_way(r: Request) -> witness.speech.flow.Solver { flow_way_named(r, r.sound) }
@@ -86,7 +84,7 @@ priv fn flow_way_named(r: Request, sound: str) -> witness.speech.flow.Solver {
     } else {
         witness.speech.flow.way(sound) ?? witness.speech.flow.original()
     }
-    way.pace = r.speaking_pace()
+    way.pace = r.pace
     way
 }
 
@@ -126,9 +124,6 @@ priv fn resolved(r: Request) -> Request needs { witness.os.Machine, std.sys.Fs, 
         && !r.models.have_own_flow()
     {
         done.sound = witness.speech.flow.fast().name.clone()
-    }
-    if done.pace is .None && r.speaks() {
-        done.pace = .Some(witness.speech.text.pace.usual(done.mode.promises_original()))
     }
     done
 }
@@ -175,9 +170,9 @@ priv fn provisos(r: Request) -> Vec<str> {
         out.push("${only}the built-in voices. ${why}")
     }
     if r.converts() { return out }
-    if r.speaking_pace() != 1.0 {
+    if r.pace != 1.0 {
         out.push(
-            "${only}Chatterbox's own pace. At the pace ${r.speaking_pace()} the speech is not byte for byte Chatterbox's",
+            "${only}Chatterbox's own pace. At the pace ${r.pace} the speech is not byte for byte Chatterbox's",
         )
     }
     if r.language == "ja" {

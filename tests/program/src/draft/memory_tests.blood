@@ -1,24 +1,23 @@
 namespace program_tests.draft
 
-test "draft: --check counts the frames of the normal pace" {
+test "draft: --check counts the frames of the pace" {
     provide { program_tests.stage.Host } {
         let d = models("room-pace", program_tests.packs.FORM)?
         let needs: Vec<u64> = []
-        for mode in ["1", ""] {
-            let name = "room-pace${mode}"
-            let need = needed(run_with_models("${name}-check", d, ["--check", "--language", "de"], [
-                program_tests.stage.card_with(ALL),
-                ("WITNESS_EXACT", mode.clone()),
-            ])?)
-            let r = run_with_models("${name}-just", d, ["--load-only", "--language", "de"], [
-                program_tests.stage.card_with(need + 2),
-                ("WITNESS_EXACT", mode.clone()),
-            ])?
+        for pace in ["1", "0.9"] {
+            let name = "room-pace${pace}"
+            let check = ["--check", "--language", "de", "--pace", pace.clone()]
+            let load = ["--load-only", "--language", "de", "--pace", pace.clone()]
+            let need = needed(run_with_models(
+                "${name}-check", d, check.to_vec(), [program_tests.stage.card_with(ALL)]
+            )?)
+            let r = run_with_models(
+                "${name}-just", d, load.to_vec(), [program_tests.stage.card_with(need + 2)]
+            )?
             assert r.code == 0 && r.fault() == "" && takes(r, need) && r.err.is_empty()
-            let r = run_with_models("${name}-less", d, ["--load-only", "--language", "de"], [
-                program_tests.stage.card_with(need - 1),
-                ("WITNESS_EXACT", mode.clone()),
-            ])?
+            let r = run_with_models(
+                "${name}-less", d, load.to_vec(), [program_tests.stage.card_with(need - 1)]
+            )?
             assert r.code == 0
                 && r.fault() == ""
                 && taken(r) < need - BESIDE

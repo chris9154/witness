@@ -19,7 +19,7 @@ test "the known sentence is said the exact way, into a WAV file" {
             }
             let short = sentence_request(sample, r)?
             assert short.mode.promises_original() && short.sound.is_empty() && !short.is_raw()
-            assert short.speaking_pace() == 1.0 && !short.chooses_way_itself()
+            assert short.pace == 1.0 && !short.chooses_way_itself()
         }
     }
 }

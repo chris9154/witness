@@ -418,16 +418,15 @@ priv fn usual(p: Page, kind: str, name: str) -> str
 @timeout(secs: 300)
 test "page: the usual pace" {
     provide { program_tests.stage.Host } {
-        for (mode, pace, pause) in [("", "0.9", 5280u64), ("0", "0.9", 5280), (
-            "1",
-            "1",
-            program_tests.wav.SENTENCE_PAUSE,
-        )] {
+        for mode in ["", "0", "1"] {
             let p = open("usual-${mode}", [("WITNESS_EXACT", mode.clone())])?
-            for (way, want) in [("neither", pace.clone()), ("exact", "1"), ("fast", "0.9")] {
-                assert std.num.parse_f64(usual(p, "pace", way)?)? == std.num.parse_f64(want)?
+            for kind in ["how", "small"] {
+                assert std.num.parse_f64(usual(p, kind, "pace")?)? == 1.0
             }
-            for (way, said) in [("", ""), ("exact", ""), ("fast", ""), ("exact", "0.9")] {
+            for (way, said) in [("", ""), ("exact", ""), ("fast", ""), ("exact", "0.9"), (
+                "fast",
+                "0.9",
+            )] {
                 let w = wish(MANY)
                 w.way = way.clone()
                 let args: Vec<str> = ["--seed", "7"]
@@ -439,13 +438,7 @@ test "page: the usual pace" {
                 for a in ["--", MANY] { args.push(a.clone()) }
                 let id = begin(p, w)?
                 let t = until(p, id, over())?
-                let want = if !said.is_empty() || way == "fast" {
-                    5280
-                } else if way == "exact" {
-                    program_tests.wav.SENTENCE_PAUSE
-                } else {
-                    pause
-                }
+                let want = if said.is_empty() { program_tests.wav.SENTENCE_PAUSE } else { 5280 }
                 let file = wav(p, id)?
                 assert field(t, "state") == "done"
                     && file == typed(p, "usual-${mode}-${way}${said}", args)?

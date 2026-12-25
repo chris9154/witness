@@ -40,7 +40,7 @@ options:
   --first-soon               the first sentence as soon as it can be, for whoever listens meanwhile; the whole text can take longer then
 
 two ways to speak. Without either, English is spoken the fast way and every other language the exact way:
-  --exact                    the original's bytes with the built-in voices, at the original's pace and in one piece; not for Japanese.
+  --exact                    the original's bytes with the built-in voices, in one piece; not for Japanese.
                              A text that takes longer than 40 seconds is spoken in parts, and a line says so
   --fast                     for English: the same text in the same voice, sooner, with other bytes
   --sound WAY                only how the sound is made: ${witness.speech.flow.WAYS}
@@ -52,7 +52,7 @@ settings, with what they are if not given:
   --repetition-penalty 1.2   1 is none
   --min-p 0.05               leaves out sounds less likely than this share of the likeliest; 0 is off
   --top-p 1                  keeps only the likeliest sounds that make up this share; 1 is off
-  --pace ${witness.speech.text.pace.NORMAL}                 from ${witness.speech.text.pace.SLOWEST} (slow) to ${witness.speech.text.pace.FASTEST} (fast), with the same voice and pitch; 1 with --exact
+  --pace 1                   from ${witness.speech.text.pace.SLOWEST} (slow) to ${witness.speech.text.pace.FASTEST} (fast), with the same voice and pitch
   --whole                    speaks a text of up to about 40 seconds in one piece instead of sentence by sentence
 
 settings of turbo and nano: --temperature 0.8 --top-k 1000 --top-p 0.95 --repetition-penalty 1.2, and

@@ -7,17 +7,12 @@ pub const PARAGRAPH: u64 = 400 * SAMPLES_PER_MILLISECOND
 pub const SLOWEST: f64 = 0.6
 pub const FASTEST: f64 = 1.5
 
-pub const NORMAL: f64 = 0.9
-const ORIGINAL: f64 = 1.0
+pub const ORIGINAL: f64 = 1.0
 const FRAMES_PER_TOKEN: u64 = 2
 const LONG_ROW_FRAMES: f64 = 2048.0
 const LONG_ROW_STEP: u64 = 4
 const SAMPLES_PER_FRAME: u64 = 480
 const TILE: u64 = 32
-
-pub fn usual(exact: bool) -> f64 {
-    if exact { ORIGINAL } else { NORMAL }
-}
 
 pub fn frames(old: u64, before: u64, pace: f64) -> u64 {
     if pace == ORIGINAL { return old }

@@ -74,10 +74,10 @@ priv fn card_memory_with_draft(r: Request, p: Plan, lines: u64) -> u64 needs { w
     let longest = witness.speech.t3.max_text(4)
     let t3 = if looks_twice(p.last_word, false, lines, p.kind()) {
         witness.speech.t3.ROOM
-            + line_workspace(witness.speech.draft.workspace_two(longest, true), r.speaking_pace())
+            + line_workspace(witness.speech.draft.workspace_two(longest, true), r.pace)
     } else {
         let shares_cache = witness.speech.draft.one_cache(p.kind(), p.last_word != .Exact)
-        drafted_line_workspace(longest, shares_cache) + line_workspace(0, r.speaking_pace())
+        drafted_line_workspace(longest, shares_cache) + line_workspace(0, r.pace)
     }
     let weights = 0
     for path in p.t3 { weights = weights + bytes_needed(path, p.last_word) }

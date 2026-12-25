@@ -17,10 +17,11 @@ struct Model {
 struct Language { code: str, name: str, fast: bool }
 
 @derive(Copy, std.Json)
-struct Paces { slowest: f64, fastest: f64, exact: f64, fast: f64, neither: f64 }
+struct Paces { slowest: f64, fastest: f64 }
 
 @derive(Copy, std.Json)
 struct UsualSettings {
+    pace: f64 = witness.speech.text.pace.ORIGINAL,
     exaggeration: f64 = 0.0,
     cfg_weight: f64 = 0.0,
     temperature: f64,
@@ -81,9 +82,6 @@ fn Config.catalog(s: Config) -> Catalog needs { std.sys.Fs } {
         pace: Paces {
             slowest: witness.speech.text.pace.SLOWEST,
             fastest: witness.speech.text.pace.FASTEST,
-            exact: witness.speech.text.pace.usual(true),
-            fast: witness.speech.text.pace.usual(false),
-            neither: witness.speech.text.pace.usual(s.is_exact_by_default()),
         },
         folder: s.folder_to_show.clone(),
         models: s.models_to_choose(),

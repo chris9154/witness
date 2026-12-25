@@ -269,7 +269,7 @@ priv fn set_option(mut r: Request, o: Given, mut texts: Vec<str>) -> ()
             r.sound = sound_named(value)?
             r.sound_named = true
         },
-        "--pace" => { r.pace = .Some(pace_named(value)?) },
+        "--pace" => { r.pace = pace_named(value)? },
         "--device" => { r.device = device_named(value)? },
         "--card" => { r.card = card_named(value)? },
         "--from" => { r.source = witness.os.slashes(value) },

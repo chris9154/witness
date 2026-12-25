@@ -101,19 +101,21 @@ test "long text: a silent sentence gets another seed" {
 test "long text: a silent sentence is repeated the same way" {
     provide { program_tests.stage.Host } {
         let all = std.text.join(EIGHT.to_vec(), " ")
+        let launches: Vec<u64> = []
         for (name, way) in [("fast", "--fast"), ("itself", ""), ("exact", "--exact")] {
-            assert program_tests.program.Run.end(say(
+            let r = program_tests.program.Run.end(say(
                 "way-${name}",
                 all,
                 1,
                 lines("way-${name}", 7000, "24", []),
                 "4",
                 way,
-            )?)?.code
-                == 0
+            )?)?
+            assert r.code == 0
+            launches.push(r.count("launch"))
         }
         assert heard("way-itself")? == heard("way-fast")?
-            && heard("way-itself")? != heard("way-exact")?
+        assert launches[1] == launches[0] && launches[1] != launches[2]
         let need = program_tests.mode.needed_for("way-need", [
             all.clone(),
             "--model",
@@ -131,7 +133,7 @@ test "long text: a silent sentence is repeated the same way" {
                 "STANDIN_FREE_MIB",
                 budget,
             )
-            let r = program_tests.program.Run.end(say(name, all, 1, env, "4", "")?)?
+            let r = program_tests.program.Run.end(say(name, all, 1, env, "4", "--pace=0.9")?)?
             assert r.code == 0
                 && r.fault() == ""
                 && r.err.contains("Way: exact, at pace 0.9.")

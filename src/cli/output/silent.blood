@@ -57,7 +57,7 @@ priv fn fill_silent_lines(
                     mut bytes,
                     witness.speech.text.pace.samples(
                         witness.speech.text.pace.GAP + witness.speech.text.pace.PARAGRAPH,
-                        job.request.speaking_pace(),
+                        job.request.pace,
                     ),
                 )
             },
