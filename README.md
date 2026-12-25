@@ -94,7 +94,7 @@ Run `witness serve`. As the base URL, use the address it prints followed by `/v1
 
 ## Speed
 
-Seconds from starting the program to the finished file, on an Apple M4 Pro with `v3`, in English and at pace 1:
+Seconds from starting the program to the finished file, on an Apple M4 Pro with `v3`, in English:
 
 | Speech | Chatterbox | Exact | Fast |
 |---|---:|---:|---:|

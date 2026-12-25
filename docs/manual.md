@@ -237,9 +237,7 @@ To speak a single word that is also a command, put it after
   See
   [Caveats](#caveats)
   for what is not covered.
-  The pace is 1 unless
-  `--pace`
-  says otherwise, and the text is spoken in one piece.
+  The text is spoken in one piece.
   A text that takes longer than 40 seconds is spoken in parts, and a message says
   so.
   Each part then takes the next seed and is what Chatterbox makes of it.
@@ -271,8 +269,7 @@ Without
 `--exact`
 and
 `--fast`,
-English is spoken the fast way and every other language the exact way, both at a
-pace of 0.9.
+English is spoken the fast way and every other language the exact way.
 
 ### Speech
 
@@ -280,8 +277,7 @@ pace of 0.9.
   How fast to speak, from 0.6 (slow) to 1.5 (fast).
   Pitch and voice stay the same.
   1 is Chatterbox's own pace.
-  The default is 0.9, and 1 with
-  `--exact`.
+  The default is 1.
 
 - `--exaggeration` *x*<br>
   How expressive the speech is.
@@ -669,6 +665,7 @@ with a JSON object:
 
 - `speed`<br>
   The pace, from 0.6 to 1.5.
+  The default is 1.
 
 - `language`<br>
   A language code.
@@ -800,9 +797,6 @@ Differences from Chatterbox:
   `fast=False`
   is the same as
   `exact=True`.
-  The pace is 1 in the exact way that was asked for and 0.9 otherwise, unless
-  `pace=`
-  is given.
 - The result is a PyTorch tensor if PyTorch is installed, else a NumPy array, in
   both cases float32 with the shape
   `(1, samples)`.

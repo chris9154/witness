@@ -1,6 +1,6 @@
 # Speed
 
-Seconds from starting the program to the finished WAV, on an Apple M4 Pro with `v3`, in English and with `--pace 1`:
+Seconds from starting the program to the finished WAV, on an Apple M4 Pro with `v3`, in English:
 
 | Device | Length of the speech | Chatterbox | `--exact` | `--fast` |
 |---|---|---:|---:|---:|

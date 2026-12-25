@@ -243,9 +243,7 @@ computer can give slightly different bytes.
 See
 .Sx CAVEATS
 for what is not covered.
-The pace is 1 unless
-.Fl Fl pace
-says otherwise, and the text is spoken in one piece.
+The text is spoken in one piece.
 A text that takes longer than 40 seconds is spoken in parts, and a message says
 so.
 Each part then takes the next seed and is what Chatterbox makes of it.
@@ -276,16 +274,14 @@ Without
 .Fl Fl exact
 and
 .Fl Fl fast ,
-English is spoken the fast way and every other language the exact way, both at a
-pace of 0.9.
+English is spoken the fast way and every other language the exact way.
 .Ss Speech
 .Bl -tag -width Ds
 .It Fl Fl pace Ar x
 How fast to speak, from 0.6 (slow) to 1.5 (fast).
 Pitch and voice stay the same.
 1 is Chatterbox's own pace.
-The default is 0.9, and 1 with
-.Fl Fl exact .
+The default is 1.
 .It Fl Fl exaggeration Ar x
 How expressive the speech is.
 0.25 is calm, 1 and more is dramatic.
@@ -649,6 +645,7 @@ or
 is 16 bits, little-endian, 24000 samples per second, without a header.
 .It Cm speed
 The pace, from 0.6 to 1.5.
+The default is 1.
 .It Cm language
 A language code.
 .It Cm seed
@@ -774,9 +771,6 @@ An argument counts more than this function, and
 .Li fast=False
 is the same as
 .Li exact=True .
-The pace is 1 in the exact way that was asked for and 0.9 otherwise, unless
-.Li pace=
-is given.
 .It
 The result is a PyTorch tensor if PyTorch is installed, else a NumPy array, in
 both cases float32 with the shape
