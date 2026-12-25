@@ -1085,6 +1085,7 @@ With a voice file it does if Chatterbox made the file.
 
 On Windows, the program has only been tested on the processor, under Windows
 Server 2025.
-No graphics card from NVIDIA or Intel has been tested.
+No graphics card from NVIDIA or Intel has been tested, only the graphics chip
+in one Intel laptop.
 
 Use somebody's voice only with their consent.

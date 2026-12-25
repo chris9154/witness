@@ -33,5 +33,6 @@ Metal has fewer cases because it does not run `convert`.
 ### Known limits
 
 - On Windows, the program has only been tested on the processor, under Windows Server 2025. No NVIDIA or Intel graphics card has been tested.
+- On the graphics chip in one Intel laptop, with Linux, only five cases with `--exact` were run. They passed, but the laptop's processor was about three times faster.
 
 [0.1.0]: https://github.com/chris9154/witness/releases/tag/v0.1.0
