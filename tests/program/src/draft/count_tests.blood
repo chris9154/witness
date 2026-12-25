@@ -94,6 +94,7 @@ priv fn short_of_memory(name: str, ways: Vec<str>, texts: Vec<str>) -> str
     short
 }
 
+@timeout(secs: 300)
 test "count: a new voice says two sentences on an empty card" {
     provide { program_tests.stage.Host } {
         let d = folder_with_voice_weights("count-mom")?
@@ -105,6 +106,7 @@ test "count: a new voice says two sentences on an empty card" {
     }
 }
 
+@timeout(secs: 300)
 test "count: V3 never takes more memory than was counted" {
     provide { program_tests.stage.Host } {
         let short = short_of_memory(
@@ -117,6 +119,7 @@ test "count: V3 never takes more memory than was counted" {
     }
 }
 
+@timeout(secs: 300)
 test "count: the other models never take more memory than was counted" {
     provide { program_tests.stage.Host } {
         let short = short_of_memory(
@@ -129,6 +132,7 @@ test "count: the other models never take more memory than was counted" {
     }
 }
 
+@timeout(secs: 300)
 test "count: V2 and a model for one language never take more memory than was counted" {
     provide { program_tests.stage.Host } {
         let short = short_of_memory(
@@ -141,6 +145,7 @@ test "count: V2 and a model for one language never take more memory than was cou
     }
 }
 
+@timeout(secs: 300)
 test "count: a conversion never takes more memory than was counted" {
     provide { program_tests.stage.Host } {
         let short = short_of_memory("count-convert", ["convert recording"], [""])?
