@@ -1,0 +1,319 @@
+namespace witness.kernels
+
+priv struct FlowVoice { whole: Vec<Vec<f32>>, cut: Vec<Vec<f32>>, kept: Vec<u8> }
+
+priv fn flow_voice(tiles: u64, first: u64, seed: u64) -> FlowVoice {
+    let (tile, one) = (2048u64, tiles * 16384)
+    let whole: Vec<Vec<f32>> = [
+        [(x * 1024.0).round() / 1024.0 for x in flow_noise(one, seed + i)]
+        for i in 0..2
+    ]
+    let kept: Vec<u8> = Vec.with_capacity(first * tile * 64)
+    let cut: Vec<Vec<f32>> = [whole[0].clone(), whole[1].clone()]
+    for t in 0..2 {
+        for h in 0..8 {
+            for i in 0..first * tile {
+                let at = h * tiles * tile + i
+                let b = std.f16.to_bits(whole[t][at].to_f16())
+                kept.push((b % 256).to_u8())
+                kept.push((b / 256).to_u8())
+                cut[t][at] = 7.5
+            }
+        }
+    }
+    FlowVoice { whole: whole, cut: cut, kept: kept }
+}
+
+priv fn flow_half_case(
+    rows: u32,
+    pass: u32,
+    most: u32,
+    long: FlowLong,
+    frames: u64,
+    first: u64,
+    many: u32,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let tiles = (frames + 31) / 32
+    let heads = if many > 0 { 1 } else { 8 }
+    let one = tiles * 16384
+    let v = flow_voice(tiles, first, 2)
+    let groups = [
+        if many > 0 { many } else { ((frames - first * 32).to_u32() + rows - 1) / rows },
+        heads,
+        1,
+    ]
+    let (out, q) = (flow_out((tiles - first) * 16384), flow_in(one, 1))
+    let p = flow_attention(
+        Can { float16: true, ..witness.vulkan.abilities_for_tests()? },
+        "attention_half${rows}",
+        rows,
+        most,
+        pass,
+        .BehindKeptVoice,
+        long,
+    )
+    assert p.wrong.is_empty()
+    let want = flow_on_cpu("attention${rows}", groups, p.threads, [
+        out.clone(),
+        q.clone(),
+        Given.In(floats(v.whole[0].clone())),
+        Given.In(floats(v.whole[1].clone())),
+        flow_i32(frames),
+        flow_i32(tiles),
+        flow_i32(first),
+    ])?
+    let got = launched(p, groups, [
+        out.clone(),
+        q.clone(),
+        Given.In(floats(v.cut[0].clone())),
+        Given.In(floats(v.cut[1].clone())),
+        flow_i32(frames),
+        flow_i32(tiles),
+        flow_i32(first),
+        Given.In(v.kept.clone()),
+        Given.In(v.kept.clone()),
+    ])?
+    let (a, b) = (as_floats(got[0]), as_floats(want[0]))
+    let (wrong, last) = (
+        0u64,
+        if many > 0 {
+            std.num.min(frames - first * 32, (many * rows).to_u64())
+        } else {
+            frames - first * 32
+        },
+    )
+    for i in 0..a.len() {
+        if i / 16384 * 32 + i % 32 >= last || i / 32 % 512 >= heads.to_u64() * 64 { continue }
+        if a[i].to_bits() != b[i].to_bits() {
+            if wrong < 3 { dbg("number ${i}: ${a[i]} and on the processor ${b[i]}") }
+            wrong = wrong + 1
+        }
+    }
+    if wrong > 0 { dbg("attention_half${rows}: ${wrong} numbers differ") }
+    assert wrong == 0
+}
+
+@tag("gpu")
+test "flow voice in half precision: 16 rows" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            if !card_has_float16()? { return () }
+            flow_half_case(16, 8, 992, .Never, 110, 2, 0)?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow voice in half precision: 8 rows" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            if !card_has_float16()? { return () }
+            flow_half_case(8, 4, 2016, .Never, 45, 1, 0)?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow voice in half precision: 4 and 2 rows" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            if !card_has_float16()? { return () }
+            flow_half_case(4, 2, 2560, .Both, 200, 5, 1)?
+            flow_half_case(2, 1, 8064, .Always, 2102, 65, 1)?
+        }
+    }
+}
+
+priv fn flow_both(a: Given, b: Given) -> Given {
+    match (a, b) {
+        (.In(x), .In(y)) => {
+            let all = x.clone()
+            for v in y { all.push(v) }
+            Given.In(move all)
+        },
+        (.InOut(x), .InOut(y)) => {
+            let all = x.clone()
+            for v in y { all.push(v) }
+            Given.InOut(move all)
+        },
+        _ => a.clone(),
+    }
+}
+
+priv fn flow_pair_beside(
+    p: Program,
+    plain: str,
+    one: [u32; 3],
+    two: [u32; 3],
+    halves: Vec<Vec<Given>>,
+    pair: Vec<Given>,
+    channels: u64,
+    frames: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    assert p.wrong.is_empty()
+    let want: Vec<Vec<Vec<u8>>> = [
+        flow_on_cpu(plain, one, p.threads, halves[0].clone())?,
+        flow_on_cpu(plain, one, p.threads, halves[1].clone())?,
+    ]
+    let got = launched(p, flow_groups(p, two), pair)?
+    let wrong = 0u64
+    for o in 0..got.len() {
+        let a = as_floats(got[o])
+        let n = a.len() / 2
+        for b in 0..2 {
+            let w = as_floats(want[b][o])
+            assert w.len() == n
+            for i in 0..n {
+                if channels > 0 && i / (channels * 32) * 32 + i % 32 >= frames { continue }
+                if a[b * n + i].to_bits() != w[i].to_bits() {
+                    if wrong < 5 {
+                        dbg(
+                            "${plain}, output ${o}, half ${b}, number ${i}: ${a[b * n + i]} and on the processor ${w[i]}",
+                        )
+                    }
+                    wrong = wrong + 1
+                }
+            }
+        }
+    }
+    if wrong > 0 { dbg("${plain}: ${wrong} numbers differ") }
+    assert wrong == 0
+}
+
+@tag("gpu")
+test "flow pair: conv3_pair and qkv" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let tail: Vec<Given> = [
+                flow_i32(320),
+                flow_i32(320),
+                flow_i32(256),
+                flow_i32(50),
+                flow_i32(2),
+            ]
+            let halves: Vec<Vec<Given>> = []
+            for b in 0..2 {
+                let g: Vec<Given> = [
+                    flow_out(2 * 8192),
+                    flow_in(2 * 10240, 1 + b),
+                    flow_in(256 * 960, 5),
+                    flow_in(256, 6),
+                ]
+                for t in tail { g.push(t.clone()) }
+                g.push(flow_in(10240, 7 + b))
+                halves.push(g)
+            }
+            let pair: Vec<Given> = [
+                flow_both(halves[0][0], halves[1][0]),
+                flow_both(halves[0][1], halves[1][1]),
+                halves[0][2].clone(),
+                halves[0][3].clone(),
+            ]
+            for t in tail { pair.push(t.clone()) }
+            pair.push(halves[0][9].clone())
+            pair.push(halves[1][9].clone())
+            flow_pair_beside(
+                flow_made("conv3_pair")?, "conv3", [16, 2, 1], [16, 4, 1], halves, pair, 256, 50
+            )?
+            let looks: Vec<Vec<Given>> = [
+                [
+                    flow_out(3 * 16384),
+                    flow_out(3 * 16384),
+                    flow_out(3 * 16384),
+                    flow_in(2 * 8192, 1 + b),
+                    flow_in(3 * 512 * 256, 3),
+                    flow_i32(3),
+                    flow_i32(1),
+                ]
+                for b in 0..2
+            ]
+            let all: Vec<Given> = []
+            for i in 0..7 {
+                all.push(
+                    if i < 4 { flow_both(looks[0][i], looks[1][i]) } else { looks[0][i].clone() }
+                )
+            }
+            flow_pair_beside(flow_made("qkv")?, "qkv", [96, 2, 1], [96, 4, 1], looks, all, 0, 0)?
+        }
+    }
+}
+
+priv fn flow_attention_pair(rows: u32, pass: u32, most: u32, frames: u64, first: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let tiles = (frames + 31) / 32
+    let halves: Vec<Vec<Given>> = []
+    let pair: Vec<Vec<Given>> = []
+    for b in 0..2 {
+        let v = flow_voice(tiles, first, 2 + 2 * b)
+        let (out, q) = (flow_out((tiles - first) * 16384), flow_in(tiles * 16384, 11 + b))
+        halves.push([
+            out.clone(),
+            q.clone(),
+            Given.In(floats(v.whole[0].clone())),
+            Given.In(floats(v.whole[1].clone())),
+            flow_i32(frames),
+            flow_i32(tiles),
+            flow_i32(first),
+        ])
+        pair.push([
+            out,
+            q,
+            Given.In(floats(v.cut[0].clone())),
+            Given.In(floats(v.cut[1].clone())),
+            Given.In(v.kept.clone()),
+        ])
+    }
+    let given: Vec<Given> = [flow_both(pair[0][i], pair[1][i]) for i in 0..4]
+    for n in [frames, tiles, first] { given.push(flow_i32(n)) }
+    for b in 0..2 { given.push(pair[b][4].clone()) }
+    let x = ((frames - first * 32).to_u32() + rows - 1) / rows
+    flow_pair_beside(
+        flow_attention(
+            witness.vulkan.abilities_for_tests()?,
+            "attention_half${rows}",
+            rows,
+            most,
+            pass,
+            .BehindKeptVoice,
+        ),
+        "attention${rows}",
+        [x, 8, 1],
+        [x, 8, 2],
+        halves,
+        given,
+        512,
+        frames - first * 32,
+    )?
+}
+
+@tag("gpu")
+test "flow pair: attention_half16" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_attention_pair(16, 8, 992, 75, 1)?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow pair: attention_half8" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_attention_pair(8, 4, 2016, 45, 1)?
+        }
+    }
+}

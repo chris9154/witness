@@ -1,0 +1,162 @@
+namespace witness.cpu.voice
+
+fn layer_norm_body(mut y: [f32], x: [f32], gamma: [f32], beta: [f32], d: [f32], p: [u64]) -> () {
+    let epsilon_bits = p[0]
+    let n = x.len()
+    let rcp: [f32; 65] = [0.0; 65]
+    for i in 1..65 { rcp[i] = witness.cpu.reference.rcp_one(i.to_f32()) }
+    let s: [Part; 256] = [Part { v: 0.0, m2: 0.0, n: 0.0 }; 256]
+    for t in 0..256 {
+        let (m, v, k, i) = (0.0f32, 0.0f32, 0u64, t)
+        while i < n / 4 {
+            for q in 0..4 {
+                let one = x[i * 4 + q]
+                let off = one - m
+                k = k + 1
+                m = std.f32.fma(off, rcp[k], m)
+                v = std.f32.fma(off, one - m, v)
+            }
+            i = i + 256
+        }
+        s[t] = Part { v: m, m2: v, n: k.to_f32() }
+    }
+    for o in [16u64, 8, 4, 2, 1] {
+        for w in 0..8 {
+            for t in 0..o { s[w * 32 + t] = combined(s[w * 32 + t], s[w * 32 + t + o], false) }
+        }
+    }
+    for o in [4u64, 2, 1] {
+        for w in 0..o { s[w * 32] = combined(s[w * 32], s[(w + o) * 32], true) }
+    }
+    let r = witness.cpu.reference.rsq_one(s[0].m2 / n.to_f32() + float(epsilon_bits))
+    for i in 0..n { y[i] = std.f32.fma(gamma[i], r * (x[i] - s[0].v), beta[i]) }
+}
+
+fn combined(b: Part, a: Part, between_groups: bool) -> Part {
+    let n = a.n + b.n
+    if n == 0.0 { return b }
+    let q = b.v - a.v
+    let r = witness.cpu.reference.rcp_one(n)
+    let (na, nb) = (a.n * r, b.n * r)
+    Part {
+        v: if between_groups {
+            std.f32.fma(nb, b.v, na * a.v)
+        } else {
+            std.f32.fma(na, a.v, nb * b.v)
+        },
+        m2: std.f32.fma(q * q * a.n, nb, a.m2 + b.m2),
+        n: n,
+    }
+}
+
+fn rotary_body(mut x: [f32], table: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for h in 0..20 {
+        for i in 0..32 {
+            let (u, v) = (x[h * 64 + i], x[h * 64 + i + 32])
+            x[h * 64 + i] = u * table[2 * i] + -v * table[2 * i + 1]
+            x[h * 64 + i + 32] = v * table[2 * i + 64] + u * table[2 * i + 65]
+        }
+    }
+}
+
+fn softmax_body(mut x: [f32], a: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let valid = p[0]
+    let m = -std.f32.INFINITY
+    for i in 0..valid {
+        if x[i] > m { m = x[i] }
+    }
+    let s: [f32; 32] = [0.0; 32]
+    let i = 0u64
+    while i < x.len() {
+        let e = witness.cpu.math.exp(part(x, i) - c(m)).to_array()
+        for l in 0..std.num.min(x.len() - i, 8) {
+            x[i + l] = if i + l < valid { e[l] } else { 0.0 }
+            s[(i + l) % 32] = s[(i + l) % 32] + x[i + l]
+        }
+        i = i + 8
+    }
+    for o in [16u64, 8, 4, 2, 1] {
+        for l in 0..o { s[l] = s[l] + s[l + o] }
+    }
+    for i in 0..valid { x[i] = x[i] / s[0] }
+}
+
+fn quantize_body(mut code: [f32], x: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for t in 0..code.len() {
+        let v = (witness.cpu.math.tanh(at(x, t * 8)) * c(0.999)).to_array()
+        let sum = 0u32
+        let power = 1u32
+        for i in 0..8 {
+            sum = sum + (if v[i] > 0.5 {
+                2
+            } else if v[i] < -0.5 {
+                0
+            } else {
+                1
+            }) * power
+            power = power * 3
+        }
+        code[t] = std.f32.from_bits(sum)
+    }
+}
+
+fn lstm(a: witness.cpu.raw.Words, unit: u64, room: u64) -> () needs { witness.cpu.raw.Raw } {
+    let outputs = a.ptr(0)
+    let sequence = a.ptr(2)
+    let input_weights = a.ptr(4)
+    let state_weights = a.ptr(6)
+    let input_bias = a.ptr(8)
+    let state_bias = a.ptr(10)
+    let (steps, inputs) = (a.int(12), a.int(13))
+    let x = sequence + unit * steps * inputs * 4
+    let out = outputs + unit * steps * 1024
+    let (seen, held, state) = (span(room, 1024), span(room + 4096, 1024), span(room + 8192, 512))
+    witness.cpu.raw.clear(state.at, state.n)
+    for t in 0..steps {
+        write_span(seen)
+            .read(x + t * inputs * 4, inputs)
+            .read(input_weights, inputs * 1024)
+            .run(witness.cpu.raw.Raw.entry(gates_body, b"\0", NOTHING), [])
+        write_span(held)
+            .read(state.at, 256)
+            .read(state_weights, 262144)
+            .run(witness.cpu.raw.Raw.entry(gates_body, b"\0", NOTHING), [])
+        write_span(state)
+            .read_span(seen)
+            .read_span(held)
+            .read(input_bias, 1024)
+            .read(state_bias, 1024)
+            .run(witness.cpu.raw.Raw.entry(cell_body, b"\0", NOTHING), [])
+        witness.cpu.raw.copy(out + t * 1024, state.at, 256)
+    }
+}
+
+fn gates_body(mut out: [f32], v: [f32], w: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for j in 0..16 {
+        let o = witness.cpu.product.order(v.len(), j * 64, 12)
+        let s: [simd<f32, 8>; 8] = [c(0.0); 8]
+        for (from, to) in [(o.start, o.main), (0, o.start), (o.main, o.k)] {
+            for k in from..to {
+                let x = c(v[k])
+                let r = w[k * 1024 + j * 64..k * 1024 + j * 64 + 64]
+                for i in 0..8 { s[i] = fma(x, at(r, i * 8), s[i]) }
+            }
+        }
+        for i in 0..8 { s[i].store_slice(mut out, j * 64 + i * 8) }
+    }
+}
+
+fn cell_body(mut s: [f32], x: [f32], h: [f32], bx: [f32], bh: [f32], p: [u64]) -> () {
+    let i = 0u64
+    while i < 256 {
+        let g = [c(0.0); 4]
+        for q in 0..4 {
+            let k = q * 256 + i
+            g[q] = at(x, k) + at(h, k) + at(bx, k) + at(bh, k)
+        }
+        let cell = fma(sigmoid(g[1]), at(s, 256 + i), sigmoid(g[0]) * witness.cpu.math.tanh(g[2]))
+        (sigmoid(g[3]) * witness.cpu.math.tanh(cell)).store_slice(mut s, i)
+        cell.store_slice(mut s, 256 + i)
+        i = i + 8
+    }
+}

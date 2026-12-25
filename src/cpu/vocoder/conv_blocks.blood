@@ -1,0 +1,177 @@
+namespace witness.cpu.vocoder.conv_blocks
+
+pub const BLOCKS: u64 = 30
+priv const PRODUCTS: u64 = 47
+priv const OUTPUTS_IN_A_UNIT: u64 = 128
+priv const OUTPUTS_AT_ONCE: u64 = 32
+priv const MOST_INPUTS: u64 = 256
+
+priv const NUMBERS_OF_AN_INPUT: u64 = 1504
+priv const NUMBERS_OF_TAPS: u64 = 752
+priv const NUMBERS_OF_SUMS: u64 = 3008
+priv const TAPS_AT: u64 = 1540096
+priv const SUMS_AT: u64 = 3080192
+priv const STEPS_AT: u64 = 3272704
+
+fn groups(inputs: u64) -> u64 {
+    if inputs > 128 {
+        1
+    } else if inputs > 64 {
+        2
+    } else {
+        4
+    }
+}
+
+pub fn steps(width: u64, inputs: u64) -> u64 { groups(inputs) * BLOCKS * (33 - width) }
+
+priv const NOTHING: std.ffi.CSize = witness.cpu.raw.NOTHING
+
+@inline(always)
+fn write(at: u64, n: u64) -> witness.cpu.raw.Loop { witness.cpu.raw.write(at, n) }
+
+@inline(always)
+fn write_span(s: witness.cpu.raw.Span) -> witness.cpu.raw.Loop { witness.cpu.raw.write_span(s) }
+
+@inline(always)
+fn span(at: u64, n: u64) -> witness.cpu.raw.Span { witness.cpu.raw.span(at, n) }
+
+@inline(always)
+fn none() -> witness.cpu.raw.Span { witness.cpu.raw.none() }
+
+@inline(always)
+fn at(v: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, i) }
+
+@inline(always)
+fn c(x: f32) -> simd<f32, 8> { witness.cpu.math.c(x) }
+
+@inline(always)
+fn fma(a: simd<f32, 8>, b: simd<f32, 8>, d: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.fma(a, b, d)
+}
+
+pub fn conv(
+    a: witness.cpu.raw.Words,
+    width: u64,
+    apart: u64,
+    block: u64,
+    piece: u64,
+    room: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let (inputs, all, xs) = (a.int(17), a.int(18), a.int(19))
+    assert inputs <= MOST_INPUTS
+    let each = BLOCKS * (33 - width)
+    let (first, t0) = (block * OUTPUTS_IN_A_UNIT, piece * steps(width, inputs))
+    let rows = std.num.min(a.int(16) - first, OUTPUTS_IN_A_UNIT)
+    let reach = (width - 1) / 2 * apart
+    let many = (std.num.min(all - t0, steps(width, inputs)) + each - 1) / each
+    let look = if width == 3 {
+        witness.cpu.raw.Raw.entry(seen_3, b"\0", NOTHING)
+    } else if width == 7 {
+        witness.cpu.raw.Raw.entry(seen_7, b"\0", NOTHING)
+    } else {
+        witness.cpu.raw.Raw.entry(seen_11, b"\0", NOTHING)
+    }
+    for g in 0..many {
+        let t = t0 + g * each
+        let seen = std.num.min(each, all - t)
+            + reach
+            + std.num.min(reach, all - t - std.num.min(each, all - t))
+        write(room + g * inputs * NUMBERS_OF_AN_INPUT * 4, inputs * NUMBERS_OF_AN_INPUT)
+            .read(a.ptr(2) + t * 4 - reach * 4, (inputs - 1) * xs + seen)
+            .run(look, [inputs, xs, seen, apart])
+    }
+    let f = if width == 3 {
+        witness.cpu.raw.Raw.entry(taps_3, b"\0", NOTHING)
+    } else if width == 7 {
+        witness.cpu.raw.Raw.entry(taps_7, b"\0", NOTHING)
+    } else {
+        witness.cpu.raw.Raw.entry(taps_11, b"\0", NOTHING)
+    }
+    for r in 0..(rows + OUTPUTS_AT_ONCE - 1) / OUTPUTS_AT_ONCE {
+        let row = first + r * OUTPUTS_AT_ONCE
+        let some = std.num.min(rows - r * OUTPUTS_AT_ONCE, OUTPUTS_AT_ONCE)
+        let panels = (some + 15) / 16
+        for p in 0..panels {
+            write(room + TAPS_AT + p * inputs * NUMBERS_OF_TAPS * 4, inputs * NUMBERS_OF_TAPS)
+                .read(a.ptr(4) + (row + p * 16) * inputs * width * 4, 16 * inputs * width)
+                .run(f, [inputs])
+        }
+        for g in 0..many {
+            products(
+                room + SUMS_AT,
+                room + g * inputs * NUMBERS_OF_AN_INPUT * 4,
+                room + TAPS_AT,
+                inputs,
+                panels,
+            )
+            let t = t0 + g * each
+            steps_from_sums(room, a, row, some, t, std.num.min(all - t, each), width, apart)
+        }
+    }
+}
+
+fn products(sums: u64, x: u64, w: u64, inputs: u64, panels: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    if witness.cpu.native.is_arm() {
+        if witness.cpu.arm.mac.blocks(sums, x, w, inputs * NUMBERS_OF_TAPS, panels, inputs) {
+            return
+        }
+    }
+    write(sums, panels * 8 * NUMBERS_OF_SUMS)
+        .read(x, inputs * NUMBERS_OF_AN_INPUT)
+        .read(w, panels * inputs * NUMBERS_OF_TAPS)
+        .run(witness.cpu.raw.Raw.entry(sums_body, b"\0", NOTHING), [inputs, panels])
+}
+
+priv const RESIDUAL: u64 = 5
+
+@overflow(wrap)
+fn sums_body(mut out: [f32], x: [f32], w: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (inputs, panels) = (p[0], p[1])
+    for q in 0..PRODUCTS {
+        for g in 0..panels {
+            let (inputs_here, weights) = (x[q * 32..], w[g * inputs * NUMBERS_OF_TAPS + q * 16..])
+            for l in [0u64, 16] {
+                let to = g * 8 * NUMBERS_OF_SUMS + q * 64 + l
+                some_5(mut out, inputs_here, weights, [inputs, l, 0, to])
+                some_5(mut out, inputs_here, weights, [inputs, l, 5, to])
+                some_6(mut out, inputs_here, weights, [inputs, l, 10, to])
+            }
+        }
+    }
+}
+
+@inline(never)
+fn some_5(mut out: [f32], x: [f32], w: [f32], p: [u64; 4]) -> () {
+    sums_of_outputs(mut out, x, w, p, 5)
+}
+
+@inline(never)
+fn some_6(mut out: [f32], x: [f32], w: [f32], p: [u64; 4]) -> () {
+    sums_of_outputs(mut out, x, w, p, 6)
+}
+
+@inline(always) @overflow(wrap)
+fn sums_of_outputs(mut out: [f32], x: [f32], w: [f32], p: [u64; 4], count: u64) -> () {
+    let a = [c(0.0); 12]
+    for k in 0..p[0] {
+        let v = x[k * NUMBERS_OF_AN_INPUT + p[1]..k * NUMBERS_OF_AN_INPUT + p[1] + 16]
+        let f = w[k * NUMBERS_OF_TAPS + p[2]..k * NUMBERS_OF_TAPS + p[2] + count]
+        let (va, vb) = (at(v, 0), at(v, 8))
+        for j in 0..count {
+            let b = c(f[j])
+            a[2 * j] = fma(va, b, a[2 * j])
+            a[2 * j + 1] = fma(vb, b, a[2 * j + 1])
+        }
+    }
+    for j in 0..count {
+        let o = p[2] + j
+        let to = p[3] + o / 2 * NUMBERS_OF_SUMS + o % 2 * 32
+        a[2 * j].store_slice(mut out, to)
+        a[2 * j + 1].store_slice(mut out, to + 8)
+    }
+}

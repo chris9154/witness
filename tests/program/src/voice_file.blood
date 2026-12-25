@@ -1,0 +1,122 @@
+namespace program_tests.voice_file
+
+pub struct Part { pub name: str, pub kind: str, pub shape: Vec<u64>, pub last: f32 = 0.0 }
+
+priv fn floats(name: str, shape: [u64], last: f32) -> Part {
+    Part { name: name.clone(), kind: "Float", shape: shape.to_vec(), last: last }
+}
+
+priv fn ints(name: str, shape: [u64]) -> Part {
+    Part { name: name.clone(), kind: "Int", shape: shape.to_vec() }
+}
+
+priv fn size(p: Part) -> u64 {
+    let n: u64 = 1
+    for d in p.shape { n = n * d }
+    n
+}
+
+priv fn say(mut out: std.bytes.Bytes, s: str) -> () {
+    out.push_byte(88)
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn whole(mut out: std.bytes.Bytes, n: u64) -> () {
+    out.push_byte(74)
+    out.push_u32_le(n.to_u32())
+}
+
+priv fn row(mut out: std.bytes.Bytes, ns: [u64]) -> () {
+    out.push_str("(")
+    for n in ns { whole(mut out, n) }
+    out.push_str("t")
+}
+
+priv fn tensor(mut out: std.bytes.Bytes, p: Part, number: u64) -> () {
+    out.push_str("ctorch._utils\n_rebuild_tensor_v2\n((")
+    say(mut out, "storage")
+    out.push_str("ctorch\n${p.kind}Storage\n")
+    say(mut out, "${number}")
+    say(mut out, "cpu")
+    whole(mut out, size(p))
+    out.push_str("tQ")
+    whole(mut out, 0)
+    row(mut out, p.shape.view_of())
+    let strides: Vec<u64> = []
+    for i in 0..p.shape.len() {
+        let n: u64 = 1
+        for d in p.shape.slice(i + 1, p.shape.len()) { n = n * d }
+        strides.push(n)
+    }
+    row(mut out, strides.view_of())
+    out.push_byte(137)
+    out.push_str("NtR")
+}
+
+priv fn put(mut zip: std.bytes.Bytes, mut index: std.bytes.Bytes, name: str, data: [u8]) -> () {
+    let at = zip.len()
+    let head = std.bytes.Bytes.new()
+    for v in [20u16, 0, 0, 0, 33] { head.push_u16_le(v) }
+    head.push_u32_le(std.hash.crc32(data))
+    head.push_u32_le(data.len().to_u32())
+    head.push_u32_le(data.len().to_u32())
+    head.push_u16_le(name.len().to_u16())
+    head.push_u16_le(0)
+    zip.push_str("PK\u{3}\u{4}")
+    zip.push_bytes(head.view_of())
+    zip.push_str(name)
+    zip.push_bytes(data)
+    index.push_str("PK\u{1}\u{2}")
+    index.push_u16_le(20)
+    index.push_bytes(head.view_of())
+    for _ in 0..5 { index.push_u16_le(0) }
+    index.push_u32_le(at.to_u32())
+    index.push_str(name)
+}
+
+pub fn spoken(tokens: u64, width: u64, last: f32) -> std.bytes.Bytes {
+    let t3: Vec<Part> = [
+        floats("speaker_emb", [1, 256], 0.0),
+        ints("cond_prompt_speech_tokens", [1, tokens]),
+        floats("cond_prompt_speech_emb", [1, tokens, width], last),
+        floats("emotion_adv", [1, 1, 1], 0.0),
+    ]
+    let gen: Vec<Part> = [
+        ints("prompt_token", [1, 250]),
+        floats("prompt_feat", [1, 500, 80], 0.0),
+        floats("embedding", [1, 192], 0.0),
+    ]
+    let zip = std.bytes.Bytes.new()
+    let index = std.bytes.Bytes.new()
+    let pickle = std.bytes.Bytes.new()
+    pickle.push_byte(128)
+    pickle.push_str("\u{2}}(")
+    let n: u64 = 0
+    for (name, parts) in [("t3", t3), ("gen", gen)] {
+        say(mut pickle, name)
+        pickle.push_str("}(")
+        for p in parts {
+            say(mut pickle, p.name)
+            tensor(mut pickle, p, n)
+            let data = std.bytes.Bytes.with_capacity(4 * size(p))
+            for i in 0..size(p) {
+                data.push_u32_le(if i + 1 == size(p) { p.last.to_bits() } else { 0 })
+            }
+            put(mut zip, mut index, "v/data/${n}", data.view_of())
+            n = n + 1
+        }
+        pickle.push_str("u")
+    }
+    pickle.push_str("u.")
+    put(mut zip, mut index, "v/data.pkl", pickle.view_of())
+    put(mut zip, mut index, "v/byteorder", std.bytes.of_str("little").view_of())
+    let at = zip.len()
+    zip.push_bytes(index.view_of())
+    zip.push_str("PK\u{5}\u{6}")
+    for v in [0u16, 0, (n + 2).to_u16(), (n + 2).to_u16()] { zip.push_u16_le(v) }
+    zip.push_u32_le(index.len().to_u32())
+    zip.push_u32_le(at.to_u32())
+    zip.push_u16_le(0)
+    zip
+}

@@ -1,0 +1,221 @@
+namespace witness.cpu.t3
+
+fn pre_qkv(a: witness.cpu.raw.Words, blocks: u64, unit: u64, room: u64, size: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let weights = a.ptr(0)
+    let normed = a.ptr(2)
+    multiply_text(
+        normed,
+        blocks,
+        Lines { at: weights + (QKV_AT + unit * 196608) * size, pitch: 192, run: DIM, gap: 0 },
+        DIM,
+        12,
+        unit * 64,
+        room,
+        size,
+    )
+    for u in 0..half_up(blocks) {
+        pre_heads(a, blocks, u, unit, span(room + TEXT_SUMS_AT + u * 24576, 6144))
+    }
+}
+
+fn pre_heads(
+    a: witness.cpu.raw.Words,
+    blocks: u64,
+    u: u64,
+    h: u64,
+    sums: witness.cpu.raw.Span,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let queries = a.ptr(4)
+    let cache = a.ptr(6)
+    let angles = a.ptr(8)
+    let cap = a.int(10)
+    let token_count = a.int(11)
+    let row_len = a.int(12)
+    let first_block = a.int(13)
+    let block_stride = a.int(14)
+    let n = lanes(blocks, u)
+    let q = span(pair(queries, u, DIM) + h * 64 * n * 4, 64 * n)
+    for l in 0..n {
+        let token = token_of(first_block, block_stride, u, l)
+        let here = place(token, row_len)
+        let there = token < token_count
+        let rope = if there { span(angles + here.pos * 256, 64) } else { none() }
+        write_span(q)
+            .read_span(sums)
+            .read_span(rope)
+            .run(witness.cpu.raw.Raw.entry(pre_turn_body, b"\0", NOTHING), [0, n, l, l])
+        if !there { continue }
+        for r in here.row..(if token < COND { 2 } else { here.row + 1 }) {
+            write(cache_k(cache, cap, h, r) + here.pos / 32 * 8192, 2048)
+                .read_span(sums)
+                .read_span(rope)
+                .run(witness.cpu.raw.Raw.entry(pre_turn_body, b"\0", NOTHING), [
+                    2,
+                    32,
+                    here.pos % 32,
+                    l,
+                ])
+            write(cache_v(cache, cap, h, r) + here.pos * 256, 64)
+                .read_span(sums)
+                .run(witness.cpu.raw.Raw.entry(pre_value_body, b"\0", NOTHING), [l])
+        }
+    }
+}
+
+fn pre_turn_body(mut out: [f32], v: [f32], rope: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (source, out_width, out_lane, sum_lane) = (p[0], p[1], p[2], p[3])
+    for i in 0..32 {
+        let (x, y) = if rope.len() == 0 {
+            (0.0f32, 0.0f32)
+        } else {
+            rotated(
+                v[(i * 6 + source) * 32 + sum_lane],
+                v[(i * 6 + source + 1) * 32 + sum_lane],
+                rope[2 * i],
+                rope[2 * i + 1],
+            )
+        }
+        out[i * out_width + out_lane] = x
+        out[(i + 32) * out_width + out_lane] = y
+    }
+}
+
+fn pre_value_body(mut out: [f32], v: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let lane = p[0]
+    for i in 0..32 {
+        out[i] = v[(i * 6 + 4) * 32 + lane]
+        out[i + 32] = v[(i * 6 + 5) * 32 + lane]
+    }
+}
+
+fn pre_attention(a: witness.cpu.raw.Words, blocks: u64, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let heard = a.ptr(0)
+    let queries = a.ptr(2)
+    let cache = a.ptr(4)
+    let cap = a.int(6)
+    let token_count = a.int(7)
+    let row_len = a.int(8)
+    let first_block = a.int(9)
+    let block_stride = a.int(10)
+    let u = unit / 16
+    let h = unit % 16
+    let n = lanes(blocks, u)
+    let tokens = token_count
+    let all = (tokens + 15) / 16
+    let q = room + SCRATCH_AT
+    let heard_at = pair(heard, u, DIM) + h * 256 * n
+    let ends: [[u64; 32]; 2] = [[0; 32]; 2]
+    let length = [0u64, 0]
+    for l in 0..n {
+        let token = token_of(first_block, block_stride, u, l)
+        let there = token < tokens
+        let b = token / 16
+        let m = lanes(all, b / 2)
+        write(q + l * 4, 2017)
+            .read_span(
+                if there {
+                    span(
+                        pair(queries, b / 2, DIM) + (h * 64 * m + b % 2 * 16 + token % 16) * 4,
+                        63 * m + 1,
+                    )
+                } else {
+                    none()
+                },
+            )
+            .run(witness.cpu.raw.Raw.entry(column_body, b"\0", NOTHING), [m, 32])
+        if there {
+            let here = place(token, row_len)
+            ends[here.row][l] = here.pos + 1
+            length[here.row] = std.num.max(length[here.row], here.pos + 1)
+        }
+    }
+    for l in n..32 { no_query(q, l) }
+    for r in 0..2 {
+        if length[r] == 0 { continue }
+        hear_row(
+            heard_at,
+            n,
+            cache_k(cache, cap, h, r),
+            cache_v(cache, cap, h, r),
+            ends[r],
+            length[r],
+            room,
+        )
+    }
+    for l in 0..n {
+        if ends[0][l] + ends[1][l] == 0 { hear_nothing(heard_at, n, l) }
+    }
+}
+
+fn hear_row(
+    heard: u64,
+    lane_count: u64,
+    keys: u64,
+    values: u64,
+    ends: [u64; 32],
+    length: u64,
+    room: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let scores = room + WIDE_AT
+    let tiles = (length + 31) / 32
+    witness.cpu.product.products(
+        scores,
+        room + SCRATCH_AT,
+        keys,
+        32,
+        16,
+        2,
+        tiles,
+        2048,
+        witness.cpu.product.Order { k: 64, start: 0, main: 64 },
+    )
+    shares(scores, tiles * 32, ends)
+    witness.cpu.product.product(room, scores, values, 64, 16, 4, witness.cpu.product.Order {
+        k: length,
+        start: 0,
+        main: length,
+    })
+    for l in 0..lane_count {
+        if ends[l] > 0 {
+            write(heard + l * 4, 63 * lane_count + 1)
+                .read(room + l * 4, 2017)
+                .run(witness.cpu.raw.Raw.entry(column_body, b"\0", NOTHING), [32, lane_count])
+        }
+    }
+}
+
+fn hear_nothing(heard: u64, lane_count: u64, lane: u64) -> () needs { witness.cpu.raw.Raw } {
+    write(heard + lane * 4, 63 * lane_count + 1).run(
+        witness.cpu.raw.Raw.entry(column_body, b"\0", NOTHING), [1, lane_count]
+    )
+}
+
+fn no_query(queries: u64, lane: u64) -> () needs { witness.cpu.raw.Raw } {
+    write(queries + lane * 4, 2017).run(witness.cpu.raw.Raw.entry(column_body, b"\0", NOTHING), [
+        1,
+        32,
+    ])
+}
+
+fn column_body(mut out: [f32], x: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (width, out_width) = (p[0], p[1])
+    for i in 0..64 {
+        out[i * out_width] = if x.len() == 0 { 0.0 } else { x[i * width] }
+    }
+}
+
+fn mask_body(mut e: [f32], a: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for k in 0..e.len() / 32 {
+        for l in 0..32 {
+            if k >= std.num.max(p[l], 1) { e[k * 32 + l] = std.f32.NEG_INFINITY }
+        }
+    }
+}

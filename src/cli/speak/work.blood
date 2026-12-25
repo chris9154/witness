@@ -1,0 +1,236 @@
+namespace witness.cli
+
+@derive(Copy)
+pub struct Channels {
+    pub halves: view std.sync.Channel<witness.speech.voice.make.Half>,
+    pub orders: view std.sync.Channel<witness.device.both.Order>,
+    pub sounds: view std.sync.Channel<Vec<f32>>,
+}
+
+priv fn sound_model(gpu: witness.device.Device, f: Files) -> SoundModel
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let flow = witness.speech.flow.prepare(gpu, f.flow.tensor(witness.speech.flow.TENSOR)?, f.way)?
+    let vocoder = witness.speech.vocoder.prepare(
+        gpu, f.vocoder.tensor(witness.speech.vocoder.TENSOR)?, f.way.quick
+    )?
+    SoundModel { flow: move flow, vocoder: move vocoder }
+}
+
+priv fn voice_for_speech(
+    gpu: witness.device.Device,
+    held: witness.os.Held,
+    f: Files,
+    halves: std.sync.Channel<witness.speech.voice.make.Half>,
+    tl: witness.base.timeline.Timeline,
+) -> witness.speech.voice.Conditioning
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    match f.voice {
+        .Ready { voice } => voice.clone(),
+        .NewOnDevice { heard } => {
+            let pack: view witness.pack.Pack = f.voice_encoder[0]
+            let encoder = witness.speech.voice.prepare(gpu, pack)?
+            if f.is_small() { encoder.window(gpu, f.small_model[0].window.view_of())? }
+            new_voice(gpu, pack, encoder, heard, tl)?
+        },
+        .NewBesideDevice { .. } => witness.speech.voice.make.for_t3(halves, held)?.with(
+            witness.speech.voice.ForFlow { prompt_tokens: [], mel: [], embedding: [] }
+        ),
+    }
+}
+
+priv fn new_voice(
+    gpu: witness.device.Device,
+    pack: witness.pack.Pack,
+    encoder: witness.speech.voice.Voice,
+    heard: witness.speech.voice.Heard,
+    tl: witness.base.timeline.Timeline,
+) -> witness.speech.voice.Conditioning
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let at = tl.now()
+    pack.wait(gpu)?
+    let voice = encoder.create(gpu, heard)?
+    tl.add(witness.base.timeline.VOICE, at)
+    voice
+}
+
+priv fn complete_voice(
+    f: Files,
+    held: witness.os.Held,
+    halves: std.sync.Channel<witness.speech.voice.make.Half>,
+    mut who: witness.speech.voice.Conditioning,
+) -> ()
+    needs { witness.os.Machine }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    if f.voice is .NewBesideDevice { .. } {
+        who.flow_too(witness.speech.voice.make.for_flow(halves, held)?)
+    }
+}
+
+priv fn speak_lines(
+    gpu: witness.device.Device,
+    held: witness.os.Held,
+    job: Job,
+    s: Speaking,
+    f: Files,
+    channels: Channels,
+    tl: witness.base.timeline.Timeline,
+) -> witness.speech.voice.Conditioning
+    needs { witness.device.Drivers, witness.os.Io, std.tasks.Tasks, Report }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    let at = tl.now()
+    let model = speech_model(gpu, f, s)?
+    let sound = sound_model(gpu, f)?
+    tl.add(witness.base.timeline.PREPARE, at)
+    let who = voice_for_speech(gpu, held, f, channels.halves, tl)?
+    let compares = job.goal is .CompareLines
+    if f.batches && (compares || !job.loads_only()) && model is .OneByOne { t3, second_look } {
+        if batch_room(gpu, f, second_look is .Some(_)) is .Some(b) {
+            if compares {
+                compare_lines(gpu, t3, f, s, who, b.room, job.request.mode.is_exact())?
+                return who
+            }
+            complete_voice(f, held, channels.halves, mut who)?
+            speak_batches(gpu, t3, second_look, sound, f, s, who, b, channels.sounds, tl)?
+            return who
+        }
+        say_too_little_for_batches(f)
+    }
+    if compares { fail not_compared() }
+    if gpu.kind.is_card() && !job.loads_only() && model is .Drafted { two, workspace } {
+        if speak_drafts_ahead(gpu, two, workspace, sound, f, s, who, channels.sounds, tl)? {
+            return who
+        }
+    }
+    if gpu.kind == .Cpu && !gpu.beside.is_empty() {
+        if speak_beside_sound(gpu, model, f, s, who, channels.orders, tl)? { return who }
+    }
+    speak_in_turn(gpu, held, job, s, f, model, sound, mut who, channels, tl)?
+    who
+}
+
+priv fn speak_in_turn(
+    gpu: witness.device.Device,
+    held: witness.os.Held,
+    job: Job,
+    s: Speaking,
+    f: Files,
+    model: SpeechModel,
+    sound: SoundModel,
+    mut who: witness.speech.voice.Conditioning,
+    channels: Channels,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { witness.device.Drivers, witness.os.Io, std.tasks.Tasks, Report }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    let said = Said {}
+    let kept: Option<witness.speech.turbo.voice_cache.VoiceCache> = .None
+    let taking: Option<witness.speech.flow.HelperVoice> = .None
+    if !job.loads_only() {
+        if !f.kept_voice.is_empty() && f.is_small() {
+            kept = f.small_model[0].past(gpu, who, f.token_packs[0], f.kept_voice, s.model)?
+        }
+        taking = say_first(gpu, model, sound.flow, f, s, who, kept, mut said, tl)?
+    }
+    complete_voice(f, held, channels.halves, mut who)?
+    let at = tl.now()
+    if said.draft is .Some(_) {
+        f.flow.wait_first(gpu, witness.speech.flow.TENSOR, sound.flow.encoder_bytes())?
+    } else {
+        f.exact_t3().wait(gpu)?
+        f.flow.wait(gpu)?
+        f.vocoder.wait(gpu)?
+        if said.lines.len() == s.lines.len() { gpu.release(witness.device.OF_T3)? }
+    }
+    tl.add(witness.base.timeline.REST, at)
+    if job.loads_only() { return () }
+    if said.draft is .None { send(channels.sounds, [])? }
+    at = tl.now()
+    let voice = voice_for_sound(gpu, sound.flow, f, who, move taking, tl)?
+    tl.add(witness.base.timeline.FLOW, at)
+    for i in 0..s.lines.len() {
+        if i == said.lines.len() { model.say(gpu, f, s, who, kept, mut said, tl)? }
+        if model is .Drafted { two, .. } && said.draft.take() is .Some(draft) {
+            let line = move draft
+            send_sound_of_draft(gpu, two, f, s, mut line, sound, voice, i, channels.sounds, tl)?
+            continue
+        }
+        if s.must_end && !said.lines[i].ended { fail too_long_for_one_piece() }
+        send_sound(
+            gpu, sound, voice, said.lines[i], s.seed_of(i), s.trims_end, channels.sounds, tl
+        )?
+    }
+}
+
+priv fn voice_for_sound(
+    gpu: witness.device.Device,
+    flow: witness.speech.flow.Flow,
+    f: Files,
+    who: witness.speech.voice.Conditioning,
+    move taking: Option<witness.speech.flow.HelperVoice>,
+    tl: witness.base.timeline.Timeline,
+) -> witness.speech.flow.Voice
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if move taking is .Some(t) {
+        let (voice, steps) = t.end(gpu, flow)?
+        tl.took_in(steps, flow.way.steps())
+        return voice
+    }
+    let voice = flow_voice(gpu, flow, who)?
+    if !f.way.keeps { return voice }
+    f.flow.wait(gpu)?
+    witness.speech.flow.keep(gpu, flow, voice)?
+}
+
+priv fn say_first(
+    gpu: witness.device.Device,
+    model: SpeechModel,
+    flow: witness.speech.flow.Flow,
+    f: Files,
+    s: Speaking,
+    who: witness.speech.voice.Conditioning,
+    kept: Option<witness.speech.turbo.voice_cache.VoiceCache>,
+    mut said: Said,
+    tl: witness.base.timeline.Timeline,
+) -> Option<witness.speech.flow.HelperVoice>
+    needs { witness.device.Drivers, witness.os.Io, std.tasks.Tasks, Report }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    let can_take = !(f.voice is .NewBesideDevice { .. })
+        && flow.can_take(who.mel.len() / 80)
+        && f.flow.near(gpu, witness.speech.flow.TENSOR)?
+    if !can_take {
+        model.say(gpu, f, s, who, kept, mut said, tl)?
+        return .None
+    }
+    f.flow.wait(gpu)?
+    let taking = witness.speech.flow.begin_taking(gpu, flow, flow_voice(gpu, flow, who)?)?
+    let is_enough = std.sync.Atomic.new(false)
+    let (speech, taken) = scope {
+        let voice = fork { taking.work(gpu, flow, is_enough) }
+        let speech: Result<(), Stop> = try {
+            model.say(gpu, f, s, who, kept, mut said, tl)?
+            .Ok(())
+        } catch {
+            witness.device.Error { op, code, msg, kind } => .Err(device_stop(op, code, msg, kind)),
+            witness.pack.PackError { path, msg } => .Err(pack_stop(path, msg)),
+        }
+        is_enough.store(true, std.sync.Ordering.Release)
+        (speech, std.tasks.Task.join(move voice))
+    }
+    if speech is .Err(e) { fail e }
+    match taken {
+        .Ok(t) => .Some(t),
+        .Err(_) => .None,
+    }
+}

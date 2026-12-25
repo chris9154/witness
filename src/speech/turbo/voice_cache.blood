@@ -1,0 +1,178 @@
+namespace witness.speech.turbo.voice_cache
+
+priv const HEAD: u64 = 4096
+
+priv const MAGIC: str = "CBPAST01"
+
+priv fn numbers(model: str) -> str {
+    match model {
+        "turbo" => "e9e24010ecfbb0dda77c642bf6a0ddd622cd640718c3c6cf7c087aa3e84681ef",
+        _ => "bcee32808910793e390e35b02144504733be5b4e1131fac7a8508335e8eec872",
+    }
+}
+
+@derive(Copy)
+pub struct VoiceCache { pub at: witness.device.DevPtr, pub bytes: u64 }
+
+pub fn name(model: str) -> str { "voices/turbo/default.${model}.past" }
+
+fn mark(speaker: [f32], prompt: [i32], pack: witness.pack.Pack) -> u64
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let h = std.hash.Fnv64.new()
+    let voice = std.bytes.Bytes.new()
+    for x in speaker { voice.push_u32_le(x.to_bits()) }
+    for t in prompt { voice.push_u32_le(t.cast_unsigned()) }
+    h.update(voice.view_of())
+    let part: Vec<u8> = Vec.filled(4096, 0)
+    for t in pack.tensors {
+        if !t.name.starts_with("t3.layer.") || t.bytes < 4096 { continue }
+        pack.read_at(mut part.items.slice_mut(0, 4096), t.offset)?
+        h.update(part.view_of())
+    }
+    h.finish()
+}
+
+fn head(
+    model: str,
+    sum: str,
+    bytes: u64,
+    speaker: [f32],
+    prompt: [i32],
+    pack: witness.pack.Pack,
+) -> Vec<u8>
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let weights = ""
+    for p in witness.get.list.packs() {
+        if p.name == "${model}.cbw" { weights = p.sum.clone() }
+    }
+    let b = std.bytes.Bytes.with_capacity(HEAD)
+    b.push_str(MAGIC)
+    b.push_u64_le(bytes)
+    b.push_u64_le(mark(speaker, prompt, pack)?)
+    b.push_str(weights)
+    b.push_str(sum)
+    while b.len() < HEAD { b.push_byte(0) }
+    b.view_of().to_vec()
+}
+
+fn recall(path: str, head: Vec<u8>, to: witness.device.DevPtr, bytes: u64) -> bool
+    needs { witness.os.Io }
+{
+    let fd = provide { std.mem.Arena } {
+        witness.os.Io.open(
+            try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => return false },
+            std.os.O_CLOEXEC,
+        )
+    }
+    if fd < 0 { return false }
+    defer { let _ = witness.os.Io.close(fd) }
+    if witness.os.Io.lseek(fd, 0, 2) != (HEAD + bytes).to_i64() { return false }
+    let there: Vec<u8> = Vec.filled(HEAD, 0)
+    if witness.os.Io.pread_u8(fd, mut there.items.slice_mut(0, HEAD), witness.pack.whole(HEAD), 0)
+        != HEAD.to_i64()
+    {
+        return false
+    }
+    for i in 0..HEAD {
+        if there[i] != head[i] { return false }
+    }
+    let done = 0u64
+    while done < bytes {
+        let n = witness.os.Io.pread(
+            fd,
+            to.raw + done,
+            witness.pack.whole(std.num.min(bytes - done, 8388608)),
+            (HEAD + done).to_i64(),
+        )
+        if n <= 0 { return false }
+        done += n.to_u64()
+    }
+    true
+}
+
+pub fn known(
+    path: str,
+    model: str,
+    voice: witness.speech.turbo.t3.Voice,
+    pack: witness.pack.Pack,
+    to: witness.device.DevPtr,
+    bytes: u64,
+) -> bool
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    recall(
+        path,
+        head(model, numbers(model), bytes, voice.speaker.view_of(), voice.prompt.view_of(), pack)?,
+        to,
+        bytes,
+    )
+}
+
+pub fn make(model: str, dir: str, exact: str) -> Vec<u8>
+    needs { witness.device.Drivers, witness.os.Io, std.tasks.Tasks }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let size = witness.speech.turbo.t3.size(model) ?? witness.speech.turbo.t3.TURBO
+    let pack = witness.pack.open("${exact}/${model}.cbw")?
+    defer pack.close()
+    let words = witness.pack.open("${dir}/${model}_words.cbw")?
+    defer words.close()
+    let own = witness.pack.open("${dir}/voices/turbo/default.cbv")?
+    defer own.close()
+    witness.device.expect.turbo_t3(pack, size)?
+    witness.device.expect.turbo_words(words, size)?
+    witness.device.expect.voice(own, witness.speech.turbo.t3.MAX_PROMPT)?
+    let voice = witness.speech.turbo.t3.Voice {
+        speaker: own.read_f32("t3.speaker_emb")?,
+        prompt: own.read_i32("t3.cond_prompt_speech_tokens")?,
+    }
+    witness.speech.turbo.t3.a_voice(voice)?
+    let bytes = witness.speech.turbo.t3.past_bytes(size, voice.prompt.len())
+    let all: Vec<u8> = Vec.filled(bytes, 0)
+    let held = witness.device.hold()?
+    defer witness.os.Machine.let_signals(held)
+    let gpu = witness.device.open(
+        .Cpu,
+        held,
+        witness.speech.turbo.t3.workspace(size, 1, 1, false, false, false, true)
+            + bytes
+            + pack.on_card()
+            + 1048576,
+        "",
+        witness.cpu.asked_threads()?,
+    )?
+    defer witness.device.Device.deinit(move gpu)
+    scope {
+        let crew = fork {
+            std.tasks.parallel_for(gpu.helpers(), { i =>
+                gpu.worker_loop(i, witness.pack.ahead.none())
+            })
+        }
+        defer {
+            gpu.stop_workers()
+            let _ = std.tasks.Task.join(move crew)
+        }
+        pack.place(gpu)?
+        let t = witness.speech.turbo.t3.prepare(gpu, pack, size)?
+        pack.upload(gpu)?
+        let at = gpu.alloc(bytes)?
+        witness.speech.turbo.t3.listen(gpu, t, pack, words, voice, at)?
+        gpu.download(mut all.items.slice_mut(0, bytes), at)?
+    }
+    let file = head(
+        model,
+        witness.device.guard.sha256_hex(all.view_of()),
+        bytes,
+        voice.speaker.view_of(),
+        voice.prompt.view_of(),
+        pack,
+    )?
+    file.reserve(bytes)
+    for b in all { file.push(b) }
+    file
+}

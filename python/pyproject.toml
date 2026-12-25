@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "witness"
+description = "Chatterbox's Python classes, run by the witness program"
+license = "MIT"
+license-files = ["LICENSE", "licenses/*.txt"]
+requires-python = ">=3.10"
+dependencies = ["numpy"]
+dynamic = ["version"]
+
+[tool.setuptools.packages.find]
+include = ["witness*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "witness.__version__"}

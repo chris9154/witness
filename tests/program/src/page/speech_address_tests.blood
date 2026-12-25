@@ -1,0 +1,404 @@
+namespace program_tests.page
+
+test "speech address: OpenAI's names mean the usual model and voice" {
+    provide { program_tests.stage.Host } {
+        let p = open("theirs", [(
+            "WITNESS_MODELS",
+            program_tests.draft.models("page-theirs", program_tests.packs.FORM)?,
+        )])?
+        let hello = "Hello there, my friend."
+        let file = typed(p, "theirs", ["--model", "v3", "--seed", "7", hello.clone()])?
+        assert file.len() > 20000
+        for (model, voice) in [("tts-1", "alloy"), ("gpt-4o-mini-tts", "alloy"), (
+            "tts-1",
+            "nova",
+        )] {
+            let r = post_speech(
+                p,
+                order(
+                    model,
+                    hello,
+                    voice,
+                    ", \"instructions\": \"Cheerful\", \"speed\": 1.0, \"response_format\": \"wav\"",
+                ),
+            )?
+            assert r.status == 200 && r.whole && r.body == file
+            for line in [
+                "Content-Type: audio/wav",
+                "Content-Length: ${file.len()}",
+                "X-Witness-Model: v3",
+                "X-Witness-Voice: default",
+            ] {
+                assert r.head.contains("${line}\r\n")
+            }
+        }
+        let r = post_speech(p, order("english", hello, ""))?
+        assert r.status == 400
+            && text(r).contains(
+                "The model english is not here yet. This brings it: witness get english. These are here: v3",
+            )
+        assert keeps_nothing(p)?
+        let server = close(move p, program_tests.proc.TERM)?
+        assert server.code == 0
+        for line in [
+            "tts-1 is a name of OpenAI's. Here it means the model v3",
+            "gpt-4o-mini-tts is a name of OpenAI's. Here it means the model v3",
+            "alloy is a name of OpenAI's. Here it means the built-in voice",
+            "nova is a name of OpenAI's. Here it means the built-in voice",
+        ] {
+            assert server.err.split(line).len() == 2
+        }
+    }
+}
+
+test "speech address: a reply comes in chunks while it is made" {
+    provide { program_tests.stage.Host } {
+        let bare = "${program_tests.stage.dir()}/no-programs"
+        std.sys.Fs.make_dir_all(bare)?
+        let p = open("programs", [("PATH", bare.clone())])?
+        let args: Vec<str> = ["--seed", "7", "--voice", "SpeakerA", "--"]
+        let many = args.clone()
+        many.push(MANY.clone())
+        assert !typed(p, "programs-voice", many)?.is_empty()
+        let long = std.text.join([MANY.clone() for _ in 0..12], " ")
+        let longer = args.clone()
+        longer.push(long.clone())
+        let file = typed(p, "programs-long", longer)?
+        let r = post_speech(p, order("english", long, "SpeakerA"))?
+        assert r.status == 200
+            && r.whole
+            && r.head.contains("Transfer-Encoding: chunked\r\n")
+            && r.head.contains("X-Witness-Model: english\r\n")
+            && !r.head.contains("X-Witness-Voice")
+        assert samples(r.body) == samples(file)
+            && r.body.slice(0, 4) == file.slice(0, 4)
+            && r.body.slice(8, 40) == file.slice(8, 40)
+        for at in [4u64, 40] { assert r.body.slice(at, at + 4) == [255, 255, 255, 255] }
+        assert keeps_nothing(p)?
+        let own = p.folder.clone()
+        let server = close(move p, program_tests.proc.TERM)?
+        assert server.code == 0
+            && !server.err.contains(KEY)
+            && !server.out.contains(KEY)
+            && !program_tests.proc.text("${program_tests.stage.dir()}/page-programs.log").contains(
+                KEY
+            )
+        assert program_tests.stage.names_in("${own}/takes").is_empty()
+    }
+}
+
+test "speech address: a reply without chunks, another speed and bare samples" {
+    provide { program_tests.stage.Host } {
+        let bare = "${program_tests.stage.dir()}/no-programs"
+        std.sys.Fs.make_dir_all(bare)?
+        let p = open("replies", [("PATH", bare.clone())])?
+        let args: Vec<str> = ["--seed", "7", "--voice", "SpeakerA", "--"]
+        let many = args.clone()
+        many.push(MANY.clone())
+        assert !typed(p, "programs-voice", many)?.is_empty()
+        let file = typed(p, "programs-many", many)?
+        let r = post_speech(p, order("english", MANY, "SpeakerA"), "1.0")?
+        assert r.status == 200
+            && r.whole
+            && r.head.contains("Content-Length: ${file.len()}\r\n")
+            && !r.head.contains("chunked")
+            && r.body == file
+        let slow: Vec<str> = ["--pace", "0.8"]
+        for a in many { slow.push(a.clone()) }
+        let r = post_speech(p, order("english", MANY, "SpeakerA", ", \"speed\": 0.8"))?
+        assert r.status == 200
+            && r.whole
+            && r.body.len() > file.len()
+            && samples(r.body) == samples(typed(p, "programs-slow", slow)?)
+        let one = args.clone()
+        one.push("Hello.")
+        let r = post_speech(
+            p, order("english", "Hello.", "SpeakerA", ", \"response_format\": \"pcm\"")
+        )?
+        assert r.status == 200
+            && r.head.contains("Content-Type: audio/pcm\r\n")
+            && r.body.len() > 10000
+            && r.body == samples(typed(p, "programs-one", one)?)
+        assert keeps_nothing(p)?
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+test "speech address: errors name the field that is wrong" {
+    provide { program_tests.stage.Host } {
+        let p = open("errors", [])?
+        for (body, param, words) in [
+            (
+                order("english", "Hi.", "Bob"),
+                "voice",
+                "There is no voice Bob here. These are: default, SpeakerA",
+            ),
+            (
+                order("whisper-1", "Hi.", ""),
+                "model",
+                "There is no model whisper-1 here. These are: ",
+            ),
+            (order("english", "", ""), "input", "input has no text to speak"),
+            (
+                order("english", "Hi.", "", ", \"speed\": 2"),
+                "speed",
+                "speed goes from 0.6 to 1.5 here",
+            ),
+            (
+                order("english", "Hi.", "", ", \"language\": \"de\""),
+                "language",
+                "The model english does not speak de. It speaks: en",
+            ),
+            (
+                order("english", "Hi.", "", ", \"response_format\": \"ogg\""),
+                "response_format",
+                "There is no response_format ogg here. These are: wav, pcm, mp3, opus, aac, flac",
+            ),
+            (
+                order("english", "Hi.", "", ", \"device\": \"card:\""),
+                "device",
+                "There is no device card: here. These are: ",
+            ),
+            ("no JSON", "", "The body of the request is not JSON"),
+        ] {
+            let r = post_speech(p, body)?
+            let e = std.json.Value.parse(text(r))?.get("error")?
+            assert r.status == 400
+                && r.head.contains("Content-Type: application/json\r\n")
+                && field(e, "type") == "invalid_request_error"
+                && field(e, "message").starts_with(words)
+                && field(e, "param") == (if param.is_empty() { "null" } else { param })
+        }
+        assert keeps_nothing(p)?
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+test "speech address: foreign origins are refused" {
+    provide { program_tests.stage.Host } {
+        let p = open("origins", [])?
+        for more in [
+            "Origin: https://evil.example", "Origin: null", "Sec-Fetch-Site: cross-site",
+            "Host: evil.example:${p.port}",
+        ] {
+            assert post_speech(p, order("english", "Hi.", ""), "1.1", more)?.status == 403
+        }
+        assert keeps_nothing(p)?
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+test "speech address: a caller that leaves ends its speech" {
+    provide { program_tests.stage.Host } {
+        let p = open("leaves", [("STANDIN_LAUNCH_US", "200")])?
+        let long = std.text.join([MANY.clone() for _ in 0..12], " ")
+        let body = order("english", long, "")
+        {
+            let fd = connect(LOCALHOST, p.port)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, std.bytes.of_str(request(p, body)).view_of())?
+            let got = std.bytes.Bytes.new()
+            while got.len() < 20000 {
+                assert std.sys.read_fd_within(
+                    fd.borrow().raw_fd(), "the page", mut got, 60000000000, false
+                )?
+                    > 0
+            }
+            let all = std.json.Value.parse(text(get(p, "/api/takes")?))?
+            assert all.len() == 1
+                && field(all.at(0)?, "state") == "running"
+                && reply(got.view_of()).status == 200
+        }
+        assert keeps_nothing(p)?
+        let r = post_speech(p, order("english", "Hello.", ""))?
+        assert r.status == 200 && r.body.len() > 10000 && keeps_nothing(p)?
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+priv fn each_gets_its_own(p: Page, texts: Vec<str>, files: Vec<Vec<u8>>, at: u64) -> bool
+    needs { std.sys.Net, std.os.Libc }
+    fails { std.sys.IoError }
+{
+    if at == texts.len() {
+        return get(p, "/")?.status == 200 && get(p, "/api/state")?.status == 200
+    }
+    let fd = connect(LOCALHOST, p.port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let body = order("english", texts[at], "")
+    std.sys.Net.send(fd, std.bytes.of_str(request(p, body)).view_of())?
+    let others = each_gets_its_own(p, texts, files, at + 1)?
+    let got = std.bytes.Bytes.new()
+    read_to_end(fd, mut got)?
+    let own = reply(got.view_of())
+    others && own.status == 200 && own.whole && own.body == files[at]
+}
+
+test "speech address: twenty callers get their own speech" {
+    provide { program_tests.stage.Host } {
+        let p = open("crowd", [("BLOOD_THREADS", "1")])?
+        let texts = ["Caller number ${i} is waiting here." for i in 1..21]
+        let files = [post_speech(p, order("english", t, ""))?.body.clone() for t in texts]
+        for i in 0..files.len() {
+            assert files[i].len() > 10000
+            for k in 0..i { assert files[k] != files[i] }
+        }
+        for i in [0u64, 19] {
+            assert typed(p, "crowd-${i}", ["--seed", "7", texts[i].clone()])? == files[i]
+        }
+        assert each_gets_its_own(p, texts, files, 0)?
+        assert keeps_nothing(p)?
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+priv fn full(p: Page, n: u64) -> (u64, bool)
+    needs { std.sys.Net, std.os.Libc, program_tests.proc.C }
+    fails { std.sys.IoError }
+{
+    let fd = connect(LOCALHOST, p.port)?
+    defer std.sys.Net.close_quiet(move fd)
+    if n == 0 {
+        program_tests.proc.sleep_ms(500)
+        std.sys.Net.send(
+            fd, std.bytes.of_str("GET / HTTP/1.1\r\nHost: 127.0.0.1:${p.port}\r\n\r\n").view_of()
+        )?
+        let got = std.bytes.Bytes.new()
+        return (
+            0,
+            (try {
+                std.sys.read_fd_within(
+                    fd.borrow().raw_fd(), "the page", mut got, 10000000000, false
+                )?
+            } catch {
+                std.sys.IoError { .. } => 0,
+            })
+                > 0,
+        )
+    }
+    let body = order("english", MANY, "")
+    std.sys.Net.send(fd, std.bytes.of_str(request(p, body)).view_of())?
+    let (told, page) = full(p, n - 1)?
+    if std.sys.Net.readable(fd)? == 0 { return (told, page) }
+    let got = std.bytes.Bytes.new()
+    read_to_end(fd, mut got)?
+    let r = reply(got.view_of())
+    (
+        told
+            + if r.status == 429 && text(r).contains("40 programs wait for their speech already") {
+                1
+            } else {
+                0
+            },
+        page,
+    )
+}
+
+test "speech address: more than forty waiting callers are sent away" {
+    provide { program_tests.stage.Host } {
+        let p = open("full", [("STANDIN_LAUNCH_US", "20000")])?
+        let (told, page) = full(p, 70)?
+        assert page && told == 30
+        assert keeps_nothing(p)?
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+priv fn whole(n: u64, part: u64) -> u64 { (n + part - 1) / part * part }
+
+priv fn samples_told(format: str, n: u64) -> u64 {
+    let (mp3_frame, mp3_delay) = (576u64, 1057u64)
+    let (aac_frame, aac_delay) = (1024u64, 1024u64)
+    let opus_delay_at_48_khz = 120u64
+    match format {
+        "mp3" => whole(n + mp3_delay, mp3_frame),
+        "aac" => whole(n + aac_delay, aac_frame),
+        "opus" => 2 * n + opus_delay_at_48_khz,
+        _ => n,
+    }
+}
+
+priv fn samples_in(format: str, file: Vec<u8>) -> Option<u64> {
+    match format {
+        "flac" => samples_in_flac(file),
+        "mp3" => samples_in_mp3(file),
+        "aac" => samples_in_aac(file),
+        "opus" => samples_in_opus(file),
+        _ => .None,
+    }
+}
+
+priv fn samples_in_flac(b: Vec<u8>) -> Option<u64> {
+    if b.len() < 42 || std.text.from_utf8_lossy(b.view_of()[0..4]) != "fLaC" { return .None }
+    let n = 0u64
+    for i in 22..26 { n = n << 8 | b[i].to_u64() }
+    .Some(n)
+}
+
+priv fn samples_in_mp3(b: Vec<u8>) -> Option<u64> {
+    let (frame_bytes, frame_samples) = (192u64, 576u64)
+    if b.len() % frame_bytes != 0 { return .None }
+    for i in 0..b.len() / frame_bytes {
+        if b[i * frame_bytes] != 255 || b[i * frame_bytes + 1] != 243 { return .None }
+    }
+    .Some(b.len() / frame_bytes * frame_samples)
+}
+
+priv fn samples_in_aac(b: Vec<u8>) -> Option<u64> {
+    let head = 7u64
+    let (at, frames) = (0u64, 0u64)
+    while at + head <= b.len() {
+        if b[at] != 255 || b[at + 1] != 241 { return .None }
+        let length = ((b[at + 3].to_u64() & 3) << 11)
+            + (b[at + 4].to_u64() << 3)
+            + (b[at + 5].to_u64() >> 5)
+        if length <= head { return .None }
+        at = at + length
+        frames = frames + 1
+    }
+    if at == b.len() { .Some(frames * 1024) } else { .None }
+}
+
+priv fn samples_in_opus(b: Vec<u8>) -> Option<u64> {
+    let head = 27u64
+    let (at, last_position) = (0u64, 0u64)
+    while at + head <= b.len() {
+        last_position = b[at + 6].to_u64() + (b[at + 7].to_u64() << 8) + (b[at + 8].to_u64() << 16)
+        let segments = b[at + 26].to_u64()
+        let size = head + segments
+        for i in 0..segments { size = size + b[at + head + i].to_u64() }
+        at = at + size
+    }
+    if at == b.len() { .Some(last_position) } else { .None }
+}
+
+test "speech address: MP3, AAC, Opus and FLAC, streamed and whole" {
+    provide { program_tests.stage.Host } {
+        let bare = "${program_tests.stage.dir()}/no-programs"
+        std.sys.Fs.make_dir_all(bare)?
+        let p = open("made", [("PATH", bare.clone())])?
+        let n = samples(typed(p, "made", ["--seed", "7", "--", MANY])?).len() / 2
+        for (format, kind) in [
+            ("mp3", "audio/mpeg"), ("aac", "audio/aac"), ("opus", "audio/opus"),
+            ("flac", "audio/flac"),
+        ] {
+            let whole = post_speech(
+                p, order("english", MANY, "", ", \"response_format\": \"${format}\""), "1.0"
+            )?
+            let b = whole.body.clone()
+            assert whole.status == 200 && whole.head.contains("Content-Length: ${b.len()}\r\n")
+            let r = post_speech(
+                p, order("english", MANY, "", ", \"response_format\": \"${format}\"")
+            )?
+            assert r.status == 200
+                && r.whole
+                && r.head.contains("Content-Type: ${kind}\r\n")
+                && r.head.contains("chunked")
+            let from = if format == "flac" { 42 } else { 0 }
+            assert r.body.len() == b.len() && r.body.slice(from, b.len()) == b.slice(from, b.len())
+            assert samples_in(format, b) == .Some(samples_told(format, n))
+        }
+        assert keeps_nothing(p)?
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}

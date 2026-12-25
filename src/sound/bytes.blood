@@ -1,0 +1,118 @@
+namespace witness.sound
+
+@derive(Copy, std.Eq)
+pub enum Reason { Damaged, Unsupported, Unknown, TooLong }
+
+pub struct Refused { pub msg: str, pub reason: Reason }
+
+pub fn damaged(what: str) -> Refused { Refused { msg: what.clone(), reason: .Damaged } }
+
+pub fn unsupported(what: str) -> Refused { Refused { msg: what.clone(), reason: .Unsupported } }
+
+@derive(Copy)
+pub struct Limit { pub seconds: u64, pub decoded_samples: u64 }
+
+pub const FOR_FILES: Limit = Limit { seconds: 43200, decoded_samples: 1u64 << 30 }
+pub const FOR_ADDED_VOICES: Limit = Limit { seconds: 600, decoded_samples: 1u64 << 28 }
+pub const LOWEST_RATE: u64 = 1000
+
+pub fn Limit.check_length(l: Limit, frames: u64, rate: u64) -> () fails { Refused } {
+    if frames <= l.seconds * std.num.max(rate, LOWEST_RATE) { return () }
+    fail Refused {
+        msg: "one of more than ${l.seconds / 60} minutes, which is too long",
+        reason: .TooLong,
+    }
+}
+
+pub fn Limit.check_decoded(l: Limit, samples: u64) -> () fails { Refused } {
+    if samples <= l.decoded_samples { return () }
+    fail Refused {
+        msg: "one of more than ${l.decoded_samples / 1000000} million samples, which is too large",
+        reason: .TooLong,
+    }
+}
+
+pub struct Interleaved {
+    pub rate: u64,
+    pub channels: u64,
+    pub samples: Vec<f32>,
+    pub half_bandwidth: bool = false,
+}
+
+@derive(Copy)
+pub struct Packet { pub at: u64, pub size: u64 }
+
+pub fn Packet.is_inside(p: Packet, file: [u8]) -> bool {
+    p.at < file.len() && p.size <= file.len() - p.at
+}
+
+pub fn keep_only(mut samples: Vec<f32>, from: u64, to: u64) {
+    if from > 0 {
+        for i in from..to { samples[i - from] = samples[i] }
+    }
+    samples.truncate(to - from)
+}
+
+pub fn has(b: [u8], at: u64, word: str) -> bool {
+    at <= b.len() && std.bytes.starts_with(b[at..], std.bytes.of_str(word))
+}
+
+pub fn be(b: [u8], at: u64, size: u64) -> u64 {
+    let v = 0u64
+    for i in at..at + size {
+        v = v << 8 | (if i < b.len() { b[i].to_u64() } else { 0 })
+    }
+    v
+}
+
+pub fn le(b: [u8], at: u64, size: u64) -> u64 {
+    let v = 0u64
+    for i in 0..size {
+        if at + i < b.len() { v = v | b[at + i].to_u64() << (8 * i) }
+    }
+    v
+}
+
+pub fn printable(b: [u8]) -> str {
+    let plain: Vec<u8> = [if v > 32 && v < 127 { v } else { 63 } for v in b]
+    std.text.from_utf8_lossy(plain)
+}
+
+pub fn four_letters(b: [u8], at: u64) -> str {
+    printable(b[std.num.min(at, b.len())..std.num.min(at + 4, b.len())])
+}
+
+pub fn sign_extended(v: u64, bits: u64) -> i64 {
+    if v >> (bits - 1) & 1 == 1 { v.to_i64() - (1i64 << bits.to_i64()) } else { v.to_i64() }
+}
+
+@derive(Copy)
+pub struct Bits { pub at: u64, pub end: u64 }
+
+pub fn Bits.of(p: Packet) -> Bits { Bits { at: 8 * p.at, end: 8 * (p.at + p.size) } }
+
+pub fn Bits.is_past_end(r: Bits) -> bool { r.at > r.end }
+
+@inline
+pub fn Bits.look(r: Bits, b: [u8], n: u64) -> u64 {
+    let v = 0u64
+    let first = r.at / 8
+    let count = (r.at % 8 + n + 7) / 8
+    for i in 0..count {
+        v = v << 8 | (if (first + i) * 8 < r.end { b[first + i].to_u64() } else { 0 })
+    }
+    v >> (count * 8 - r.at % 8 - n) & ((1u64 << n) - 1)
+}
+
+@inline
+pub fn Bits.read(mut r: Bits, b: [u8], n: u64) -> u64 {
+    let v = r.look(b, n)
+    r.at += n
+    v
+}
+
+pub fn Bits.skip(mut r: Bits, n: u64) { r.at += n }
+
+pub fn Bits.flag(mut r: Bits, b: [u8]) -> bool { r.read(b, 1) == 1 }
+
+pub fn Bits.align(mut r: Bits) { r.at = (r.at + 7) / 8 * 8 }

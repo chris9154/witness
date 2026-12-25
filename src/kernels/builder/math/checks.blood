@@ -1,0 +1,52 @@
+namespace witness.kernels
+
+pub const CHECK_GROUPS: u32 = 128
+
+pub const CHECK_BYTES: u64 = 131072
+pub const CHECK_RIGHT: u32 = 256
+
+pub fn math_checks() -> Vec<(str, u32)> {
+    let all: Vec<(str, u32)> = []
+    for sign in [0u32, SIGN_BIT] {
+        for e in 97u32..127 { all.push(("check_exp2", sign | e << 23)) }
+        all.push(("check_exp", sign | 133u32 << 23))
+        for e in 97u32..135 { all.push(("check_exp_native", sign | e << 23)) }
+    }
+    all
+}
+
+pub fn math_rsqrt_checks() -> Vec<(str, u32)> { [("check_rsqrt", e << 23) for e in 1u32..255] }
+
+pub const MATH_CHECKS: [str; 4] = ["check_exp2", "check_exp", "check_exp_native", "check_rsqrt"]
+
+pub fn math_kernel(name: str, can: Can) -> Option<Program> {
+    for one in MATH_CHECKS {
+        if one == name { return .Some(math_check(can, name)) }
+    }
+    .None
+}
+
+priv fn math_check(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let out = k.arg(U32)
+    let first = k.arg_u32()
+    let i = k.add(k.times(k.group_x(), 256), k.me())
+    let from = k.add(first, math_left(mut k, k.same_bits(U32, i), 8))
+    let right = k.var(k.u(0))
+    k.loop_to(k.i(0), k.i(256), 1) { k, j =>
+        let x = math_float(mut k, k.add(from, k.same_bits(U32, j)))
+        let (a, b) = if name == "check_exp2" {
+            (k.own_exp2(x), math_power(mut k, x, k.f(ROUNDING_SHIFT_BIASED), x, k.no()))
+        } else if name == "check_exp" {
+            (math_exp(mut k, x, true), math_exp(mut k, x, false))
+        } else if name == "check_rsqrt" {
+            (math_rsqrt(mut k, x, true), math_rsqrt(mut k, x, false))
+        } else {
+            (math_exp_native(mut k, x, true), math_exp_native(mut k, x, false))
+        }
+        let same = k.eq(math_bits(mut k, a), math_bits(mut k, b))
+        k.set(right, k.add(k.get(right), k.pick(same, k.u(1), k.u(0))))
+    }
+    k.put(out, i, k.get(right))
+    k.done()
+}

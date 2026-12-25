@@ -1,0 +1,204 @@
+namespace vulkan_standin
+
+const STOP_TOKEN: u32 = 6562
+priv const WRONG_TOKEN: u32 = 1
+priv const MISTAKEN_STOP: u64 = 10
+
+const STATE_BYTES: u64 = 512
+const STATE_STOPPED: u64 = 128
+const STATE_SPOKEN: u64 = 256
+const STATE_UNSURE: u64 = 384
+priv const MOST_UNSURE: u32 = 31
+priv const WORDS_OF_A_LINE: u64 = 4000
+priv const EMPTY_PLACE: u32 = 2147483648
+
+priv const NOT_A_NUMBER: u32 = 0x7fc00000
+
+@derive(Copy)
+enum Speaker { Alone, Draft, Checker }
+
+fn all_of(seed: u64) -> u64 needs { Host } {
+    let lines = setting(c"STANDIN_TOKENS_BY_SEED").split(",")
+    if seed > 0 && seed <= lines.len() && number(lines[seed - 1]) > 0 {
+        return number(lines[seed - 1]).to_u64()
+    }
+    get(TOKENS) + seed % 11 * 7 % 11 * get(EXTRA_TOKENS)
+}
+
+priv fn is_mistaken(at: u64, is_last: bool) -> bool needs { Host } {
+    match setting(c"STANDIN_DRAFT_MISTAKES") {
+        "" => false,
+        "first" => at == 0,
+        "last" => is_last,
+        "some" => at % 7 == 0,
+        "all" => true,
+        "stop" => at == MISTAKEN_STOP,
+        other => {
+            stop("does not know the mistakes ${other}")
+            false
+        },
+    }
+}
+
+priv fn note_unsure(state: u64, at: u64) -> () needs { Host } {
+    let unsure = r32(state + STATE_UNSURE)
+    if setting(c"STANDIN_DRAFT_MISTAKES") != "some" || unsure >= MOST_UNSURE { return () }
+    w32(state + STATE_UNSURE + 4 + 4 * unsure.to_u64(), at.to_u32())
+    w32(state + STATE_UNSURE, unsure + 1)
+}
+
+fn said(state: u64, words: u64, seed: u64, at: u64, who: Speaker) -> () needs { Host } {
+    if r32(state + STATE_STOPPED) != 0 { return () }
+    if !(who is .Checker) && r32(state + STATE_SPOKEN).to_u64() != at { wrong(TOKEN_OUT_OF_ORDER) }
+    w32(state + STATE_SPOKEN, (at + 1).to_u32())
+    let is_last = get(TOKENS) != 0 && at + 1 >= all_of(seed)
+    let mistaken = who is .Draft && is_mistaken(at, is_last)
+    if mistaken { note_unsure(state, at) }
+    let stops_too_early = mistaken && setting(c"STANDIN_DRAFT_MISTAKES") == "stop"
+    let is_odd = !setting(c"STANDIN_NO_STOP_TOKEN").is_empty()
+    let token = if stops_too_early {
+        STOP_TOKEN
+    } else if mistaken {
+        WRONG_TOKEN
+    } else if is_last && !is_odd {
+        STOP_TOKEN
+    } else {
+        0
+    }
+    if get(HAS_DRAFT) != 0 { w32(words + 4 * at, token) }
+    if !is_last && !stops_too_early { return () }
+    w32(state + STATE_STOPPED, 1)
+    if taped() { tape("ended ${state}\n") }
+}
+
+@overflow(wrap)
+fn noise(heard: u64, i: u64) -> f32 {
+    (((heard ^ i * 11400714819323198485) * 13787848793156543929) >> 40).to_f32() / 16777216.0
+}
+
+priv fn wave(at: u64, n: u64) -> () needs { Host } {
+    let nth = add(SOUNDS, 1)
+    note("sound", nth)
+    let how = setting(c"STANDIN_SOUND")
+    let is_silent = among(setting(c"STANDIN_SILENT_SOUNDS"), nth) || how == "silent"
+    let depends_on_length_alone = get(EXTRA_TOKENS) != 0
+    let half_period = if depends_on_length_alone { 40 + n / 960 % 23 } else { 40 }
+    let work = get(WORK_HASH)
+    for i in 0..n {
+        let square = if i / half_period % 2 == 1 { 0.1 } else { -0.1 }
+        let trace = if depends_on_length_alone { 0.0 } else { noise(work, i) * 0.02 }
+        let x = if is_silent { 0.0 } else { square + trace }
+        w32(at + 4 * i, x.to_bits())
+    }
+    if how == "odd" { w32(at + 4 * (n / 2), NOT_A_NUMBER) }
+    set(WORK_HASH, HASH_START)
+}
+
+priv const SPEAKER_VALUES: u64 = 256
+
+priv fn unit_rows(to: u64, rows: u64) -> () needs { Host } {
+    let one_of_a_unit_row = 0.0625f32
+    for i in 0..rows * SPEAKER_VALUES { w32(to + 4 * i, one_of_a_unit_row.to_bits()) }
+}
+
+fn arg(a: u64, i: u64) -> u64 needs { std.Unsafe } { r64(a + 8 * i) }
+
+priv fn note_sampler(at: u64) -> () needs { Host } {
+    let h = hash(at, 24)
+    if get(SAMPLER_HASH) == h { return () }
+    set(SAMPLER_HASH, h)
+    for i in 0..6 { note("sampler-setting", r32(at + 4 * i).to_u64()) }
+}
+
+priv fn begin_state(state: u64) -> () needs { Host } {
+    let _ = Sys.fill(state, 0, size(STATE_BYTES))
+}
+
+priv fn sample_one(a: u64, who: Speaker) -> () needs { Host } {
+    said(arg(a, 11), arg(a, 10), arg(a, 13), r32(a + 152).to_u64(), who)
+}
+
+priv fn check_one(a: u64) -> () needs { Host } {
+    let uses_top_p = f32.from_bits(r32(a + 140)) > 0.0
+    let is_first_of_two_draws = arg(a, 20) != 0
+    if uses_top_p != is_first_of_two_draws { sample_one(a, .Checker) }
+}
+
+priv fn sample_batch(name: str, lines: u64, a: u64) -> () needs { Host } {
+    for i in 0..lines {
+        let line = arg(a, 6) + 16 * i
+        if r32(line + 12) >= EMPTY_PLACE { continue }
+        let (seed, state) = (r64(line), arg(a, 17) + STATE_BYTES * i)
+        let is_first = r32(state + STATE_STOPPED) == 0 && r32(state + STATE_SPOKEN) == 0
+        if name == "batch_draft_sample"
+            && is_first
+            && among(setting(c"STANDIN_UNSURE_SEEDS"), seed)
+        {
+            w32(state + STATE_UNSURE, 1)
+        }
+        let at = (r32(line + 8) + r32(a + 168)).to_u64()
+        said(state, arg(a, 16) + WORDS_OF_A_LINE * i, seed, at, .Alone)
+    }
+}
+
+priv const TURBO_STATE_BYTES: u64 = 16
+priv const TURBO_PLACES: u64 = 16
+
+priv fn seat_turbo(places: u64, a: u64) -> () needs { Host } {
+    for i in 0..places {
+        let (place, state) = (arg(a, 5) + 24 * i, arg(a, 2) + TURBO_STATE_BYTES * i)
+        if r32(place) < EMPTY_PLACE { w64(state, 0) }
+    }
+}
+
+priv fn sample_turbo(states: u64, places: u32) -> () needs { Host } {
+    for i in 0..TURBO_PLACES {
+        let spoken = states + TURBO_STATE_BYTES * i
+        let stopped = spoken + 4
+        if places >> i.to_u32() & 1 == 0 || r32(stopped) != 0 { continue }
+        let n = r32(spoken) + 1
+        w32(spoken, n)
+        if get(TOKENS) > 0 && n.to_u64() >= get(TOKENS) { w32(stopped, 1) }
+    }
+}
+
+priv const EMBED_TOKENS: u64 = 24
+priv const EMBED_VOICE_COUNT: u64 = 32
+priv const EMBED_COUNT: u64 = 36
+priv const EMBED_ARGUMENT_BYTES: u64 = 40
+
+priv fn note_heard_tokens(a: u64, n: u64) -> () needs { Host } {
+    if n < EMBED_ARGUMENT_BYTES { return () }
+    let (of_the_voice, all) = (r32(a + EMBED_VOICE_COUNT), r32(a + EMBED_COUNT))
+    if all <= of_the_voice { return () }
+    let (tokens, bytes) = (r64(a + EMBED_TOKENS), 4 * (all - of_the_voice).to_u64())
+    if holds(tokens, bytes) != 0 { note("heard", hash(tokens, bytes)) }
+}
+
+fn answer(name: str, groups: u64, a: u64, n: u64) -> () needs { Host } {
+    let is_v3 = n >= 156
+    match name {
+        "begin" => begin_state(arg(a, 11)),
+        "draft_resume" => {
+            begin_state(arg(a, 11))
+            w32(arg(a, 11) + STATE_SPOKEN, r32(a + 152))
+        },
+        "batch_begin" => begin_state(arg(a, 1)),
+        "sample" | "draft_sample" => if is_v3 {
+            note_sampler(a + 120)
+            sample_one(a, if name == "draft_sample" { .Draft } else { .Alone })
+        } else {
+            sample_turbo(arg(a, 5), r32(a + 72))
+        },
+        "check_sample" => check_one(a),
+        "batch_sample" | "batch_draft_sample" => {
+            if name == "batch_sample" && n >= 168 { note_sampler(a + 144) }
+            sample_batch(name, groups, a)
+        },
+        "embed" => note_heard_tokens(a, n),
+        "seat" => seat_turbo(groups, a),
+        "divide_rows" => unit_rows(arg(a, 0), groups),
+        "voc_overlap" => wave(arg(a, 0), r32(a + 32).to_u64()),
+        _ => (),
+    }
+}

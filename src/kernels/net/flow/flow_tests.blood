@@ -1,0 +1,397 @@
+namespace witness.kernels
+
+priv const FLOW_KERNELS: [str; 49] = [
+    "linear_res", "qkv", "qkv_bias", "conv3", "conv1_res", "lookahead", "conv3_res", "upsample",
+    "linear_gelu", "linear_act", "attention16", "attention8", "attention4", "attention2",
+    "attention_rel16", "attention_rel8", "attention_rel4", "attention_rel2", "norm256",
+    "norm256_mish", "norm256_mish_add", "norm512", "norm512_scale", "normalize192", "embed",
+    "mel_out", "copy_tile", "halves", "mean_times", "part_input", "blend", "time_table",
+    "estimator_input", "project_step", "qkv_parts", "conv3_parts", "conv1_res_parts",
+    "attention_parts16", "attention_parts8", "mean_input", "mean_start", "mean_step", "recall",
+    "attention_half16", "attention_half8", "attention_half4", "attention_half2", "conv3_pair",
+    "stretch",
+]
+
+test "flow: every kernel builds" {
+    for name in FLOW_KERNELS {
+        for can in [Can.least(), Can { own_exp2: true, own_rsqrt: true, ..Can.most() }] {
+            let .Some(p) = kernel("flow", name, can, 0) else {
+                assert false
+                return ()
+            }
+            if !p.wrong.is_empty() { dbg("${name}: ${p.wrong}") }
+            assert p.wrong.is_empty()
+        }
+    }
+}
+
+priv fn flow_noise(n: u64, seed: u64) -> Vec<f32> {
+    let s = seed
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        s = (s * 1103515245 + 12345) % 2147483648
+        out.push(((s >> 8).to_f32() - 4194304.0) / 4194304.0)
+    }
+    out
+}
+
+priv fn flow_stretches(inputs: u64, column: u64, unroll: u64) -> Vec<(u64, u64)> {
+    let stagger = if unroll == 8 { 64 } else { 96 }
+    let main = inputs / unroll * unroll
+    let count = 32u64
+    while count > 1 && count * stagger > main { count = count / 2 }
+    let start = column / 128 % count * stagger
+    [(start, main), (0, start), (main, inputs)]
+}
+
+priv fn flow_product(x: Vec<f32>, w: Vec<f32>, inputs: u64, frame: u64, column: u64) -> f32 {
+    let sum = 0.0f32
+    for (from, to) in flow_stretches(inputs, column, 12) {
+        for j in from..to {
+            sum = std.f32.fma(
+                x[(frame / 32 * inputs + j) * 32 + frame % 32],
+                w[(column / 16 * inputs + j) * 16 + column % 16],
+                sum,
+            )
+        }
+    }
+    sum
+}
+
+priv fn flow_convolved(
+    x: Vec<f32>,
+    channels: u64,
+    w: Vec<f32>,
+    width: u64,
+    inputs: u64,
+    frame: u64,
+    column: u64,
+    frames: u64,
+    pad: u64,
+    repeat: u64,
+    before: Vec<f32>,
+) -> f32 {
+    let sum = 0.0f32
+    for (from, to) in flow_stretches(inputs * width, frame, 8) {
+        for j in from..to {
+            let (channel, at) = (j / width, frame + j % width)
+            let v = if at < pad {
+                if before.is_empty() { 0.0 } else { before[channel * 32 + 32 + at - pad] }
+            } else if at - pad >= frames {
+                0.0
+            } else {
+                let f = (at - pad) / repeat
+                x[(f / 32 * channels + channel) * 32 + f % 32]
+            }
+            sum = std.f32.fma(v, w[(column / 16 * inputs * width + j) * 16 + column % 16], sum)
+        }
+    }
+    sum
+}
+
+priv fn flow_made(name: str) -> Program
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    kernel("flow", name, witness.vulkan.abilities_for_tests()?, 0)
+        ?? Kernel.new(Can.least(), "none", 1).done()
+}
+
+priv fn flow_i32(n: u64) -> Given { Given.I32(n.to_i32()) }
+
+priv fn flow_same(name: str, got: f32, want: f32) -> bool {
+    if got.to_bits() != want.to_bits() { dbg("${name}: ${got} and not ${want}") }
+    got.to_bits() == want.to_bits()
+}
+
+@tag("gpu")
+test "flow bench: linear_res" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            for (inputs, columns, stride) in [(512u64, 256u64, 512u64), (1024, 256, 256)] {
+                let (x, w, b, r) = (
+                    flow_noise(2 * inputs * 32, 1),
+                    flow_noise(columns * inputs, 2),
+                    flow_noise(columns, 3),
+                    flow_noise(2 * columns * 32, 4),
+                )
+                let given: Vec<Given> = [
+                    Given.InOut(floats(flow_noise(2 * stride * 32, 5))),
+                    Given.In(floats(x)),
+                    Given.In(floats(w)),
+                    Given.In(floats(b)),
+                    Given.In(floats(r)),
+                    flow_i32(inputs),
+                    flow_i32(stride),
+                ]
+                let out = launched(
+                    flow_made("linear_res")?,
+                    flow_groups(flow_made("linear_res")?, [(columns / 16).to_u32(), 2, 1]),
+                    given,
+                )?
+                let y = as_floats(out[0])
+                for c in 0..columns {
+                    for f in 0..64 {
+                        let want = (flow_product(x, w, inputs, f, c) + b[c])
+                            + r[(f / 32 * columns + c) * 32 + f % 32]
+                        assert flow_same(
+                            "linear_res ${inputs}, column ${c}, frame ${f}",
+                            y[(f / 32 * stride + c) * 32 + f % 32],
+                            want,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@tag("gpu")
+test "flow bench: qkv and qkv_bias" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            for (name, inputs, first, batch) in [("qkv", 256u64, 1u64, 1u64), ("qkv", 256, 0, 2), (
+                "qkv_bias",
+                512,
+                0,
+                1,
+            )] {
+                let tiles = 2u64
+                let rows = batch * tiles - first
+                let (x, w, b) = (
+                    flow_noise(rows * inputs * 32, 1),
+                    flow_noise(1536 * inputs, 2),
+                    flow_noise(1536, 3),
+                )
+                let bytes = batch * tiles * 512 * 128
+                let given: Vec<Given> = [
+                    Given.InOut(floats(flow_noise(bytes / 4, 7))),
+                    Given.InOut(floats(flow_noise(bytes / 4, 7))),
+                    Given.InOut(floats(flow_noise(bytes / 4, 7))),
+                    Given.In(floats(x)),
+                    Given.In(floats(w)),
+                ]
+                if name == "qkv_bias" { given.push(Given.In(floats(b))) }
+                given.push(flow_i32(tiles))
+                if name == "qkv" { given.push(flow_i32(first)) }
+                let out = launched(
+                    flow_made(name)?, flow_groups(flow_made(name)?, [96, rows.to_u32(), 1]), given
+                )?
+                for which in 0..3 {
+                    let y = as_floats(out[which])
+                    let part = w.slice(which * 512 * inputs, (which + 1) * 512 * inputs)
+                    for c in 0..512 {
+                        for f in 0..rows * 32 {
+                            let v = flow_product(x, part, inputs, f, c)
+                            if name == "qkv_bias" {
+                                v = v + b[which * 512 + c]
+                            } else if which < 2 {
+                                v = v * 0.35355339059327373
+                            }
+                            let row = f / 32 + first
+                            let place = (row / tiles * 8 + c / 64) * tiles + row % tiles
+                            let at = if which < 2 {
+                                (place * 64 + c % 64) * 32 + f % 32
+                            } else {
+                                (place * 32 + f % 32) * 64 + c % 64
+                            }
+                            assert flow_same("${name} ${which}, column ${c}, frame ${f}", y[at], v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn flow_conv3_case(early: bool) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let (inputs, stride, frames, tiles) = (256u64, 512u64, 150u64, 5u64)
+    let (x, w, b, last) = (
+        flow_noise(tiles * stride * 32, 1),
+        flow_noise(256 * inputs * 3, 2),
+        flow_noise(256, 3),
+        flow_noise(stride * 32, 4),
+    )
+    let given: Vec<Given> = [
+        Given.InOut(floats(flow_noise(tiles * 256 * 32, 5))),
+        Given.In(floats(x)),
+        Given.In(floats(w)),
+        Given.In(floats(b)),
+        flow_i32(inputs),
+        flow_i32(stride),
+        flow_i32(256),
+        flow_i32(frames),
+        flow_i32(tiles),
+    ]
+    given.push(if early { Given.In(floats(last)) } else { Given.Null })
+    let out = launched(
+        flow_made("conv3")?, flow_groups(flow_made("conv3")?, [16, tiles.to_u32(), 1]), given
+    )?
+    let y = as_floats(out[0])
+    let before: Vec<f32> = if early { last.clone() } else { [] }
+    for c in 0..256 {
+        if c % 3 != 0 { continue }
+        for f in 0..frames {
+            let want = flow_convolved(x, stride, w, 3, inputs, f, c, frames, 2, 1, before) + b[c]
+            assert flow_same(
+                "conv3 ${early}, column ${c}, frame ${f}",
+                y[(f / 32 * 256 + c) * 32 + f % 32],
+                want,
+            )
+        }
+    }
+}
+
+@tag("gpu")
+test "flow bench: conv3 behind silence" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_conv3_case(false)?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow bench: conv3 behind another tile" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_conv3_case(true)?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow bench: conv1_res" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let (inputs, frames, tiles) = (320u64, 50u64, 2u64)
+            let (x, w, b, h) = (
+                flow_noise(2 * tiles * inputs * 32, 1),
+                flow_noise(256 * inputs, 2),
+                flow_noise(256, 3),
+                flow_noise(2 * tiles * 8192, 4),
+            )
+            let given: Vec<Given> = [
+                Given.InOut(floats(flow_noise(2 * tiles * 8192, 5))),
+                Given.In(floats(x)),
+                Given.In(floats(w)),
+                Given.In(floats(b)),
+                Given.In(floats(h)),
+                flow_i32(inputs),
+                flow_i32(frames),
+                flow_i32(tiles),
+            ]
+            let out = launched(
+                flow_made("conv1_res")?, flow_groups(flow_made("conv1_res")?, [16, 4, 1]), given
+            )?
+            let y = as_floats(out[0])
+            for half in 0..2 {
+                let part = x.slice(half * tiles * inputs * 32, (half + 1) * tiles * inputs * 32)
+                for c in 0..256 {
+                    for f in 0..frames {
+                        let at = ((half * tiles + f / 32) * 256 + c) * 32 + f % 32
+                        assert flow_same(
+                            "conv1_res ${half}, column ${c}, frame ${f}",
+                            y[at],
+                            h[at]
+                                + (
+                                    flow_convolved(
+                                        part, inputs, w, 1, inputs, f, c, frames, 0, 1, []
+                                    )
+                                        + b[c]
+                                ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@tag("gpu")
+test "flow bench: stretch" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            for (before, old, new) in [
+                (37u64, 41u64, 69u64), (37, 41, 27), (0, 64, 71), (314, 250, 278), (5, 1, 3),
+                (31, 33, 33),
+            ] {
+                let x = flow_noise((before + old + 31) / 32 * 2560, 9)
+                let tiles = (before + new + 31) / 32
+                let given: Vec<Given> = [
+                    Given.InOut(floats(flow_noise(tiles * 2560, 5))),
+                    Given.In(floats(x)),
+                    Given.In(floats(witness.speech.text.pace.places(old, new))),
+                    flow_i32(before),
+                    flow_i32(old),
+                    flow_i32(new),
+                ]
+                let out = launched(flow_made("stretch")?, [40, tiles.to_u32(), 1], given)?
+                let (got, want) = (
+                    as_floats(out[0]),
+                    witness.speech.text.pace.spread(x.view_of(), 80, before, old, new),
+                )
+                assert got.len() == want.len()
+                for i in 0..got.len() {
+                    assert flow_same(
+                        "stretch ${before} ${old} ${new}, number ${i}", got[i], want[i]
+                    )
+                }
+            }
+        }
+    }
+}
+
+@tag("gpu")
+test "flow bench: lookahead, conv3_res and upsample" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            for (name, width, pad, repeat) in [
+                ("lookahead", 4u64, 0u64, 1u64), ("conv3_res", 3, 2, 1), ("upsample", 5, 4, 2)
+            ] {
+                let (frames, tiles) = (138u64, 5u64)
+                let (x, w, b, r) = (
+                    flow_noise(tiles * 16384, 1),
+                    flow_noise(512 * 512 * width, 2),
+                    flow_noise(512, 3),
+                    flow_noise(tiles * 16384, 4),
+                )
+                let given: Vec<Given> = [
+                    Given.InOut(floats(flow_noise(tiles * 16384, 5))),
+                    Given.In(floats(x)),
+                    Given.In(floats(w)),
+                    Given.In(floats(b)),
+                ]
+                if name == "conv3_res" { given.push(Given.In(floats(r))) }
+                given.push(flow_i32(frames))
+                let out = launched(
+                    flow_made(name)?, flow_groups(flow_made(name)?, [32, tiles.to_u32(), 1]), given
+                )?
+                let y = as_floats(out[0])
+                for c in 0..512 {
+                    if c % 5 != 0 { continue }
+                    for f in 0..frames {
+                        let at = (f / 32 * 512 + c) * 32 + f % 32
+                        let v = flow_convolved(x, 512, w, width, 512, f, c, frames, pad, repeat, [])
+                            + b[c]
+                        if name == "lookahead" {
+                            v = if v > 0.0 { v } else { v * 0.01 }
+                        }
+                        if name == "conv3_res" { v = v + r[at] }
+                        assert flow_same("${name}, column ${c}, frame ${f}", y[at], v)
+                    }
+                }
+            }
+        }
+    }
+}

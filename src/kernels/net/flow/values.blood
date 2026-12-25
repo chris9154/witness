@@ -1,0 +1,202 @@
+namespace witness.kernels
+
+const FLOW_TWO_TO_MINUS_90: u32 = 0x12800000
+
+fn flow_values(mut k: Kernel, l: FlowLook, row: V, head: V) -> () {
+    let (lane, team) = (k.lane(), k.team())
+    let mine = if l.pass == 16 { 8 } else { std.num.max(l.pass / 2, 1) }
+    let (channel, first) = if l.pass == 16 {
+        (k.add(k.times(team, 16), k.and(lane, k.i(15))), k.times(k.shr(lane, k.i(4)), 8))
+    } else {
+        (
+            k.add(k.times(k.and(team, k.i(1)), 32), lane),
+            if l.pass == 1 { k.i(0) } else { k.times(k.shr(team, k.i(1)), mine.to_i32()) },
+        )
+    }
+    let weights: Vec<V> = if k.can.subgroups_of_32 {
+        [k.times(k.add(first, k.and(lane, k.i(mine.to_i32() - 1))), l.stride)]
+    } else {
+        [k.times(k.plus(first, r), l.stride) for r in 0..mine.to_i32()]
+    }
+    let score = k.at(l.s, lane)
+    let values = flow_tile_of(mut k, k.address_after(l.v, score), head)
+    let sums = [k.var(k.f(0.0)) for _ in 0..mine]
+    let none = k.i(0)
+    if l.kept is .Some(p) {
+        let first_kept = k.mul(k.plus(k.group_y(), 8), l.before)
+        let old = flow_tile_of(mut k, k.address_after(p, score), first_kept)
+        k.when(k.gt(l.before, none)) { k =>
+            flow_value_frames(mut k, l, sums, weights, channel, old, none, k.times(l.before, 2))
+        }
+        let had = k.times(l.before, 32)
+        flow_value_frames(
+            mut k,
+            l,
+            sums,
+            weights,
+            channel,
+            flow_tile_of(mut k, values, l.before),
+            had,
+            k.shr(k.plus(k.sub(l.frames, had), 15), k.i(4)),
+        )
+    } else {
+        flow_value_frames(
+            mut k, l, sums, weights, channel, values, none, k.shr(k.plus(l.frames, 15), k.i(4))
+        )
+    }
+    let tile = k.sub(
+        k.add(k.mul(k.group_z(), k.sub(l.tiles, l.before)), k.shr(row, k.i(5))), l.before
+    )
+    let to = k.skip(
+        l.out,
+        k.add(
+            k.times(k.add(k.times(tile, 512), k.times(k.group_y(), 64)), 32), k.and(row, k.i(31))
+        ),
+    )
+    let at = k.add(k.times(channel, 32), first)
+    let y = [k.get(s) for s in sums]
+    if l.pass == 1 {
+        k.when(k.lt(team, k.i(2))) { k => k.put(to, k.times(channel, 32), y[0]) }
+    } else if mine < 4 {
+        for r in 0..mine { k.put(to, k.plus(at, r.to_i32()), y[r.to_u64()]) }
+    } else {
+        for r in 0..(mine / 4).to_u64() {
+            k.put(
+                k.skip_bytes(to, r * 16),
+                at,
+                k.vec([y[4 * r], y[4 * r + 1], y[4 * r + 2], y[4 * r + 3]]),
+            )
+        }
+    }
+}
+
+priv fn flow_value_frames(
+    mut k: Kernel,
+    l: FlowLook,
+    sums: Vec<Var>,
+    weights: Vec<V>,
+    channel: V,
+    values: Ptr,
+    first: V,
+    steps: V,
+) -> () {
+    let odd = k.rem(steps, k.i(FLOW_BLOCKS_A_ROUND))
+    let ahead = FlowBlocks { weights: [], values: [] }
+    let (w, x) = flow_16_frames(mut k, l, values, weights, channel, first)
+    flow_new_block(mut k, mut ahead, w, x)
+    k.wait()
+    k.loop_to(k.i(0), odd, 1) { k, i =>
+        let next = k.min(k.plus(i, 1), k.plus(steps, -1))
+        let (now_w, now_x) = flow_block(mut k, ahead, 0)
+        flow_add_up(mut k, sums, now_w, now_x)
+        let from = k.skip(values, k.times(next, 1024))
+        let frame = k.add(first, k.times(next, 16))
+        let (w, x) = flow_16_frames(mut k, l, from, weights, channel, frame)
+        flow_set_block(mut k, ahead, 0, w, x)
+        k.wait()
+    }
+    k.when(k.lt(odd, steps)) { k =>
+        flow_value_rounds(mut k, l, sums, weights, channel, values, first, odd, steps, mut ahead)
+    }
+}
+
+priv struct FlowBlocks { weights: Vec<Var>, values: Vec<Var> }
+
+priv fn flow_new_block(mut k: Kernel, mut blocks: FlowBlocks, w: Vec<V>, x: Vec<V>) -> () {
+    for v in w { blocks.weights.push(k.var(v)) }
+    for v in x { blocks.values.push(k.var(v)) }
+}
+
+priv fn flow_set_block(mut k: Kernel, blocks: FlowBlocks, n: u64, w: Vec<V>, x: Vec<V>) -> () {
+    for u in 0..w.len() { k.set(blocks.weights[n * w.len() + u], w[u]) }
+    for u in 0..16 { k.set(blocks.values[n * 16 + u], x[u]) }
+}
+
+priv fn flow_block(mut k: Kernel, blocks: FlowBlocks, n: u64) -> (Vec<V>, Vec<V>) {
+    let per_block = blocks.weights.len() / (blocks.values.len() / 16)
+    let w = [k.get(blocks.weights[n * per_block + u]) for u in 0..per_block]
+    let x = [k.get(blocks.values[n * 16 + u]) for u in 0..16]
+    (w, x)
+}
+
+priv fn flow_value_rounds(
+    mut k: Kernel,
+    l: FlowLook,
+    sums: Vec<Var>,
+    weights: Vec<V>,
+    channel: V,
+    values: Ptr,
+    first: V,
+    odd: V,
+    steps: V,
+    mut ahead: FlowBlocks,
+) -> () {
+    let block_bytes = 1024 * values.t.bytes().to_u64()
+    let round_bytes = FLOW_BLOCKS_A_ROUND.to_u32() * block_bytes.to_u32()
+    let (start, end) = (k.times(odd, 16), k.times(steps, 16))
+    let begin = k.skip(values, k.times(start, 64))
+    let walk = k.walk(begin)
+    let second_frame = k.plus(k.add(first, start), 16)
+    let second = k.skip_bytes(begin, block_bytes)
+    let (w, x) = flow_16_frames(mut k, l, second, weights, channel, second_frame)
+    flow_new_block(mut k, mut ahead, w, x)
+    k.wait()
+    k.loop_to(start, end, FLOW_BLOCKS_A_ROUND * 16) { k, j =>
+        let more = k.lt(k.plus(j, FLOW_BLOCKS_A_ROUND * 16), end)
+        let next = k.pick(more, k.plus(j, FLOW_BLOCKS_A_ROUND * 16), j)
+        let here = k.walked(values, walk)
+        let there = flow_on(mut k, here, k.pick(more, k.u(round_bytes), k.u(0)))
+        k.set(walk, scalar(there.id, U64))
+        let (w0, x0) = flow_block(mut k, ahead, 0)
+        let (w1, x1) = flow_block(mut k, ahead, 1)
+        let third = k.skip_bytes(here, 2 * block_bytes)
+        let third_frame = k.plus(k.add(first, j), 32)
+        let (w2, x2) = flow_16_frames(mut k, l, third, weights, channel, third_frame)
+        flow_add_up(mut k, sums, w0, x0)
+        flow_add_up(mut k, sums, w1, x1)
+        for n in 0..2 {
+            if n == 1 { flow_add_up(mut k, sums, w2, x2) }
+            let from = k.skip_bytes(there, n * block_bytes)
+            let frame = k.plus(k.add(first, next), n.to_i32() * 16)
+            let (w, x) = flow_16_frames(mut k, l, from, weights, channel, frame)
+            flow_set_block(mut k, ahead, n, w, x)
+        }
+        k.wait()
+    }
+}
+
+priv fn flow_16_frames(
+    mut k: Kernel,
+    l: FlowLook,
+    here: Ptr,
+    weights: Vec<V>,
+    channel: V,
+    frame: V,
+) -> (Vec<V>, Vec<V>) {
+    let w: Vec<V> = []
+    for u in 0i32..16 {
+        for row in weights {
+            let at = k.add(row, frame)
+            w.push(k.at(l.s, k.plus(at, u)))
+        }
+    }
+    let x = [
+        flow_load(mut k, k.skip_bytes(here, u * 64 * here.t.bytes().to_u64()), channel)
+        for u in 0..16
+    ]
+    (w, x)
+}
+
+priv fn flow_add_up(mut k: Kernel, sums: Vec<Var>, w: Vec<V>, x: Vec<V>) -> () {
+    for u in 0..16 {
+        let v = k.to(F32, x[u])
+        for r in 0..sums.len() {
+            let weight = if k.can.subgroups_of_32 {
+                k.of8(w[u], r.to_u32())
+            } else {
+                w[u * sums.len() + r]
+            }
+            k.set(sums[r], k.fma(weight, v, k.get(sums[r])))
+        }
+    }
+}

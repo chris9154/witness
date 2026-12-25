@@ -1,0 +1,420 @@
+namespace witness.speech.vocoder
+
+pub const SAMPLES_PER_FRAME: u64 = 480
+
+pub struct Vocoder {
+    priv conv: Vec<witness.device.Function>,
+    priv mel: witness.device.Function,
+    priv f0: witness.device.Function,
+    priv cumsum: witness.device.Function,
+    priv source: witness.device.Function,
+    priv stft: witness.device.Function,
+    priv down: witness.device.Function,
+    priv up: witness.device.Function,
+    priv join: witness.device.Function,
+    priv frames: witness.device.Function,
+    priv overlap: witness.device.Function,
+    priv window: witness.device.DevPtr,
+    priv fade: witness.device.DevPtr,
+    priv cond: Vec<Layer>,
+    priv classifier: Layer,
+    priv linear: Layer,
+    priv pre: Layer,
+    priv stages: Vec<Stage>,
+    priv post: Layer,
+}
+
+priv const CONVS: [str; 10] = [
+    "1_1", "3_1", "3_3", "3_5", "7_1", "7_3", "7_5", "11_1", "11_3", "11_5"
+]
+
+priv fn kernel_index(width: u64, dilation: u64) -> u64 {
+    if width == 1 { return 0 }
+    1 + (width / 4) * 3 + dilation / 2
+}
+
+priv const WIDTHS: [u64; 3] = [3, 7, 11]
+
+pub fn prepare(
+    gpu: witness.device.Device,
+    weights: witness.device.DevPtr,
+    quick: bool = false,
+) -> Vocoder
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let m = gpu.load_kernels("vocoder")?
+    if quick { m = gpu.quick(m) }
+    let conv: Vec<witness.device.Function> = Vec.with_capacity(10)
+    for name in CONVS { conv.push(gpu.function(m, "voc_conv_${name}")?) }
+    let c = Cursor { space: witness.device.Space.at(weights) }
+    let window = c.take(16)
+    let fade = c.take(960)
+    let cond: Vec<Layer> = Vec.with_capacity(5)
+    for i in 0..5 {
+        cond.push(c.layer(512, 3 * (if i == 0 { 80 } else { 512 })))
+    }
+    let classifier_w = c.take(512)
+    let classifier = Layer { w: classifier_w, b: c.take(1) }
+    let linear_w = c.take(9)
+    let linear = Layer { w: linear_w, b: c.take(1) }
+    let pre = c.layer(512, 560)
+    let stages: Vec<Stage> = Vec.with_capacity(3)
+    for s in SHAPES {
+        let up_w = c.take(s.m * s.up * 2 * s.m)
+        let up = Layer { w: up_w, b: c.take(s.m) }
+        let down = c.layer(s.m, 18 * s.down)
+        let source: Vec<Unit> = Vec.with_capacity(3)
+        c.block(s.m, s.source, mut source)
+        let blocks: Vec<Unit> = Vec.with_capacity(9)
+        for w in WIDTHS { c.block(s.m, w, mut blocks) }
+        stages.push(Stage { up: up, down: down, source: move source, blocks: move blocks })
+    }
+    let post = c.layer(18, 448)
+    Vocoder {
+        conv: move conv,
+        mel: gpu.function(m, "voc_mel")?,
+        f0: gpu.function(m, "voc_f0")?,
+        cumsum: gpu.function(m, "voc_cumsum")?,
+        source: gpu.function(m, "voc_source")?,
+        stft: gpu.function(m, "voc_stft")?,
+        down: gpu.function(m, "voc_down")?,
+        up: gpu.function(m, "voc_up")?,
+        join: gpu.function(m, "voc_join")?,
+        frames: gpu.function(m, "voc_frames")?,
+        overlap: gpu.function(m, "voc_overlap")?,
+        window: window,
+        fade: fade,
+        cond: move cond,
+        classifier: classifier,
+        linear: linear,
+        pre: pre,
+        stages: move stages,
+        post: post,
+    }
+}
+
+priv const SLOPE: f32 = 0.1
+priv const LAST_SLOPE: f32 = 0.01
+const FRAMES_IN_ONE: u64 = 2560
+
+fn pitch(gpu: witness.device.Device, v: Vocoder, p: Places) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let (a, b, x80, frames, fs) = (p.hidden, p.other, p.mel, p.frames, stride(p.frames))
+    let elu = Then { kind: ELU }
+    for (i, out, x, channels) in [
+        (0u64, a, x80, 80u64), (1, b, a, 512), (2, a, b, 512), (3, b, a, 512), (4, a, b, 512)
+    ] {
+        convolve(gpu, v, 3, 1, v.cond[i], out, x, 512, channels, frames, fs, fs, elu)?
+    }
+    let g = witness.device.Args.with_capacity(64)
+    g.ptr(p.f0)
+    g.ptr(a)
+    g.ptr(v.classifier.w)
+    g.ptr(v.classifier.b)
+    g.int(512)
+    g.int(frames)
+    g.int(fs)
+    over(gpu, v.f0, frames, 1, g)?
+}
+
+fn excite(gpu: witness.device.Device, v: Vocoder, p: Places, seed: u64, offset: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let (samples, steps) = (p.samples(), p.steps())
+    let g = witness.device.Args.with_capacity(192)
+    g.ptr(p.columns)
+    g.ptr(p.f0)
+    g.int(samples)
+    let log: u64 = 0
+    while (1u64 << log) < samples { log = log + 1 }
+    let half = std.num.clamp((log + 5) / 2, 4, 9)
+    gpu.launch(
+        v.cumsum,
+        witness.device.Dim3.d1(9),
+        witness.device.Dim3.d1((1u64 << half).to_u32()),
+        g.bytes(),
+    )?
+    g.clear()
+    g.ptr(p.excitation)
+    g.ptr(p.columns)
+    g.ptr(p.f0)
+    g.ptr(v.linear.w)
+    g.ptr(v.linear.b)
+    g.u64(seed)
+    g.u64(offset)
+    g.int(samples)
+    for phase in phases(seed) { g.f32(phase) }
+    over(gpu, v.source, samples, 1, g)?
+    g.clear()
+    g.ptr(p.spectrum)
+    g.ptr(p.excitation)
+    g.ptr(v.window)
+    g.int(samples)
+    g.int(steps)
+    g.int(stride(steps))
+    over(gpu, v.stft, steps, 1, g)?
+}
+
+fn sources(gpu: witness.device.Device, v: Vocoder, p: Places) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let g = witness.device.Args.with_capacity(192)
+    let r = [row_bytes(SHAPES[j].m, stage_steps(j, p.frames)) for j in 0..3]
+    let room = [0u64, 8 * r[1], 8 * r[0]]
+    for i in 0..3 { gpu.zero(p.stages.add(room[i]), 2 * r[i])? }
+    for down in [true, false] {
+        for i in 0..3 {
+            let at = MARGIN * 4
+            source_block(
+                gpu,
+                v,
+                i,
+                p.frames,
+                p.spectrum,
+                p.stages.add(7 * r[i] + at),
+                p.stages.add(room[i] + at),
+                p.stages.add(room[i] + r[i] + at),
+                down,
+                mut g,
+            )?
+        }
+    }
+}
+
+fn stage(
+    gpu: witness.device.Device,
+    v: Vocoder,
+    p: Places,
+    i: u64,
+    x: witness.device.DevPtr,
+    steps_in: u64,
+    early: bool,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let g = witness.device.Args.with_capacity(192)
+    let s = SHAPES[i]
+    let t = stage_steps(i, p.frames)
+    let own = witness.device.Space.at(p.stages)
+    let hidden = rows_in(mut own, s.m, t)
+    let tmp = rows_in(mut own, s.m, t)
+    let act: [witness.device.DevPtr; 3] = [
+        rows_in(mut own, s.m, t),
+        rows_in(mut own, s.m, t),
+        rows_in(mut own, s.m, t),
+    ]
+    let zeroed = own.used
+    let res: [witness.device.DevPtr; 3] = [
+        rows_in(mut own, s.m, t),
+        rows_in(mut own, s.m, t),
+        rows_in(mut own, s.m, t),
+    ]
+
+    if p.frames > FRAMES_IN_ONE { gpu.sync_card()? }
+    convolve(
+        gpu,
+        v,
+        1,
+        1,
+        v.stages[i].up,
+        p.columns,
+        x,
+        s.m * s.up,
+        2 * s.m,
+        steps_in,
+        stride(steps_in),
+        stride(steps_in),
+        Then { kind: RAW },
+    )?
+    gpu.zero(p.stages, zeroed)?
+
+    if !early {
+        for down in [true, false] {
+            source_block(gpu, v, i, p.frames, p.spectrum, res[0], act[0], tmp, down, mut g)?
+        }
+    }
+
+    widen(gpu, v, p, i, hidden, act, if early { res[2] } else { res[0] }, steps_in)?
+
+    sharpen(gpu, v, p, i, hidden, act, tmp, res)?
+    join(gpu, v, i, hidden, res, t)?
+    gpu.checkpoint()?
+    hidden
+}
+
+fn sharpen(
+    gpu: witness.device.Device,
+    v: Vocoder,
+    p: Places,
+    i: u64,
+    hidden: witness.device.DevPtr,
+    act: [witness.device.DevPtr; 3],
+    tmp: witness.device.DevPtr,
+    res: [witness.device.DevPtr; 3],
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let s = SHAPES[i]
+    let t = stage_steps(i, p.frames)
+    let tmps = [tmp, tmp, tmp]
+    if gpu.kind is .Cpu {
+        let more = witness.device.Space.at(p.columns.less(MARGIN * 4))
+        tmps[1] = rows_in(mut more, s.m, t)
+        tmps[2] = rows_in(mut more, s.m, t)
+        assert more.used <= columns_bytes(p.frames)
+        gpu.zero(more.base, more.used)?
+    }
+    for j in 0..3 {
+        if p.frames > FRAMES_IN_ONE { gpu.sync_card()? }
+        residual_block(
+            gpu,
+            v,
+            v.stages[i].blocks.view_of()[3 * j..3 * j + 3],
+            WIDTHS[j],
+            s.m,
+            t,
+            hidden,
+            act[j],
+            tmps[j],
+            res[j],
+        )?
+    }
+}
+
+fn widen(
+    gpu: witness.device.Device,
+    v: Vocoder,
+    p: Places,
+    i: u64,
+    hidden: witness.device.DevPtr,
+    act: [witness.device.DevPtr; 3],
+    source: witness.device.DevPtr,
+    steps_in: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let s = SHAPES[i]
+    let t = stage_steps(i, p.frames)
+    let g = witness.device.Args.with_capacity(192)
+    g.ptr(hidden)
+    for at in act { g.ptr(at) }
+    g.ptr(p.columns)
+    g.ptr(source)
+    g.ptr(v.stages[i].up.b)
+    for j in 0..3 {
+        let n = v.stages[i].blocks[3 * j].a1
+        g.ptr(n.alpha)
+        g.ptr(n.inv)
+    }
+    g.int(s.m)
+    g.int(s.up)
+    g.int(s.by)
+    g.int((s.up - s.by) / 2)
+    g.int(steps_in)
+    g.int(t)
+    g.int(stride(steps_in))
+    g.int(stride(t))
+    g.int(if i == 2 { 1 } else { 0 })
+    over(gpu, v.up, t, s.m, g)?
+}
+
+fn join(
+    gpu: witness.device.Device,
+    v: Vocoder,
+    i: u64,
+    hidden: witness.device.DevPtr,
+    res: [witness.device.DevPtr; 3],
+    t: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let g = witness.device.Args.with_capacity(64)
+    g.ptr(hidden)
+    for at in res { g.ptr(at) }
+    g.int(SHAPES[i].m)
+    g.int(t)
+    g.int(stride(t))
+    g.f32(if i == 2 { LAST_SLOPE } else { SLOPE })
+    over(gpu, v.join, t, SHAPES[i].m, g)?
+}
+
+fn upsample(gpu: witness.device.Device, v: Vocoder, p: Places) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let fs = stride(p.frames)
+    let leaky = Then { kind: LEAKY, slope: SLOPE }
+    convolve(gpu, v, 7, 1, v.pre, p.other, p.mel, 512, 80, p.frames, fs, fs, leaky)?
+    let early = gpu.kind is .Cpu && sources_fit(p.frames)
+    if early { sources(gpu, v, p)? }
+    let (x, steps) = (p.other, p.frames)
+    for i in 0..3 {
+        x = stage(gpu, v, p, i, x, steps, early)?
+        steps = stage_steps(i, p.frames)
+    }
+    x
+}
+
+fn finish(gpu: witness.device.Device, v: Vocoder, p: Places, x: witness.device.DevPtr) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let (samples, steps, ss) = (p.samples(), p.steps(), stride(p.steps()))
+    let g = witness.device.Args.with_capacity(64)
+    convolve(gpu, v, 7, 1, v.post, p.polar, x, 18, 64, steps, ss, ss, Then { kind: PLAIN })?
+    g.clear()
+    g.ptr(p.pieces)
+    g.ptr(p.polar)
+    g.ptr(v.window)
+    g.int(steps)
+    g.int(ss)
+    over(gpu, v.frames, steps, 1, g)?
+    g.clear()
+    g.ptr(p.wav)
+    g.ptr(p.pieces)
+    g.ptr(v.window)
+    g.ptr(v.fade)
+    g.int(samples)
+    g.int(steps)
+    over(gpu, v.overlap, samples, 1, g)?
+}
+
+pub fn run(
+    gpu: witness.device.Device,
+    v: Vocoder,
+    mel: witness.device.DevPtr,
+    frames: u64,
+    seed: u64,
+    offset: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if frames > witness.speech.flow.SHORT_FRAMES {
+        gpu.pace(witness.speech.flow.LAUNCHES_OF_MIDDLE)
+    }
+    defer { gpu.pace(0) }
+    let p = laid_out(gpu, frames)?
+    let g = witness.device.Args.with_capacity(192)
+    g.ptr(p.mel)
+    g.ptr(mel)
+    g.int(80)
+    g.int(frames)
+    g.int(stride(frames))
+    over(gpu, v.mel, frames, 1, g)?
+    pitch(gpu, v, p)?
+    excite(gpu, v, p, seed, offset)?
+    gpu.checkpoint()?
+    let sound = upsample(gpu, v, p)?
+    finish(gpu, v, p, sound)?
+    p.wav
+}

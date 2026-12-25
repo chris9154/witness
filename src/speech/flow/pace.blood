@@ -1,0 +1,55 @@
+namespace witness.speech.flow
+
+priv fn stretch_there(
+    gpu: witness.device.Device,
+    m: Flow,
+    from: witness.device.DevPtr,
+    to: witness.device.DevPtr,
+    places: witness.device.DevPtr,
+    before: u64,
+    old: u64,
+    new: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(40)
+    for p in [to, from, places] { a.ptr(p) }
+    for n in [before, old, new] { a.int(n) }
+    gpu.launch(
+        m.k.stretch,
+        witness.device.Dim3.d2(40, (tiles_of(before + new)).to_u32()),
+        witness.device.Dim3.d1(64),
+        a.bytes(),
+    )?
+}
+
+priv fn stretch(
+    gpu: witness.device.Device,
+    from: witness.device.DevPtr,
+    to: witness.device.DevPtr,
+    before: u64,
+    old: u64,
+    new: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let x: Vec<f32> = Vec.filled(tiles_of(before + old) * 32 * 80, 0.0)
+    gpu.download_f32(mut x.items.slice_mut(0, x.len()), from)?
+    gpu.upload_f32(
+        to, witness.speech.text.pace.spread(x.view_of(), 80, before, old, new).view_of()
+    )?
+}
+
+priv fn sent_of(gpu: witness.device.Device, m: Flow, voice: Voice, tokens: [i32]) -> Vec<i32> {
+    let out = tokens.to_vec()
+    if m.way.pace != 1.0 && gpu.stretches() {
+        for p in witness.speech.text.pace.places(
+            encoded(voice, tokens.len()), frames_of(m, voice, tokens.len())
+        ) {
+            out.push(p.to_bits().to_i32())
+        }
+    }
+    out
+}

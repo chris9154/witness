@@ -1,0 +1,376 @@
+namespace witness.cpu.x86
+
+priv const PLACE_Y: u32 = 512
+priv const PLACE_NEAR: u32 = 1024
+priv const PLACE_POWER: u32 = 1536
+priv const PLACE_ROW: u32 = 2048
+priv const BLOCK_BYTES: u32 = 2560
+priv const WINDOW: u32 = 10
+
+priv const NUMBERS: [u32; 19] = [
+    1069066811, 849703007, 1262485630, 1308622848, 1008, 2147483647, 64, 128, 4294967040, 16777152,
+    1084227584, 8191, 4294967295, WINDOW, 4294967264, 1118699520, 0, 0, 4286578688,
+]
+
+@overflow(wrap)
+fn made_table() -> [u32; 275] {
+    let t = [0u32; 275]
+    for i in 0..64 {
+        let from = i % 32 * 4
+        let c1 = witness.cpu.reference.tables.EXP_ROWS[from + 1]
+        t[i * 4] = ((c1 & 8388607) | 8388608) << ((c1 >> 23) - 118)
+        t[i * 4 + 1] =
+            (witness.cpu.reference.tables.EXP_ROWS[from] - if i > 31 { 268435456 } else { 0 }) << 3
+        t[i * 4 + 2] = witness.cpu.reference.tables.EXP_ROWS[from + 2] - 33554432
+        t[i * 4 + 3] = witness.cpu.reference.tables.EXP_ROWS[from + 3] - 33554432
+    }
+    for i in 0..19 { t[256 + i] = NUMBERS[i] }
+    t
+}
+
+pub const ROWS: Vec<u32> = made_table().to_vec()
+
+fn number(mut c: Code, to: u32, i: u32) -> () {
+    one(mut c, One.SpreadF32, to, at(R8, 1024 + i * 4))
+}
+
+fn here(base: u32, by: u32) -> Src { Src.In { base: base, index: RAX, by: by } }
+
+fn keep(mut c: Code, base: u32, by: u32, from: u32) -> () {
+    c.put(Ins.StoreIn { base: base, index: RAX, by: by, from: from })
+}
+
+fn again(mut c: Code, by: u32, first: u64) -> () {
+    c.put(Ins.Plus { to: RAX, n: by })
+    c.put(Ins.Cmp { a: RAX, b: RBX })
+    c.put(Ins.BackIfNot { to: first })
+}
+
+priv fn exps_made(less: bool, sums: bool) -> Code {
+    let c = empty()
+    c.put(Ins.Push { r: RBX })
+    c.put(Ins.Read { to: RBX, base: RCX, by: BLOCK_BYTES })
+    let block = c.n
+    first_part(mut c, less)
+    second_part(mut c)
+    number(mut c, 0, 13)
+    v(mut c, Op.Greater, 0, 0, y(15))
+    number(mut c, 1, 14)
+    v(mut c, Op.MaxU, 1, 1, y(14))
+    v(mut c, Op.Same, 1, 1, y(14))
+    number(mut c, 2, 15)
+    v(mut c, Op.Greater, 2, 13, y(2))
+    v(mut c, Op.Or, 0, 0, y(1))
+    v(mut c, Op.Or, 0, 0, y(2))
+    c.put(Ins.Test { r: 0 })
+    let jump = c.n
+    c.put(Ins.None)
+    if sums {
+        add_block_to_sums(mut c)
+        c.put(Ins.PlusReg { to: R9, from: RBX })
+    }
+    c.put(Ins.PlusReg { to: RDI, from: RBX })
+    c.put(Ins.Cmp { a: RDI, b: RSI })
+    c.put(Ins.BackIfNot { to: block })
+    c.ins[jump] = Ins.OnIfNot { to: c.n }
+    c.put(Ins.Copy { to: RAX, from: RDI })
+    c.put(Ins.Pop { r: RBX })
+    c.put(Ins.Upper)
+    c.put(Ins.Ret)
+    c
+}
+
+fn first_part(mut c: Code, less: bool) -> () {
+    for i in 0u32..6 { number(mut c, 7 + i, i) }
+    let (by, rest, whole, large, row, size, zero) = (7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 6u32)
+    for r in [zero, 13, 14] { v(mut c, Op.Xor, r, r, y(r)) }
+    c.put(Ins.Zero { r: RAX })
+    let start = c.n
+    for g in 0u32..4 {
+        let k = g * 32
+        one(mut c, One.Load, 0, here(RDI, k))
+        if less { v(mut c, Op.Sub, 0, 0, at(RDX, k)) }
+        v(mut c, Op.Mul, 1, 0, y(by))
+        v(mut c, Op.Add, 2, 1, y(whole))
+        v(mut c, Op.Sub, 3, 2, y(whole))
+        v(mut c, Op.Sub, 3, 1, y(3))
+        one(mut c, One.LoadAligned, 4, y(0))
+        v(mut c, Op.Fnma213, 4, by, y(1))
+        v(mut c, Op.Fnma231, 4, 0, y(rest))
+        v(mut c, Op.Sub, 3, 3, y(4))
+        v(mut c, Op.Mul, 4, 3, y(large))
+        one(mut c, One.Cut, 4, y(4))
+        v(mut c, Op.Greater, 3, zero, y(3))
+        v(mut c, Op.AddD, 4, 4, y(3))
+        keep(mut c, RCX, k, 0)
+        keep(mut c, RCX, PLACE_Y + k, 4)
+        shift(mut c, Shift.LeftD, 2, 2, 23)
+        keep(mut c, RCX, PLACE_POWER + k, 2)
+        shift(mut c, Shift.RightD, 1, 4, 20)
+        v(mut c, Op.And, 1, 1, y(row))
+        keep(mut c, RCX, PLACE_ROW + k, 1)
+        v(mut c, Op.And, 0, 0, y(size))
+        v(mut c, Op.MaxU, 14, 14, y(4))
+        v(mut c, Op.MaxU, 13, 13, y(0))
+    }
+    again(mut c, 128, start)
+}
+
+fn load_table_rows(mut c: Code, k: u32) -> () {
+    for half in 0u32..2 {
+        for two in 0u32..2 {
+            c.put(Ins.ReadIn {
+                to: R10,
+                base: RCX,
+                index: RAX,
+                by: PLACE_ROW + k + half * 16 + two * 8,
+            })
+            c.put(Ins.Copy32 { to: R11, from: R10 })
+            c.put(Ins.Upper32 { r: R10 })
+            for odd in 0u32..2 {
+                let (to, from) = (two * 2 + odd, Src.In {
+                    base: R8,
+                    index: if odd == 0 { R11 } else { R10 },
+                    by: 0,
+                })
+                if half == 0 {
+                    c.put(Ins.LoadHalf { to: to, src: from })
+                } else {
+                    c.put(Ins.Insert { to: to, a: to, src: from })
+                }
+            }
+        }
+    }
+}
+
+fn second_part(mut c: Code) -> () {
+    let (quarter, half, whole, upper, window, places, near) =
+        (6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 15u32)
+    for i in 0u32..6 { number(mut c, quarter + i, 6 + i) }
+    number(mut c, near, 12)
+    c.put(Ins.Zero { r: RAX })
+    let start = c.n
+    for g in 0u32..4 {
+        let k = g * 32
+        load_table_rows(mut c, k)
+        v(mut c, Op.LowHalves, 4, 0, y(2))
+        v(mut c, Op.LowHalves, 5, 1, y(3))
+        v(mut c, Op.HighHalves, 0, 0, y(2))
+        v(mut c, Op.HighHalves, 1, 1, y(3))
+        one(mut c, One.OddTwice, 2, y(4))
+        c.put(Ins.Blend { to: 2, a: 2, src: y(5), which: 170 })
+        one(mut c, One.EvenTwice, 3, y(1))
+        c.put(Ins.Blend { to: 3, a: 0, src: y(3), which: 170 })
+        one(mut c, One.OddTwice, 0, y(0))
+        c.put(Ins.Blend { to: 0, a: 0, src: y(1), which: 170 })
+        one(mut c, One.Load, 12, here(RCX, PLACE_Y + k))
+        shift(mut c, Shift.LeftD, 1, 12, 8)
+        v(mut c, Op.And, 12, 12, y(upper))
+        one(mut c, One.Real, 12, y(12))
+        v(mut c, Op.MulWide, 4, 4, y(1))
+        one(mut c, One.OddTwice, 1, y(1))
+        v(mut c, Op.MulWide, 5, 5, y(1))
+        one(mut c, One.OddTwice, 4, y(4))
+        c.put(Ins.Blend { to: 4, a: 4, src: y(5), which: 170 })
+        c.put(Ins.Choose { to: 5, a: quarter, b: half, mask: 4 })
+        v(mut c, Op.AddD, 4, 4, y(5))
+        v(mut c, Op.And, 4, 4, y(whole))
+        v(mut c, Op.Fma213, 0, 12, y(3))
+        v(mut c, Op.Mul, 0, 0, y(12))
+        v(mut c, Op.Fma213, 0, 12, y(window))
+        one(mut c, One.Nearest, 0, y(0))
+        v(mut c, Op.AddD, 4, 4, y(0))
+        shift(mut c, Shift.LeftD, 0, 2, 5)
+        v(mut c, Op.AddD, 0, 0, y(4))
+        v(mut c, Op.And, 0, 0, y(places))
+        v(mut c, Op.MinU, near, near, y(0))
+        keep(mut c, RCX, PLACE_NEAR + k, 0)
+        shift(mut c, Shift.RightD, 4, 4, 5)
+        v(mut c, Op.AddD, 4, 2, y(4))
+        shift(mut c, Shift.RightD, 4, 4, 8)
+        v(mut c, Op.AddD, 4, 4, here(RCX, PLACE_POWER + k))
+        keep(mut c, RDI, k, 4)
+    }
+    again(mut c, 128, start)
+}
+
+fn add_block_to_sums(mut c: Code) -> () {
+    c.put(Ins.Zero { r: RAX })
+    let start = c.n
+    for g in 0u32..4 {
+        one(mut c, One.Load, 0, here(R9, g * 32))
+        v(mut c, Op.Add, 0, 0, here(RDI, g * 32))
+        keep(mut c, R9, g * 32, 0)
+    }
+    again(mut c, 128, start)
+}
+
+fn columns(divide: bool) -> Code {
+    let c = empty()
+    for l in 0u32..4 {
+        if divide {
+            one(mut c, One.Load, l, at(RDX, l * 32))
+        } else {
+            one(mut c, One.SpreadF32, l, at(R8, 1024 + 72))
+        }
+    }
+    let start = c.n
+    for l in 0u32..4 {
+        if divide {
+            one(mut c, One.Load, 4, at(RDI, l * 32))
+            v(mut c, Op.Div, 4, 4, y(l))
+            c.put(Ins.StoreAny { base: RDI, by: l * 32, from: 4 })
+        } else {
+            v(mut c, Op.Max, l, l, at(RDI, l * 32))
+        }
+    }
+    c.put(Ins.Plus { to: RDI, n: 128 })
+    c.put(Ins.Cmp { a: RDI, b: RSI })
+    c.put(Ins.BackIfNot { to: start })
+    if !divide {
+        for l in 0u32..4 { c.put(Ins.StoreAny { base: RDX, by: l * 32, from: l }) }
+    }
+    c.put(Ins.Upper)
+    c.put(Ins.Ret)
+    c
+}
+
+fn sums_made() -> Code {
+    let c = empty()
+    c.put(Ins.Push { r: RBX })
+    c.put(Ins.Read { to: RBX, base: RCX, by: BLOCK_BYTES })
+    add_block_to_sums(mut c)
+    c.put(Ins.Pop { r: RBX })
+    c.put(Ins.Upper)
+    c.put(Ins.Ret)
+    c
+}
+
+priv const EXPONENTIALS: u64 = SHAPES.len()
+priv const WITH_LESS: u64 = 15
+priv const WITH_SUMS: u64 = 16
+priv const ONLY_SUMS: u64 = 17
+priv const GREATEST: u64 = 18
+priv const SHARES: u64 = 19
+
+pub fn exps_shape(i: u64) -> Code {
+    let at = i + EXPONENTIALS
+    if at == ONLY_SUMS {
+        sums_made()
+    } else if at >= GREATEST {
+        columns(at == SHARES)
+    } else {
+        exps_made(at > EXPONENTIALS, at == WITH_SUMS)
+    }
+}
+
+fn run_instructions(i: u64, a: u64, b: u64, d: u64, own: u64, sums: u64) -> u64
+    needs { witness.cpu.native.Exp, witness.cpu.raw.Raw }
+{
+    let (f, table) =
+        (witness.cpu.raw.address_of_bytes(CODE) + START[i], witness.cpu.raw.address_of_words(ROWS))
+    if std.os.target() is .Windows {
+        witness.cpu.native.Exp.win_run(f, a, b, d, own, table, sums)
+    } else {
+        witness.cpu.native.Exp.run(f, a, b, d, own, table, sums)
+    }
+}
+
+pub fn exps(v: u64, n: u64, less: u64, sums: u64) -> ()
+    needs { witness.cpu.native.Exp, witness.cpu.raw.Raw }
+    requires n % 32 == 0
+{
+    let room = [0.0f32; 656]
+    defer witness.cpu.raw.keep(room)
+    let start = witness.cpu.raw.address_of_scratch(mut room)
+    let off = (32 - start % 32) % 32 / 4
+    let own = start + off * 4
+    let which = if sums > 0 {
+        WITH_SUMS
+    } else if less > 0 {
+        WITH_LESS
+    } else {
+        EXPONENTIALS
+    }
+    let i = 0u64
+    while i < n {
+        let left = std.num.min(n - i, 1024 - i % 1024)
+        let block = std.num.min(left, 128)
+        let end = v + (i + left / block * block) * 4
+        room[off + 640] = std.f32.from_bits((block * 4).to_u32())
+        let from = v + i * 4
+        while from < end {
+            let to = if sums > 0 { sums + ((from - v) & 4095) } else { 0 }
+            from = run_instructions(which, from, end, less, own, to)
+            if from < end {
+                repair_block(from, block, room[off..off + 384])
+                if sums > 0 {
+                    let _ = run_instructions(
+                        ONLY_SUMS, from, end, less, own, sums + ((from - v) & 4095)
+                    )
+                }
+                from = from + block * 4
+            }
+        }
+        i = i + left / block * block
+    }
+}
+
+@inline(never)
+fn repair_block(to: u64, n: u64, own: [f32]) -> ()
+    needs { witness.cpu.native.Exp, witness.cpu.raw.Raw }
+    requires own.len() == 384
+{
+    for i in 0..n / 8 {
+        let x = std.simd.f32x8.load_slice(own, i * 8)
+        let y = witness.cpu.math.bits(std.simd.f32x8.load_slice(own, i * 8 + 128))
+        let near = witness.cpu.math.bits(std.simd.f32x8.load_slice(own, i * 8 + 256))
+        if (
+            (near < std.simd.u32x8.splat(WINDOW))
+                | (y > std.simd.u32x8.splat(4294967263))
+                | (
+                    witness.cpu.math.bits(x) & std.simd.u32x8.splat(2147483647)
+                        > std.simd.u32x8.splat(1118699520)
+                )
+        ).any() {
+            witness.cpu.raw.write_floats(to + i * 32, witness.cpu.math.exp(x).to_array())
+        }
+    }
+}
+
+pub fn greatest(v: u64, n: u64, to: u64) -> ()
+    needs { witness.cpu.native.Exp, witness.cpu.raw.Raw }
+    requires n > 0
+{
+    let _ = run_instructions(GREATEST, v, v + n * 128, to, 0, 0)
+}
+
+pub fn softmax(e: u64, n: u64) -> () needs { witness.cpu.native.Exp, witness.cpu.raw.Raw } {
+    if n == 0 { return }
+    let (most, sums) = ([0.0f32; 32], [0.0f32; 1024])
+    defer {
+        witness.cpu.raw.keep(most)
+        witness.cpu.raw.keep(sums)
+    }
+    let (at_most, at_sums) = (
+        witness.cpu.raw.address_of_scratch(mut most), witness.cpu.raw.address_of_scratch(mut sums)
+    )
+    greatest(e, n, at_most)
+    exps(e, n * 32, at_most, at_sums)
+    sum_in_halves(mut sums)
+    let _ = run_instructions(SHARES, e, e + n * 128, at_sums, 0, 0)
+}
+
+@inline(never)
+fn sum_in_halves(mut sums: [f32]) -> () requires sums.len() == 1024 {
+    let half = 512u64
+    while half >= 32 {
+        for i in 0..half / 8 {
+            (
+                std.simd.f32x8.load_slice(sums, i * 8)
+                    + std.simd.f32x8.load_slice(sums, i * 8 + half)
+            ).store_slice(mut sums, i * 8)
+        }
+        half = half / 2
+    }
+}

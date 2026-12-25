@@ -1,0 +1,180 @@
+namespace witness.speech.long
+
+priv const LAUNCHES_A_BUFFER: u64 = 64
+
+pub fn speak(
+    gpu: witness.device.Device,
+    t3: witness.speech.t3.T3,
+    t3_pack: witness.pack.Pack,
+    second_look: Option<witness.speech.draft.DraftAndExact>,
+    workspaces: Vec<witness.device.DevPtr>,
+    sound: SoundModels,
+    lines: Lines,
+    batch: witness.speech.t3.Room,
+    helper_bytes: u64,
+    sounds: std.sync.Channel<Vec<f32>>,
+    announce: (u64) -> (),
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError, Closed }
+{
+    if !(second_look is .None) && workspaces.is_empty() {
+        fail witness.device.refused(
+            "Internal error: a second look has no memory. Please report this", -1
+        )
+    }
+    let reading_lane = gpu.default_lane()
+    let s = Schedule.of(gpu, lines, voice_room(sound.flow, lines.conditioning, gpu.kind), true)
+    let at = tl.now()
+    let since = witness.os.Machine.now_ms()
+    s.announce_next(announce)
+    let rest_waits = lines.first_soon && lines.ids.len() > 1
+    if second_look is .None
+        && !rest_waits
+        && !at_once([line.len() for line in lines.ids.view_of()])
+    {
+        tl.together(1)
+        s.read_in_turn(gpu, t3, t3_pack, lines)?
+        tl.add(witness.base.timeline.T3, at)
+        while s.next < s.lines {
+            let moved = s.advance(gpu, sound, lines.conditioning, true, sounds, announce, tl)?
+            if moved { since = witness.os.Machine.now_ms() } else { gpu.pause(since)? }
+        }
+        return ()
+    }
+    if helper_bytes > 0 && sound.flow.has_helper() {
+        s.helper = .Some(Helper {
+            lane: gpu.default_lane(),
+            first: s.workspace() + sound_workspace(sound.flow.way.pace),
+            wave: witness.speech.sound.Wave.none(),
+        })
+    }
+    gpu.within(s.workspace() + sound_workspace(sound.flow.way.pace) + helper_bytes, gpu.capacity())
+    let limit = if second_look is .None { 0.0 } else { witness.speech.t3.NEARLY_MANY }
+    let many = witness.speech.t3.many(
+        gpu, t3, t3_pack, lines.voice, lines.ids, lines.seed, lines.settings, batch, limit
+    )?
+    if rest_waits { many.hold_back_all_but_first() }
+    let doubtful: Vec<witness.speech.t3.Finished> = []
+    let reading = false
+    let ahead = true
+    while s.next < s.lines {
+        let moved = false
+        if reading && gpu.ended(reading_lane)? {
+            for line in move many.look(gpu)? {
+                if line.close > 0 { doubtful.push(move line) } else { s.ready.push(move line) }
+            }
+            tl.add(witness.base.timeline.T3, at)
+            reading = false
+            moved = true
+        }
+        if second_look is .Some(two)
+            && !reading
+            && s.reviews(doubtful, workspaces.len(), many.busy())
+        {
+            at = tl.now()
+            let some: Vec<witness.speech.t3.Finished> = []
+            let later: Vec<witness.speech.t3.Finished> = []
+            for line in move doubtful {
+                if some.len() < workspaces.len() {
+                    some.push(move line)
+                } else {
+                    later.push(move line)
+                }
+            }
+            doubtful = move later
+            s.review(gpu, two, t3_pack, workspaces, lines, some, tl)?
+            tl.add(witness.base.timeline.T3, at)
+            moved = true
+        }
+        if rest_waits && s.begun[0] {
+            many.let_rest_follow()
+            rest_waits = false
+        }
+        ahead = s.reads_on(ahead)
+        if ahead && !reading && many.busy() {
+            at = tl.now()
+            gpu.pace(LAUNCHES_A_BUFFER)
+            many.start(gpu, t3)?
+            tl.together(many.together())
+            gpu.flag(reading_lane)?
+            gpu.pace(0)
+            reading = true
+            moved = true
+        }
+        let begins = !ahead || !many.busy()
+        if s.advance(gpu, sound, lines.conditioning, begins, sounds, announce, tl)? { moved = true }
+        if s.advance_helper(gpu, sound.flow, sound.vocoder, many.busy() || reading, announce, tl)? {
+            moved = true
+        }
+        if moved { since = witness.os.Machine.now_ms() } else { gpu.pause(since)? }
+    }
+}
+
+priv fn Schedule.read_in_turn(
+    mut s: Schedule,
+    gpu: witness.device.Device,
+    t3: witness.speech.t3.T3,
+    pack: witness.pack.Pack,
+    lines: Lines,
+) -> ()
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    for i in 0..lines.ids.len() {
+        gpu.within(s.workspace(), gpu.capacity())
+        let line = witness.speech.t3.start(
+            gpu, t3, pack, lines.voice, lines.ids[i], lines.seed.wrapping_add(i), lines.settings
+        )?
+        s.ready.push(witness.speech.t3.Finished {
+            index: i,
+            speech: witness.speech.t3.finish(gpu, t3, line)?,
+        })
+    }
+}
+
+priv fn Schedule.reviews(
+    s: Schedule,
+    doubtful: Vec<witness.speech.t3.Finished>,
+    places: u64,
+    reads_more: bool,
+) -> bool {
+    if doubtful.is_empty() { return false }
+    if doubtful.len() >= places || !reads_more { return true }
+    for line in doubtful {
+        if s.next == 0 && line.index == 0 { return true }
+    }
+    false
+}
+
+priv fn Schedule.review(
+    mut s: Schedule,
+    gpu: witness.device.Device,
+    two: witness.speech.draft.DraftAndExact,
+    pack: witness.pack.Pack,
+    workspaces: Vec<witness.device.DevPtr>,
+    lines: Lines,
+    doubtful: Vec<witness.speech.t3.Finished>,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let wholes = [
+        witness.speech.draft.FinishedLine {
+            ids: lines.ids[line.index].clone(),
+            seed: lines.seed.wrapping_add(line.index),
+            told: line.told.clone(),
+        }
+        for line in doubtful
+    ]
+    let right = witness.speech.draft.review(
+        gpu, two, pack, workspaces, lines.voice, wholes, lines.settings
+    )?
+    for i in 0..doubtful.len() {
+        let r = right[i]
+        tl.drafted(r.speech().tokens.len(), r.changed.len(), 0, r.looks, r.looked)
+        s.ready.push(witness.speech.t3.Finished { index: doubtful[i].index, speech: r.speech() })
+    }
+}

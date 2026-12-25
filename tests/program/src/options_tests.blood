@@ -1,0 +1,354 @@
+namespace program_tests.options
+
+priv const RANGE: str = "-9223372036854775808 to 18446744073709551615"
+
+priv fn wrong_words(o: str) -> Vec<(Vec<str>, str)> {
+    [
+        (
+            [],
+            "there is no text to speak. It goes like this: witness \"The ferry leaves at seven.\" -o ferry.wav",
+        ),
+        (
+            ["Hi.", "you", "-o", o.clone()],
+            "these are 2 texts, and it takes one. A text of several words needs quotation marks around it: witness \"The ferry leaves at seven.\" -o ferry.wav",
+        ),
+        (["Hi."], "say which file to make: -o speech.wav"),
+        (["convert", "a.wav"], "say which file to make: -o speech.wav"),
+        (["voice", "a.wav"], "say which file to make: -o voice.pt"),
+        (["convert"], "give one recording to convert"),
+        (["Hi.", "-o"], "-o needs a value"),
+        (["Hi.", "-o", o.clone(), "--voice"], "--voice needs a value"),
+        (["Hi.", "-o", o.clone(), "--seed"], "--seed needs a value"),
+        (["-o", o.clone(), "--file"], "--file needs a value"),
+    ]
+}
+
+priv fn wrong_values(o: str) -> Vec<(Vec<str>, str)> {
+    [
+        (["Hi.", "-o", o.clone(), "--seed", "1.5"], "--seed needs a whole number, not 1.5"),
+        (["Hi.", "-o", o.clone(), "--seed", ""], "--seed needs a whole number, not "),
+        (["Hi.", "-o", o.clone(), "--seed=x"], "--seed needs a whole number, not x"),
+        (
+            ["Hi.", "-o", o.clone(), "--seed", "18446744073709551616"],
+            "--seed 18446744073709551616 is out of range: ${RANGE}",
+        ),
+        (
+            ["Hi.", "-o", o.clone(), "--seed", "-9223372036854775809"],
+            "--seed -9223372036854775809 is out of range: ${RANGE}",
+        ),
+        (
+            ["The first one. The second one.", "-o", o.clone(), "--seed", "18446744073709551615"],
+            "--seed 18446744073709551615 is too large for 2 sentences: each takes the next one",
+        ),
+        (
+            ["Hi.", "-o", o.clone(), "--sed", "1"],
+            "unknown option --sed. If it is the text to speak, put -- before it",
+        ),
+        (["Hi.", "-o", o.clone(), "--threads", "0"], "--threads is a number from 1 to 256, not 0"),
+        (["Hi.", "-o", o.clone(), "--threads=257"], "--threads is a number from 1 to 256, not 257"),
+        (
+            ["Hi.", "-o", o.clone(), "--threads", "all"],
+            "--threads is a number from 1 to 256, not all",
+        ),
+        (
+            ["-hello", "-o", o.clone()],
+            "unknown option -hello. If it is the text to speak, put -- before it",
+        ),
+    ]
+}
+
+test "options: errors are one line and a hint" {
+    provide { program_tests.stage.Host } {
+        let o = program_tests.stage.out("wrong")
+        let cases = wrong_words(o)
+        for c in wrong_values(o) { cases.push(c.clone()) }
+        for i in 0..cases.len() {
+            let r = program_tests.program.run("wrong-${i}", cases[i].0, [])?
+            let l = r.err.lines()
+            assert l[0] == "witness: ${cases[i].1}"
+            assert r.code == 2
+            assert l.len() == 2
+                && l[1] == "witness --help shows everything it can do"
+                && r.out.is_empty()
+                && r.lines.is_empty()
+            assert !program_tests.stage.exists(
+                "${program_tests.stage.dir()}/run-wrong-${i}/witness.lock"
+            )
+        }
+        assert !program_tests.stage.exists(o)
+        let r = program_tests.program.run(
+            "wrong-both", ["Hi.", "--file", "x.txt", "-o", o.clone()], []
+        )?
+        assert r.code != 0 && r.started_no_device() && !program_tests.stage.exists(o)
+    }
+}
+
+test "options: --help names every option and device" {
+    provide { program_tests.stage.Host } {
+        for h in ["--help", "-h", "serve --help", "get v3 --help"] {
+            let r = program_tests.program.run("help-${h.replace(" ", "")}", h.split(" "), [])?
+            assert r.code == 0 && r.lines.is_empty()
+            for option in [
+                "--file", "--voice", "--seed", "--pace", "-o", "--timeline", "--check", "--model",
+                "--language", "--vocoder", "--device", "--threads", "--weights", "--from",
+                "--whole", "--temperature", "--top-k", "--top-p", "--repetition-penalty",
+                "--no-norm-loudness", "--exaggeration", "--cfg-weight", "--min-p", " convert ",
+                " voice ", " watermark ", ".pt", "DEVICE is vulkan (", " metal (", " or cpu (",
+                "\n  --exact ", "\n  --fast ",
+            ] {
+                assert "${r.out}${r.err}".contains(option)
+            }
+        }
+    }
+}
+
+test "options: every spelling gives the same file" {
+    provide { program_tests.stage.Host } {
+        let d = program_tests.stage.dir()
+        program_tests.stage.write("${d}/way.txt", "- Hello there.")?
+        let whole: Vec<Vec<u8>> = []
+        let ways: Vec<Vec<str>> = [
+            ["- Hello there.", "--voice", "SpeakerB", "--seed", "7", "-o", "${d}/way-0.wav"],
+            ["--output=${d}/way-1.wav", "--seed=+7", "--voice=SpeakerB", "- Hello there."],
+            [
+                "--seed",
+                "007",
+                "--output",
+                "${d}/way-2.wav",
+                "--voice",
+                "${d}/home/.local/share/witness/voices/SpeakerB.wav",
+                "--",
+                "- Hello there.",
+            ],
+            ["--file", "way.txt", "--voice", "SpeakerB", "--seed", "7", "-o", "way-3.wav"],
+            [
+                "--file=${d}/way.txt", "--voice", "SpeakerB", "--seed", "1", "--seed", "7", "-o",
+                "./way-4.wav", "--timeline",
+            ],
+        ]
+        for i in 0..ways.len() {
+            let r = program_tests.program.run(
+                "way-${i}", ways[i], program_tests.program.short_speech()
+            )?
+            assert r.code == 0
+            whole.push(std.sys.Fs.read("${d}/way-${i}.wav")?)
+            assert whole[i] == whole[0]
+        }
+    }
+}
+
+priv fn take(name: str, args: Vec<str>) -> str
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    let all = ["Hello.", "--seed", "7", "-o", program_tests.stage.out(name)].to_vec()
+    for a in args { all.push(a.clone()) }
+    let r = program_tests.program.run(
+        name,
+        all,
+        program_tests.stage.with(
+            program_tests.program.short_speech(),
+            "STANDIN_TAPE",
+            "${program_tests.stage.dir()}/${name}.tape",
+        ),
+    )?
+    if r.code != 0 { std.sys.Stdio.eprintln(r.err) }
+    assert r.code == 0
+    "${program_tests.stage.sha256(std.sys.Fs.read(program_tests.stage.out(name))?.view_of())} ${program_tests.program.launches(name, "")}"
+}
+
+test "options: every setting reaches the kernels" {
+    provide { program_tests.stage.Host } {
+        for (model, settings) in [
+            (
+                "english",
+                [
+                    ("--exaggeration", "0.5", "0.7"),
+                    ("--cfg-weight", "0.5", "0.3"),
+                    ("--temperature", "0.8", "0.9"),
+                    ("--repetition-penalty", "1.2", "1.3"),
+                    ("--min-p", "0.05", "0.1"),
+                    ("--top-p", "1", "0.9"),
+                    ("--pace", "1", "0.8"),
+                ].to_vec(),
+            ),
+            (
+                "nano",
+                [
+                    ("--temperature", "0.8", "0.9"),
+                    ("--top-k", "1000", "50"),
+                    ("--top-p", "0.95", "0.9"),
+                    ("--repetition-penalty", "1.2", "1.3"),
+                    ("--pace", "1", "0.8"),
+                ].to_vec(),
+            ),
+        ] {
+            let usual = take("set-${model}", ["--model", model.clone()])?
+            assert !usual.ends_with(" ")
+            let seen = [usual.clone()].to_vec()
+            for (option, default, other) in settings {
+                assert take("set-${model}${option}-default", [
+                    "--model",
+                    model.clone(),
+                    option.clone(),
+                    default.clone(),
+                ])?
+                    == usual
+                let got = take("set-${model}${option}", [
+                    "--model",
+                    model.clone(),
+                    "${option}=${other}",
+                ])?
+                assert !seen.contains(got)
+                seen.push(got)
+            }
+        }
+    }
+}
+
+test "options: settings out of range are refused" {
+    provide { program_tests.stage.Host } {
+        for (i, option, value, said) in [
+            (0u64, "--exaggeration", "x", "--exaggeration needs a number, not x"),
+            (
+                1,
+                "--exaggeration",
+                "nan",
+                "--exaggeration has to be a number, usually from 0.25 to 2",
+            ),
+            (
+                2,
+                "--cfg-weight",
+                "-0.1",
+                "--cfg-weight has to be 0 (no guidance) or more, usually up to 1",
+            ),
+            (
+                3,
+                "--temperature",
+                "0",
+                "--temperature must not be 0, usually it is from 0.05 to 5. For the most likely token each time use --top-p 0",
+            ),
+            (
+                4,
+                "--repetition-penalty",
+                "0",
+                "--repetition-penalty has to be above 0, usually from 1 (none) to 2",
+            ),
+            (5, "--min-p", "1.5", "--min-p has to be from 0 (off) to 1"),
+            (6, "--top-p", "2", "--top-p has to be from 0 to 1 (off)"),
+        ] {
+            let r = program_tests.program.run(
+                "set-wrong-${i}",
+                ["Hi.", option.clone(), value.clone(), "-o", program_tests.stage.out("set-wrong")],
+                [],
+            )?
+            assert r.err.lines()[0] == "witness: ${said}"
+            assert r.code == 2 && r.lines.is_empty()
+        }
+    }
+}
+
+@timeout(secs: 300)
+test "seed: the same one gives the same bytes" {
+    provide { program_tests.stage.Host } {
+        let hashes: Vec<str> = []
+        for (name, text, voice, seed) in [
+            ("a", "Hello.", "", "7"),
+            ("again", "Hello.", "", "7"),
+            ("seed", "Hello.", "", "8"),
+            ("text", "Hello!", "", "7"),
+            ("voice", "Hello.", "SpeakerB", "7"),
+            ("other", "Hello.", "SpeakerA", "7"),
+            ("minus", "Hello.", "", "-1"),
+            ("most", "Hello.", "", "18446744073709551615"),
+            ("large", "Hello.", "", "4294967303"),
+        ] {
+            let args = [
+                text.clone(),
+                "--seed",
+                seed.clone(),
+                "-o",
+                program_tests.stage.out("seed-${name}"),
+            ].to_vec()
+            if !voice.is_empty() {
+                args.push("--voice")
+                args.push(voice.clone())
+            }
+            let r = program_tests.program.run(
+                "seed-${name}", args, program_tests.program.short_speech()
+            )?
+            assert r.code == 0 && !r.err.contains("seed ")
+            hashes.push(program_tests.stage.sha256(
+                std.sys.Fs.read(program_tests.stage.out("seed-${name}"))?.view_of(),
+            ))
+        }
+        assert hashes[1] == hashes[0]
+        assert hashes[7] == hashes[6]
+        for i in [2u64, 3, 4, 5, 6, 8] {
+            for j in 0..hashes.len() {
+                if j != i && j != 7 && !(j < 2 && i < 2) { assert hashes[i] != hashes[j] }
+            }
+        }
+    }
+}
+
+priv fn sentence(wav: [u8], i: u64, of: u64) -> str {
+    let n = (program_tests.wav.samples(wav) - (of - 1) * program_tests.wav.SENTENCE_PAUSE) / of
+    let a = program_tests.wav.HEADER + 2 * i * (n + program_tests.wav.SENTENCE_PAUSE)
+    program_tests.stage.sha256(wav[a..a + 2 * n])
+}
+
+test "seed: each sentence takes the next one" {
+    provide { program_tests.stage.Host } {
+        let env = program_tests.program.short_speech()
+        env.push(program_tests.stage.card_with(2800))
+        for (name, text, seed) in [
+            ("three", "The first one. The second one. The second one.", "5"),
+            ("two", "The first one. The second one.", "6"),
+        ] {
+            assert program_tests.program.run(
+                "next-${name}",
+                [
+                    text.clone(),
+                    "--seed",
+                    seed.clone(),
+                    "-o",
+                    program_tests.stage.out("next-${name}"),
+                ],
+                env,
+            )?.code
+                == 0
+        }
+        let three = std.sys.Fs.read(program_tests.stage.out("next-three"))?
+        let two = std.sys.Fs.read(program_tests.stage.out("next-two"))?
+        assert sentence(three, 1, 3) != sentence(three, 2, 3)
+        assert sentence(three, 2, 3) == sentence(two, 1, 2)
+    }
+}
+
+test "seed: a random one is printed and can be repeated" {
+    provide { program_tests.stage.Host } {
+        let seen: Vec<str> = []
+        for i in 0..3 {
+            let r = program_tests.program.run(
+                "own-${i}",
+                ["Hello.", "-o", program_tests.stage.out("own-${i}")],
+                program_tests.program.short_speech(),
+            )?
+            assert r.code == 0
+            let l = r.err.lines()[0].split(" ")
+            assert l.len() == 2 && l[0] == "seed"
+            assert std.num.parse_u64(l[1])? < 1000000
+            assert !seen.contains(l[1])
+            seen.push(l[1].clone())
+        }
+        let r = program_tests.program.run(
+            "own-again",
+            ["Hello.", "--seed", seen[2].clone(), "-o", program_tests.stage.out("own-again")],
+            program_tests.program.short_speech(),
+        )?
+        assert r.code == 0
+        assert std.sys.Fs.read(program_tests.stage.out("own-again"))?
+            == std.sys.Fs.read(program_tests.stage.out("own-2"))?
+    }
+}

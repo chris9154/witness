@@ -1,0 +1,124 @@
+namespace witness.kernels
+
+@tag("gpu")
+test "turbo: speaker" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let (w, c, x) =
+                (turbo_noise(TB_DIM * 256, 13), turbo_noise(TB_DIM, 14), turbo_noise(256, 15))
+            let got = launched(turbo_nano("speaker")?, [6, 1, 1], [
+                Given.Out(TB_DIM * 4),
+                Given.In(floats(x)),
+                Given.In(floats(w)),
+                Given.In(floats(c)),
+            ])?
+            let want = [
+                turbo_chain_of(w.view_of(), x.view_of(), 256, o, 12) + c[o]
+                for o in 0..TB_DIM
+            ]
+            assert turbo_equal("speaker", as_floats(got[0]).view_of(), want.view_of())
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: embed" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let (given, speech, places) = (
+                turbo_noise(3 * TB_DIM, 16),
+                turbo_noise(9 * TB_DIM, 17),
+                turbo_noise(40 * TB_DIM, 18),
+            )
+            let args: Vec<Given> = [
+                Given.Out(3 * TB_DIM * 4),
+                Given.In(ints([8, 0, -3])),
+                Given.In(ints([0, 39, TB_NO_ONE, 0, -1, 1])),
+                Given.In(floats(given)),
+                Given.In(floats(speech)),
+                Given.In(floats(places)),
+            ]
+            let got = launched(turbo_nano("embed")?, [3, 1, 1], args)?
+            let want: Vec<f32> = []
+            for i in 0..TB_DIM { want.push(speech[8 * TB_DIM + i] + places[39 * TB_DIM + i]) }
+            for _ in 0..TB_DIM { want.push(0.0) }
+            for i in 0..TB_DIM { want.push(given[2 * TB_DIM + i] + places[TB_DIM + i]) }
+            assert turbo_equal("embed", as_floats(got[0]).view_of(), want.view_of())
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: seat" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let x = turbo_noise(5 * TB_DIM, 19)
+            let places: Vec<i32> = [-1, 0, 0, 0, 0, 0, 4, 1, 77, 0, 123, 456, 2, 2, 78, 0, 9, -9]
+            let args: Vec<Given> = [
+                Given.InOut(floats(Vec.filled(3 * TB_DIM, 5.0))),
+                Given.InOut(ints(Vec.filled(6, 9))),
+                Given.InOut(ints(Vec.filled(12, 9))),
+                Given.InOut(ints(Vec.filled(3 * 6592, 9))),
+                Given.InOut(ints([3, 0])),
+                Given.In(ints(places)),
+                Given.In(floats(x)),
+            ]
+            let got = launched(turbo_nano("seat")?, [3, 1, 1], args)?
+            let step = as_floats(got[0])
+            for i in 0..TB_DIM {
+                assert step[i] == 5.0
+                    && step[TB_DIM + i] == x[4 * TB_DIM + i]
+                    && step[2 * TB_DIM + i] == x[2 * TB_DIM + i]
+            }
+            assert as_ints(got[1]).view_of() == [9, 9, 1, 77, 2, 78]
+            assert as_ints(got[2]).view_of() == [9, 9, 9, 9, 0, 0, 123, 456, 0, 0, 9, -9]
+            let seen = as_ints(got[3])
+            assert seen[6561] == 9
+            for i in 0..6592 {
+                let want = if i == 6561 { 1 } else { 0 }
+                assert seen[6592 + i] == want && seen[2 * 6592 + i] == want
+            }
+            assert as_ints(got[4]).view_of() == [5, 0]
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: norm" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let (x, w) = (turbo_noise(32 * TB_DIM, 20), turbo_noise(2 * TB_DIM, 21))
+            for t in 0..TB_DIM { x[17 * TB_DIM + t] = x[17 * TB_DIM + t] * 100.0 + 3.0 }
+            let args: Vec<Given> = [
+                Given.InOut(floats(Vec.filled(32 * TB_DIM, 0.0))),
+                Given.In(floats(x)),
+                Given.In(floats(w)),
+                Given.In(ints([1, 0])),
+                Given.In(ints([1, 0])),
+            ]
+            let got = launched(turbo_nano("norm")?, [4, 1, 1], args)?
+            let want: Vec<f32> = []
+            for t in 0..32 {
+                let y = Vec.filled(TB_DIM, 0.0f32)
+                witness.cpu.turbo.norm_body(
+                    mut y.items.slice_mut(0, TB_DIM),
+                    x[t * TB_DIM..(t + 1) * TB_DIM],
+                    w[0..TB_DIM],
+                    w[TB_DIM..2 * TB_DIM],
+                    [],
+                    [],
+                )
+                for v in y { want.push(v) }
+            }
+            assert turbo_equal(
+                "norm",
+                as_floats(got[0]).view_of(),
+                turbo_in_fours(want.view_of(), TB_DIM).view_of(),
+            )
+        }
+    }
+}

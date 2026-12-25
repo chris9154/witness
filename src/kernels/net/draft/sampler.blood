@@ -1,0 +1,110 @@
+namespace witness.kernels
+
+fn dc_logits(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let (tiles, tail, x, logits) = (k.table(F32), k.table(F32), k.table(F32), k.arg(F32))
+    let (step, count, blocks) = (k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let box = k.shared(F32, 8192)
+    let (b, g, me) = (k.group_x(), k.group_y(), k.me())
+    let (row, i0) = dc_place(mut k, b, blocks)
+    let given = t3m_line(mut k, x, b, 16384)
+    k.when_else(k.lt(g, k.i(64)), { k =>
+        let w = k.skip(
+            tiles, k.add(k.times(k.shr(g, k.i(1)), 262144), k.times(k.and(g, k.i(1)), 128))
+        )
+        let a = dc_chains(mut k, 1024, 4, 256, given) { k, n => t3m_line(mut k, w, n, 256) }
+        let (o, e) = (k.and(me, k.i(127)), k.shr(me, k.i(7)))
+        let spot = dc_spot(mut k, box, o, e)
+        dc_add_up(mut k, box, a, 4, 4) { k, first =>
+            let i = k.add(i0, k.plus(e, first))
+            k.when(k.lt(i, count)) { k =>
+                k.put(
+                    dc_line(mut k, logits, k.add(step, i), row),
+                    k.add(k.times(g, 128), o),
+                    t3_sum16(mut k, spot, 512),
+                )
+            }
+        }
+    }) { k =>
+        let (c, o, t) = (k.and(me, k.i(15)), k.and(k.shr(me, k.i(4)), k.i(1)), k.shr(me, k.i(5)))
+        let a = k.var(k.f(0.0))
+        k.loop_to(k.i(0), k.i(16), 1) { k, run =>
+            for u in 0i32..4 {
+                let n = k.plus(t3_input(mut k, c, run), u)
+                k.set(
+                    a,
+                    k.fma(
+                        k.at(tail, k.add(k.times(n, 2), o)),
+                        k.at(given, k.add(k.times(n, 16), t)),
+                        k.get(a),
+                    ),
+                )
+            }
+        }
+        k.put(box, me, k.get(a))
+        k.wait()
+        k.when(k.lt(me, k.i(32))) { k =>
+            let (t, o) = (k.shr(me, k.i(1)), k.and(me, k.i(1)))
+            let i = k.add(i0, t)
+            k.when(k.lt(i, count)) { k =>
+                k.put(
+                    dc_line(mut k, logits, k.add(step, i), row),
+                    k.plus(o, 8192),
+                    t3_sum16(mut k, k.skip(box, k.times(me, 16)), 1),
+                )
+            }
+        }
+    }
+    k.done()
+}
+
+fn dc_line(mut k: Kernel, logits: Ptr, step: V, row: V) -> Ptr {
+    t3m_line(mut k, logits, k.add(k.times(step, 2), row), T3_VOCAB)
+}
+
+fn dc_sample(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let all = t3_job(mut k, .Floats, true)
+    let c = T3 { z: k.seen_by_all(all.z), seen: k.seen_by_all(all.seen), ..all }
+    let logits = k.table(F32)
+    let given = k.is_there(logits)
+    let line = dc_line(mut k, logits, c.step, k.i(0))
+    let cond = k.pick_at(given, line, c.speech_emb)
+    k.when(given) { k =>
+        let knobs = T3mKnobs {
+            cfg: c.cfg,
+            penalty: c.penalty,
+            per_penalty: c.per_penalty,
+            per_temperature: c.per_temperature,
+            min_p: c.min_p,
+            tail: c.tail,
+        }
+        k.loop_to(k.me(), k.i(T3_VOCAB), 512) { k, i =>
+            k.put(
+                c.z,
+                i,
+                t3m_process(
+                    mut k, knobs, k.at(cond, i), k.at(cond, k.plus(i, T3_VOCAB)), k.at(c.seen, i)
+                ),
+            )
+        }
+    }
+    k.leave_if(k.both(given, k.gt(c.tail, k.f(0.0))))
+    k.wait_all()
+    t3_draw(mut k, c, .Floats, k.f(0.0))
+    k.done()
+}
+
+fn dc_resume(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let c = t3_context(mut k, .Floats, false)
+    let e = t3b_four(mut k, c.speech_emb, k.at(c.tokens, k.plus(c.step, -1)))
+    let v = k.add(e, t3b_four(mut k, c.speech_pos, c.step))
+    let at = k.times(k.me(), 4)
+    k.put(c.x, at, v)
+    k.put(c.x, k.plus(at, T3_DIM), v)
+    k.when(k.lt(k.me(), k.i(128))) { k =>
+        k.put(c.state, k.me(), k.pick(k.eq(k.me(), k.i(T3_NEXT_STEP)), c.step, k.i(0)))
+    }
+    k.done()
+}

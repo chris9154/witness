@@ -1,0 +1,103 @@
+namespace witness.device.feed
+
+pub const READERS: u64 = 4
+pub const SLOT: u64 = 8388608
+pub const SLOTS: u64 = 8
+pub const POLL_US: u64 = 50
+pub const SLOW_MS: u64 = 10000
+pub const STALL_MS: u64 = 60000
+
+@derive(Copy)
+pub struct Piece { pub fd: i32, pub from: u64, pub bytes: u64, pub to: u64, pub pack: u64 }
+
+priv const READING: u64 = 0
+priv const DISMISSED: u64 = 1
+priv const UNREADABLE: u64 = 2
+
+pub struct Feed {
+    priv pieces: Vec<Piece>,
+    pub buffers: u64,
+    priv open: std.sync.Atomic<bool>,
+    priv ticket: std.sync.Atomic<u64>,
+    priv read: Vec<std.sync.Atomic<u64>>,
+    priv landed: std.sync.Atomic<u64>,
+    priv stop: std.sync.Atomic<u64>,
+}
+
+priv fn get(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Acquire) }
+
+priv fn put(a: std.sync.Atomic<u64>, v: u64) -> () { a.store(v, std.sync.Ordering.Release) }
+
+pub fn Feed.is_open(f: Feed) -> bool { f.open.load(std.sync.Ordering.Acquire) }
+
+pub fn Feed.none() -> Feed {
+    Feed {
+        pieces: [],
+        buffers: 0,
+        open: std.sync.Atomic.new(false),
+        ticket: std.sync.Atomic.new(0),
+        read: [],
+        landed: std.sync.Atomic.new(0),
+        stop: std.sync.Atomic.new(READING),
+    }
+}
+
+pub fn Feed.over(move pieces: Vec<Piece>, buffers: u64) -> Feed {
+    let f = Feed.none()
+    f.buffers = buffers
+    f.read = std.Vec.zeroed_atomic_u64(pieces.len())
+    f.open = std.sync.Atomic.new(!pieces.is_empty())
+    f.pieces = move pieces
+    f
+}
+
+pub fn Feed.landed_so_far(f: Feed) -> u64 { get(f.landed) }
+
+pub fn Feed.land(f: Feed, count: u64) -> () { put(f.landed, count) }
+
+pub fn Feed.stop_reading(f: Feed) -> () {
+    if get(f.stop) == READING { put(f.stop, DISMISSED) }
+}
+
+pub fn Feed.abandon(f: Feed) -> () { f.open.store(false, std.sync.Ordering.Release) }
+
+pub fn Feed.piece(f: Feed, i: u64) -> Option<Piece> fails { witness.device.Error } {
+    if get(f.stop) == UNREADABLE { fail unreadable() }
+    if i >= f.pieces.len() || get(f.read[i]) == 0 { .None } else { .Some(f.pieces[i]) }
+}
+
+pub fn Feed.count(f: Feed) -> u64 { f.pieces.len() }
+
+priv fn unreadable() -> witness.device.Error {
+    witness.device.refused("Cannot read the weights: a file became shorter or its disk failed", -15)
+}
+
+pub fn Feed.read_all(f: Feed, ahead: witness.pack.ahead.Ahead) -> ()
+    needs { witness.os.Io, witness.os.Machine }
+{
+    loop {
+        let i = f.ticket.fetch_add(1, std.sync.Ordering.AcqRel)
+        if i >= f.pieces.len() { return () }
+        let p = f.pieces[i]
+        while i >= get(f.landed) + SLOTS || !ahead.has(p.pack, p.from + p.bytes) {
+            if get(f.stop) != READING { return () }
+            witness.os.Machine.sleep_us(POLL_US)
+        }
+        let at: u64 = 0
+        while at < p.bytes {
+            if get(f.stop) != READING { return () }
+            let got = witness.os.Io.pread(
+                p.fd,
+                f.buffers + i % SLOTS * SLOT + at,
+                std.ffi.CSize.from_u64(p.bytes - at),
+                (p.from + at).to_i64(),
+            )
+            if got <= 0 {
+                put(f.stop, UNREADABLE)
+                return ()
+            }
+            at = at + got.to_u64()
+        }
+        put(f.read[i], 1)
+    }
+}

@@ -1,0 +1,86 @@
+namespace witness.sound.wav
+
+@derive(Copy)
+priv struct Random { state: u64 }
+
+priv fn Random.bits(mut r: Random) -> u32 {
+    r.state = r.state.wrapping_add(0x9E3779B97F4A7C15)
+    let z = (r.state ^ r.state >> 30).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ z >> 27).wrapping_mul(0x94D049BB133111EB)
+    ((z ^ z >> 31) >> 32).to_u32()
+}
+
+priv fn number(bits: u32) -> f32 {
+    let x = std.f32.from_bits(bits)
+    if x.is_nan() { 0.25 } else { x }
+}
+
+priv fn any(seed: u64, n: u64) -> Vec<f32> {
+    let r = Random { state: seed }
+    [number(r.bits()) for _ in 0..n]
+}
+
+priv fn wide(seed: u64, n: u64, scale: f32) -> Vec<f32> {
+    let r = Random { state: seed }
+    [((r.bits() >> 8).to_f32() / 4194304.0 - 2.0) * scale for _ in 0..n]
+}
+
+priv fn steps(beside: i32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in -32770i64..32771 {
+        out.push(number((i.to_f32() / 32768.0).to_bits().wrapping_add(beside.to_u32())))
+    }
+    out
+}
+
+test "same bytes as python-soundfile" {
+    provide { std.sys.Host } {
+        let want = std.json.Value.parse(std.sys.Fs.read_text("tests/data/wav.json")?)?
+        let sounds: Vec<(str, Vec<Vec<f32>>)> = [
+            ("any number there is", [any(1, 100000)]),
+            ("loud", [wide(2, 100000, 1.0)]),
+            ("quiet", [wide(3, 50000, 1.0 / 8192.0)]),
+            ("every step", [steps(0)]),
+            ("just above every step", [steps(1)]),
+            ("just below every step", [steps(-1)]),
+            ("sentences", [
+                wide(4, 1, 1.0),
+                wide(5, 24000, 1.0),
+                wide(6, 2, 1.0),
+                wide(7, 7777, 1.0),
+            ]),
+            ("one", [wide(8, 1, 1.0)]),
+            ("none", [[]]),
+        ]
+        assert want.len() == sounds.len()
+        for (name, blocks) in sounds {
+            let out = header(0)
+            for i in 0..blocks.len() {
+                if i > 0 { put_silence(mut out, witness.speech.text.pace.GAP) }
+                put_samples(mut out, blocks[i])
+            }
+            let whole = header((out.len() - HEADER) / 2)
+            whole.push_bytes(out.view_of()[HEADER..out.len()])
+            let got = std.enc.hex_str(std.crypto.sha256(whole.view_of()))
+            let expected = match want.get_view(name) {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            if got != expected { std.sys.Stdio.eprintln("${name}: another file") }
+            assert got == expected
+        }
+    }
+}
+
+test "rounding and clipping of samples" {
+    let lsb = 1.0f32 / 32768.0
+    assert sample(1.0) == 32767
+    assert sample(1.5) == 32767
+    assert sample(-1.0) == -32768
+    assert sample(-7.0) == -32768
+    assert sample(0.99 * lsb) == 0
+    assert sample(-0.01 * lsb) == -1
+    assert sample(-1.0e-12) == 0
+    assert sample(2.5 * lsb) == 2
+    assert sample(-2.5 * lsb) == -3
+}

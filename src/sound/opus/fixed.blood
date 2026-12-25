@@ -1,0 +1,136 @@
+namespace witness.sound.opus.fixed
+
+@inline @overflow(wrap)
+pub fn low_half(a: i32) -> i64 { a.to_i16().to_i64() }
+
+@inline @overflow(wrap)
+pub fn times_low(a: i32, b: i32) -> i32 { (low_half(a) * low_half(b)).to_i32() }
+
+@inline @overflow(wrap)
+pub fn times_low_q16(a: i32, b: i32) -> i32 { ((a.to_i64() * low_half(b)) >> 16).to_i32() }
+
+@inline @overflow(wrap)
+pub fn times_q16(a: i32, b: i32) -> i32 { ((a.to_i64() * b.to_i64()) >> 16).to_i32() }
+
+@inline @overflow(wrap)
+pub fn times_q32(a: i32, b: i32) -> i32 { ((a.to_i64() * b.to_i64()) >> 32).to_i32() }
+
+@inline @overflow(wrap)
+pub fn round_shift(a: i32, n: i32) -> i32 { ((a >> (n - 1)) + 1) >> 1 }
+
+@inline @overflow(wrap)
+pub fn round_shift_64(a: i64, n: i64) -> i64 { ((a >> (n - 1)) + 1) >> 1 }
+
+@inline
+pub fn clamp_between(a: i32, x: i32, y: i32) -> i32 {
+    std.num.clamp(a, std.num.min(x, y), std.num.max(x, y))
+}
+
+@inline
+pub fn saturate_16(a: i32) -> i32 { std.num.clamp(a, -32768, 32767) }
+
+@inline
+pub fn saturate_32(a: i64) -> i32 { std.num.clamp(a, -2147483648, 2147483647).to_i32() }
+
+@inline @overflow(wrap)
+pub fn saturating_add(a: i32, b: i32) -> i32 { saturate_32(a.to_i64() + b.to_i64()) }
+
+@inline @overflow(wrap)
+pub fn saturating_shift_left(a: i32, n: i32) -> i32 {
+    clamp_between(a, (-2147483647 - 1) >> n, 2147483647 >> n) << n
+}
+
+pub fn leading_zeros(a: i32) -> i32 { a.to_u32().leading_zeros().to_i32() }
+
+@overflow(wrap)
+pub fn magnitude(a: i32) -> i32 {
+    if a < 0 { -a } else { a }
+}
+
+@overflow(wrap)
+pub fn next_random(seed: i32) -> i32 { 907633515 + seed * 196314165 }
+
+@overflow(wrap)
+fn fraction_after_leading_one(a: i32) -> i32 {
+    let turn = 24 - leading_zeros(a)
+    let x = a.to_u32()
+    let y = if turn == 0 {
+        x
+    } else if turn < 0 {
+        (x << (-turn).to_u32()) | (x >> (32 + turn).to_u32())
+    } else {
+        (x << (32 - turn).to_u32()) | (x >> turn.to_u32())
+    }
+    (y & 127).to_i32()
+}
+
+@overflow(wrap)
+pub fn from_log(a: i32) -> i32 {
+    if a < 0 { return 0 }
+    if a >= 3967 { return 2147483647 }
+    let v = 1i32 << (a >> 7)
+    let more = a & 127
+    let bent = more + times_low_q16(times_low(more, 128 - more), -174)
+    if a < 2048 { v + ((v * bent) >> 7) } else { v + (v >> 7) * bent }
+}
+
+@overflow(wrap)
+pub fn square_root(a: i32) -> i32 {
+    if a <= 0 { return 0 }
+    let z = leading_zeros(a)
+    let y = (if z & 1 != 0 { 32768 } else { 46214 }) >> (z >> 1)
+    y + times_low_q16(y, times_low(213, fraction_after_leading_one(a)))
+}
+
+@overflow(wrap)
+fn shifted_down(a: i32, down: i32) -> i32 {
+    if down <= 0 {
+        saturating_shift_left(a, -down)
+    } else if down < 32 {
+        a >> down
+    } else {
+        0
+    }
+}
+
+@overflow(wrap)
+pub fn quotient(a: i32, b: i32, n: i32) -> i32 {
+    let ah = leading_zeros(magnitude(a)) - 1
+    let bh = leading_zeros(magnitude(b)) - 1
+    let x = a << ah
+    let y = b << bh
+    let inverse = 536870911 / (y >> 16)
+    let first = times_low_q16(x, inverse)
+    x = x - (times_q32(y, first) << 3)
+    shifted_down(first + times_low_q16(x, inverse), 29 + ah - bh - n)
+}
+
+@overflow(wrap)
+pub fn reciprocal(b: i32, n: i32) -> i32 {
+    let bh = leading_zeros(magnitude(b)) - 1
+    let y = b << bh
+    let first = 536870911 / (y >> 16)
+    let err = (536870912 - times_low_q16(y, first)) << 3
+    shifted_down((first << 16) + times_q16(err, first), 61 - bh - n)
+}
+
+@overflow(wrap)
+pub fn energy_and_shift(x: [i32]) -> (i32, i32) {
+    let n = x.len().to_u32()
+    let down = 31 - n.leading_zeros().to_i32()
+    down = std.num.max(0, down + 3 - shifted_energy(x, n, down).leading_zeros().to_i32())
+    (shifted_energy(x, 0, down).to_i32(), down)
+}
+
+@overflow(wrap)
+fn shifted_energy(x: [i32], start: u32, down: i32) -> u32 {
+    let e = start
+    let i = 0u64
+    while i < x.len() {
+        let two = (x[i] * x[i]).to_u32()
+        if i + 1 < x.len() { two = two + (x[i + 1] * x[i + 1]).to_u32() }
+        e = e + (two >> down.to_u32())
+        i += 2
+    }
+    e
+}

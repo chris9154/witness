@@ -1,0 +1,158 @@
+namespace witness.speech.long
+
+test "room: less memory, fewer lines" {
+    let lines: Vec<Vec<i32>> = [std.Vec.filled(120, 1) for _ in 0..40]
+    for (kind, unit, rounded) in [
+        (witness.device.Kind.Vulkan, 2u64, false),
+        (witness.device.Kind.Vulkan, 2, true),
+        (witness.device.Kind.Vulkan, 4, false),
+        (witness.device.Kind.Metal, 2, false),
+        (witness.device.Kind.Metal, 4, false),
+    ] {
+        let shape = witness.speech.t3.shape(kind, unit, rounded)
+        let all = most(lines, shape)
+        for free in [all, 8589934592] {
+            let .Some(room) = witness.speech.t3.room_for(lines, free, shape) else {
+                assert false
+                return ()
+            }
+            assert room.lines == 16 && room.bytes == all
+        }
+        let last: u64 = 0
+        for mib in 0..4000 {
+            let free = mib * 1048576
+            let (at_once, bytes) = match witness.speech.t3.room_for(lines, free, shape) {
+                .Some(room) => (room.lines, room.bytes),
+                .None => (0u64, 0u64),
+            }
+            assert bytes <= std.num.min(free, all) && at_once >= last && at_once <= 16
+            last = at_once
+        }
+        assert last == 16 && most([], shape) == 0
+    }
+}
+
+priv fn bytes_of(kind: witness.device.Kind, unit: u64, rounded: bool) -> u64 {
+    most([std.Vec.filled(120, 1) for _ in 0..16], witness.speech.t3.shape(kind, unit, rounded))
+}
+
+test "room: half pages only on Vulkan" {
+    let plain = bytes_of(.Vulkan, 2, false)
+    let fast = bytes_of(.Vulkan, 2, true)
+    assert fast < plain && fast > plain / 2
+    assert bytes_of(.Vulkan, 4, true) == bytes_of(.Vulkan, 4, false)
+        && bytes_of(.Metal, 2, true) == bytes_of(.Metal, 2, false)
+    assert witness.speech.t3.shape(.Vulkan, 2, true).file() == "many"
+        && witness.speech.t3.shape(.Vulkan, 2).file() == "t3_batch"
+        && witness.speech.t3.shape(.Vulkan, 4, true).file() == "t3_batchf32"
+}
+
+test "choice: lines spoken together" {
+    assert at_once([35, 49]) && at_once([100, 45])
+    assert at_once([60, 79, 50]) && at_once([360, 11, 360])
+    assert !at_once([102, 11]) && !at_once([400, 1])
+    assert !at_once([120]) && !at_once([])
+}
+
+test "choice: what a long text is" {
+    assert !is_long_text([104, 205, 116, 172])
+        && is_long_text([104, 205, 116, 172, 142, 172, 136, 132, 151])
+    assert is_long_text([80 for _ in 0..5]) && !is_long_text([80 for _ in 0..4])
+    assert !is_long_text([400, 20, 20, 20, 20, 20])
+}
+
+test "room: limits of drafted lines" {
+    let own = 570000128u64
+    let all = most_places(9, own)
+    assert all == 3 * own
+        && places(9, own, all) == .Some(SLOTS)
+        && places(9, own, 9 * own) == .Some(SLOTS)
+    assert places(9, own, all - 1) == .Some(3)
+        && places(9, own, own) == .Some(2)
+        && places(9, own, own - 1) is .None
+    assert places(2, own, most_places(2, own)) == .Some(2) && places(2, own, all) == .Some(2)
+    let own = 1000u64
+    assert beside_places([10240], 2, own) == 8192
+        && beside_places([10240], 11, own) == 0
+        && beside_places([], 1, own) == 0
+    assert beside_places([10240, 3000], 2, own) == 10240
+        && beside_places([10240, 3000], 3, own) == 9216
+    assert places(9, own, for_places([1500, 1500], own)) == .Some(3)
+        && for_places([3000], own) == 3000
+        && for_places([900, 900], own) == 0
+    assert places(1, own, all) is .None && most_places(1, own) == 0
+}
+
+priv fn schedule(confirmed: Vec<bool>) -> Schedule {
+    Schedule {
+        lines: confirmed.len(),
+        seed: 0,
+        trims_end: false,
+        base: 0,
+        room: VOICE,
+        sound: Sound { lane: witness.device.Lane.none(), wave: witness.speech.sound.Wave.none() },
+        begun: Vec.filled(confirmed.len(), false),
+        confirmed: confirmed.clone(),
+    }
+}
+
+priv fn said(i: u64) -> witness.speech.t3.Finished {
+    witness.speech.t3.Finished {
+        index: i,
+        speech: witness.speech.t3.Speech { tokens: [1], sampled: 2, offset: 0 },
+    }
+}
+
+test "schedule: wrong and unchecked lines" {
+    let s = schedule([true, false, false, false, false])
+    s.ready = [said(3), said(1)]
+    s.done = [(2, [0.5]), (0, [0.5])]
+    assert s.first() is .Some(1)
+    s.takes_drafts = false
+    assert s.first() is .None
+    s.confirmed[3] = true
+    assert s.first() is .Some(0)
+    s.takes_drafts = true
+    s.ready[1].speech.tokens = []
+    assert s.first() is .Some(0)
+    s.confirmed[1] = true
+    s.takes_drafts = false
+    assert s.first() is .Some(0)
+    s.forget(1)
+    s.forget(2)
+    assert s.ready.len() == 1
+        && s.ready[0].index == 3
+        && s.done.len() == 1
+        && s.done[0].0 == 0
+        && !s.sound.busy
+    s.sound.busy = true
+    s.sound.line = 4
+    s.forget(3)
+    assert s.sound.busy
+    s.forget(4)
+    assert !s.sound.busy && s.ready.is_empty() && s.done.len() == 1
+}
+
+test "schedule: lines without speech" {
+    let s = schedule([true, true, true, false])
+    s.ready = [said(0), said(1), said(2), said(3)]
+    for i in [0u64, 2, 3] { s.ready[i].speech.tokens = [] }
+    assert s.first() is .Some(1) && s.finish_silent()
+    assert s.done.len() == 2 && s.ready.len() == 2 && !s.finish_silent()
+    assert s.begun[0] && !s.begun[1] && s.begun[2] && !s.begun[3]
+}
+
+test "schedule: announcements in order" {
+    let s = schedule([true, true, true, true])
+    let told: Vec<u64> = []
+    s.announce_next({ line => told.push(line) })
+    assert told == [0]
+    s.begun[2] = true
+    s.announce_next({ line => told.push(line) })
+    assert told == [0]
+    s.ready = [said(0), said(1)]
+    for i in 0..2 { s.ready[i].speech.tokens = [] }
+    assert s.finish_silent()
+    s.announce_next({ line => told.push(line) })
+    assert told == [0, 1, 2, 3]
+}

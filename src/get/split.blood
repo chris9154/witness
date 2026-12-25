@@ -1,0 +1,372 @@
+namespace witness.get.split
+
+pub const LAYERS: u64 = 30
+const HEAD: u64 = LAYERS
+const AT_A_TIME: u64 = 4
+const INPUTS: u64 = 1024
+const HEAD_ROWS: u64 = 8192
+const SMALLEST_SCALE: f64 = 0.00006103515625
+pub const SIXTEEN_BIT_STEP: f32 = 0.000030517578125
+const MAC_PAGE: u64 = 16384
+
+@derive(Copy)
+pub enum Form { Heads, Out, Down, Gates, Rows }
+
+fn Form.step(f: Form) -> u64 {
+    match f {
+        .Heads | .Out | .Down => 1,
+        .Gates => 7,
+        .Rows => 0,
+    }
+}
+
+@inline(always)
+fn Form.scale(f: Form, t: u64) -> u64 {
+    match f {
+        .Heads => (((t / 24576 * 16 + t / 96 % 16) * 32 + t % 32) * 3 + t / 32 % 3) * 2,
+        .Out => ((t / 128 % 16 * 4 + t / 2048 % 4) * 128 + t % 128) * 2,
+        .Down => (((t / 131072 * 16 + t / 128 % 16) * 4 + t / 4096 % 4) * 128 + t % 128) * 2,
+        .Gates => ((t / 32768 * 16 + t / 128 % 16) * 32 + t % 32) * 8,
+        .Rows => t / 8,
+    }
+}
+
+pub struct Parts {
+    plain: Vec<f32>,
+    scales: Vec<u16>,
+    words: Vec<u32>,
+    more: Vec<u32>,
+    low: Vec<u32>,
+    starts: Vec<u32>,
+    extra: Vec<u8>,
+}
+
+pub fn Parts.for_triples(count: u64) -> Parts {
+    Parts {
+        plain: [],
+        scales: [],
+        words: Vec.with_capacity(3 * count),
+        more: Vec.with_capacity(count),
+        low: Vec.with_capacity(3 * count),
+        starts: [],
+        extra: Vec.with_capacity(3 * count),
+    }
+}
+
+@inline(always)
+fn bits(x: f32) -> u32 { std.f32.to_bits(x) }
+
+pub fn scale(top: f32) -> f32 {
+    let x = std.num.max(top.to_f64() * 2048.0 / 2047.0, SMALLEST_SCALE)
+    let unit = std.f64.from_bits((std.f64.to_bits(x) >> 52) - 7 << 52)
+    (std.f64.ceil(x / unit) * unit).to_f32()
+}
+
+pub fn larger(top: f32, weight: f32) -> f32 fails { witness.get.file.Failed } {
+    let size = std.f32.abs(weight)
+    if !(size <= std.f32.MAX) { fail witness.get.file.stop("A weight is not a number") }
+    if size > top { size } else { top }
+}
+
+fn largest_by_scale(w: [f32], form: Form, scales: u64) -> Vec<f32>
+    fails { witness.get.file.Failed }
+{
+    let step = form.step()
+    let top: Vec<f32> = std.Vec.filled(scales, 0.0)
+    for t in 0..w.len() / 8 {
+        let at = form.scale(t)
+        for j in 0..8 { top[at + (j & step)] = larger(top[at + (j & step)], w[t * 8 + j])? }
+    }
+    top
+}
+
+@derive(Copy)
+struct Quantized { twelve: u32, four: u32, rest: u32, extra_bytes: u8 }
+
+@inline(always) @overflow(wrap)
+fn quantized(v: f32, scale: f32) -> Quantized {
+    let n = std.f64.round_ties_even(v.to_f64() / scale.to_f64()).to_i32()
+    let twelve = (n + 8) >> 4
+    let four = (n - 16 * twelve).to_u32() & 15
+    if n == 0 {
+        return Quantized { twelve: twelve.to_u32() & 4095, four, rest: bits(v), extra_bytes: 3 }
+    }
+    let largest = (if n < 0 { -n } else { n }) * 2 - 1
+    let exponents =
+        (bits(largest.to_f32() * (scale * 0.5)) >> 23).to_i32() - (bits(scale) >> 23).to_i32()
+    Quantized {
+        twelve: twelve.to_u32() & 4095,
+        four,
+        rest: bits(v) - bits(n.to_f32() * scale),
+        extra_bytes: if exponents < 4 {
+            2
+        } else if exponents < 12 {
+            1
+        } else {
+            0
+        },
+    }
+}
+
+@overflow(wrap)
+pub fn add(mut p: Parts, w: [f32], form: Form, scales: u64) -> ()
+    fails { witness.get.file.Failed }
+{
+    let sixteenths: Vec<f32> = Vec.with_capacity(scales)
+    for top in largest_by_scale(w, form, scales)? {
+        let s = scale(top)
+        let (stored, lost) = witness.get.file.half(bits(s))
+        if lost != 0 { fail witness.get.file.stop("A weight is too large for this format") }
+        p.scales.push(stored)
+        sixteenths.push(s * SIXTEEN_BIT_STEP)
+    }
+    let step = form.step()
+    for g in 0..w.len() / 256 {
+        let group = [Quantized { twelve: 0, four: 0, rest: 0, extra_bytes: 0 }; 256]
+        for x in 0..32 {
+            let t = g * 32 + x
+            let at = form.scale(t)
+            let twelves = [0u32; 8]
+            let lows = [0u32; 8]
+            let fours = 0u32
+            for j in 0..8 {
+                let q = quantized(w[t * 8 + j], sixteenths[at + (j & step)])
+                group[x * 8 + j] = q
+                twelves[j] = q.twelve
+                lows[j] = q.rest & 4095
+                fours |= q.four << (4 * j).to_u32()
+            }
+            push_twelve_bits(mut p.words, twelves)
+            p.more.push(fours)
+            push_twelve_bits(mut p.low, lows)
+        }
+        p.starts.push(p.extra.len().to_u32())
+        push_extra_bytes(mut p.extra, group)
+    }
+}
+
+fn push_extra_bytes(mut to: Vec<u8>, group: [Quantized; 256]) -> () {
+    for k in 0u8..3 {
+        for j in 0..8 {
+            for x in 0..32 {
+                let q = group[x * 8 + j]
+                if q.extra_bytes > k {
+                    let shifted = q.rest.to_i32() >> (12 + 8 * k.to_i32())
+                    to.push((shifted.to_u32() & 255).to_u8())
+                }
+            }
+        }
+    }
+}
+
+@inline(always)
+fn push_twelve_bits(mut to: Vec<u32>, u: [u32; 8]) -> () {
+    to.push(u[0] | u[1] << 12 | u[2] << 24)
+    to.push(u[2] >> 8 | u[3] << 4 | u[4] << 16 | u[5] << 28)
+    to.push(u[5] >> 4 | u[6] << 8 | u[7] << 20)
+}
+
+fn tiles(w: [f32], inner: u64) -> Vec<f32> {
+    let k = w.len() / INPUTS
+    let r: Vec<f32> = Vec.with_capacity(w.len())
+    for a in 0..k / inner {
+        for b in 0..4 {
+            for c in 0..inner / 4 {
+                for p in 0..128 {
+                    for i in 0..4 {
+                        for j in 0..2 {
+                            r.push(w[(b * 256 + p * 2 + j) * k + a * inner + c * 4 + i])
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r
+}
+
+fn head_tiles(w: [f32]) -> Vec<f32> {
+    let r: Vec<f32> = Vec.with_capacity(w.len())
+    for t in 0..HEAD_ROWS / 256 {
+        for x in 0..INPUTS {
+            for o in 0..256 { r.push(w[(t * 256 + o) * INPUTS + x]) }
+        }
+    }
+    r
+}
+
+fn head_triples(w: [f32]) -> Vec<f32> {
+    let r: Vec<f32> = Vec.with_capacity(w.len())
+    for h in 0..16 {
+        for x in 0..INPUTS / 4 {
+            for c in 0..3 {
+                for l in 0..32 {
+                    for k in 0..4 {
+                        for j in 0..2 {
+                            let row = c * INPUTS + h * 64 + j * 32 + l
+                            r.push(w[row * INPUTS + x * 4 + k])
+                        }
+                    }
+                }
+            }
+        }
+    }
+    r
+}
+
+fn gate_rows(gate: [f32], up: [f32]) -> Vec<f32> {
+    let r: Vec<f32> = Vec.with_capacity(gate.len() + up.len())
+    for y in 0..gate.len() / INPUTS {
+        for x in 0..INPUTS { r.push(gate[y * INPUTS + x]) }
+        for x in 0..INPUTS { r.push(up[y * INPUTS + x]) }
+    }
+    r
+}
+
+fn gate_lanes(gate: [f32], up: [f32]) -> Vec<f32> {
+    let r: Vec<f32> = Vec.with_capacity(gate.len() + up.len())
+    for t in 0..32 {
+        for x in 0..INPUTS {
+            for l in 0..32 {
+                for j in 0..4 { r.push(gate[(t * 128 + l * 4 + j) * INPUTS + x]) }
+                for j in 0..4 { r.push(up[(t * 128 + l * 4 + j) * INPUTS + x]) }
+            }
+        }
+    }
+    r
+}
+
+fn head(s: witness.get.file.Safe, metal: bool) -> Parts
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let p = Parts.for_triples(1048576)
+    let h = s.matrix("speech_head.weight", HEAD_ROWS + 2, INPUTS)?
+    p.plain = s.values("tfmr.norm.weight", INPUTS)?
+    p.plain.append_move(witness.get.t3.last_two_rows(h))
+    let rows = h.view_of()[0..HEAD_ROWS * INPUTS]
+    if metal {
+        add(mut p, rows, .Rows, 131072)?
+    } else {
+        add(mut p, head_tiles(rows), .Gates, 131072)?
+    }
+    p
+}
+
+fn layer(s: witness.get.file.Safe, i: u64, metal: bool) -> Parts
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let p = Parts.for_triples(2097152)
+    let n = "tfmr.layers.${i}."
+    p.plain = s.values("${n}input_layernorm.weight", INPUTS)?
+    p.plain.append_move(s.values("${n}post_attention_layernorm.weight", INPUTS)?)
+    let queries: Vec<f32> = Vec.with_capacity(3 * INPUTS * INPUTS)
+    for c in ["q", "k", "v"] {
+        queries.append_move(s.matrix("${n}self_attn.${c}_proj.weight", INPUTS, INPUTS)?)
+    }
+    let out = s.matrix("${n}self_attn.o_proj.weight", INPUTS, INPUTS)?
+    let gate = s.matrix("${n}mlp.gate_proj.weight", 4 * INPUTS, INPUTS)?
+    let up = s.matrix("${n}mlp.up_proj.weight", 4 * INPUTS, INPUTS)?
+    let down = s.matrix("${n}mlp.down_proj.weight", INPUTS, 4 * INPUTS)?
+    if metal {
+        add(mut p, queries, .Rows, 49152)?
+        add(mut p, out, .Rows, 16384)?
+        add(mut p, gate_rows(gate, up), .Rows, 131072)?
+        add(mut p, down, .Rows, 65536)?
+    } else {
+        add(mut p, head_triples(queries), .Heads, 49152)?
+        add(mut p, tiles(out, 64), .Out, 16384)?
+        add(mut p, gate_lanes(gate, up), .Gates, 131072)?
+        add(mut p, tiles(down, 128), .Down, 65536)?
+    }
+    p
+}
+
+pub fn page(metal: bool) -> u64 {
+    if metal { MAC_PAGE } else { 4096 }
+}
+
+pub fn format(metal: bool) -> str {
+    if metal { "rows 12+4+16" } else { "split 12+4+16" }
+}
+
+pub fn plain_bytes(metal: bool, is_head: bool) -> u64 {
+    if metal {
+        MAC_PAGE
+    } else if is_head {
+        12288
+    } else {
+        8192
+    }
+}
+
+pub fn triples(is_head: bool) -> u64 {
+    if is_head { 1048576 } else { 2097152 }
+}
+
+pub fn draft_bytes(metal: bool, is_head: bool) -> u64 {
+    plain_bytes(metal, is_head) + triples(is_head) / 4 + triples(is_head) * 12
+}
+
+pub fn more_bytes(is_head: bool) -> u64 { triples(is_head) * 4 }
+
+pub fn pack(
+    s: witness.get.file.Safe,
+    mut o: witness.get.file.Out,
+    metal: bool,
+    tokenizer: [u8],
+) -> ()
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { witness.get.file.Failed }
+{
+    o.begin("tokenizer.json", "u8", [tokenizer.len()])
+    o.put_u8(tokenizer)?
+    o.begin("t3.format", "u8", [format(metal).len()])
+    o.put_u8(std.bytes.of_str(format(metal)))?
+    witness.get.t3.front(s, mut o, false)?
+    let drafts: Vec<u64> = []
+    let mores: Vec<u64> = []
+    for i in 0..=LAYERS {
+        let bytes = draft_bytes(metal, i == HEAD)
+        drafts.push(o.reserve("t3.draft.${i}", "u8", [bytes], bytes))
+    }
+    for i in 0..=LAYERS {
+        let bytes = more_bytes(i == HEAD)
+        mores.push(o.reserve("t3.more.${i}", "u8", [bytes], bytes))
+    }
+    let first = 0u64
+    while first <= LAYERS {
+        let group = [i for i in first..std.num.min(first + AT_A_TIME, LAYERS + 1)]
+        let made = std.tasks.par_map(group) { i =>
+            try {
+                if i == HEAD { head(s, metal)? } else { layer(s, i, metal)? }
+            }
+        }
+        for k in 0..group.len() {
+            match made[k] {
+                .Ok(p) => store(p, first + k, mut o, drafts[first + k], mores[first + k], metal)?,
+                .Err(e) => fail witness.get.file.stop("${s.path}: ${e.msg}"),
+            }
+        }
+        first += AT_A_TIME
+    }
+}
+
+fn store(p: Parts, i: u64, mut o: witness.get.file.Out, draft: u64, more: u64, metal: bool) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let end = o.go(draft)
+    o.put(p.plain)?
+    if metal { let _ = o.go(draft + MAC_PAGE) }
+    o.put_u16(p.scales)?
+    o.put_u32(p.words)?
+    let _ = o.go(more)
+    o.put_u32(p.more)?
+    let _ = o.go(end)
+    o.begin("t3.rest.${i}", "u8", [p.low.len() * 4 + p.starts.len() * 4 + p.extra.len()])
+    o.put_u32(p.low)?
+    o.put_u32(p.starts)?
+    o.put_u8(p.extra)?
+}

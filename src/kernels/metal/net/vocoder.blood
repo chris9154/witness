@@ -1,0 +1,104 @@
+namespace witness.kernels
+
+fn mac_vocoder(name: str, can: Can) -> Option<Program> {
+    match name {
+        "voc_conv_1_1" => .Some(mac_voc_conv(can, name, 1, 1)),
+        "voc_conv_3_1" => .Some(mac_voc_conv(can, name, 3, 1)),
+        "voc_conv_3_3" => .Some(mac_voc_conv(can, name, 3, 3)),
+        "voc_conv_3_5" => .Some(mac_voc_conv(can, name, 3, 5)),
+        "voc_conv_7_1" => .Some(mac_voc_conv(can, name, 7, 1)),
+        "voc_conv_7_3" => .Some(mac_voc_conv(can, name, 7, 3)),
+        "voc_conv_7_5" => .Some(mac_voc_conv(can, name, 7, 5)),
+        "voc_conv_11_1" => .Some(mac_voc_conv(can, name, 11, 1)),
+        "voc_conv_11_3" => .Some(mac_voc_conv(can, name, 11, 3)),
+        "voc_conv_11_5" => .Some(mac_voc_conv(can, name, 11, 5)),
+        _ => .None,
+    }
+}
+
+priv fn mac_voc_conv(can: Can, name: str, width: i32, apart: i32) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (out, x, w, bias, alpha, inv, res) = (
+        k.arg(F32),
+        k.table(F32),
+        k.table(F32),
+        k.table(F32),
+        k.table(F32),
+        k.table(F32),
+        k.arg(F32),
+    )
+    let act = k.arg(F32)
+    let (m, c, t, xs, os, slope, post) =
+        (k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_f32(), k.arg_i32())
+    let team = k.team()
+    let t0 = k.add(k.times(k.group_x(), 128), k.times(k.and(team, k.i(3)), 32))
+    let m0 = k.times(k.add(k.times(k.group_y(), 2), k.shr(team, k.i(2))), 16)
+    k.leave_if(k.either(k.ge(t0, t), k.ge(m0, m)))
+    let taps = k.times(c, width)
+    let start = mac_order(mut k, taps, k.times(k.group_x(), 128), 8).start
+    let from = k.skip(x, k.plus(t0, 0 - (width - 1) * apart / 2))
+    let ww = k.skip(w, k.mul(m0, taps))
+    let at = mac_at(mut k)
+    let a = mac_sums(mut k)
+    if width == 1 {
+        mac_chain(mut k, a, start, taps) { k, i => mac_eight(mut k, from, ww, i, xs) }
+        mac_chain(mut k, a, k.i(0), start) { k, i => mac_eight(mut k, from, ww, i, xs) }
+    } else {
+        mac_walk(mut k, a, ww, width, start, taps) { k, tap =>
+            let place = k.add(k.add(k.mul(tap.channel, xs), k.times(tap.tap, apart)), at.column)
+            let e = [k.square_empty() for _ in 0u32..4]
+            for n in 0..4 {
+                let v = k.at_many(k.skip_bytes(from, n * 32), place, 2)
+                mac_fill(mut k, e[n], v)
+            }
+            e
+        }
+    }
+
+    let column = k.add(m0, at.row)
+    let zero = k.f(0.0)
+    mac_each(mut k, a) { k, c8, f8, both =>
+        let row = k.plus(column, c8)
+        let step = k.plus(at.column, f8)
+        let place = k.add(k.add(k.mul(row, os), t0), step)
+        for e in 0u32..2 {
+            k.when(k.lt(k.add(t0, k.plus(step, e.to_i32())), t)) { k =>
+                let i = k.plus(place, e.to_i32())
+                let sum = k.part(both, e)
+                k.when_else(k.eq(post, k.i(VOC_RAW)), { k => k.put(out, i, sum) }) { k =>
+                    let v = k.add(sum, k.at(bias, row))
+                    k.when_else(k.eq(post, k.i(VOC_PLAIN)), { k =>
+                        k.when(k.lt(row, m)) { k => k.put(out, i, v) }
+                    }) { k =>
+                        k.when_else(k.eq(post, k.i(VOC_ELU)), { k =>
+                            k.put(out, i, k.pick(k.gt(v, zero), v, k.expm1(v)))
+                        }) { k =>
+                            k.when_else(k.eq(post, k.i(VOC_LEAKY)), { k =>
+                                k.put(out, i, voc_leaky(mut k, v, slope))
+                            }) { k =>
+                                k.when_else(k.eq(post, k.i(VOC_RESIDUAL)), { k =>
+                                    let y = k.add(v, k.at(res, i))
+                                    k.put(out, i, y)
+                                    k.when(k.is_there(act)) { k =>
+                                        k.put(
+                                            act,
+                                            i,
+                                            voc_snake(mut k, y, k.at(alpha, row), k.at(inv, row)),
+                                        )
+                                    }
+                                }) { k =>
+                                    k.put(
+                                        out,
+                                        i,
+                                        voc_snake(mut k, v, k.at(alpha, row), k.at(inv, row)),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    k.done()
+}

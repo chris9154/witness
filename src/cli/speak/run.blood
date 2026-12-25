@@ -1,0 +1,176 @@
+namespace witness.cli
+
+priv const RANDOM_SEEDS: u64 = 1000000
+
+priv fn fallback(
+    why: str,
+    now: witness.device.choice.Seen,
+    r: Request,
+    from: u64,
+) -> witness.base.Event {
+    notice(witness.base.FALLBACK, witness.device.choice.sentence(why, now, from, r.mode.is_exact()))
+}
+
+priv fn require_possible_device(r: Request) -> () needs { witness.os.Machine } fails { Stop } {
+    let asked = if r.device.is_empty() { witness.device.asked() } else { r.device.clone() }
+    let .Some(kind) = witness.device.named(asked) else { return () }
+    if kind == .Vulkan
+        && std.os.macos()
+        && witness.os.Machine.env("WITNESS_VULKAN_LIB").is_empty()
+    {
+        fail Stop {
+            msg: "A Mac has no Vulkan. This machine can take --device metal or --device cpu",
+        }
+    }
+    if kind == .Metal && !std.os.macos() {
+        fail Stop { msg: "Only a Mac has Metal. This machine can take --device cpu" }
+    }
+}
+
+priv fn able_to_do(r: Request, move c: witness.device.choice.Choice) -> witness.device.choice.Choice
+    fails { Stop }
+{
+    let does_more_than_speak = r.command == .Voice || r.command == .Convert
+    if c.on.kind != .Metal || !does_more_than_speak { return c }
+    if !r.device.is_empty() {
+        fail Stop {
+            msg: "Apple's GPU only speaks yet. Leave out --device metal, and the processor does this",
+        }
+    }
+    let witness.device.choice.Choice { why, .. } = move c
+    witness.device.choice.Choice { on: witness.device.choice.Seen { kind: .Cpu }, why: why }
+}
+
+priv fn device_in_turn(r: Request, held: witness.os.Held) -> witness.device.choice.Seen
+    needs { witness.device.Drivers, Report }
+    fails { Stop, witness.device.Error }
+{
+    require_possible_device(r)?
+    let choice = able_to_do(r, witness.device.choice.in_turn(held, r.device, r.card)?)?
+    if !choice.why.is_empty() { Report.tell(fallback(choice.why, choice.on, r, 0)) }
+    choice.on.clone()
+}
+
+priv fn processor_instead(r: Request, e: Stop, first_line: u64) -> witness.device.choice.Seen
+    needs { witness.os.Machine, Report }
+    fails { Stop }
+{
+    if witness.device.choice.strict(r.device, r.card) {
+        fail Stop {
+            msg: if e.msg.contains(witness.device.guard.WITHOUT) {
+                e.msg.clone()
+            } else {
+                "${e.msg}. The processor can do it, too: --device cpu"
+            },
+            reason: e.reason,
+        }
+    }
+    let next = witness.device.choice.Seen { kind: .Cpu }
+    let why = if e.reason is .DeviceLost { witness.device.choice.LOST } else { e.msg.clone() }
+    Report.tell(fallback(why, next, r, if first_line > 0 { first_line + 1 } else { 0 }))
+    next
+}
+
+priv fn seeded(r: Request) -> Request needs { std.sys.Random, Report } {
+    let done = r.clone()
+    if r.seed.was_given || r.command == .Load { return done }
+    done.seed.value = try { std.rand.below(RANDOM_SEEDS)? } catch { std.os.Errno { .. } => 0 }
+    Report.tell(witness.base.Event {
+        event: "seed",
+        text: "${done.seed.value}",
+        message: "seed ${done.seed.value}",
+    })
+    done
+}
+
+priv fn run_speech(asked: Request, tl: witness.base.timeline.Timeline) -> ()
+    needs { Commands, std.sys.Random }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    let r = asked.clone()
+    let loads_only = r.command == .Load
+    let reading = reading_of(r)?
+    if !loads_only {
+        r.output = absolute(r.output)
+        check_output(r.output, [".wav", ".f32"])?
+    }
+    require_named_model(r)?
+    if r.is_small() {
+        let warning = turbo_warning(r.model, r.given_settings)
+        if !warning.is_empty() { std.sys.Stdio.eprintln(warning) }
+    }
+    if r.command == .Speak && reading.script.lines.is_empty() {
+        fail Stop { msg: "Provide some text to speak" }
+    }
+    r = seeded(r)
+    seeds_fit(r.seed, reading.script.lines.len())?
+    tl.add(witness.base.timeline.ARGS, 1)
+    defer {
+        if r.timeline { std.sys.Stdio.eprintln(tl.report()) }
+    }
+    let held = witness.device.hold()?
+    let failure: Option<Stop> = try {
+        speak_held(r, move reading, held, tl)?
+        .None
+    } catch {
+        Stop { msg, code, reason, option } => .Some(Stop { msg, code, reason, option }),
+        witness.device.Error { op, code, msg, kind } => .Some(device_stop(op, code, msg, kind)),
+        witness.pack.PackError { path, msg } => .Some(missing_pack(r, path, msg)),
+    }
+    if failure is .Some(stop) {
+        let_signals_after(held, stop)
+        fail stop.clone()
+    }
+    witness.os.Machine.let_signals(held)
+}
+
+priv fn speak_held(
+    r: Request,
+    move reading: Reading,
+    held: witness.os.Held,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { Commands }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    let loads_only = r.command == .Load
+    let parts = if loads_only { Parts {} } else { reserve_parts(r.output)? }
+    defer parts.remove()
+    if reading.script.lines.len() > 1 { let _ = witness.device.awake.stay() }
+    require_files(r)?
+    let progress = Progress { on: device_in_turn(r, held)? }
+    let job = Job {
+        request: r.clone(),
+        reading: move reading,
+        goal: if loads_only { .LoadOnly } else { .WriteFile },
+        parts: parts.clone(),
+    }
+    speak_until_done(mut job, mut progress, held, tl)?
+}
+
+priv fn speak_until_done(
+    mut job: Job,
+    mut progress: Progress,
+    held: witness.os.Held,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { Commands }
+    fails { Stop, witness.device.Error }
+{
+    loop {
+        let .Err(e) = speak_verified(job, mut progress, held, tl)? else { return () }
+        if e.reason is .TooLongForOnePiece {
+            job.reading = reading_in_parts(job.request)
+            progress.written = Written {}
+            seeds_fit(job.request.seed, job.reading.script.lines.len())?
+            let _ = witness.device.awake.stay()
+            continue
+        }
+        if !e.another_device_can() || progress.on.kind == .Cpu { fail e.clone() }
+        let failed = progress.on.kind
+        progress.on = processor_instead(job.request, e, progress.written.lines)?
+        if failed.is_card() { witness.device.choice.free_card() }
+        job.request = with_own_weights(job.request, progress.on.kind)?
+        witness.device.go_on(held)?
+    }
+}

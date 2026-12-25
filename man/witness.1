@@ -1,0 +1,1034 @@
+.Dd December 24, 2026
+.Dt WITNESS 1
+.Os
+.Sh NAME
+.Nm witness
+.Nd Chatterbox text to speech as one standalone program
+.Sh SYNOPSIS
+.Nm
+.Op Ar options
+.Fl o Ar out.wav
+.Ar text
+.Nm
+.Op Ar options
+.Fl o Ar out.wav
+.Fl Fl file Ar text.txt
+.Nm
+.Cm convert
+.Op Fl Fl voice Ar voice
+.Op Fl Fl seed Ar n
+.Op Fl Fl device Ar device
+.Op Fl Fl card Ar name
+.Op Fl Fl threads Ar n
+.Op Fl Fl timeline
+.Op Fl Fl events
+.Fl o Ar out.wav
+.Ar recording
+.Nm
+.Cm voice
+.Op Fl Fl model Ar model
+.Op Fl Fl exaggeration Ar x
+.Op Fl Fl no-norm-loudness
+.Op Fl Fl device Ar device
+.Op Fl Fl card Ar name
+.Op Fl Fl threads Ar n
+.Op Fl Fl events
+.Fl o Ar out.pt
+.Ar recording
+.Nm
+.Cm watermark
+.Ar recording
+.Nm
+.Cm get
+.Op Fl Fl device Ar device
+.Op Fl Fl fast
+.Op Fl Fl events
+.Ar model ...
+.Nm
+.Cm get
+.Fl Fl from Ar path
+.Op Fl Fl device Ar device
+.Op Fl Fl events
+.Ar model
+.Nm
+.Cm serve
+.Op Fl Fl port Ar n
+.Op Fl Fl device Ar device
+.Op Fl Fl card Ar name
+.Op Fl Fl no-open
+.Nm
+.Cm devices
+.Op Fl Fl device Ar device
+.Op Fl Fl card Ar name
+.Op Fl Fl events
+.Nm
+.Fl Fl check
+.Op Ar options
+.Nm
+.Fl Fl load-only
+.Op Ar options
+.Nm
+.Fl Fl version
+.Nm
+.Fl Fl help
+.Sh DESCRIPTION
+.Nm
+turns text into speech with the models of Chatterbox by Resemble AI.
+It needs neither Python nor PyTorch.
+The speech is written to a WAV file with 24000 samples per second, 16 bits and
+one channel.
+.Pp
+The commands are:
+.Bl -tag -width Ds
+.It Ar text
+Speak
+.Ar text ,
+or the contents of the UTF-8 file named by
+.Fl Fl file .
+.It Cm convert
+Repeat the speech in
+.Ar recording
+in another voice.
+It takes only the options shown above, so
+.Fl Fl exact
+and
+.Fl Fl fast
+are refused.
+So is a recording that is too long to convert in one piece, and the message says
+how long it can be.
+.It Cm voice
+Save the voice of
+.Ar recording
+in a file that
+.Fl Fl voice
+takes.
+Chatterbox reads files that end in
+.Pa .pt ;
+.Pa .cbv ,
+short for Chatterbox voice, is this program's own format.
+.It Cm watermark
+Look for Resemble AI's watermark in
+.Ar recording .
+Prints 1.0 if the detector's score is above 0.5, 0.0 if not, and nan for
+silence.
+The detector can also print 1.0 for a recording without the watermark.
+A recording shorter than about 33 milliseconds is refused.
+.It Cm get
+Download a model and prepare it for this program.
+See
+.Sx MODELS .
+.It Cm serve
+Open a page in the browser, and answer requests from other programs.
+See
+.Sx SERVER .
+.It Cm devices
+Show the devices in this computer, what each one lacks, and which one would be
+used.
+.It Fl Fl check
+Show which models are installed, and check what the same command without
+.Fl Fl check
+would open for the same text and voice, without speaking.
+The files of the model are compared with their known size and SHA-256, and the
+built-in voice too if it would speak.
+For a voice of your own, and what the program keeps of it, only the format is
+checked.
+.It Fl Fl version
+Print the version, the commit and the identifier of the GPU kernels.
+.It Fl Fl help , Fl h
+Print a summary of the options.
+.El
+.Pp
+A long option that takes a value can be written as
+.Fl Fl option Ar value
+or
+.Fl Fl option Ns = Ns Ar value .
+Anything after
+.Fl Fl
+is text, not an option.
+The text has to be a single argument, so put it in quotes.
+To speak a single word that is also a command, put it after
+.Fl o Ar out.wav .
+.Sh OPTIONS
+.Ss Input and output
+.Bl -tag -width Ds
+.It Fl o , Fl Fl output Ar file
+Write the speech to
+.Ar file .
+The folder is created if necessary, and an existing file is never overwritten.
+The name has to end in
+.Pa .wav
+or
+.Pa .f32 .
+A
+.Pa .f32
+file holds the samples as 32-bit floating point numbers, little-endian and
+without a header.
+.It Fl Fl file Ar file
+Speak the text in
+.Ar file .
+With
+.Fl Fl file Cm -
+the text is read from standard input.
+.It Fl Fl voice Ar voice
+Speak in this voice:
+a recording, a voice file, or the name of a recording in the folder of voices,
+so that
+.Ar narrator
+means
+.Pa narrator.wav
+there.
+Use about ten seconds of clear speech by one person.
+Turbo and Nano need more than 5 seconds and use up to 15.
+The rest of a longer recording still has a small influence on the voice.
+Without this option you hear the built-in voice.
+.It Fl Fl seed Ar n
+Start the random numbers from
+.Ar n ,
+a whole number from \-9223372036854775808 to 18446744073709551615.
+The same seed gives the same speech on the same device with the same settings.
+In the fast way, the result can change if much less memory is free.
+Each further sentence uses the next number.
+Without this option the program picks a seed and prints it.
+.El
+.Ss Model and language
+.Bl -tag -width Ds
+.It Fl Fl model Ar model
+Speak with
+.Ar model .
+The default is
+.Cm v3 .
+See
+.Sx MODELS .
+.It Fl Fl language Ar code
+The language of the text, for
+.Cm v3
+and
+.Cm v2 .
+The default is
+.Cm en .
+.Cm none
+leaves the model without a hint about the language.
+See
+.Sx LANGUAGES .
+.It Fl Fl weights Ar path
+Speak with a fine-tuned model.
+.Ar path
+is the
+.Pa .safetensors
+file of the language model (T3), or a folder that holds it under Chatterbox's
+name, such as
+.Pa t3_cfg.safetensors
+for
+.Cm english .
+Its weights have to be float32, with any LoRA merged into them.
+If the folder has other files under Chatterbox's names, they are used too.
+Whatever is missing comes from the published
+.Fl Fl model ,
+which can start a download.
+.It Fl Fl vocoder Cm v1 | v3
+Use the older or the newer of Chatterbox's vocoders, the network that turns
+spectra into sound.
+The default is the one the model was published with.
+Turbo and Nano do not have this option.
+.El
+.Ss Exact or fast
+.Bl -tag -width Ds
+.It Fl Fl exact
+Give Chatterbox's own result, byte for byte, with the built-in voices and on
+every device.
+The reference is a run of Chatterbox in PyTorch 2.9.1 with the same model, text,
+settings and seed.
+PyTorch rounds differently on different hardware, so Chatterbox on another
+computer can give slightly different bytes.
+See
+.Sx CAVEATS
+for what is not covered.
+The pace is 1 unless
+.Fl Fl pace
+says otherwise, and the text is spoken in one piece.
+A text that takes longer than 40 seconds is spoken in parts, and a message says
+so.
+Each part then takes the next seed and is what Chatterbox makes of it.
+.It Fl Fl fast
+Speak the same text in the same voice with less computation.
+.Fl Fl fast
+nearly always speaks the same take as
+.Fl Fl exact ;
+it does not check every token.
+The bytes differ.
+If a processor has too little free memory to check the words, a message says so.
+This is for English.
+Text in another language is spoken the exact way.
+.It Fl Fl sound Ar way
+Choose only how the sound is made, for comparisons:
+.Cm original ,
+.Cm fast ,
+.Cm two-steps ,
+.Cm two-steps-kept
+or
+.Cm turbo .
+The last three need
+.Ql witness get flow_turbo .
+Not for Turbo and Nano.
+.El
+.Pp
+Without
+.Fl Fl exact
+and
+.Fl Fl fast ,
+English is spoken the fast way and every other language the exact way, both at a
+pace of 0.9.
+.Ss Speech
+.Bl -tag -width Ds
+.It Fl Fl pace Ar x
+How fast to speak, from 0.6 (slow) to 1.5 (fast).
+Pitch and voice stay the same.
+1 is Chatterbox's own pace.
+The default is 0.9, and 1 with
+.Fl Fl exact .
+.It Fl Fl exaggeration Ar x
+How expressive the speech is.
+0.25 is calm, 1 and more is dramatic.
+The default is 0.5.
+.It Fl Fl cfg-weight Ar x
+The strength of the guidance, which keeps the speech close to the text and the
+voice.
+0 switches it off, and negative values are refused.
+The default is 0.5.
+.It Fl Fl temperature Ar x
+How much varies from seed to seed.
+The default is 0.8.
+0 is refused, except by Turbo and Nano, which ignore it.
+For the likeliest sound each time use
+.Fl Fl top-p Cm 0 .
+.It Fl Fl repetition-penalty Ar x
+How much to avoid repetition.
+It has to be above 0, and 1 is no penalty.
+The default is 1.2.
+.It Fl Fl min-p Ar x
+Leave out sounds that are less likely than this share of the likeliest one, from
+0 (off) to 1.
+The default is 0.05.
+.It Fl Fl top-p Ar x
+Keep only the likeliest sounds that make up this share, from 0 to 1 (off).
+The default is 1, and 0.95 for Turbo and Nano.
+.It Fl Fl top-k Ar n
+Keep only the
+.Ar n
+likeliest sounds.
+Only for Turbo and Nano.
+The default is 1000.
+.It Fl Fl no-norm-loudness
+Leave the loudness of a new voice as it is.
+Only for Turbo and Nano.
+.It Fl Fl whole
+Speak the text in one piece instead of sentence by sentence.
+A text that could take longer than 40 seconds is spoken in sentences all the
+same, unless
+.Fl Fl exact
+is given.
+The limit is 300 text tokens, or 500 characters for Turbo and Nano.
+With
+.Fl Fl exact ,
+more than 500 text tokens are an error.
+Turbo and Nano speak the first 1024 tokens, as Chatterbox does, and a message
+says that the rest is left out.
+The exit status is 0 then.
+A single piece ends after 40 seconds of speech at pace 1, even in the middle of
+a word.
+.El
+.Pp
+Turbo and Nano ignore
+.Fl Fl exaggeration ,
+.Fl Fl cfg-weight
+and
+.Fl Fl min-p ,
+as in Chatterbox.
+.Ss Device
+.Bl -tag -width Ds
+.It Fl Fl device Ar device
+Use this device or fail:
+.Bl -tag -width vulkan
+.It Cm vulkan
+a graphics card, on Linux and Windows
+.It Cm metal
+the GPU of a Mac
+.It Cm cpu
+the processor
+.El
+.Pp
+Without this option the program takes the first of these that works.
+If a graphics card or a Mac's GPU then cannot do the work, the processor takes
+over where it can, and a message says so.
+For
+.Cm v3
+it needs its own files:
+.Ql witness get v3 --device cpu .
+.Fl Fl device ,
+.Fl Fl card
+and their environment variables switch this off.
+.Pp
+.Cm vulkan
+needs Vulkan 1.2 with 64-bit integers, 8-bit and 16-bit storage buffers,
+timeline semaphores and buffer device addresses, and workgroups of 512
+invocations with 32 KiB of shared memory.
+.Nm Cm devices
+names what a card lacks.
+.Pp
+.Cm metal
+only speaks.
+For
+.Cm convert
+and
+.Cm voice
+a Mac uses the processor, and
+.Fl Fl device Cm metal
+is refused.
+.It Fl Fl card Ar name
+Use the graphics card with
+.Ar name
+in its name.
+Without this option the program takes a separate card before other kinds, and of
+several the one with the most memory.
+A graphics chip inside a processor is used only with this option or with
+.Fl Fl device Cm vulkan .
+.It Fl Fl threads Ar n
+Use this many threads of the processor, from 1 to 256.
+The default is one for each core, and on a Mac one for each performance core
+except one.
+.El
+.Ss Diagnostics
+.Bl -tag -width Ds
+.It Fl Fl timeline
+Print how long each part of the work took.
+.It Fl Fl events
+Write JSON to standard error instead of messages, one object on each line.
+Only
+.Li event
+is in every object; ignore events and fields you do not know.
+.Li message
+is the sentence for people.
+.Li starts
+gives a sentence, counted from 1, as
+.Li line
+and its first sample in the file as
+.Li at .
+A run that fails ends with
+.Li error ,
+which has a
+.Li code .
+.Cm devices
+writes one object to standard output instead, with the device as
+.Li kind
+and
+.Li title .
+.It Fl Fl first-soon
+Give the first sentence priority, so that it can be heard sooner.
+The whole text can take longer.
+.It Fl Fl load-only
+Do everything up to the first sentence and stop.
+Needs neither a text nor
+.Fl o .
+.El
+.Ss Options of get
+.Bl -tag -width Ds
+.It Fl Fl device Ar device
+Prepare the files for this device instead of the one that would speak.
+.Cm v3
+needs different files for the processor and for a GPU.
+.It Fl Fl fast
+With
+.Fl Fl device Cm cpu ,
+leave out the weights of
+.Cm v3
+that only the exact way needs.
+After that you can only speak the fast way, which only English uses by default.
+.It Fl Fl from Ar path
+Make the model from files you already have, as described at
+.Fl Fl weights ,
+and print the folder with the result.
+.El
+.Ss Options of serve
+.Bl -tag -width Ds
+.It Fl Fl port Ar n
+Listen on this port, or on one of the next 19 if it is taken.
+0 takes any free port.
+The default is 7860.
+.It Fl Fl no-open
+Do not open the browser.
+.It Fl Fl device , Fl Fl card
+The device to use unless the page or a request names another.
+.El
+.Sh MODELS
+.Bl -column "es-mx-latam" "English, small, with tags" "download" -compact
+.It Sy Name Ta Sy Speaks Ta Sy Download
+.It v3 Ta 23 languages, the default Ta 3.3 GB
+.It v2 Ta 23 languages Ta 3.3 GB
+.It english Ta English Ta 3.2 GB
+.It turbo Ta English, with tags Ta 3.0 GB
+.It nano Ta English, with tags, smallest Ta 2.0 GB
+.It zh-cmn Ta Mandarin Chinese Ta 3.3 GB
+.It hi Ta Hindi Ta 3.2 GB
+.It es-es Ta Spanish of Spain Ta 3.2 GB
+.It es-mx-latam Ta Spanish of Latin America Ta 3.2 GB
+.It pt-br Ta Portuguese of Brazil Ta 3.2 GB
+.It pt-pt Ta Portuguese of Portugal Ta 3.2 GB
+.El
+.Pp
+.Fl Fl model
+also takes Chatterbox's names
+.Cm multilingual-v3 ,
+.Cm multilingual-v2
+and
+.Cm multilingual ,
+which is
+.Cm v2 .
+.Cm get
+also takes
+.Cm convert ,
+which downloads only what
+.Nm Cm convert
+needs, and the name of a single file.
+.Pp
+.Cm get
+downloads from Hugging Face, PyPI and GitHub with
+.Xr curl 1 ,
+says first how much it will download, and compares every file with a known
+SHA-256.
+Files that are already in the cache of Hugging Face's library are used from
+there.
+Before it starts, it prints how much disk space it needs while it works, and
+stops if less than that and 200 MB more are free.
+.Cm v3
+needs 4.5 GB in all for a graphics card, 5.6 GB for a Mac's GPU and 6.1 GB for
+the processor.
+A Mac that lacks the GPU kernels, or whose GPU fails the check at the end, gets
+the files for the processor as well, which takes about 9.2 GB.
+.Ql witness get v3 --device cpu
+avoids that.
+After an interruption the same command continues.
+.Ev HF_HUB_OFFLINE
+forbids downloads.
+On a Mac it also tries the GPU at the end.
+.Pp
+Turbo and Nano turn these tags in the text into sounds:
+.Ql [laugh] ,
+.Ql [chuckle] ,
+.Ql [sigh] ,
+.Ql [gasp] ,
+.Ql [cough] ,
+.Ql [clear throat] ,
+.Ql [sniff] ,
+.Ql [groan] ,
+.Ql [shush] .
+These change how the text is spoken:
+.Ql [angry] ,
+.Ql [fear] ,
+.Ql [surprised] ,
+.Ql [whispering] ,
+.Ql [advertisement] ,
+.Ql [dramatic] ,
+.Ql [narration] ,
+.Ql [crying] ,
+.Ql [happy] ,
+.Ql [sarcastic] .
+Write them in lowercase.
+.Pp
+On a graphics card,
+.Cm v3
+in the exact way needs about 5.6 GB of free memory, or 4.1 GB if it may take
+longer.
+.Nm Fl Fl check
+prints the number for the model, the options and the Vulkan card in use.
+On the processor,
+.Cm v3
+in the exact way uses about 3.1 GB of memory for a short sentence and up to
+4.3 GB for a long one.
+.Sh LANGUAGES
+.Cm v3
+and
+.Cm v2
+speak
+Arabic (ar), Chinese (zh), Danish (da), Dutch (nl), English (en), Finnish (fi),
+French (fr), German (de), Greek (el), Hebrew (he), Hindi (hi), Italian (it),
+Japanese (ja), Korean (ko), Malay (ms), Norwegian (no), Polish (pl),
+Portuguese (pt), Russian (ru), Spanish (es), Swahili (sw), Swedish (sv) and
+Turkish (tr).
+.Pp
+Japanese is read with the dictionary IPADIC, not with the one that Chatterbox
+uses, so words with several readings can be read differently.
+.Sh TEXT
+A text is spoken sentence by sentence.
+One WAV file can hold about 24.8 hours of speech.
+.Bl -bullet
+.It
+A line break ends a sentence, except in a paragraph whose lines are all wrapped
+at the same width.
+.It
+At pace 1 there is a pause of 0.19 seconds between two sentences, and 0.4
+seconds more where an empty line ends a paragraph.
+Another pace makes the pauses longer or shorter.
+.It
+A long sentence is divided near a pause.
+The limit is 235 characters, fewer in Chinese, Japanese and Korean.
+.It
+A very short line is spoken together with its neighbor.
+.It
+A line without letters and digits is left out.
+.It
+In a WAV file of several sentences, one that comes out silent is spoken again
+with other seeds, up to three times.
+If it stays silent, there is a pause in its place and the exit status is 3.
+If no sentence can be heard, that is an error and there is no file.
+.El
+.Pp
+Ctrl-C stops the program and leaves no file.
+While files for the processor are made because a GPU has failed with
+.Fl Fl weights ,
+it takes effect when they are done.
+.Sh RECORDINGS
+These formats are recognized by their contents, not by their names:
+WAV with 8, 16, 24 or 32 bits, 32-bit or 64-bit floating point, A-law, mu-law or
+IMA ADPCM;
+FLAC with one or two channels of 16 or 24 bits;
+MP3;
+Ogg with Vorbis or Opus;
+MP4, m4a and MOV with AAC-LC or Apple Lossless;
+AAC;
+WebM and Matroska with Opus or AAC;
+AIFF, CAF, AU, W64 and RF64.
+.Pp
+HE-AAC is read without the upper half of its frequencies, so a voice from it can
+sound duller.
+WMA, WavPack, MP2 and WebM with Vorbis are not read.
+.Pp
+A new recording is analyzed once, and the result is kept with the models.
+.Sh SERVER
+.Nm Cm serve
+prints its address, opens the page and runs until Ctrl-C.
+It accepts connections only from the same computer and has no password.
+.Pp
+Other programs can send OpenAI's request
+.Ql POST /v1/audio/speech
+with a JSON object:
+.Bl -tag -width response_format
+.It Cm input
+The text.
+Required.
+.It Cm model
+A model as for
+.Fl Fl model .
+.Ql tts-1 ,
+.Ql tts-1-hd
+and
+.Ql gpt-4o-mini-tts ,
+also with a date behind them, mean the default model, and so does no
+.Cm model .
+.It Cm voice
+The name of a recording in the folder of voices, or of one that was added on the
+page.
+Without it, or with
+.Ql default ,
+the built-in voice speaks.
+OpenAI's names, such as
+.Ql alloy ,
+mean the built-in voice too, unless a recording has that name.
+An object with the name in
+.Li id
+is also accepted.
+.It Cm response_format
+.Cm wav
+(the default, where OpenAI's is mp3),
+.Cm pcm ,
+.Cm mp3 ,
+.Cm opus ,
+.Cm aac
+or
+.Cm flac .
+.Cm pcm
+is 16 bits, little-endian, 24000 samples per second, without a header.
+.It Cm speed
+The pace, from 0.6 to 1.5.
+.It Cm language
+A language code.
+.It Cm seed
+A whole number, or a string with one.
+.It Cm device
+As for
+.Fl Fl device ,
+or
+.Ql card:NAME .
+.It Cm exact
+.Cm true
+for
+.Fl Fl exact ,
+.Cm false
+for
+.Fl Fl fast .
+.El
+.Pp
+Other fields and the API key are ignored, but
+.Cm stream_format
+.Ql sse
+is refused.
+The request needs a
+.Li Content-Length
+and can have up to 2 MiB.
+A text of several sentences is sent while it is made, if the request is
+HTTP/1.1.
+If the speech fails after that has begun, the answer breaks off.
+A sentence that stays silent becomes a pause, and the answer is still a success.
+The header
+.Li X-Witness-Model
+of the answer names the model, and
+.Li X-Witness-Voice
+is there if the built-in voice speaks.
+.Pp
+One speech is made at a time.
+Up to 40 requests can be in progress, including those that wait.
+An error is a JSON object as OpenAI sends it, with one of these statuses:
+.Bl -tag -width 500 -compact
+.It 400
+a field is wrong
+.It 429
+too many requests are waiting
+.It 500
+the speech could not be made
+.El
+A request that is refused before its body is read gets plain text: 400 if it is
+malformed, 403 if it comes from another web page or names another host, 408 if
+it comes too slowly, 411 without a length, 413 or 431 if its body or its head is
+too large.
+.Pp
+.Ql GET /
+is the page.
+The paths below
+.Ql /api/
+belong to the page, and may change with every version.
+Recordings can have up to 64 MiB there, and one that is added as a voice can
+last up to ten minutes.
+An added voice cannot be deleted there while unfinished speech needs it.
+The page keeps its texts and speech in the folder
+.Pa page/takes
+and added voices in
+.Pa page/voices .
+When the speech exceeds 1 GiB, the oldest is deleted.
+Speech for other programs is deleted once it is sent.
+.Sh PYTHON
+The package in the folder
+.Pa python
+of the repository has the classes of Chatterbox that speak and convert, with the
+same arguments and defaults for
+.Li generate .
+It needs Python 3.10 or later.
+It runs the program that
+.Ev WITNESS
+names, else the one in the
+.Pa build
+folder of its repository, else the one in
+.Ev PATH .
+.Li from_pretrained
+downloads a model that is missing.
+.Bl -tag -width Ds
+.It Li witness.tts.ChatterboxTTS
+English
+.It Li witness.tts_turbo.ChatterboxTurboTTS
+Turbo, and Nano with
+.Li nano=True
+.It Li witness.mtl_tts.ChatterboxMultilingualTTS
+23 languages.
+As in Chatterbox,
+.Cm v2
+speaks unless
+.Li t3_model="v3"
+is given.
+A model for one language has the name of its file, such as
+.Li t3_model="t3_hi.safetensors" .
+.It Li witness.vc.ChatterboxVC
+A recording in another voice
+.El
+.Pp
+.Li python -m witness Ar program.py
+runs a program that imports these classes from
+.Li chatterbox ,
+and
+.Li python -m witness -m Ar module
+runs a module.
+.Pp
+Differences from Chatterbox:
+.Bl -bullet
+.It
+.Li generate
+of the classes that speak also takes
+.Li exact= ,
+.Li fast=
+and
+.Li pace= .
+.Li witness.exact()
+chooses the exact way for all further calls,
+.Li witness.exact(False)
+the fast one, and
+.Li witness.exact(None)
+the default.
+An argument counts more than this function, and
+.Li fast=False
+is the same as
+.Li exact=True .
+The pace is 1 in the exact way that was asked for and 0.9 otherwise, unless
+.Li pace=
+is given.
+.It
+The result is a PyTorch tensor if PyTorch is installed, else a NumPy array, in
+both cases float32 with the shape
+.Li (1, samples) .
+.It
+Each call starts the program, so no model stays in memory between two calls.
+.It
+The devices
+.Li cuda ,
+.Li mps
+and
+.Li auto
+mean the best device of the computer, but
+.Li mps
+means the processor where there is no Mac.
+.Li cpu
+means the processor, but under
+.Li python -m witness
+the best device.
+.Ev WITNESS_DEVICE
+counts more than either.
+.It
+.Li torch.manual_seed
+counts, and without PyTorch
+.Li witness.manual_seed .
+The first speech after it is the same as in Chatterbox with
+.Li exact=True ,
+except where
+.Sx CAVEATS
+says otherwise.
+Each further one uses the next seed, so it is another reading.
+.Li torch.cuda.manual_seed
+alone has no effect.
+.It
+The text is spoken as with
+.Fl Fl whole ,
+with the same limits.
+A long text is divided into sentences, but not with
+.Li exact=True :
+divide it yourself then.
+.It
+.Li cfg_weight=0
+works in English, where Chatterbox fails.
+.It
+.Li from_local
+also takes a folder with a fine-tuned model, and then speaks with that.
+The attributes
+.Li t3 ,
+.Li s3gen ,
+.Li ve ,
+.Li tokenizer
+and
+.Li watermarker ,
+the method
+.Li norm_loudness
+and loading a LoRA into
+.Li t3
+do not exist.
+.El
+.Sh ENVIRONMENT
+Options override these variables.
+.Bl -tag -width Ds
+.It Ev WITNESS_MODELS
+The folder of the models.
+.It Ev WITNESS_VOICES
+The folder of recordings that
+.Fl Fl voice
+finds by name.
+.It Ev WITNESS_PAGE
+The folder in which
+.Cm serve
+keeps speech and added voices.
+.It Ev WITNESS_KERNELS
+The folder of the GPU kernels for Macs.
+The default is
+.Pa kernels
+beside the program.
+If it is missing, the processor speaks and a message says so.
+.It Ev WITNESS_DEVICE
+As
+.Fl Fl device .
+.Cm auto
+is the default.
+.It Ev WITNESS_CARD
+As
+.Fl Fl card .
+.It Ev WITNESS_THREADS
+As
+.Fl Fl threads .
+.It Ev WITNESS_EXACT
+1 is
+.Fl Fl exact .
+0 is the fast way, also for other languages than English.
+.It Ev WITNESS_WHOLE
+0 speaks sentence by sentence also with
+.Fl Fl exact .
+.It Ev WITNESS_LOCK_WAIT
+How many seconds to wait while another
+.Nm
+uses the graphics card.
+The default is 120, and 3600 under
+.Cm serve .
+.It Ev WITNESS_VULKAN_LIB
+The path of another Vulkan loader instead of the system's.
+The card is checked in the same way.
+.It Ev WITNESS
+The path of the program, for the Python package.
+.It Ev HF_HUB_CACHE , HF_HOME
+Where Hugging Face's library keeps its files.
+.Cm get
+uses what it finds there.
+.It Ev HF_HUB_OFFLINE
+.Cm 1 ,
+.Cm on ,
+.Cm yes
+or
+.Cm true
+forbids downloads, for the program and the Python package.
+.It Ev XDG_CACHE_HOME
+The folder for compiled Vulkan kernels on Linux, instead of
+.Pa ~/.cache .
+.It Ev XDG_RUNTIME_DIR
+The folder of the lock that lets one
+.Nm
+at a time use a graphics card on Linux.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa ~/.local/share/witness/models
+Models, with
+.Pa LICENSES.txt
+beside them.
+Their files end in
+.Pa .cbw ,
+short for Chatterbox weights.
+The voices of recordings are in
+.Pa voices ,
+fine-tuned models in
+.Pa own .
+.It Pa ~/.local/share/witness/voices
+Recordings for
+.Fl Fl voice .
+.It Pa ~/.local/share/witness/page
+Texts, speech and added voices of the page.
+.It Pa ~/.cache/witness
+Compiled Vulkan kernels on Linux.
+.It Pa $XDG_RUNTIME_DIR/witness.lock
+The lock for the graphics card.
+Without that variable it is in
+.Pa /run/user/UID
+or
+.Pa /tmp ,
+and on Windows in
+.Pa %TEMP% .
+.El
+.Pp
+On Windows these are
+.Pa models ,
+.Pa voices ,
+.Pa page
+and
+.Pa cache
+in
+.Pa %LOCALAPPDATA%\ewitness .
+.Sh EXIT STATUS
+.Bl -tag -width Ds
+.It 0
+Success.
+A command that writes a speech or a voice prints its path on standard output.
+All messages are on standard error.
+.It 1
+An error.
+No speech or voice file was written.
+.It 2
+Wrong arguments.
+.It 3
+The file was written, but one or more sentences stayed silent.
+.It 128+n
+Stopped by signal
+.Ar n ,
+such as 130 after Ctrl-C.
+.Cm serve
+ends with 0 instead.
+.El
+.Sh EXAMPLES
+Download the default model and speak:
+.Bd -literal -offset indent
+witness get v3
+witness "The ferry leaves at seven." -o ferry.wav
+.Ed
+.Pp
+Get Chatterbox's own bytes:
+.Bd -literal -offset indent
+witness --exact --seed 42 "Hello." -o hello.wav
+.Ed
+.Pp
+With
+.Cm v3 ,
+the SHA-256 of this file is
+.Li eb1a2d920f22b3f8dfba0cf52aefb676aa73a65c9088d5edff8a79d6313586d4 .
+.Pp
+Speak German in the voice of a recording:
+.Bd -literal -offset indent
+witness --language de --voice me.wav "Guten Morgen." -o morgen.wav
+.Ed
+.Pp
+Laugh with Turbo.
+Single quotes keep the shell from reading the exclamation mark:
+.Bd -literal -offset indent
+witness get turbo
+witness --model turbo '[laugh] We won!' -o won.wav
+.Ed
+.Pp
+Speak a book on the processor with four threads:
+.Bd -literal -offset indent
+witness get v3 --device cpu
+witness --file book.txt --device cpu --threads 4 -o book.wav
+.Ed
+.Pp
+Speak with a fine-tuned English model:
+.Bd -literal -offset indent
+witness --model english --weights t3_cfg.safetensors "Hello." -o tuned.wav
+.Ed
+.Pp
+Ask for an MP3 file, while
+.Nm Cm serve
+runs in another terminal:
+.Bd -literal -offset indent
+curl --fail http://127.0.0.1:7860/v1/audio/speech \e
+  -H 'Content-Type: application/json' \e
+  -d '{"input": "Hello.", "response_format": "mp3"}' -o hello.mp3
+.Ed
+.Sh SEE ALSO
+.Lk https://github.com/chris9154/witness
+.Pp
+.Lk https://github.com/resemble-ai/chatterbox
+.Sh AUTHORS
+.An The Witness authors .
+The models, the method and the watermark are the work of Resemble AI.
+.Sh CAVEATS
+All speech carries Resemble AI's watermark, which cannot be switched off.
+.Pp
+.Fl Fl exact
+does not promise Chatterbox's bytes for a voice from a recording, for
+.Cm convert ,
+for Japanese, for a pace other than 1, or for a
+.Fl Fl sound
+other than
+.Cm original .
+With a voice file it does if Chatterbox made the file.
+.Pp
+The Windows program has not been tested on Windows itself, nor any graphics card
+from NVIDIA or Intel.
+.Pp
+Use somebody's voice only with their consent.

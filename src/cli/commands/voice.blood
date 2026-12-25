@@ -1,0 +1,115 @@
+namespace witness.cli
+
+priv fn run_voice(r: Request) -> ()
+    needs {
+        witness.device.Drivers,
+        witness.os.Io,
+        std.tasks.Tasks,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Stdio,
+        std.os.Libc,
+        Report,
+    }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    let output = absolute(r.output)
+    check_output(output, [".pt", ".cbv"])?
+    let found = prepared_voice(r)?
+    let voice = match found.new {
+        .None => read_voice(r, found.pack)?,
+        .Some(heard) => {
+            let made = make_voice(r, heard)?
+            store_voice(made, r, found.pack)
+            made
+        },
+    }
+    let exaggeration = exaggeration_of(r)?
+    publish(
+        output,
+        if std.text.lower(output).ends_with(".cbv") {
+            voice.pack(exaggeration)
+        } else {
+            witness.speech.voice.conds.write(voice, exaggeration)
+        },
+    )?
+    let _ = say_result(output)
+}
+
+priv fn make_voice(
+    r: Request,
+    heard: witness.speech.voice.Heard,
+) -> witness.speech.voice.Conditioning
+    needs { witness.device.Drivers, witness.os.Io, std.tasks.Tasks, std.sys.Fs, Report }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    let window = if r.is_small() { witness.speech.turbo.window(r.models.folder)? } else { [] }
+    r.models.require("voice")?
+    let held = witness.device.hold()?
+    let made = try { voice_on_any_device(r, heard, window, held)? } catch {
+        Stop { msg, code, reason, option } => {
+            let stop = Stop { msg, code, reason, option }
+            let_signals_after(held, stop)
+            fail stop
+        },
+        witness.pack.PackError { path, msg } => {
+            witness.os.Machine.let_signals(held)
+            fail witness.pack.PackError { path, msg }
+        },
+    }
+    witness.os.Machine.let_signals(held)
+    made
+}
+
+priv fn voice_on_any_device(
+    r: Request,
+    heard: witness.speech.voice.Heard,
+    window: Vec<f32>,
+    held: witness.os.Held,
+) -> witness.speech.voice.Conditioning
+    needs { witness.device.Drivers, witness.os.Io, std.tasks.Tasks, Report }
+    fails { Stop, witness.pack.PackError }
+{
+    let on = try { device_in_turn(r, held)? } catch {
+        witness.device.Error { op, code, msg, kind } => fail device_stop(op, code, msg, kind),
+        _ => ?,
+    }
+    loop {
+        let failure = try {
+            return witness.speech.voice.make.make(
+                heard.clone(), r.models.folder, on.kind, window.clone(), held, on.uuid, r.threads
+            )?
+        } catch {
+            witness.device.Error { op, code, msg, kind } => device_stop(op, code, msg, kind),
+            _ => ?,
+        }
+        if !failure.another_device_can() || on.kind == .Cpu { fail failure }
+        let failed = on.kind
+        on = processor_instead(r, failure, 0)?
+        if failed.is_card() { witness.device.choice.free_card() }
+    }
+}
+
+priv fn exaggeration_of(r: Request) -> f32
+    needs { witness.os.Io, std.sys.Fs }
+    fails { Stop, witness.pack.PackError }
+{
+    let asked = r.settings.exaggeration.to_f32()
+    for g in r.given_settings {
+        if g.name == "--exaggeration" { return asked }
+    }
+    let bytes = try { std.sys.Fs.read(r.voice)? } catch { std.sys.IoError { .. } => return asked }
+    if witness.pack.is_pack(bytes) {
+        let p = witness.pack.open(r.voice)?
+        defer p.close()
+        return p.read_f32("t3.emotion_adv")?[0]
+    }
+    if !witness.speech.voice.conds.is_archive(bytes) { return asked }
+    try {
+        witness.speech.voice.conds.read(bytes)?.exaggeration
+    } catch {
+        witness.speech.voice.conds.CondsError { msg } => fail Stop {
+            msg: "The voice file ${r.voice} is ${msg}",
+        },
+    }
+}

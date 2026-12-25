@@ -1,0 +1,253 @@
+namespace witness.device.awake
+
+priv const AF_UNIX: u8 = 1
+priv const SOCK_STREAM: u64 = 1
+priv const SOCK_CLOEXEC: u64 = 524288
+priv const POLLIN: u64 = 1
+priv const SOL_SOCKET: u64 = 1
+priv const SCM_RIGHTS: u64 = 1
+priv const MSG_NOSIGNAL: u64 = 16384
+priv const MSG_CMSG_CLOEXEC: u64 = 1073741824
+priv const LITTLE_ENDIAN: u8 = 'l'
+priv const METHOD_CALL: u8 = 1
+priv const NO_FLAGS: u8 = 0
+priv const PROTOCOL_VERSION: u8 = 1
+priv const ERROR_REPLY: u8 = 3
+priv const FIELD_PATH: u8 = 1
+priv const FIELD_INTERFACE: u8 = 2
+priv const FIELD_MEMBER: u8 = 3
+priv const FIELD_DESTINATION: u8 = 6
+priv const FIELD_SIGNATURE: u8 = 8
+priv const OBJECT_PATH: u8 = 'o'
+priv const STRING: u8 = 's'
+priv const SIGNATURE: u8 = 'g'
+priv const MOST_SOCKET_PATH: u64 = 107
+priv const ANSWER_WITHIN_MS: u64 = 2000
+
+priv struct Bus {
+    page: u64,
+    fd: u64,
+    connect: u64,
+    send: u64,
+    receive: u64,
+    poll: u64,
+    close: u64,
+    seen: Vec<u8>,
+    given: i32,
+}
+
+priv fn put_u32(mut b: Vec<u8>, v: u64) -> () {
+    for i in 0..4 { b.push((v >> (8 * i)).to_u8()) }
+}
+
+priv fn put_u64(mut b: Vec<u8>, v: u64) -> () {
+    for i in 0..8 { b.push((v >> (8 * i) & 255).to_u8()) }
+}
+
+priv fn pad(mut b: Vec<u8>, to: u64) -> () {
+    while b.len() % to != 0 { b.push(0) }
+}
+
+priv fn put_text(mut b: Vec<u8>, s: str) -> () {
+    pad(mut b, 4)
+    put_u32(mut b, s.len())
+    for x in std.bytes.of_str(s) { b.push(x) }
+    b.push(0)
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() | b[at + 1].to_u64() << 8 | b[at + 2].to_u64() << 16 | b[at + 3].to_u64() << 24
+}
+
+priv fn message(serial: u64, to: str, path: str, of: str, name: str, texts: Vec<str>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for t in texts { put_text(mut body, t) }
+    let fields: Vec<u8> = []
+    for (code, kind, value) in [
+        (FIELD_PATH, OBJECT_PATH, path.clone()),
+        (FIELD_INTERFACE, STRING, of.clone()),
+        (FIELD_MEMBER, STRING, name.clone()),
+        (FIELD_DESTINATION, STRING, to.clone()),
+    ] {
+        pad(mut fields, 8)
+        for x in [code, 1, kind, 0] { fields.push(x) }
+        put_text(mut fields, value)
+    }
+    if !texts.is_empty() {
+        pad(mut fields, 8)
+        for x in [FIELD_SIGNATURE, 1, SIGNATURE, 0, texts.len().to_u8()] { fields.push(x) }
+        for _ in texts { fields.push(STRING) }
+        fields.push(0)
+    }
+    let out: Vec<u8> = [LITTLE_ENDIAN, METHOD_CALL, NO_FLAGS, PROTOCOL_VERSION]
+    put_u32(mut out, body.len())
+    put_u32(mut out, serial)
+    put_u32(mut out, fields.len())
+    for x in fields { out.push(x) }
+    pad(mut out, 8)
+    for x in body { out.push(x) }
+    out
+}
+
+priv const PAGE_BYTES: u64 = 8192
+priv const CONTROL_LENGTH_AT: u64 = 40
+priv const VECTOR_AT: u64 = 64
+priv const CONTROL_AT: u64 = 128
+priv const CONTROL_BYTES: u64 = 64
+priv const DESCRIPTOR_MESSAGE_BYTES: u64 = 20
+priv const MESSAGE_AT: u64 = 4096
+
+priv fn Bus.write(b: Bus, at: u64, bytes: Vec<u8>) -> () needs { witness.os.Lib } {
+    let _ = witness.os.Lib.copy_out(b.page + at, bytes, std.ffi.CSize.from_u64(bytes.len()))
+}
+
+priv fn Bus.read(b: Bus, at: u64, n: u64) -> Vec<u8> needs { witness.os.Lib } {
+    let out = Vec.filled(n, 0u8)
+    let _ = witness.os.Lib.copy_in(mut out[0..], b.page + at, std.ffi.CSize.from_u64(n))
+    out
+}
+
+priv fn Bus.say(b: Bus, bytes: Vec<u8>) -> bool needs { witness.os.Lib } {
+    b.write(MESSAGE_AT, bytes)
+    witness.os.Lib.four(b.send, b.fd, b.page + MESSAGE_AT, bytes.len(), MSG_NOSIGNAL)
+        == bytes.len().to_i32()
+}
+
+priv fn Bus.hear(mut b: Bus) -> bool needs { witness.os.Lib } {
+    let asked: Vec<u8> = []
+    put_u32(mut asked, b.fd)
+    put_u32(mut asked, POLLIN)
+    b.write(0, asked)
+    if witness.os.Lib.three(b.poll, b.page, 1, ANSWER_WITHIN_MS) != 1 { return false }
+    let head: Vec<u8> = []
+    for v in [
+        0u64,
+        0,
+        b.page + VECTOR_AT,
+        1,
+        b.page + CONTROL_AT,
+        CONTROL_BYTES,
+        0,
+        0,
+        b.page + MESSAGE_AT,
+        MESSAGE_AT,
+    ] {
+        put_u64(mut head, v)
+    }
+    b.write(0, head)
+    let n = witness.os.Lib.three(b.receive, b.fd, b.page, MSG_CMSG_CLOEXEC)
+    if n <= 0 { return false }
+    for x in b.read(MESSAGE_AT, n.to_u64()) { b.seen.push(x) }
+    let extra = b.read(CONTROL_AT, DESCRIPTOR_MESSAGE_BYTES)
+    if u32_at(b.read(CONTROL_LENGTH_AT, 4), 0) >= DESCRIPTOR_MESSAGE_BYTES
+        && u32_at(extra, 8) == SOL_SOCKET
+        && u32_at(extra, 12) == SCM_RIGHTS
+    {
+        b.given = u32_at(extra, 16).to_i32()
+    }
+    true
+}
+
+priv fn Bus.line(mut b: Bus, begins: str) -> bool needs { witness.os.Lib } {
+    while !b.seen.contains(10) {
+        if b.seen.len() > 4096 || !b.hear() { return false }
+    }
+    let well = std.text.from_utf8_lossy(b.seen).starts_with(begins)
+    b.seen.clear()
+    well
+}
+
+priv fn Bus.promise(mut b: Bus, uid: u32) -> bool needs { witness.os.Lib } {
+    let hex = ""
+    for x in std.bytes.of_str("${uid}") { hex.push("3${x - 48}") }
+    let hello = std.bytes.of_str("?AUTH EXTERNAL ${hex}\r\n")
+    hello[0] = 0
+    if !b.say(hello)
+        || !b.line("OK ")
+        || !b.say(std.bytes.of_str("NEGOTIATE_UNIX_FD\r\n"))
+        || !b.line("AGREE_UNIX_FD")
+    {
+        return false
+    }
+    if !b.say(std.bytes.of_str("BEGIN\r\n")) { return false }
+    if !b.say(message(
+        1,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "Hello",
+        [],
+    )) {
+        return false
+    }
+    if !b.say(
+        message(
+            2,
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "Inhibit",
+            ["idle", "Witness", "It is speaking a text", "block"],
+        ),
+    ) {
+        return false
+    }
+    loop {
+        if b.given >= 0 { return true }
+        while b.seen.len() >= 16 {
+            let size = 16 + (u32_at(b.seen, 12) + 7) / 8 * 8 + u32_at(b.seen, 4)
+            if b.seen[1] == ERROR_REPLY || size > 65536 { return false }
+            if b.seen.len() < size { break }
+            b.seen = b.seen.slice(size, b.seen.len())
+        }
+        if !b.hear() { return false }
+    }
+}
+
+pub fn ask_logind() -> bool needs { witness.device.Drivers } {
+    let socket = witness.os.Lib.system_function(c"socket")
+    let path = bus_path()
+    if path.is_empty() || path.len() > MOST_SOCKET_PATH { return false }
+    let b = Bus {
+        page: 0,
+        fd: 0,
+        connect: witness.os.Lib.system_function(c"connect"),
+        send: witness.os.Lib.system_function(c"send"),
+        receive: witness.os.Lib.system_function(c"recvmsg"),
+        poll: witness.os.Lib.system_function(c"poll"),
+        close: witness.os.Lib.system_function(c"close"),
+        seen: [],
+        given: -1,
+    }
+    for function in [socket, b.connect, b.send, b.receive, b.poll, b.close] {
+        if function == 0 { return false }
+    }
+    let place: Vec<u8> = [AF_UNIX, 0]
+    for x in std.bytes.of_str(path) { place.push(x) }
+    place.push(0)
+    let fd = witness.os.Lib.three(socket, AF_UNIX.to_u64(), SOCK_STREAM | SOCK_CLOEXEC, 0)
+    if fd < 0 { return false }
+    b.fd = fd.to_u64()
+    b.page = witness.os.map(PAGE_BYTES)
+    if b.page == 0 {
+        let _ = witness.os.Lib.one(b.close, b.fd)
+        return false
+    }
+    b.write(0, place)
+    let there = witness.os.Lib.three(b.connect, b.fd, b.page, place.len()) == 0
+    let well = there && b.promise(witness.os.Machine.uid())
+    let _ = witness.os.Lib.one(b.close, b.fd)
+    witness.os.unmap(b.page, PAGE_BYTES)
+    well
+}
+
+priv fn bus_path() -> str needs { witness.os.Machine } {
+    let named = witness.os.Machine.env("DBUS_SYSTEM_BUS_ADDRESS")
+    if named.is_empty() {
+        "/run/dbus/system_bus_socket"
+    } else if named.starts_with("unix:path=") {
+        named.split(",")[0].replace("unix:path=", "")
+    } else {
+        ""
+    }
+}

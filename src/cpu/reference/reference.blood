@@ -1,0 +1,429 @@
+namespace witness.cpu.reference
+
+@inline(always)
+fn f(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+fn u(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+
+@inline(always)
+fn bits(x: simd<f32, 8>) -> simd<u32, 8> { witness.cpu.math.bits(x) }
+
+@inline(always)
+fn float(x: simd<u32, 8>) -> simd<f32, 8> { witness.cpu.math.float(x) }
+
+@inline(always)
+fn add(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { witness.cpu.math.add(a, b) }
+
+@inline(always)
+fn whole(x: simd<f32, 8>) -> simd<u32, 8> { witness.cpu.math.whole(x) }
+
+@inline(always)
+fn real(x: simd<u32, 8>) -> simd<f32, 8> { witness.cpu.math.real(x) }
+
+@inline(always) @overflow(wrap)
+pub fn exp2(x: simd<f32, 8>) -> simd<f32, 8> {
+    let below = u(0) - (bits(x) >> 31)
+    let y = whole(witness.cpu.math.magnitude(x) * f(536870912.0)) ^ (below & u(536870911))
+    let (first, c1, c2, c3) = witness.cpu.math.eight_table_rows(
+        witness.cpu.math.EXP, witness.cpu.math.numbers(y >> 24).to_array()
+    )
+    let r = y & u(16777215)
+    let p = real(r)
+    let h = real(r >> 6)
+    let w = std.simd.f32x8.fma(c3, p, c2) * (h * h)
+    let q = c1 * p
+    let wi = whole(w)
+    let qi = whole(q)
+    let more = (q - real(qi))
+        + (
+            std.simd.f32x8.select(q >= f(8388608.0), f(0.5), f(0.25))
+                + std.simd.f32x8.fma(c1, p, f(0.0) - q)
+        )
+    let z = add(add(first, qi), wi)
+    let z1 = std.simd.u32x8.select(more >= f(1.0), add(z, u(1)), z)
+    let v = float(add((z1 >> 5), add(u(1056964608), below & u(4286578688))))
+    let rest = w - real(wi)
+    let low = z1 & u(31)
+    let down = (low == u(0)) & (rest <= f(0.016))
+    let up = (low == u(31)) & (rest >= f(0.984))
+    if (down | up).any() { v = picked(v, y, rest, down, up) }
+    std.simd.f32x8.select(witness.cpu.math.magnitude(x) < f(0.000000059604645), f(1.0), v)
+}
+
+@overflow(wrap)
+fn picked(
+    v: simd<f32, 8>,
+    y: simd<u32, 8>,
+    rest: simd<f32, 8>,
+    down: simd<bool, 8>,
+    up: simd<bool, 8>,
+) -> simd<f32, 8> {
+    let b = bits(v).to_array()
+    let key = y.to_array()
+    let (less, more) = (down.to_array(), up.to_array())
+    let whole = (rest == f(0.0)).to_array()
+    for l in 0..8 {
+        if !less[l] && !more[l] { continue }
+        let bit = pick(
+            witness.cpu.reference.tables.BITS_EXP, witness.cpu.reference.tables.THIRD_EXP, key[l]
+        )
+        if more[l] {
+            if bit { b[l] = b[l] + 1 }
+        } else if bit != whole[l] {
+            b[l] = b[l] - 1
+        }
+    }
+    float(std.simd.u32x8.from_array(b))
+}
+
+@inline(always)
+pub fn rcp(x: simd<f32, 8>) -> simd<f32, 8> {
+    let (v, close) = rcp_or_close(x)
+    if close.any() { rcp_some(x, close, v) } else { v }
+}
+
+@inline(always)
+pub fn rcps(mut x: [f32], from: f32) -> () requires x.len() == 32 {
+    let (v, d) = ([0.0f32; 32], [0.0f32; 32])
+    let most = f(0.0)
+    for l in [0u64, 8, 16, 24] {
+        let a = std.simd.f32x8.load_slice(x, l)
+        let (r, close) = rcp_or_close(a)
+        let doubt = std.simd.f32x8.select(close & (a > f(from)), a, f(0.0))
+        most = std.simd.f32x8.max(most, doubt)
+        r.store_slice(mut v, l)
+        doubt.store_slice(mut d, l)
+    }
+    if (most > f(0.0)).any() { rcp_those(mut v, d) }
+    for l in [0u64, 8, 16, 24] { std.simd.f32x8.load_slice(v, l).store_slice(mut x, l) }
+}
+
+@inline(never)
+fn rcp_those(mut v: [f32], d: [f32]) -> () {
+    for l in 0..std.num.min(v.len(), d.len()) {
+        if d[l] > 0.0 { v[l] = rcp_one(d[l]) }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn rcp_or_close(x: simd<f32, 8>) -> (simd<f32, 8>, simd<bool, 8>) {
+    let b = bits(x)
+    let r = (b << 6) & u(16777215)
+    let (first, c1, c2, c3) = witness.cpu.math.eight_table_rows(
+        witness.cpu.math.RCP, witness.cpu.math.numbers(b >> 18).to_array()
+    )
+    let p = real(r)
+    let h = real(r >> 7)
+    let w = whole(std.simd.f32x8.fma(c3, p, c2) * (h * h) * f(4096.0))
+    let q = p * (f(0.0) - c1)
+    let i = whole(q)
+    let more = (q - real(i))
+        + (std.simd.f32x8.select(q >= f(8388608.0), f(0.5), f(0.75)) - std.simd.f32x8.fma(c1, p, q))
+    let z = first - i - std.simd.u32x8.select(more >= f(1.0), u(1), u(0))
+    let near = add(add(z << 27, w << 15), u(4194304)) < u(16777216)
+    let v = float(
+        add(add(z, w >> 12) >> 5, u(2113929216)) - (b & u(2139095040)) | (b & u(2147483648))
+    )
+    (v, near | (more == f(1.0)))
+}
+
+fn rcp_some(x: simd<f32, 8>, which: simd<bool, 8>, v: simd<f32, 8>) -> simd<f32, 8> {
+    let (a, w, b) = (x.to_array(), which.to_array(), v.to_array())
+    for l in 0..8 {
+        if w[l] { b[l] = rcp_one(a[l]) }
+    }
+    std.simd.f32x8.from_array(b)
+}
+
+@inline(always) @overflow(wrap)
+fn high(a: u32, b: u32) -> u32 { (a.to_u64() * b.to_u64() >> 32u32).to_u32() }
+
+@inline(always) @overflow(wrap)
+fn bit(t: [u32], i: u32) -> u32 { t[(i >> 5).to_u64()] >> (i & 31) }
+
+@overflow(wrap)
+fn pick(t: [u32], third: u32, key: u32) -> bool {
+    let k = (key ^ (key >> 16)) * 2246822507
+    k = (k ^ (k >> 13)) * 3266489909
+    k = k ^ (k >> 16)
+    (
+        bit(t, high(k, third))
+            ^ bit(t, third + high(k * 2654435761, third))
+            ^ bit(t, 2 * third + high((k ^ (k >> 15)) * 3039394381, third))
+    )
+        & 1
+        == 1
+}
+
+@overflow(wrap)
+fn cut(t: i64, e: i64) -> f32 {
+    if t == 0 { return 0.0 }
+    let m = (if t < 0 { 0 - t } else { t }).to_u64()
+    let s = 40 - m.leading_zeros().to_i64()
+    let (v, n) = if s > 0 { (t >> s, e + s) } else { (t, e) }
+    v.to_i32().to_f32() * std.f32.from_bits((127 + n).to_u32() << 23)
+}
+
+@inline(always) @overflow(wrap)
+fn cubic(t: [i64], row: u32, r: u32, sq: u32, half: i64) -> (i64, i64) {
+    let i = row.to_u64() * 4
+    let p = t[i + 1] * r.to_i64()
+    let a = if p < 0 { 0 - p } else { p }
+    let q = p + (1i64 << (if a >> (half + 24) != 0 { half } else { half - 1 }))
+    let h = (sq >> 7).to_i64()
+    let w = ((t[i + 2] << 24) + t[i + 3] * sq.to_i64()) >> 12
+    (
+        ((t[i] + ((q - 1) >> 24)) << 20) + ((w * ((h * h) >> 9)) >> 17),
+        if q & 16777215 == 0 { 1048576 } else { 0 },
+    )
+}
+
+@overflow(wrap)
+pub fn rcp_one(x: f32) -> f32 {
+    let b = std.f32.to_bits(x)
+    let m = b & 8388607
+    let (z, tie) = cubic(
+        witness.cpu.reference.tables.RCP, m >> 18, (m << 6) & 16777215, (m << 6) & 16777215, 23
+    )
+    let lo = cut(z - 65536, -49)
+    let hi = cut(z + tie + 16777, -49)
+    let v = if lo != hi
+        && pick(witness.cpu.reference.tables.BITS_RCP, witness.cpu.reference.tables.THIRD_RCP, m)
+    {
+        hi
+    } else {
+        lo
+    }
+    std.f32.from_bits(std.f32.to_bits(v) + ((127 - ((b >> 23) & 255)) << 23) + (b & 2147483648))
+}
+
+@overflow(wrap)
+pub fn rsq_one(x: f32) -> f32 {
+    let b = std.f32.to_bits(x)
+    let k = (b & 16777215) ^ 8388608
+    let e = ((b >> 23).to_i64() - (k >> 23).to_i64() - 127) / 2
+    let (z, tie) = cubic(
+        witness.cpu.reference.tables.RSQ, k >> 18, (k << 6) & 16777215, (k << 6) & 16777215, 22
+    )
+    let lo = cut(z - 25165, -49)
+    let hi = cut(z + tie + 16357, -49)
+    let v = if lo != hi
+        && pick(witness.cpu.reference.tables.BITS_RSQ, witness.cpu.reference.tables.THIRD_RSQ, k)
+    {
+        hi
+    } else {
+        lo
+    }
+    std.f32.from_bits((std.f32.to_bits(v).to_i64() - e * 8388608).to_u32())
+}
+
+@overflow(wrap)
+pub fn sqrt_one(x: f32) -> f32 {
+    if x == 0.0 { return x }
+    let b = std.f32.to_bits(x)
+    let k = (b & 16777215) ^ 8388608
+    let e = ((b >> 23).to_i64() - (k >> 23).to_i64() - 127) / 2
+    let (z, tie) = cubic(
+        witness.cpu.reference.tables.SQRT, k >> 19, (k << 5) & 16777215, (k << 5) & 16777215, 23
+    )
+    let lo = cut(z - 16357, -48)
+    let hi = cut(z + tie + 26214, -48)
+    let v = if lo != hi
+        && pick(witness.cpu.reference.tables.BITS_SQRT, witness.cpu.reference.tables.THIRD_SQRT, k)
+    {
+        hi
+    } else {
+        lo
+    }
+    std.f32.from_bits((std.f32.to_bits(v).to_i64() + e * 8388608).to_u32())
+}
+
+@overflow(wrap)
+fn odd(t: [u32], key: u32, lo: f32, v: f32) -> f32 {
+    let a = 0u64
+    let n = t.len() / 2
+    while a < n {
+        let m = (a + n) / 2
+        if t[2 * m] < key { a = m + 1 } else { n = m }
+    }
+    if 2 * a < t.len() && t[2 * a] == key {
+        std.f32.from_bits(std.f32.to_bits(lo) + t[2 * a + 1])
+    } else {
+        v
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn log2_bounds_near_one(k: i64, is_below_one: bool) -> (f32, f32) {
+    let at = ((if is_below_one { k - 1 } else { k }) >> 14).to_u64()
+    let row = (if is_below_one { 7 } else { 0 }) + (if at == 0 {
+        0
+    } else if at < 4 {
+        1
+    } else if at < 16 {
+        1 + at / 4
+    } else if at < 24 {
+        5
+    } else {
+        6
+    })
+    let c = witness.cpu.reference.tables.NEAR_1[row * 6..row * 6 + 6]
+    let w = c[1] + ((c[2] * k) >> 18)
+    let t = c[0] * k
+        + (if at == 0 { (w * (k * k)) >> 22 } else { (w * ((k * k) >> 10)) >> 12 })
+        + c[3] * 1048576
+    let s = 40 - (if t < 0 { 0 - t } else { t }).to_u64().leading_zeros().to_i64()
+    let z = std.f32.to_i64(
+        ((((1i64 << s) + (if at == 0 { (c[5] * k) >> 14 } else { c[5] })) * c[4]) >> 10).to_f32()
+    )
+    (cut(t - z, -60), cut(t + z, -60))
+}
+
+@inline(always) @overflow(wrap)
+fn log2_bounds(m: u32, e: i64) -> (f32, f32) {
+    let at = m >> 18
+    let row = if at == 1 && (m >> 17) & 1 == 1 { 128 } else { at.to_u64() * 4 }
+    let t = witness.cpu.reference.tables.LOG
+    let r = ((m << 6) & 16777215).to_i64()
+    let h = r >> 6
+    let w = ((t[row + 2] << 20) + t[row + 3] * (r >> 4)) >> 12
+    let p = t[row + 1] * r
+    let z = ((t[row] + (p >> 24)) << 10)
+        + (((w >> 4) * (((h * h) >> 4) >> 2)) >> 28)
+        + e * 1099511627776
+    (cut(z - 20 - (if p & 16777215 == 0 { 1024 } else { 0 }), -40), cut(z + 112, -40))
+}
+
+@overflow(wrap)
+pub fn log2_one(x: f32) -> f32 {
+    let b = std.f32.to_bits(x)
+    let m = b & 8388607
+    let e = (b >> 23).to_i64() - 127
+    let above = e == 0 && m < 262144
+    let below = e == -1 && m >= 8126464
+    let (lo, hi) = if above || below {
+        let k = (if above { m * 2 } else { 8388608 - m }).to_i64()
+        if k == 0 { return 0.0 }
+        log2_bounds_near_one(k, below)
+    } else {
+        log2_bounds(m, e)
+    }
+    let v = if lo != hi
+        && pick(witness.cpu.reference.tables.BITS_LOG, witness.cpu.reference.tables.THIRD_LOG, b)
+    {
+        hi
+    } else {
+        lo
+    }
+    odd(witness.cpu.reference.tables.ODD_LOG, b, lo, v)
+}
+
+@inline(always) @overflow(wrap)
+priv fn small_sine_bounds(
+    piece: u32,
+    at: u32,
+    r: u32,
+    has_lost_one: bool,
+    finest: bool,
+) -> (f32, f32) {
+    let c = witness.cpu.reference.tables.SIN[piece.to_u64() * 4..piece.to_u64() * 4 + 4]
+    let h = (at >> 7).to_i64()
+    let x43 = (((c[2] << 24) + c[3] * at.to_i64()) >> 6) * ((h * h) >> 9)
+    let t = (c[0] << 24) + c[1] * r.to_i64() - (if has_lost_one { c[1] >> 4 } else { 0 })
+    let step = if piece == 1 {
+        2
+    } else if finest {
+        8
+    } else {
+        4
+    }
+    let half = (if piece == 1 {
+        0
+    } else if at < 8388608 {
+        8
+    } else {
+        16
+    }) << (37 - step)
+    let m = ((at >> 12) + (if piece == 1 { 1024 } else { 128 })).to_f32() * 2147483648.0
+    let less = std.f32.to_i64(m * (if piece == 1 { 0.001 } else { 0.025 }))
+    let above = std.f32.to_i64(m * (if piece == 1 { 0.045 } else { 0.028 }))
+    (
+        cut(t + (((x43 + half - less) >> (43 - step)) << (24 - step)) - 1, -52),
+        cut(t + (((x43 + half + above) >> (43 - step)) << (24 - step)), -52),
+    )
+}
+
+@overflow(wrap)
+pub fn turn_one(x: f32, cos: bool) -> f32 {
+    if !cos && std.f32.to_bits(x) < 968884224 { return x * 6.2831826 }
+    let q = ((x * 2147483648.0).to_u64() + (if cos { 536870912 } else { 0 }) & 2147483647).to_u32()
+    let minus = q >= 1073741824
+    let p = q & 1073741823
+    let one = if minus { -1.0 } else { 1.0 }
+    let eighth = p >> 28
+    let back = eighth & 1
+    let d = if back == 1 { ((eighth + 1) << 28) - p } else { p & 268435455 }
+    let cosine = eighth == 1 || eighth == 2
+    if !cosine && d == 0 { return 0.0 }
+    let from = d - back
+    let piece = from >> 24
+    if cosine && from < 46592 { return one }
+    let key = (eighth << 28) + (d & 268435455)
+    let at = from & 16777215
+    let fine = !cosine && piece < 2
+    let more = if !fine {
+        0
+    } else if piece == 1 {
+        2
+    } else {
+        4
+    }
+    let unit = 16u32 >> more
+    let r = d - (piece << 24)
+    let plus = back == 1
+    if back == 0 && r & (unit >> 1) != 0 {
+        plus = true
+        r = r + (unit >> 1)
+    }
+    r = r & (0 - unit)
+    let finest = fine && piece == 0 && at < 1048576
+    let lost = plus && r & ((1u32 << (if finest { 16 } else { 24 - more })) - 1) == 0
+    if lost && !finest { r = r - unit }
+    let (lo, hi) = if fine {
+        small_sine_bounds(piece, at, r, lost && finest, finest)
+    } else {
+        let (z, tie) = cubic(
+            if cosine {
+                witness.cpu.reference.tables.COS
+            } else {
+                witness.cpu.reference.tables.SIN
+            },
+            piece,
+            r,
+            at,
+            23,
+        )
+        (std.f32.min(cut(z - 10485, -48), 1.0), std.f32.min(cut(z + tie + 57671, -48), 1.0))
+    }
+    let v = if lo != hi
+        && pick(witness.cpu.reference.tables.BITS_SIN, witness.cpu.reference.tables.THIRD_SIN, key)
+    {
+        hi
+    } else {
+        lo
+    }
+    one * odd(witness.cpu.reference.tables.ODD_SIN, key, lo, v)
+}
+
+@inline(always)
+fn eight(x: simd<f32, 8>, g: |f32| -> f32) -> simd<f32, 8> {
+    let a = x.to_array()
+    let b: [f32; 8] = [0.0; 8]
+    for i in 0..8 { b[i] = g(a[i]) }
+    std.simd.f32x8.from_array(b)
+}
+
+pub fn rsq(x: simd<f32, 8>) -> simd<f32, 8> { eight(x, { v => rsq_one(v) }) }
+
+pub fn log2(x: simd<f32, 8>) -> simd<f32, 8> { eight(x, { v => log2_one(v) }) }

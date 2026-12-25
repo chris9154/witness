@@ -1,0 +1,230 @@
+namespace witness.sound.vorbis
+
+const MOST_BOOK_VALUES: u64 = 1u64 << 22
+const BOOK_MARK: u64 = 0x564342
+const LONGEST_CODE: u64 = 32
+const QUICK_BITS: u64 = 10
+const NO_LOOKUP: u64 = 0
+const LATTICE_LOOKUP: u64 = 1
+const LISTED_LOOKUP: u64 = 2
+
+struct Book {
+    dimensions: u64,
+    entries: u64,
+    codes_from_top: Vec<u32>,
+    lengths: Vec<u8>,
+    entry_of_code: Vec<i64>,
+    values: Vec<f32>,
+    quick: Vec<u32>,
+    longest: u64,
+    has_vectors: bool,
+}
+
+@derive(Copy)
+struct Code { from_top: u32, entry: u64 }
+
+fn unpack_float(v: u64) -> f64 {
+    let mantissa = (v & 0x1fffff).to_f64()
+    let exponent = std.num.max(-63, std.num.min(63, ((v & 0x7fe00000) >> 21).to_i64() - 788))
+    let scale = 1.0f64
+    for _ in 0..exponent.abs().to_u64() { scale = scale * 2.0 }
+    let size = if exponent < 0 { mantissa / scale } else { mantissa * scale }
+    let is_negative = v & 0x80000000 != 0
+    (if is_negative { -size } else { size }).to_f32().to_f64()
+}
+
+fn lattice_steps(entries: u64, dimensions: u64) -> u64 {
+    let steps = 1u64
+    loop {
+        let points = 1u64
+        for _ in 0..dimensions { points = points.saturating_mul(steps + 1) }
+        if points > entries { return steps }
+        steps += 1
+    }
+}
+
+fn read_book(mut r: Bits, b: [u8], mut room: u64) -> Book fails { witness.sound.Refused } {
+    if r.need(b, 24)? != BOOK_MARK { fail damaged() }
+    let dimensions = r.need(b, 16)?
+    let entries = r.need(b, 24)?
+    let values = entries * std.num.max(dimensions, 1)
+    if bits_in(dimensions) + bits_in(entries) > 24 || values > room { fail damaged() }
+    room -= values
+    let lengths = read_lengths(mut r, b, entries)?
+    let codes = codes_by_length(lengths)?
+    let lookup = r.need(b, 4)?
+    if lookup > LISTED_LOOKUP { fail damaged() }
+    let book = Book {
+        dimensions: dimensions,
+        entries: entries,
+        codes_from_top: [],
+        lengths: [],
+        entry_of_code: [],
+        values: [],
+        quick: Vec.filled(1u64 << QUICK_BITS, 0),
+        longest: 0,
+        has_vectors: lookup != NO_LOOKUP,
+    }
+    if book.has_vectors { book.read_values(mut r, b, lookup, codes)? }
+    book.index_codes(codes, lengths)
+    book
+}
+
+fn read_lengths(mut r: Bits, b: [u8], entries: u64) -> Vec<u8> fails { witness.sound.Refused } {
+    let is_ordered = r.need(b, 1)? == 1
+    if is_ordered { return read_ordered_lengths(mut r, b, entries)? }
+    if entries > r.left() { fail damaged() }
+    let lengths = Vec.filled(entries, 0u8)
+    let is_sparse = r.need(b, 1)? == 1
+    for length in mut lengths {
+        if !is_sparse || r.need(b, 1)? == 1 { length = (r.need(b, 5)? + 1).to_u8() }
+    }
+    lengths
+}
+
+fn read_ordered_lengths(mut r: Bits, b: [u8], entries: u64) -> Vec<u8>
+    fails { witness.sound.Refused }
+{
+    let lengths: Vec<u8> = Vec.with_capacity(entries)
+    let length = r.need(b, 5)? + 1
+    while lengths.len() < entries {
+        let left = entries - lengths.len()
+        let n = r.need(b, bits_in(left))?
+        if length > LONGEST_CODE || n > left { fail damaged() }
+        for _ in 0..n { lengths.push(length.to_u8()) }
+        length += 1
+    }
+    lengths
+}
+
+fn codes_by_length(lengths: [u8]) -> Vec<Code> fails { witness.sound.Refused } {
+    let next_free = [0u64; 33]
+    let codes: Vec<Code> = []
+    for entry in 0..lengths.len() {
+        let n = lengths[entry].to_u64()
+        if n == 0 { continue }
+        let code = next_free[n]
+        if n < LONGEST_CODE && code >> n != 0 { fail damaged() }
+        codes.push(Code { from_top: (code << (LONGEST_CODE - n)).to_u32(), entry: entry })
+        take_code(mut next_free, n)
+    }
+    let has_only_one_code_of_one_bit = codes.len() == 1 && next_free[2] == 2
+    if !codes.is_empty() && !has_only_one_code_of_one_bit {
+        for i in 1..LONGEST_CODE + 1 {
+            let is_free = next_free[i] & (0xffffffff >> (LONGEST_CODE - i)) != 0
+            if is_free { fail damaged() }
+        }
+    }
+    codes.sort_by_key { c => c.from_top }
+    codes
+}
+
+fn take_code(mut next_free: [u64; 33], n: u64) {
+    let above = next_free[n]
+    let j = n
+    while j > 0 {
+        if next_free[j] & 1 != 0 {
+            if j == 1 { next_free[1] += 1 } else { next_free[j] = next_free[j - 1] << 1 }
+            break
+        }
+        next_free[j] += 1
+        j = j - 1
+    }
+    for k in n + 1..LONGEST_CODE + 1 {
+        if next_free[k] >> 1 != above { break }
+        above = next_free[k]
+        next_free[k] = next_free[k - 1] << 1
+    }
+}
+
+fn Book.read_values(mut book: Book, mut r: Bits, b: [u8], lookup: u64, codes: [Code]) -> ()
+    fails { witness.sound.Refused }
+{
+    let least = unpack_float(r.need(b, 32)?)
+    let step = unpack_float(r.need(b, 32)?)
+    let bits = r.need(b, 4)? + 1
+    let adds_up = r.need(b, 1)? == 1
+    let dimensions = book.dimensions
+    if dimensions == 0 || book.entries == 0 { fail damaged() }
+    let is_lattice = lookup == LATTICE_LOOKUP
+    let count = if is_lattice {
+        lattice_steps(book.entries, dimensions)
+    } else {
+        book.entries * dimensions
+    }
+    if count * bits > r.left() { fail damaged() }
+    let multiples = Vec.with_capacity<u64>(count)
+    for _ in 0..count { multiples.push(r.need(b, bits)?) }
+    book.values = Vec.with_capacity(codes.len() * dimensions)
+    for c in codes {
+        let last = 0.0f32
+        let divisor = 1u64
+        for k in 0..dimensions {
+            let at = if is_lattice { c.entry / divisor % count } else { c.entry * dimensions + k }
+            let multiple = multiples[at].to_f32().to_f64()
+            let v = (multiple * step + least + last.to_f64()).to_f32()
+            if adds_up { last = v }
+            book.values.push(v)
+            divisor = divisor.saturating_mul(count)
+        }
+    }
+}
+
+fn Book.index_codes(mut book: Book, codes: [Code], lengths: [u8]) {
+    for c in codes {
+        let n = lengths[c.entry].to_u64()
+        let at = book.codes_from_top.len()
+        if n <= QUICK_BITS {
+            for bits_behind in 0..1u64 << (QUICK_BITS - n) {
+                let as_read = reversed(c.from_top) | (bits_behind << n).to_u32()
+                book.quick[as_read.to_u64()] = at.to_u32() + 1
+            }
+        }
+        book.codes_from_top.push(c.from_top)
+        book.lengths.push(n.to_u8())
+        book.entry_of_code.push(c.entry.to_i64())
+        book.longest = std.num.max(book.longest, n)
+    }
+    if codes.len() == 1 { book.quick = Vec.filled(1u64 << QUICK_BITS, 1) }
+}
+
+@overflow(wrap)
+fn reversed(v: u32) -> u32 {
+    let x = (v >> 16) | (v << 16)
+    x = ((x >> 8) & 0x00ff00ff) | ((x << 8) & 0xff00ff00)
+    x = ((x >> 4) & 0x0f0f0f0f) | ((x << 4) & 0xf0f0f0f0)
+    x = ((x >> 2) & 0x33333333) | ((x << 2) & 0xcccccccc)
+    ((x >> 1) & 0x55555555) | ((x << 1) & 0xaaaaaaaa)
+}
+
+fn Book.next_code(book: Book, mut r: Bits, b: [u8]) -> i64 {
+    if book.codes_from_top.is_empty() || r.at >= r.end {
+        r.at = r.end + 1
+        return -1
+    }
+    let left = r.end - r.at
+    let next_bits = r.look(b, std.num.min(QUICK_BITS, left)).to_u64()
+    let place = book.quick[next_bits].to_u64()
+    if place == 0 {
+        let code = reversed(r.look(b, std.num.min(book.longest, left)).to_u32())
+        let low = 0u64
+        let high = book.codes_from_top.len()
+        while high - low > 1 {
+            let middle = (low + high) / 2
+            if book.codes_from_top[middle] > code { high = middle } else { low = middle }
+        }
+        place = low + 1
+    }
+    let n = book.lengths[place - 1].to_u64()
+    if n > left {
+        r.at = r.end + 1
+        return -1
+    }
+    r.at += n
+    (place - 1).to_i64()
+}
+
+fn Book.next_entry(book: Book, mut r: Bits, b: [u8]) -> i64 {
+    let at = book.next_code(mut r, b)
+    if at < 0 { -1 } else { book.entry_of_code[at.to_u64()] }
+}

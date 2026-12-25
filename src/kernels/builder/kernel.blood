@@ -1,0 +1,306 @@
+namespace witness.kernels
+
+pub struct Program {
+    pub name: str,
+    pub threads: u32,
+    pub shared_bytes: u32,
+    pub argument_bytes: u32,
+    pub address_mask: u64,
+    pub reads_tables: bool,
+    pub words: Vec<u32>,
+    pub wrong: str,
+}
+
+pub struct Kernel {
+    can: Can,
+    name: str,
+    threads: u32,
+    words: Words,
+    next_id: u32,
+    once: Map<str, u32>,
+    capabilities: Vec<u32>,
+    interface: Vec<u32>,
+    glsl_import: u32,
+    entry_point: u32,
+    argument_address: u32,
+    table_address: u32,
+    reads_tables: bool,
+    waits_all: bool,
+    has_launch_sized_memory: bool,
+    has_coherent: bool,
+    argument_bytes: u32,
+    address_mask: u64,
+    shared_bytes: u32,
+    lent: u32,
+    lent_from: u32,
+    lent_type: Type,
+    loop_ends: Vec<u32>,
+    operations: u32,
+    wrong: str,
+}
+
+pub fn Kernel.new(can: Can, name: str, threads: u32) -> Kernel {
+    let k = Kernel {
+        can: can,
+        name: name.clone(),
+        threads: threads,
+        words: Words.new(),
+        next_id: 1,
+        once: Map.new(),
+        capabilities: [],
+        interface: [],
+        glsl_import: 0,
+        entry_point: 0,
+        argument_address: 0,
+        table_address: 0,
+        reads_tables: false,
+        waits_all: false,
+        has_launch_sized_memory: false,
+        has_coherent: false,
+        argument_bytes: 0,
+        address_mask: 0,
+        shared_bytes: 0,
+        lent: 0,
+        lent_from: 0,
+        lent_type: U32,
+        loop_ends: [],
+        operations: 0,
+        wrong: "",
+    }
+    k.glsl_import = k.id()
+    k.entry_point = k.id()
+    k.need_capability(CAP_SHADER)
+    k.need_capability(CAP_INT64)
+    k.need_capability(CAP_PHYSICAL_STORAGE_BUFFER)
+    if threads == 0 || threads > can.threads {
+        k.bad("${threads} threads a group, and this card has ${can.threads} at most")
+    }
+    let entry = k.id()
+    put_op(mut k.words.body, OP_LABEL, [entry])
+    let u64_t = k.type_id(U64)
+    let block = k.made_once("push block") { k =>
+        let s = k.id()
+        put_op(mut k.words.globals, OP_TYPE_STRUCT, [s, u64_t, u64_t])
+        put_op(mut k.words.marks, OP_DECORATE, [s, DECORATION_BLOCK])
+        for m in 0u32..2 {
+            put_op(mut k.words.marks, OP_MEMBER_DECORATE, [s, m, DECORATION_OFFSET, 8 * m])
+        }
+        s
+    }
+    let push = k.global("push", STORAGE_CLASS_PUSH_CONSTANT, block)
+    k.argument_address = k.pushed(push, 0)
+    k.table_address = k.pushed(push, 1)
+    k
+}
+
+priv fn Kernel.pushed(mut k: Kernel, push: u32, n: u32) -> u32 {
+    let of = k.type_id(U64)
+    let which = k.u(n).ids[0]
+    let p = k.pointer_to(STORAGE_CLASS_PUSH_CONSTANT, of)
+    let at = k.id()
+    put_op(mut k.words.body, OP_ACCESS_CHAIN, [p, at, push, which])
+    k.emit(U64, OP_LOAD, [at])
+}
+
+priv const CAP_SHADER: u32 = 1
+priv const CAP_FLOAT16: u32 = 9
+priv const CAP_INT64: u32 = 11
+const CAP_INT16: u32 = 22
+const CAP_INT8: u32 = 39
+const CAP_GROUP_NON_UNIFORM: u32 = 61
+const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64
+const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65
+priv const CAP_STORAGE_16_BIT: u32 = 4433
+priv const CAP_STORAGE_8_BIT: u32 = 4448
+priv const CAP_DENORM_PRESERVE: u32 = 4464
+priv const CAP_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466
+priv const CAP_ROUNDING_MODE_RTE: u32 = 4467
+priv const CAP_PHYSICAL_STORAGE_BUFFER: u32 = 5347
+const CAP_FMA: u32 = 6030
+priv const MODE_LOCAL_SIZE: u32 = 17
+priv const MODE_DENORM_PRESERVE: u32 = 4459
+priv const MODE_SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4461
+priv const MODE_ROUNDING_MODE_RTE: u32 = 4462
+const DECORATION_BLOCK: u32 = 2
+const DECORATION_BUILTIN: u32 = 11
+const DECORATION_COHERENT: u32 = 23
+const DECORATION_NON_WRITABLE: u32 = 24
+const DECORATION_OFFSET: u32 = 35
+priv const DECORATION_NO_CONTRACTION: u32 = 42
+priv const ADDRESSING_PHYSICAL_STORAGE_BUFFER: u32 = 5348
+priv const MEMORY_MODEL_GLSL: u32 = 1
+priv const EXECUTION_MODEL_COMPUTE: u32 = 5
+const ALIGNED: u32 = 2
+
+pub fn Kernel.done(move k: Kernel) -> Program {
+    k.check_limits()
+    put_op(mut k.words.body, OP_RETURN, [])
+    put_op(mut k.words.body, OP_FUNCTION_END, [])
+    let modes = k.execution_modes()
+    k.declare_entry_function()
+    k.write_head(modes)
+    k.move_variables_to_first_block()
+    Program {
+        name: k.name.clone(),
+        threads: k.threads,
+        shared_bytes: k.shared_bytes,
+        argument_bytes: k.argument_bytes,
+        address_mask: k.address_mask,
+        reads_tables: k.reads_tables,
+        words: k.words.joined(k.next_id),
+        wrong: k.wrong.clone(),
+    }
+}
+
+priv fn Kernel.check_limits(mut k: Kernel) -> () {
+    if k.waits_all && !k.has_coherent { k.bad("wait_all, and no place of seen_by_all") }
+    if k.has_coherent && !k.waits_all { k.bad("a place of seen_by_all, and no wait_all") }
+    let most = k.can.shared_bytes
+    if k.shared_bytes > most {
+        k.bad("${k.shared_bytes} bytes of shared memory, and this card has ${most}")
+    }
+}
+
+priv fn Kernel.execution_modes(mut k: Kernel) -> Vec<u32> {
+    let modes: Vec<u32> = []
+    put_op(mut modes, OP_EXECUTION_MODE, [k.entry_point, MODE_LOCAL_SIZE, k.threads, 1, 1])
+    let can = k.can
+    for (has, capability, mode) in [
+        (can.preserves_denormals, CAP_DENORM_PRESERVE, MODE_DENORM_PRESERVE),
+        (can.preserves_nan, CAP_SIGNED_ZERO_INF_NAN_PRESERVE, MODE_SIGNED_ZERO_INF_NAN_PRESERVE),
+        (can.rounds_even, CAP_ROUNDING_MODE_RTE, MODE_ROUNDING_MODE_RTE),
+    ] {
+        if !has { continue }
+        k.need_capability(capability)
+        let float_bits = 32u32
+        put_op(mut modes, OP_EXECUTION_MODE, [k.entry_point, mode, float_bits])
+    }
+    modes
+}
+
+priv fn Kernel.declare_entry_function(mut k: Kernel) -> () {
+    let nothing = k.made_once("void") { k =>
+        let i = k.id()
+        put_op(mut k.words.globals, OP_TYPE_VOID, [i])
+        i
+    }
+    let signature = k.made_once("function") { k =>
+        let i = k.id()
+        put_op(mut k.words.globals, OP_TYPE_FUNCTION, [i, nothing])
+        i
+    }
+    put_op(mut k.words.globals, OP_FUNCTION, [nothing, k.entry_point, 0, signature])
+}
+
+priv fn Kernel.write_head(mut k: Kernel, modes: Vec<u32>) -> () {
+    for c in k.capabilities { put_op(mut k.words.head, OP_CAPABILITY, [c]) }
+    if k.capabilities.contains(CAP_FMA) {
+        put_op(mut k.words.head, OP_EXTENSION, text_words("SPV_KHR_fma"))
+    }
+    let import: Vec<u32> = [k.glsl_import]
+    for x in text_words("GLSL.std.450") { import.push(x) }
+    put_op(mut k.words.head, OP_EXT_INST_IMPORT, import)
+    put_op(mut k.words.head, OP_MEMORY_MODEL, [
+        ADDRESSING_PHYSICAL_STORAGE_BUFFER,
+        MEMORY_MODEL_GLSL,
+    ])
+    let entry: Vec<u32> = [EXECUTION_MODEL_COMPUTE, k.entry_point]
+    for x in text_words(k.name) { entry.push(x) }
+    for x in k.interface { entry.push(x) }
+    put_op(mut k.words.head, OP_ENTRY_POINT, entry)
+    for x in modes { k.words.head.push(x) }
+}
+
+priv fn Kernel.move_variables_to_first_block(mut k: Kernel) -> () {
+    let label_words = 2u64
+    let body: Vec<u32> = [k.words.body[i] for i in 0..label_words]
+    for x in k.words.locals { body.push(x) }
+    for i in label_words..k.words.body.len() { body.push(k.words.body[i]) }
+    k.words.locals = []
+    k.words.body = move body
+}
+
+fn Kernel.id(mut k: Kernel) -> u32 {
+    let i = k.next_id
+    k.next_id = i + 1
+    i
+}
+
+fn Kernel.bad(mut k: Kernel, why: str) -> () {
+    if k.wrong.is_empty() { k.wrong = "${k.name}, operation ${k.operations}: ${why}" }
+}
+
+fn Kernel.need_capability(mut k: Kernel, c: u32) -> () {
+    if !k.capabilities.contains(c) { k.capabilities.push(c) }
+}
+
+fn Kernel.made_once(mut k: Kernel, name: str, make: (mut Kernel) -> u32) -> u32 {
+    if k.once.lookup(name) is .Some(i) { return i }
+    let i = make(mut k)
+    k.once.insert(name.clone(), i)
+    i
+}
+
+fn Kernel.type_id(mut k: Kernel, t: Type) -> u32 {
+    k.made_once("type ${t.name()}") { k =>
+        if t.n > 1 {
+            let of = k.type_id(Type { num: t.num, n: 1 })
+            let i = k.id()
+            put_op(mut k.words.globals, OP_TYPE_VECTOR, [i, of, t.n])
+            i
+        } else {
+            let i = k.id()
+            match t.num {
+                .Bool => put_op(mut k.words.globals, OP_TYPE_BOOL, [i]),
+                .F16 => {
+                    k.need_capability(CAP_STORAGE_16_BIT)
+                    if k.can.float16 { k.need_capability(CAP_FLOAT16) }
+                    put_op(mut k.words.globals, OP_TYPE_FLOAT, [i, 16])
+                },
+                .F32 => put_op(mut k.words.globals, OP_TYPE_FLOAT, [i, 32]),
+                _ => {
+                    if t.bytes() == 1 { k.need_capability(CAP_STORAGE_8_BIT) }
+                    if t.bytes() == 2 { k.need_capability(CAP_STORAGE_16_BIT) }
+                    put_op(mut k.words.globals, OP_TYPE_INT, [
+                        i,
+                        t.bytes() * 8,
+                        if t.is_signed() { 1 } else { 0 },
+                    ])
+                },
+            }
+            i
+        }
+    }
+}
+
+fn Kernel.pointer_to(mut k: Kernel, place: u32, of: u32) -> u32 {
+    k.made_once("pointer ${place} ${of}") { k =>
+        let i = k.id()
+        put_op(mut k.words.globals, OP_TYPE_POINTER, [i, place, of])
+        i
+    }
+}
+
+fn Kernel.global(mut k: Kernel, name: str, place: u32, of: u32) -> u32 {
+    k.made_once("global ${name}") { k =>
+        let p = k.pointer_to(place, of)
+        let i = k.id()
+        put_op(mut k.words.globals, OP_VARIABLE, [p, i, place])
+        k.interface.push(i)
+        i
+    }
+}
+
+fn Kernel.emit(mut k: Kernel, t: Type, op: u32, args: [u32]) -> u32 {
+    let of = k.type_id(t)
+    let i = k.id()
+    k.operations = k.operations + 1
+    let all: Vec<u32> = [of, i]
+    for a in args { all.push(a) }
+    put_op(mut k.words.body, op, all)
+    i
+}
+
+fn Kernel.forbid_contraction(mut k: Kernel, id: u32) -> () {
+    put_op(mut k.words.marks, OP_DECORATE, [id, DECORATION_NO_CONTRACTION])
+}

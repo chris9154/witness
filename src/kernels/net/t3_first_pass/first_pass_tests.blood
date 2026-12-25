@@ -1,0 +1,416 @@
+namespace witness.kernels
+
+test "first pass: arguments and group shapes" {
+    let one: Vec<(str, u32, u32)> = [
+        ("begin", 168, 256), ("cond_small", 52, 256), ("cond_embed", 36, 256),
+        ("cond_norm", 32, 256), ("cond_linear", 44, 128), ("cond_attention", 36, 256),
+        ("pre_embed", 64, 256), ("pre_norm", 32, 256), ("pre_qkv", 60, 128),
+        ("pre_attention", 44, 256), ("pre_out", 32, 128), ("pre_down", 32, 128),
+        ("pre_gate_up", 32, 128), ("pre_head", 168, 128),
+    ]
+    let parts: Vec<(str, u32, u32)> = [
+        ("draft_pre_head", 176, 128), ("restore", 40, 256), ("restore_half", 40, 256),
+        ("halve", 16, 256),
+    ]
+    let more: Vec<(str, u32, u32)> = [
+        ("batch_pre_embed", 56, 256),
+        ("batch_pre_qkv", 196, 128),
+        ("batch_pre_attention", 196, 256),
+        ("batch_pre_head", 184, 128),
+    ]
+    for (module, list) in [
+        ("t3", one.clone()),
+        ("t3f32", one.clone()),
+        ("draft", parts),
+        ("many", more.clone()),
+        ("t3_batch", more.clone()),
+        ("t3_batchf32", more.clone()),
+    ] {
+        for (name, args, threads) in list {
+            for can in [Can.least(), Can.most()] {
+                let .Some(p) = kernel(module, name, can, threads) else {
+                    dbg("${module} has no ${name}")
+                    assert false
+                    return ()
+                }
+                if !p.wrong.is_empty()
+                    || p.argument_bytes != args
+                    || p.threads != threads
+                    || p.shared_bytes > can.shared_bytes
+                {
+                    dbg(
+                        "${module}, ${name}: ${p.wrong}, ${p.argument_bytes} bytes of arguments, ${p.threads} threads, ${p.shared_bytes} bytes shared",
+                    )
+                }
+                assert p.wrong.is_empty()
+                    && p.argument_bytes == args
+                    && p.threads == threads
+                    && p.shared_bytes <= can.shared_bytes
+            }
+        }
+    }
+}
+
+fn t3b_behind(zeros: u64, move bytes: Vec<u8>) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(zeros, 0)
+    std.Vec.append_move(mut b, move bytes)
+    b
+}
+
+fn t3b_ids(name: str, bad: u64, of: u64) -> bool {
+    if bad > 0 { dbg("${name}: ${bad} of ${of} numbers are wrong") }
+    bad == 0 && of > 0
+}
+
+fn t3b_close(a: f32, b: f64, part: f64, least: f64) -> bool {
+    let d = a.to_f64() - b
+    (if d < 0.0 { -d } else { d }) <= (if b < 0.0 { -b } else { b }) * part + least
+}
+
+fn t3b_chained(inputs: u64, start: u64, main: u64, x: [f32], t: u64, w: (u64) -> f32) -> f32 {
+    let sum = 0.0f32
+    for i in 0..inputs {
+        let n = if i >= main {
+            i
+        } else if start + i < main {
+            start + i
+        } else {
+            start + i - main
+        }
+        sum = std.f32.fma(w(n), x[n * 16 + t], sum)
+    }
+    sum
+}
+
+priv fn t3b_scale_of(v: [f32]) -> f32 {
+    let s: Vec<f32> = []
+    for lane in 0..32 {
+        let q = [0.0f32, 0.0, 0.0, 0.0]
+        for i in 0..8 {
+            for j in 0..4 {
+                let e = v[(i * 32 + lane) * 4 + j]
+                q[j] = if i == 0 { e * e } else { q[j] + e * e }
+            }
+        }
+        s.push(((q[0] + q[1]) + q[2]) + q[3])
+    }
+    for n in [16u64, 8, 4, 2, 1] { s = [s[2 * i] + s[2 * i + 1] for i in 0..n] }
+    let mean = s[0] * 0.0009765625 + 0.00001
+    (1.0 / std.f64.sqrt(mean.to_f64())).to_f32()
+}
+
+priv fn t3b_context(
+    move z: Given,
+    move seen: Given,
+    move state: Given,
+    move kept_logits: Given,
+    cap: i32,
+) -> Vec<Given> {
+    let all: Vec<Given> = [Given.Null for _ in 0..8]
+    all.push(move z)
+    all.push(move seen)
+    all.push(Given.Null)
+    all.push(move state)
+    all.push(move kept_logits)
+    all.push(Given.U64(1))
+    all.push(Given.I32(cap))
+    all.push(Given.I32(0))
+    for v in [0.5f32, 1.2, 0.8333333, 1.25, 0.05, 0.0] { all.push(Given.F32(v)) }
+    all.push(Given.Null)
+    all
+}
+
+fn t3b_program(module: str, name: str, can: Can) -> Program {
+    let .Some(p) = kernel(module, name, can, 256) else {
+        dbg("no ${name}")
+        return bench_fill(can)
+    }
+    p
+}
+
+@tag("gpu")
+test "first pass: pre_out and pre_down" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            for (name, inputs, inner, from) in [("pre_out", 1024u64, 64u64, 3147776u64), (
+                "pre_down",
+                4096,
+                128,
+                12584960,
+            )] {
+                let w = t3m_random(inputs * 1024, 51, 0.1)
+                let given = t3m_random(2 * inputs * 16, 52, 0.5)
+                let x = t3m_random(2 * 16384, 53, 2.0)
+                let out = launched(
+                    t3b_program("t3", name, witness.vulkan.abilities_for_tests()?),
+                    [1, 4, 1],
+                    [
+                        Given.In(t3b_behind(from * 2, t3m_halves(w))),
+                        Given.In(floats(given)),
+                        Given.InOut(floats(x)),
+                        Given.I32(1),
+                        Given.I32(5),
+                    ],
+                )?
+                let got = as_floats(out[0])
+                let (bad, of) = (0u64, 0u64)
+                let mine = given.slice(inputs * 16, 2 * inputs * 16)
+                for i in 0..16384 {
+                    if got[i].to_bits() != x[i].to_bits() { bad = bad + 1 }
+                }
+                let o = 0u64
+                while o < 1024 {
+                    for t in [0u64, 7, 15] {
+                        let sum = t3b_chained(
+                            inputs, o / 128 * 64, inputs, mine.view_of(), t
+                        ) { k =>
+                            w[((k / inner * 4 + o / 256) * inner + k % inner) * 256 + o % 256]
+                        }
+                        let i = 16384 + t * 1024 + o
+                        of = of + 1
+                        if got[i].to_bits() != (x[i] + sum).to_bits() { bad = bad + 1 }
+                    }
+                    o = o + 13
+                }
+                assert t3b_ids(name, bad, of)
+            }
+        }
+    }
+}
+
+@tag("gpu")
+test "first pass: pre_gate_up" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let from = 4196352u64
+            let w = t3m_random(4 * 262144, 54, 0.1)
+            let x = t3m_random(16384, 55, 0.5)
+            for module in ["t3f32"] {
+                let layer = if module == "t3" {
+                    t3b_behind(from * 2, t3m_halves(w))
+                } else {
+                    t3b_behind(from * 4, floats(w))
+                }
+                let out = launched(
+                    t3b_program(module, "pre_gate_up", witness.vulkan.abilities_for_tests()?),
+                    [1, 1, 1],
+                    [
+                        Given.In(layer),
+                        Given.In(floats(x)),
+                        Given.InOut(floats(t3m_zeros(65536))),
+                        Given.I32(0),
+                        Given.I32(1),
+                    ],
+                )?
+                let got = as_floats(out[0])
+                let (bad, of) = (0u64, 0u64)
+                let unit = 0u64
+                while unit < 512 {
+                    let (slice, line) = (unit / 128, unit % 128 / 4 * 8 + unit % 4)
+                    for t in [0u64, 9, 15] {
+                        let g = t3b_chained(1024, slice * 64, 1024, x.view_of(), t) { k =>
+                            w[slice * 262144 + k * 256 + line]
+                        }
+                        let u = t3b_chained(1024, slice * 64, 1024, x.view_of(), t) { k =>
+                            w[slice * 262144 + k * 256 + line + 4]
+                        }
+                        of = of + 1
+                        if !t3b_close(
+                            got[unit * 16 + t],
+                            g.to_f64() / (1.0 + std.f64.exp(-g.to_f64())) * u.to_f64(),
+                            0.0000004,
+                            0.0,
+                        ) {
+                            bad = bad + 1
+                        }
+                    }
+                    unit = unit + 5
+                }
+                assert t3b_ids("pre_gate_up of ${module}", bad, of)
+            }
+        }
+    }
+}
+
+@tag("gpu")
+test "first pass: pre_norm" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let x = t3m_random(2 * 16384, 56, 3.0)
+            let norm = t3m_random(1024, 57, 1.0)
+            let out = launched(
+                t3b_program("t3", "pre_norm", witness.vulkan.abilities_for_tests()?),
+                [2, 1, 1],
+                [
+                    Given.InOut(floats(t3m_zeros(2 * 16384))),
+                    Given.In(floats(x)),
+                    Given.In(t3m_halves(norm)),
+                    Given.I32(1),
+                    Given.I32(1),
+                ],
+            )?
+            let got = as_floats(out[0])
+            let bad = 0u64
+            for t in 0..16 {
+                let v = x.slice((16 + t) * 1024, (17 + t) * 1024)
+                let s = t3b_scale_of(v.view_of())
+                for i in 0..1024 {
+                    if got[16384 + i * 16 + t].to_bits() != (norm[i] * (v[i] * s)).to_bits() {
+                        bad = bad + 1
+                    }
+                }
+            }
+            assert t3b_ids("pre_norm", bad, 16384)
+        }
+    }
+}
+
+@tag("gpu")
+test "first pass: first logits and sampler" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let (n, row_len, vocab) = (44u64, 5u64, 8194u64)
+            let x = t3m_random(n * 1024, 58, 2.0)
+            let head = t3m_random(8392704, 59, 0.1)
+            let seen: Vec<i32> = [(if i % 3 == 0 { 1 } else { 0 }) for i in 0..vocab]
+            let given = t3b_context(
+                Given.InOut(floats(t3m_zeros(vocab))),
+                Given.In(ints(seen)),
+                Given.Null,
+                Given.InOut(floats(t3m_zeros(2 * vocab))),
+                64,
+            )
+            given.push(Given.In(floats(head)))
+            given.push(Given.In(floats(x)))
+            given.push(Given.I32(44))
+            given.push(Given.I32(5))
+            let out = launched(
+                t3b_program("draft", "draft_pre_head", witness.vulkan.abilities_for_tests()?),
+                [17, 1, 1],
+                given,
+            )?
+            let (z, kept_logits) = (as_floats(out[0]), as_floats(out[1]))
+            let both = t3m_zeros(16384)
+            for (r, token) in [(0u64, 34 + row_len - 1), (1, n - 1)] {
+                let v = x.slice(token * 1024, (token + 1) * 1024)
+                let s = t3b_scale_of(v.view_of())
+                for i in 0..1024 { both[i * 16 + r] = head[i] * (v[i] * s) }
+            }
+            let (bad, of) = (0u64, 0u64)
+            let i = 0u64
+            while i < vocab {
+                let v = [0.0f32, 0.0]
+                for r in 0..2 {
+                    v[r] = if i < 8192 {
+                        t3b_chained(1024, i / 128 % 16 * 64, 1024, both.view_of(), r) { k =>
+                            head[2048 + i / 256 * 262144 + k * 256 + i % 256]
+                        }
+                    } else {
+                        t3b_chained(1024, 0, 1024, both.view_of(), r) { k =>
+                            head[8390656 + k * 2 + i - 8192]
+                        }
+                    }
+                    if kept_logits[r * vocab + i].to_bits() != v[r].to_bits() { bad = bad + 1 }
+                }
+                let e = v[0] + 0.5 * (v[0] - v[1])
+                if seen[i] != 0 {
+                    e = if e < 0.0 { e * 1.2 } else { e * 0.8333333 }
+                }
+                if z[i].to_bits() != (e * 1.25).to_bits() { bad = bad + 1 }
+                of = of + 3
+                i = if i < 8160 { i + 31 } else { i + 1 }
+            }
+            assert t3b_ids("draft_pre_head", bad, of)
+        }
+    }
+}
+
+@tag("gpu")
+test "first pass: embeddings, positions and initial state" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let (cond, text_emb, text_pos) = (
+                t3m_random(34 * 1024, 71, 1.0),
+                t3m_random(5 * 1024, 72, 1.0),
+                t3m_random(8 * 1024, 73, 1.0),
+            )
+            let (speech_emb, speech_pos) =
+                (t3m_random(6562 * 1024, 74, 1.0), t3m_random(1024, 75, 1.0))
+            let text = [2u64, 0, 4]
+            let out = launched(
+                t3b_program("t3", "pre_embed", witness.vulkan.abilities_for_tests()?),
+                [48, 1, 1],
+                [
+                    Given.InOut(floats(t3m_zeros(48 * 1024))),
+                    Given.In(floats(cond)),
+                    Given.In(ints([2, 0, 4])),
+                    Given.In(t3m_halves(text_emb)),
+                    Given.In(t3m_halves(text_pos)),
+                    Given.In(t3m_halves(speech_emb)),
+                    Given.In(t3m_halves(speech_pos)),
+                    Given.I32(44),
+                    Given.I32(5),
+                ],
+            )?
+            let got = as_floats(out[0])
+            let bad = 0u64
+            for t in 0..48 {
+                for i in 0..1024 {
+                    let want = if t < 34 {
+                        cond[t * 1024 + i]
+                    } else if t >= 44 {
+                        0.0
+                    } else {
+                        let (row, n) = ((t - 34) / 5, (t - 34) % 5)
+                        if n >= 3 {
+                            speech_emb[6561 * 1024 + i] + speech_pos[i]
+                        } else {
+                            (if row == 0 { text_emb[text[n] * 1024 + i] } else { 0.0 })
+                                + text_pos[n * 1024 + i]
+                        }
+                    }
+                    if got[t * 1024 + i] != want { bad = bad + 1 }
+                }
+            }
+            assert t3b_ids("pre_embed", bad, 49152)
+
+            let freq = [(1.0 / std.f64.exp(i.to_f64() * 0.28)).to_f32() for i in 0..32]
+            let given = t3b_context(
+                Given.Null,
+                Given.InOut(ints(Vec.filled(8194, 7))),
+                Given.InOut(ints(Vec.filled(128, 7))),
+                Given.Null,
+                64,
+            )
+            given.push(Given.InOut(floats(t3m_zeros(4096))))
+            given.push(Given.In(floats(freq)))
+            let clean = launched(
+                t3b_program("t3", "begin", witness.vulkan.abilities_for_tests()?),
+                [33, 1, 1],
+                given,
+            )?
+            let (seen, state, rope) = (as_ints(clean[0]), as_ints(clean[1]), as_floats(clean[2]))
+            let wrong = 0u64
+            for i in 0..8194 {
+                if seen[i] != (if i == 6561 { 1 } else { 0 }) { wrong = wrong + 1 }
+            }
+            for v in state {
+                if v != 0 { wrong = wrong + 1 }
+            }
+            for i in 0..2048 {
+                let a = ((i / 32).to_f32() * freq[i % 32]).to_f64()
+                if !t3b_close(rope[2 * i], std.f64.cos(a), 0.0000002, 0.00000001)
+                    || !t3b_close(rope[2 * i + 1], std.f64.sin(a), 0.0000002, 0.00000001)
+                {
+                    wrong = wrong + 1
+                }
+            }
+            assert t3b_ids("begin", wrong, 8194 + 128 + 2048)
+        }
+    }
+}

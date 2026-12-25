@@ -1,0 +1,46 @@
+The authors of the networks that Chatterbox is built of, as its files and the packages it uses name them.
+NOTICE.md says which parts of Witness compute these networks.
+
+Under the Apache License, Version 2.0 (Apache-2.0.txt):
+
+CosyVoice                 Copyright (c) 2024 Alibaba Inc (authors: Xiang Lyu, Zhihao Du, Kai Hu)
+WeNet, ESPnet             Copyright (c) 2019 Shigeki Karita
+                          Copyright (c) 2020 Johns Hopkins University (Shinji Watanabe)
+                          2020 Northwestern Polytechnical University (Pengcheng Guo)
+                          Copyright (c) 2020, 2021 Mobvoi Inc. (authors: Binbin Zhang, Di Wu)
+                          2022, Copyright [2023-11-28] Xingchen Song
+S3Tokenizer               Xingchen Song, Dinghao Zhou
+Transformers, GPT-2       Copyright 2018 The OpenAI Team Authors and HuggingFace Inc. team.
+                          Copyright (c) 2018, NVIDIA CORPORATION.  All rights reserved.
+Transformers, Llama       Copyright 2022 EleutherAI and the HuggingFace Inc. team. All rights reserved.
+Transformers, the rest    Copyright 2018- The Hugging Face team. All rights reserved.
+Diffusers                 Copyright 2024 The HuggingFace Team. All rights reserved.
+
+Under the MIT License, whose text follows:
+
+HiFi-GAN                  Copyright (c) 2020 Jungil Kong
+Matcha-TTS                Copyright (c) 2023 Shivam Mehta
+conformer                 Copyright (c) 2020 Phil Wang
+CAMPPlus, 3D-Speaker      Copyright FunASR (https://github.com/alibaba-damo-academy/FunASR). All Rights Reserved.
+Real-Time-Voice-Cloning   Modified & original work Copyright (c) 2019 Corentin Jemine (https://github.com/CorentinJ)
+                          Original work Copyright (c) 2018 Rayhane Mama (https://github.com/Rayhane-mamah)
+                          Original work Copyright (c) 2019 fatchord (https://github.com/fatchord)
+                          Original work Copyright (c) 2015 braindead (https://github.com/braindead)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

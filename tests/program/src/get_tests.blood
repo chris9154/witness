@@ -1,0 +1,443 @@
+namespace program_tests.get
+
+priv const CURL: str = "#!/bin/sh
+for a in \"$$@\"; do [ \"$$last\" != --output ] || part=$$a; last=$$a; done
+case $$WAY in
+cut) head -c 1000 /dev/zero >> \"$$part\"; code=18;;
+page) echo 'Please sign in' >> \"$$part\"; code=0;;
+other) : >> \"$$part\"; head -c $$((BYTES - $$(wc -c < \"$$part\"))) /dev/zero >> \"$$part\"; code=0;;
+slow) printf x >> \"$$part\"; code=0;;
+*) code=22;;
+esac
+echo \"$$*\" >> \"$$D/asked\"
+[ \"$$WAY\" != slow ] || while [ ! -e \"$$D/enough\" ]; do sleep 0.05; done
+exit $$code
+"
+priv const VOCABULARY: u64 = 25470
+priv const VOCABULARY_SUM: str = "d71e3a44eabb1784df9a68e9f95b251ecbf1a7af6a9f50835856b2ca9d8c14a5"
+priv const VOCABULARY_URL: str = "https://huggingface.co/ResembleAI/chatterbox/resolve/5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18/tokenizer.json"
+
+priv fn place(name: str) -> str needs { program_tests.stage.Machine } fails { std.sys.IoError } {
+    let d = "${program_tests.stage.dir()}/get-${name}"
+    std.sys.Fs.make_dir_all("${d}/tools")?
+    program_tests.stage.write("${d}/tools/curl", CURL.replace("BYTES", "${VOCABULARY}"))?
+    program_tests.proc.chmod("${d}/tools/curl", 493)
+    d
+}
+
+priv fn around(d: str, way: str) -> Vec<(str, str)> needs { program_tests.stage.Machine } {
+    [
+        ("PATH", "${d}/tools:${std.sys.Env.var("PATH") ?? ""}"),
+        ("HOME", "${d}/home"),
+        ("WITNESS_MODELS", "${d}/models"),
+        ("WITNESS_VULKAN_LIB", "${program_tests.stage.dir()}/libvulkan.${program_tests.stage.SO}"),
+        (
+            program_tests.stage.PRELOAD,
+            if program_tests.stage.has_metal() {
+                "${program_tests.stage.dir()}/libmetal.${program_tests.stage.SO}"
+            } else {
+                ""
+            },
+        ),
+        ("XDG_RUNTIME_DIR", d.clone()),
+        ("HF_HUB_CACHE", "${d}/hub"),
+        ("HF_HUB_OFFLINE", "0"),
+        ("D", d.clone()),
+        ("WAY", way.clone()),
+    ]
+}
+
+priv const PLACE: str = "@"
+
+priv fn command(d: str, args: str) -> Vec<str> needs { program_tests.stage.Machine } {
+    let argv: Vec<str> = ["${program_tests.stage.dir()}/bin/witness", "get"]
+    for a in args.split(" ") {
+        if !a.is_empty() { argv.push(a.replace(PLACE, d)) }
+    }
+    argv
+}
+
+priv fn get(d: str, args: str, way: str) -> program_tests.proc.Done
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed }
+{
+    program_tests.proc.remove("${d}/asked")
+    program_tests.proc.run(command(d, args), around(d, way), "", d, 120000)?
+}
+
+priv fn asked(d: str) -> str needs { std.sys.Fs } { program_tests.proc.text("${d}/asked") }
+
+priv fn packs(d: str) -> Vec<str> needs { std.sys.Fs } {
+    [n.clone() for n in program_tests.stage.names_in("${d}/models") if !n.starts_with(".get")]
+}
+
+priv fn length(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+}
+
+test "get: a computed pack is right, made once and repaired" {
+    provide { program_tests.stage.Host } {
+        let d = place("positions")?
+        let pack = "${d}/models/positions.cbw"
+        let right = "5502d40b016e54850bbcde1827d6d46a788caf2efb468ad55b48c16a193f43d5"
+        let r = get(d, "positions", "")?
+        assert r.code == 0
+            && r.out.is_empty()
+            && r.err.contains("positions: makes 34 MB in ${d}/models. Nothing has to be loaded\n")
+            && r.err.contains("Done: ${d}/models")
+        assert program_tests.stage.sha256(std.sys.Fs.read(pack)?) == right && asked(d).is_empty()
+        assert packs(d) == ["LICENSES.txt", "positions.cbw"]
+            && program_tests.proc.text("${d}/models/LICENSES.txt").contains("Resemble AI")
+        let r = get(d, "positions", "")?
+        assert r.code == 0 && r.err.contains("Everything is there") && !r.err.contains("Making")
+        let wrong = std.sys.Fs.read(pack)?
+        wrong[5000] = wrong[5000] ^ 1
+        std.sys.Fs.write(pack, wrong)?
+        let r = get(d, "positions", "")?
+        assert r.code == 0
+            && r.err.contains("positions.cbw is of another version and is made again")
+            && program_tests.stage.sha256(std.sys.Fs.read(pack)?) == right
+    }
+}
+
+test "get: tells sizes before loading" {
+    provide { program_tests.stage.Host } {
+        let d = place("room")?
+        let r = get(d, "v3 --device cpu", "cut")?
+        assert r.code == 1
+            && r.err.contains("v3: loads 3.")
+            && !r.err.contains("flow_turbo")
+            && r.err.contains(" GB of it in ${d}/models\n")
+            && r.err.contains("0.36 GB of that are t3-v3-small.cbw")
+            && r.err.contains("1.11 GB of that are t3-v3-16.cbw")
+        assert r.err.contains("While it works it needs 5.")
+        assert r.err.contains(" GB of the disk; ")
+            && r.err.contains(" GB are free\n")
+            && packs(d).is_empty()
+    }
+}
+
+test "get: continues a partial load and refuses a second one" {
+    provide { program_tests.stage.Host } {
+        let d = place("cut")?
+        let part = "${d}/models/.get/tokenizer.part"
+        let r = get(d, "english", "cut")?
+        assert r.code == 1
+            && r.err.contains("Loading tokenizer.json, 1 MB\n")
+            && r.err.contains("The same command goes on where it stopped")
+            && length(part) == 1000
+        assert asked(d)
+            == "--disable --max-filesize ${VOCABULARY} --fail --location --proto =https --proto-redir =https --retry 5 --connect-timeout 30 --speed-limit 1000 --speed-time 60 --continue-at - --silent --show-error --output ${part} ${VOCABULARY_URL}\n"
+        let r = get(d, "english", "cut")?
+        assert r.code == 1 && r.err.contains(", of which 1 MB are there\n") && length(part) == 2000
+        program_tests.proc.remove("${d}/asked")
+        let c = program_tests.proc.start(program_tests.proc.Start {
+            argv: command(d, "english"),
+            env: around(d, "slow"),
+            out: "${d}/slow.out",
+            err: "${d}/slow.err",
+            own_session: true,
+        })?
+        let began = program_tests.proc.now_ms()
+        while asked(d).is_empty() && !c.poll() && program_tests.proc.now_ms() - began < 60000 {
+            program_tests.proc.sleep_ms(5)
+        }
+        let other = program_tests.proc.run(command(d, "nano"), around(d, "cut"), "", d, 120000)?
+        let _ = program_tests.proc.C.kill(-c.pid, program_tests.proc.INT)
+        program_tests.stage.write("${d}/enough", "")?
+        c.end(60000)?
+        assert other.code == 1
+            && other.err.contains("Another `witness get` is at work in ${d}/models")
+        assert c.code() != 0 && packs(d).is_empty() && length(part) == 2001
+        let r = get(d, "english", "cut")?
+        assert r.code == 1 && r.err.contains(", of which 1 MB are there\n") && length(part) == 3001
+    }
+}
+
+test "get: wrong files are never used" {
+    provide { program_tests.stage.Host } {
+        let d = place("wrong")?
+        let r = get(d, "english", "other")?
+        assert r.code == 1
+            && r.err.contains(
+                "What arrived as tokenizer.json is not the file this program was made for (SHA-256 ",
+            )
+            && r.err.contains(", not ${VOCABULARY_SUM}). It was deleted")
+        assert program_tests.stage.names_in("${d}/models/.get").is_empty()
+        let r = get(d, "english", "page")?
+        assert r.code == 1
+            && r.err.contains(
+                "What arrived as tokenizer.json is too short: 15 bytes, not ${VOCABULARY}. It was deleted",
+            )
+            && program_tests.stage.names_in("${d}/models/.get").is_empty()
+        program_tests.stage.write("${d}/models/.get/tokenizer", "not it")?
+        let r = get(d, "english", "")?
+        assert r.code == 1
+            && !asked(d).is_empty()
+            && program_tests.proc.text("${d}/models/.get/tokenizer") == "not it"
+            && packs(d).is_empty()
+        let blobs = "${d}/hub/models--ResembleAI--chatterbox/blobs"
+        std.sys.Fs.make_dir_all(blobs)?
+        std.sys.Fs.write("${d}/elsewhere", Vec.filled(VOCABULARY, 0))?
+        std.os.symlink("${d}/elsewhere", "${blobs}/${VOCABULARY_SUM}")?
+        let r = get(d, "english", "")?
+        assert r.code == 1
+            && r.err.contains(
+                "Checking tokenizer.json, which Hugging Face's library has loaded before\n"
+            )
+            && r.err.contains("Loading tokenizer.json, 1 MB\n")
+            && length("${d}/elsewhere") == VOCABULARY
+        assert packs(d).is_empty()
+    }
+}
+
+test "get: wrong options and missing curl" {
+    provide { program_tests.stage.Host } {
+        let d = place("mistakes")?
+        for (args, said) in [
+            ("", "say which model to get: v3, english, turbo, nano"),
+            ("chatterbox", "get knows v3, english, turbo, nano"),
+            ("english --voice", "get takes --device, --from and --fast, not --voice"),
+            ("english nano --from x", "--from is for one model"),
+            ("English --device toaster", "--device is vulkan, metal or cpu, not toaster"),
+        ] {
+            let r = get(d, args, "cut")?
+            assert r.code == 2 && r.err.contains(said) && asked(d).is_empty()
+        }
+        assert get(d, "--help", "cut")?.code == 0
+        assert !program_tests.stage.exists("${d}/models")
+        program_tests.proc.remove("${d}/tools/curl")
+        let r = program_tests.proc.run(
+            command(d, "english"),
+            program_tests.stage.with(around(d, ""), "PATH", "${d}/tools"),
+            "",
+            d,
+            120000,
+        )?
+        assert r.code == 1
+            && r.err.contains("The program curl is not installed")
+            && r.err.contains("from https://")
+            && r.err.contains("/.get/")
+    }
+}
+
+priv fn rest(d: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${d}/models")?
+    for n in ["flow", "vocoder", "watermark", "detector", "positions", "voice"] {
+        program_tests.stage.write("${d}/models/${n}.cbw", "the published ${n}")?
+    }
+}
+
+test "get: --from makes a folder for somebody's own weights" {
+    provide { program_tests.stage.Host } {
+        let d = place("own")?
+        rest(d)?
+        let file = "${d}/theirs/conds.pt"
+        std.sys.Fs.make_dir_all("${d}/theirs")?
+        std.sys.Fs.write(file, program_tests.voice_file.spoken(150, 1024, 0.0).view_of().to_vec())?
+        let r = get(d, "convert --from @/theirs --device cpu", "")?
+        let home = r.out.trim()
+        assert r.code == 0
+            && home.starts_with("${d}/models/own/")
+            && home.len() == d.len() + 28
+            && r.err.contains("Checking ${file}\n")
+            && r.err.contains("Making voices/default.cbv\n")
+            && asked(d).is_empty()
+        assert program_tests.stage.names_in(home)
+            == [
+                "detector.cbw", "flow.cbw", "own.txt", "packs.txt", "positions.cbw", "vocoder.cbw",
+                "voice.cbw", "voices", "watermark.cbw",
+            ]
+        assert program_tests.proc.text("${home}/flow.cbw") == "the published flow"
+            && program_tests.proc.text("${home}/own.txt").contains(
+                "${program_tests.stage.sha256(std.sys.Fs.read(file)?)}  ${file}\n"
+            )
+        let pack = std.sys.Fs.read("${home}/voices/default.cbv")?
+        assert pack.view_of()[0..8] == b"CBPACK01"
+            && !program_tests.stage.exists("${d}/models/voices/default.cbv")
+        let r = get(d, "convert --from=@/theirs --device cpu", "")?
+        assert r.code == 0
+            && r.out.trim() == home
+            && r.err == "Checking ${home}/voices/default.cbv\n"
+        std.sys.Fs.write(file, program_tests.voice_file.spoken(151, 1024, 0.0).view_of().to_vec())?
+        let r = get(d, "convert --from @/theirs --device cpu", "")?
+        assert r.code == 0
+            && r.out.trim() != home
+            && std.sys.Fs.read("${home}/voices/default.cbv")? == pack
+            && std.sys.Fs.read("${r.out.trim()}/voices/default.cbv")? != pack
+        std.sys.Fs.make_dir_all("${d}/models/voices")?
+        program_tests.stage.write("${d}/models/voices/default.cbv", "the published voice")?
+        std.sys.Fs.make_dir_all("${d}/empty")?
+        let r = get(d, "convert --from @/empty --device cpu", "")?
+        assert r.code == 0 && r.out.trim() == "${d}/models"
+        program_tests.proc.remove("${d}/models/positions.cbw")
+        let r = program_tests.proc.run(
+            command(d, "positions"),
+            program_tests.stage.with(around(d, ""), "WITNESS_MODELS", home),
+            "",
+            d,
+            120000,
+        )?
+        assert r.code == 0 && length("${d}/models/positions.cbw") == 33034240
+    }
+}
+
+priv fn weight(d: str, name: str, tensor: str, kind: str, bytes: u64) -> ()
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let head =
+        "{\"${tensor}\":{\"dtype\":\"${kind}\",\"shape\":[1,1],\"data_offsets\":[0,${bytes}]}}"
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(head.len())
+    b.push_str(head)
+    for _ in 0..bytes { b.push_byte(0) }
+    std.sys.Fs.make_dir_all(std.path.parent("${d}/${name}") ?? d)?
+    std.sys.Fs.write("${d}/${name}", b.view_of().to_vec())?
+}
+
+test "get: --from with incomplete or wrong files" {
+    provide { program_tests.stage.Host } {
+        let d = place("own-wrong")?
+        weight(d, "v3/t3_mtl23ls_v3.safetensors", "text_emb.weight", "F32", 4)?
+        weight(d, "other/mine.safetensors", "text_emb.weight", "F32", 4)?
+        weight(
+            d,
+            "lora/t3_cfg.safetensors",
+            "base_model.model.tfmr.layers.0.self_attn.q_proj.lora_A.weight",
+            "F32",
+            4,
+        )?
+        weight(
+            d,
+            "adapter/adapter_model.safetensors",
+            "base_model.model.tfmr.layers.0.self_attn.q_proj.lora_A.weight",
+            "F32",
+            4,
+        )?
+        for (args, said) in [
+            ("english --from @/nowhere", "There is no ${d}/nowhere"),
+            (
+                "english --from @/v3",
+                "${d}/v3 has no t3_cfg.safetensors, the T3 of --model english. It has t3_mtl23ls_v3.safetensors, which is --model v3",
+            ),
+            (
+                "english --from @/other",
+                "${d}/other has no t3_cfg.safetensors, the T3 of --model english. If it has another name, give the file instead of the folder",
+            ),
+            ("english --from @/lora", "t3_cfg.safetensors is a LoRA, which is only"),
+            ("english --from @/adapter", "adapter_model.safetensors is a LoRA, which is only"),
+        ] {
+            let r = get(d, args, "cut")?
+            assert r.code == 1 && r.err.contains(said) && r.out.is_empty() && asked(d).is_empty()
+        }
+        rest(d)?
+        std.sys.Fs.make_dir_all("${d}/models/voices")?
+        program_tests.stage.write("${d}/other/tokenizer.json", "{}")?
+        for p in ["flow_turbo.cbw", "voices/default.cbv"] {
+            program_tests.stage.write("${d}/models/${p}", "x")?
+        }
+        for (tensor, kind, bytes, said) in [
+            ("text_emb.weight", "F32", 4u64, "mine.safetensors has no speech_emb.weight"),
+            (
+                "text_emb.weight",
+                "BF16",
+                2,
+                "${d}/other/mine.safetensors has text_emb.weight as BF16. Save all of T3 as float32",
+            ),
+        ] {
+            weight(d, "other/mine.safetensors", tensor, kind, bytes)?
+            let r = get(d, "english --from @/other/mine.safetensors", "cut")?
+            assert r.code == 1 && r.err.contains(said) && r.out.is_empty() && asked(d).is_empty()
+        }
+    }
+}
+
+test "get: a missing model names the command that brings it" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let d = "${s}/get-none"
+        std.sys.Fs.make_dir_all(d)?
+        std.os.symlink("${s}/models/voices", "${d}/voices")?
+        for (name, args, model, bring) in [
+            ("english", "--model English", "english", "english"),
+            ("nano", "--model nano", "nano", "nano"),
+            ("v3", "--model multilingual-v3 --language en", "v3", "v3"),
+            (
+                "v3-cpu",
+                "--model multilingual-v3 --language en --device cpu",
+                "v3",
+                "v3 --device cpu",
+            ),
+        ] {
+            let argv: Vec<str> = ["--load-only"]
+            for a in args.split(" ") {
+                if !a.is_empty() { argv.push(a.replace(PLACE, d)) }
+            }
+            let r = program_tests.program.run("get-none-${name}", argv, [(
+                "WITNESS_MODELS",
+                d.clone(),
+            )])?
+            assert r.code == 1
+                && r.started_no_device()
+                && r.err.ends_with(
+                    "The model ${model} is not in ${d}. This loads the original's files and makes it: witness get ${bring}\n",
+                )
+        }
+    }
+}
+
+test "get: a first try with no files at all names the one command" {
+    provide { program_tests.stage.Host } {
+        let bare = "${program_tests.stage.dir()}/get-bare"
+        std.sys.Fs.make_dir_all(bare)?
+        for (name, args, said) in [
+            ("speak", ["Hello.", "--seed", "1"].to_vec(), "The model v3 is not in ${bare}"),
+            (
+                "german",
+                ["Hallo.", "--language", "de", "--seed", "1"].to_vec(),
+                "The model v3 is not in ${bare}",
+            ),
+            (
+                "convert",
+                ["convert", "a.wav", "--seed", "1"].to_vec(),
+                "voices/default.cbv is not in ${bare}",
+            ),
+        ] {
+            let argv = args.clone()
+            argv.push("-o")
+            argv.push(program_tests.stage.out("get-bare-${name}"))
+            let r = program_tests.program.Run.end(
+                program_tests.program.start("get-bare-${name}", program_tests.program.Options {
+                    args: argv,
+                    env: [("WITNESS_MODELS", bare.clone())],
+                    model: program_tests.program.PROGRAM_CHOOSES,
+                })?,
+            )?
+            assert r.code == 1
+                && r.started_no_device()
+                && r.last_line()
+                    == "${said}. This loads the original's files and makes it: witness get v3"
+        }
+        let r = program_tests.program.run(
+            "get-bare-hindi",
+            ["Hello.", "--model", "hi", "-o", program_tests.stage.out("get-bare-hindi")],
+            [("WITNESS_MODELS", bare.clone())],
+        )?
+        assert r.code == 1
+            && r.started_no_device()
+            && r.err.ends_with(
+                "The model hi is not in ${bare}. This loads the original's files and makes it: witness get hi\n",
+            )
+    }
+}
+
+test "get: --check names the command for each missing model" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.run("get-check", ["--check"], [])?
+        assert r.code == 0
+            && r.err.contains("models      v3 is not there: witness get v3\n")
+            && r.err.contains("            english\n")
+            && r.err.contains("            v2 lacks zh.cbw ja.cbw: witness get v2\n")
+    }
+}

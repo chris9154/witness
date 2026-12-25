@@ -1,0 +1,372 @@
+namespace witness.cpu.arm.exponentials
+
+const NUMBERS_AT: u32 = 0
+const NUMBERS_END: u32 = 1
+const SUBTRACTED_AT: u32 = 2
+const WORKSPACE: u32 = 3
+const TABLE_AT: u32 = 4
+const FIFTH_ARGUMENT: u32 = 5
+const READ_AT: u32 = 6
+const WRITE_AT: u32 = 7
+const BLOCK_END: u32 = 8
+const BLOCK_BYTES: u32 = 9
+const ROW_NUMBERS: u32 = 10
+const ROW_0_AT: u32 = 14
+
+const TABLE_NUMBERS_AT: u64 = 1024
+const TABLE_WORDS: u64 = 1152
+
+const TABLE_NUMBERS: [u32; 44] = [
+    1069066811, 849703007, 1262485630, 1118699520, 3266183168, 16777215, 8064, 4294967247, 33554432,
+    4294967198, 1060439283, 1056964608, 1065353216, 1040414160, 3200291632, 1038549950, 3168455096,
+    1000408084, 3121825249, 1059760811, 1059760858, 1053595043, 1050373548, 2147483136, 0, 0, 0,
+    4294967162, 4261412864, 2139095040, 2113929216, 8192, 4294967123, 496, 3198855833, 1040745346,
+    3176930382, 1017710793, 3149580093, 3221225472, 1059061760, 1101004800, 4286578688, 0,
+]
+
+const TABLE_DOUBLES: [(u32, u32); 3] = [(0, 3220176896), (0, 1073741824), (4277811696, 1072049730)]
+
+fn float_times_power(x: u32, by: u32) -> u32 {
+    let (m, e) = ((x & 8388607) | 8388608, (x >> 23) + by)
+    if e >= 150 { m << (e - 150) } else { m >> (150 - e) }
+}
+
+@overflow(wrap)
+fn table() -> [u32; 1328] {
+    let t = [0u32; 1328]
+    for i in 0..34 {
+        let (to, from) = ((i + 111) * 4, (i + 15) % 32 * 4)
+        t[to] = witness.cpu.reference.tables.EXP_ROWS[from] - if i < 17 { 268435456 } else { 0 }
+        t[to + 1] = float_times_power(witness.cpu.reference.tables.EXP_ROWS[from + 1], 26)
+        t[to + 2] = float_times_power(witness.cpu.reference.tables.EXP_ROWS[from + 2], 47)
+        t[to + 3] = float_times_power(witness.cpu.reference.tables.EXP_ROWS[from + 3], 78)
+    }
+    for i in 0..32 {
+        for k in 0..4 {
+            let v = (witness.cpu.reference.tables.RCP[i * 4 + k] & 4294967295).to_u32()
+            t[TABLE_NUMBERS_AT + i * 4 + k] = if k == 0 {
+                v
+            } else if k == 1 {
+                v << 2
+            } else {
+                v << 11
+            }
+        }
+    }
+    for i in 0..44 {
+        for l in 0..4 { t[TABLE_WORDS + i * 4 + l] = TABLE_NUMBERS[i] }
+    }
+    for i in 0..3 {
+        for l in 0..2 {
+            t[TABLE_WORDS + (24 + i) * 4 + l * 2] = TABLE_DOUBLES[i].0
+            t[TABLE_WORDS + (24 + i) * 4 + l * 2 + 1] = TABLE_DOUBLES[i].1
+        }
+    }
+    t
+}
+
+const EXP_TABLE: Vec<u32> = table().to_vec()
+
+fn number(mut c: witness.cpu.arm.Code, to: u32, i: u32) -> () {
+    c.put(witness.cpu.arm.Op.LdrQ, to, TABLE_AT, 4608 + i * 16)
+}
+
+fn copied(mut c: witness.cpu.arm.Code, to: u32, from: u32) -> () {
+    c.put(witness.cpu.arm.Op.MoveV, to, from, from)
+}
+
+fn add_product(mut c: witness.cpu.arm.Code, to: u32, a: u32, b: u32, d: u32) -> () {
+    copied(mut c, to, a)
+    c.put(witness.cpu.arm.Op.Fma, to, b, d)
+}
+
+const PLACE_Y: u32 = 256
+const PLACE_NEAR: u32 = 512
+const PLACE_POWER: u32 = 768
+const PLACE_BYTES: u32 = 1024
+const NEGATIVE_REMAINDER_NEAR_ZERO: u32 = 4294967264
+const CLOSE_TO_A_CHANGE: u32 = 65438
+
+priv fn exps_of(mut c: witness.cpu.arm.Code, less: bool, sums: bool) -> () {
+    c.begin()
+    c.put(witness.cpu.arm.Op.Ldr, BLOCK_BYTES, WORKSPACE, PLACE_BYTES)
+    c.put(witness.cpu.arm.Op.AddN, ROW_0_AT, TABLE_AT, 2048)
+    for i in 0u32..3 { number(mut c, 28 + i, i) }
+    number(mut c, 31, if less { 4 } else { 3 })
+    for i in 0u32..5 { number(mut c, 20 + i, 5 + i) }
+    let done = c.place()
+    let block = c.here()
+    c.put(witness.cpu.arm.Op.Zero, 25)
+    c.put(witness.cpu.arm.Op.Zero, 26)
+    begin_exponentials(mut c)
+    let first = c.here()
+    for two in 0u32..4 { first_part(mut c, two * 32, less) }
+    next_group(mut c, first, 128)
+    begin_exponentials(mut c)
+    let second = c.here()
+    for two in 0u32..2 { second_part(mut c, two * 32) }
+    next_group(mut c, second, 64)
+    c.put(witness.cpu.arm.Op.GeU8, 0, 25, 24)
+    if less {
+        c.put(witness.cpu.arm.Op.GeF, 1, 26, 31)
+    } else {
+        c.put(witness.cpu.arm.Op.GeF, 1, 31, 26)
+    }
+    c.put(witness.cpu.arm.Op.OrNot, 0, 0, 1)
+    c.put(witness.cpu.arm.Op.GreatestU, 0, 0)
+    c.put(witness.cpu.arm.Op.ToW, ROW_NUMBERS, 0)
+    c.put(witness.cpu.arm.Op.Cbnz, ROW_NUMBERS, done)
+    if sums {
+        add_block_to_sums(mut c)
+    } else {
+        c.put(witness.cpu.arm.Op.Add, NUMBERS_AT, NUMBERS_AT, BLOCK_BYTES)
+    }
+    c.put(witness.cpu.arm.Op.Cmp, NUMBERS_AT, NUMBERS_END)
+    c.put(witness.cpu.arm.Op.Bne, block)
+    c.put(witness.cpu.arm.Op.Here, done)
+    c.put(witness.cpu.arm.Op.Ret)
+}
+
+fn begin_exponentials(mut c: witness.cpu.arm.Code) -> () {
+    c.put(witness.cpu.arm.Op.Move, READ_AT, WORKSPACE)
+    c.put(witness.cpu.arm.Op.Move, WRITE_AT, NUMBERS_AT)
+    c.put(witness.cpu.arm.Op.Add, BLOCK_END, WORKSPACE, BLOCK_BYTES)
+}
+
+fn next_group(mut c: witness.cpu.arm.Code, to: u32, by: u32) -> () {
+    c.put(witness.cpu.arm.Op.AddN, READ_AT, READ_AT, by)
+    c.put(witness.cpu.arm.Op.AddN, WRITE_AT, WRITE_AT, by)
+    c.put(witness.cpu.arm.Op.Cmp, READ_AT, BLOCK_END)
+    c.put(witness.cpu.arm.Op.Bne, to)
+}
+
+fn first_part(mut c: witness.cpu.arm.Code, k: u32, less: bool) -> () {
+    let (by, rest, whole, far) = (28u32, 29u32, 30u32, 26u32)
+    c.put(witness.cpu.arm.Op.LdpQ, 0, 1, WRITE_AT, k)
+    if less { c.put(witness.cpu.arm.Op.LdpQ, 16, 17, SUBTRACTED_AT, k) }
+    for j in 0u32..2 {
+        let (x, p, m, a, t) = (j, 2 + j, 4 + j, 6 + j, 16 + j)
+        if less { c.put(witness.cpu.arm.Op.SubF, x, x, t) }
+        c.put(witness.cpu.arm.Op.Mul4, p, x, by)
+        c.put(witness.cpu.arm.Op.AddF, m, p, whole)
+        c.put(witness.cpu.arm.Op.SubF, a, m, whole)
+        c.put(witness.cpu.arm.Op.SubF, a, p, a)
+        c.put(witness.cpu.arm.Op.LessMul, p, x, by)
+        c.put(witness.cpu.arm.Op.LessMul, p, x, rest)
+        c.put(witness.cpu.arm.Op.SubF, a, a, p)
+        c.put(witness.cpu.arm.Op.Cut29, p, a)
+        c.put(witness.cpu.arm.Op.AddRight31, p, a)
+        c.put(witness.cpu.arm.Op.Left, m, m, 23)
+        if less {
+            c.put(witness.cpu.arm.Op.MinF, far, far, x)
+        } else {
+            c.put(witness.cpu.arm.Op.AbsF, t, x)
+            c.put(witness.cpu.arm.Op.MaxF, far, far, t)
+        }
+    }
+    c.put(witness.cpu.arm.Op.StpQ, 0, 1, READ_AT, k)
+    c.put(witness.cpu.arm.Op.StpQ, 2, 3, READ_AT, PLACE_Y + k)
+    c.put(witness.cpu.arm.Op.StpQ, 4, 5, READ_AT, PLACE_POWER + k)
+}
+
+fn rows_to_columns(mut c: witness.cpu.arm.Code) -> () {
+    c.put(witness.cpu.arm.Op.Zip1, 4, 0, 2)
+    c.put(witness.cpu.arm.Op.Zip1, 5, 1, 3)
+    c.put(witness.cpu.arm.Op.Zip2, 6, 0, 2)
+    c.put(witness.cpu.arm.Op.Zip2, 7, 1, 3)
+    c.put(witness.cpu.arm.Op.Zip1, 0, 4, 5)
+    c.put(witness.cpu.arm.Op.Zip2, 1, 4, 5)
+    c.put(witness.cpu.arm.Op.Zip1, 2, 6, 7)
+    c.put(witness.cpu.arm.Op.Zip2, 3, 6, 7)
+}
+
+fn result_in_fixed_point(
+    mut c: witness.cpu.arm.Code,
+    near: u32,
+    r: u32,
+    h: u32,
+    window: u32,
+) -> () {
+    c.put(witness.cpu.arm.Op.AddMulHigh, 2, 3, r)
+    c.put(witness.cpu.arm.Op.MulHigh, h, h, h)
+    copied(mut c, near, window)
+    c.put(witness.cpu.arm.Op.AddMulHigh, near, 2, h)
+    c.put(witness.cpu.arm.Op.AddRight11, 0, near)
+    c.put(witness.cpu.arm.Op.LeftIn, near, 0, 11)
+}
+
+fn second_part(mut c: witness.cpu.arm.Code, k: u32) -> () {
+    let (r, up, h, t) = (16u32, 17u32, 18u32, 19u32)
+    for j in 0u32..2 {
+        let at = k + j * 16
+        for i in 0u32..4 {
+            c.put(witness.cpu.arm.Op.Byte, ROW_NUMBERS + i, READ_AT, PLACE_Y + at + i * 4 + 3)
+        }
+        for i in 0u32..4 { c.put(witness.cpu.arm.Op.Row, i, ROW_0_AT, ROW_NUMBERS + i) }
+        rows_to_columns(mut c)
+        c.put(witness.cpu.arm.Op.LdrQ, r, READ_AT, PLACE_Y + at)
+        c.put(witness.cpu.arm.Op.And, r, r, 20)
+        c.put(witness.cpu.arm.Op.Left, up, r, 7)
+        c.put(witness.cpu.arm.Op.AndNot, h, up, 21)
+        c.put(witness.cpu.arm.Op.MulHigh, 1, 1, up)
+        c.put(witness.cpu.arm.Op.GtI, t, 23, 1)
+        c.put(witness.cpu.arm.Op.AddI, t, 1, t)
+        c.put(witness.cpu.arm.Op.AddRound2, 0, t)
+        let (near, to) = (if j == 0 { 27u32 } else { 4 }, if j == 0 { 19u32 } else { 5 })
+        result_in_fixed_point(mut c, near, r, h, 22)
+        c.put(witness.cpu.arm.Op.MaxU8, 25, 25, near)
+        c.put(witness.cpu.arm.Op.StrQ, near, READ_AT, PLACE_NEAR + at)
+        c.put(witness.cpu.arm.Op.LdrQ, to, READ_AT, PLACE_POWER + at)
+        c.put(witness.cpu.arm.Op.AddRight5, to, 0)
+        c.put(witness.cpu.arm.Op.StrQ, to, WRITE_AT, at)
+    }
+}
+
+fn add_block_to_sums(mut c: witness.cpu.arm.Code) -> () {
+    c.put(witness.cpu.arm.Op.Add, BLOCK_END, NUMBERS_AT, BLOCK_BYTES)
+    let more = c.here()
+    for two in 0u32..4 {
+        c.put(witness.cpu.arm.Op.LdpQ, 0, 1, FIFTH_ARGUMENT, two * 32)
+        c.put(witness.cpu.arm.Op.LdpQ, 2, 3, NUMBERS_AT, two * 32)
+        for j in 0u32..2 { c.put(witness.cpu.arm.Op.AddF, j, j, 2 + j) }
+        c.put(witness.cpu.arm.Op.StpQ, 0, 1, FIFTH_ARGUMENT, two * 32)
+    }
+    c.put(witness.cpu.arm.Op.AddN, NUMBERS_AT, NUMBERS_AT, 128)
+    c.put(witness.cpu.arm.Op.AddN, FIFTH_ARGUMENT, FIFTH_ARGUMENT, 128)
+    c.put(witness.cpu.arm.Op.Cmp, NUMBERS_AT, BLOCK_END)
+    c.put(witness.cpu.arm.Op.Bne, more)
+}
+
+fn only_sums(mut c: witness.cpu.arm.Code) -> () {
+    c.begin()
+    c.put(witness.cpu.arm.Op.Ldr, BLOCK_BYTES, WORKSPACE, PLACE_BYTES)
+    add_block_to_sums(mut c)
+    c.put(witness.cpu.arm.Op.Ret)
+}
+
+fn greatest_of(mut c: witness.cpu.arm.Code) -> () {
+    c.begin()
+    for l in 0u32..8 { number(mut c, 16 + l, 42) }
+    let more = c.here()
+    for l in 0u32..4 { c.put(witness.cpu.arm.Op.LdpQ, 2 * l, 2 * l + 1, NUMBERS_AT, l * 32) }
+    for l in 0u32..8 { c.put(witness.cpu.arm.Op.MaxF, 16 + l, 16 + l, l) }
+    c.put(witness.cpu.arm.Op.AddN, NUMBERS_AT, NUMBERS_AT, 128)
+    c.put(witness.cpu.arm.Op.Cmp, NUMBERS_AT, NUMBERS_END)
+    c.put(witness.cpu.arm.Op.Bne, more)
+    for l in 0u32..4 {
+        c.put(witness.cpu.arm.Op.StpQ, 16 + 2 * l, 17 + 2 * l, SUBTRACTED_AT, l * 32)
+    }
+    c.put(witness.cpu.arm.Op.Ret)
+}
+
+pub fn list() -> witness.cpu.arm.Code {
+    let c = witness.cpu.arm.empty()
+    exps_of(mut c, false, false)
+    exps_of(mut c, true, false)
+    exps_of(mut c, true, true)
+    only_sums(mut c)
+    greatest_of(mut c)
+    gelu_of(mut c, false)
+    gelu_of(mut c, true)
+    logs_of(mut c)
+    reciprocals_of(mut c)
+    mish_of(mut c, false)
+    mish_of(mut c, true)
+    c
+}
+
+const EXPONENTIALS: u64 = 0
+const WITH_LESS: u64 = 1
+const WITH_SUMS: u64 = 2
+const ONLY_SUMS: u64 = 3
+const GREATEST: u64 = 4
+const GELU: u64 = 5
+const LOGS: u64 = 7
+const RECIPROCALS: u64 = 8
+const MISH: u64 = 9
+const MADE: witness.cpu.arm.Words = witness.cpu.arm.words(list())
+pub const CODE: Vec<u32> = MADE.w.to_vec()
+const ENTRY: [u64; 24] = MADE.entry
+
+fn run_instructions(i: u64, x: u64, end: u64, less: u64, own: u64, more: u64) -> u64
+    needs { witness.cpu.native.Exp, witness.cpu.raw.Raw }
+{
+    witness.cpu.native.Exp.run(
+        witness.cpu.raw.address_of_words(CODE) + ENTRY[i],
+        x,
+        end,
+        less,
+        own,
+        witness.cpu.raw.address_of_words(EXP_TABLE),
+        more,
+    )
+}
+
+pub fn exps(v: u64, n: u64, less: u64, sums: u64) -> ()
+    needs { witness.cpu.native.Exp, witness.cpu.raw.Raw }
+    requires n % 32 == 0
+{
+    let room = [0.0f32; 258]
+    defer witness.cpu.raw.keep(room)
+    let own = witness.cpu.raw.address_of_scratch(mut room)
+    let which = if sums > 0 {
+        WITH_SUMS
+    } else if less > 0 {
+        WITH_LESS
+    } else {
+        EXPONENTIALS
+    }
+    let i = 0u64
+    while i < n {
+        let left = if sums > 0 { std.num.min(n - i, 1024 - i % 1024) } else { n - i }
+        let block = std.num.min(left, 64)
+        let end = v + (i + left / block * block) * 4
+        room[256] = std.f32.from_bits((block * 4).to_u32())
+        let from = v + i * 4
+        while from < end {
+            from = run_instructions(
+                which, from, end, less, own, if sums > 0 { sums + ((from - v) & 4095) } else { 0 }
+            )
+            if from < end {
+                repair_block(from, block, room[0..192])
+                if sums > 0 {
+                    let _ = run_instructions(
+                        ONLY_SUMS, from, end, less, own, sums + ((from - v) & 4095)
+                    )
+                }
+                from = from + block * 4
+            }
+        }
+        i = i + left / block * block
+    }
+}
+
+@inline(never)
+fn repair_block(to: u64, n: u64, own: [f32]) -> ()
+    needs { witness.cpu.native.Exp, witness.cpu.raw.Raw }
+    requires own.len() == 192
+{
+    for i in 0..n / 8 {
+        let x = std.simd.f32x8.load_slice(own, i * 8)
+        let y = witness.cpu.math.bits(std.simd.f32x8.load_slice(own, i * 8 + 64))
+        let near = witness.cpu.math.bits(std.simd.f32x8.load_slice(own, i * 8 + 128))
+            & std.simd.u32x8.splat(65535)
+        if (
+            (near >= std.simd.u32x8.splat(CLOSE_TO_A_CHANGE))
+                | (y >= std.simd.u32x8.splat(NEGATIVE_REMAINDER_NEAR_ZERO))
+                | (
+                    witness.cpu.math.bits(x) & std.simd.u32x8.splat(2147483647)
+                        > std.simd.u32x8.splat(1118699520)
+                )
+        ).any() {
+            witness.cpu.raw.write_floats(to + i * 32, witness.cpu.math.exp(x).to_array())
+        }
+    }
+}
+
+pub fn greatest(v: u64, n: u64, to: u64) -> ()
+    needs { witness.cpu.native.Exp, witness.cpu.raw.Raw }
+    requires n > 0
+{
+    let _ = run_instructions(GREATEST, v, v + n * 128, to, 0, 0)
+}

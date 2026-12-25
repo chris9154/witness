@@ -1,0 +1,192 @@
+namespace witness.sound
+
+@derive(Copy)
+enum Format { Mp4, Webm, Aiff, Caf, Au, Wave64, Wav, Flac, Opus, Vorbis, Aac, Mp3 }
+
+fn format_of(b: [u8]) -> Option<Format> {
+    if witness.sound.mp4.is_mp4(b) { return .Some(.Mp4) }
+    if witness.sound.webm.is_webm(b) { return .Some(.Webm) }
+    if has(b, 0, "FORM") && (has(b, 8, "AIFF") || has(b, 8, "AIFC")) { return .Some(.Aiff) }
+    if has(b, 0, "caff") { return .Some(.Caf) }
+    if has(b, 0, ".snd") || has(b, 0, "dns.") { return .Some(.Au) }
+    if has(b, 0, "riff") { return .Some(.Wave64) }
+    if has(b, 0, "RIFF") || has(b, 0, "RF64") { return .Some(.Wav) }
+    if has(b, 0, "fLaC") { return .Some(.Flac) }
+    if witness.sound.opus.is_opus(b) { return .Some(.Opus) }
+    if witness.sound.ogg.is_ogg(b) { return .Some(.Vorbis) }
+    if witness.sound.aac.is_adts(b) { return .Some(.Aac) }
+    if witness.sound.mp3.is_mp3(b) { return .Some(.Mp3) }
+    .None
+}
+
+pub fn read(b: [u8], limit: Limit = FOR_FILES) -> witness.sound.recording.Recording
+    fails { Refused }
+{
+    let format = format_of(b) ?? fail unknown(b)
+    match format {
+        .Mp4 => read_mp4(b, limit)?,
+        .Webm => read_webm(b, limit)?,
+        .Aiff => witness.sound.pcm.read_aiff(b, limit)?,
+        .Caf => witness.sound.pcm.read_caf(b, limit)?,
+        .Au => witness.sound.pcm.read_au(b, limit)?,
+        .Wave64 => witness.sound.pcm.read_wave64(b, limit)?,
+        .Wav => witness.sound.pcm.read_wav(b, limit)?,
+        .Flac => read_flac(b, limit)?,
+        .Opus => mixed(witness.sound.opus.read(b, limit)?),
+        .Vorbis => mixed(witness.sound.vorbis.read(b, limit)?),
+        .Aac => mixed(in_16_bits(witness.sound.aac.read(b, limit)?)),
+        .Mp3 => mixed(witness.sound.mp3.read(b, limit)?),
+    }
+}
+
+fn unknown(b: [u8]) -> Refused {
+    if std.bytes.starts_with(b, [48, 38, 178, 117]) { return unsupported("a WMA file") }
+    for (word, name) in [
+        ("wvpk", "a WavPack file"),
+        ("MAC ", "a Monkey's Audio file"),
+        ("MPCK", "a Musepack file"),
+        ("MP+", "a Musepack file"),
+        ("#!AMR", "an AMR file"),
+        ("TTA1", "a TTA file"),
+        ("DSD ", "a DSD file"),
+    ] {
+        if has(b, 0, word) { return unsupported(name) }
+    }
+    Refused { msg: "in a format that this program does not know", reason: .Unknown }
+}
+
+fn mixed(move s: Interleaved) -> witness.sound.recording.Recording {
+    witness.sound.recording.Recording {
+        rate: s.rate,
+        samples: witness.sound.pcm.mixed(move s.samples, s.channels),
+        is_half_bandwidth: s.half_bandwidth,
+    }
+}
+
+fn in_16_bits(move s: Interleaved) -> Interleaved {
+    for v in mut s.samples {
+        let whole = (v.to_f64() * 32768.0).round_ties_even()
+        v = std.num.clamp(whole, -32768.0, 32767.0).to_f32() / 32768.0
+    }
+    s
+}
+
+const LARGEST_SAMPLE_BYTES: u64 = 4
+
+fn most_flac_bytes(b: [u8], limit: witness.sound.Limit) -> u64 {
+    let rate_channels_bits = be(b, 18, 4) >> 4
+    let rate = rate_channels_bits >> 8
+    let channels = (rate_channels_bits >> 5 & 7) + 1
+    let bytes_per_sample = ((rate_channels_bits & 31) + 8) / 8
+    let seconds = limit.seconds + 1
+    std.num.min(
+        LARGEST_SAMPLE_BYTES * limit.decoded_samples,
+        seconds * std.num.max(rate, LOWEST_RATE) * channels * bytes_per_sample,
+    )
+}
+
+fn read_flac(b: [u8], limit: witness.sound.Limit) -> witness.sound.recording.Recording
+    fails { Refused }
+{
+    let audio = try { flac.decode(b, most_flac_bytes(b, limit))? } catch {
+        flac.Error.Unsupported => fail unsupported(
+            "a FLAC file, but not with one or two channels of 16 or 24 bits"
+        ),
+        flac.Error.OutputTooLarge => fail Refused {
+            msg: "a FLAC file of more than ${limit.seconds / 60} minutes or ${limit.decoded_samples >> 28} GB, which is too long",
+            reason: .TooLong,
+        },
+        _ => fail damaged("a damaged FLAC file"),
+    }
+    let f = audio.format
+    witness.sound.recording.Recording {
+        rate: f.sample_rate.to_u64(),
+        samples: witness.sound.pcm.mono(
+            audio.pcm_le, .Whole { bits: f.bits_per_sample.to_u64() }, true, f.channels.to_u64()
+        ),
+    }
+}
+
+fn read_mp4(b: [u8], limit: witness.sound.Limit) -> witness.sound.recording.Recording
+    fails { Refused }
+{
+    let t = witness.sound.mp4.read(b)?
+    if t.kind == "alac" {
+        let s = witness.sound.alac.decode(b, t.config, t.packets, limit)?
+        let in_16 = [(v >> (s.bits - 16).to_i32()).to_f32() / 32768.0 for v in s.samples]
+        return mixed(Interleaved {
+            rate: s.rate,
+            channels: s.channels,
+            samples: witness.sound.mp4.heard_samples(in_16, s.channels, s.rate, t, limit)?,
+        })
+    }
+    let s = witness.sound.aac.decode(b, t.config, t.packets, limit)?
+    s.samples = witness.sound.mp4.heard_samples(s.samples, s.channels, s.rate, t, limit)?
+    mixed(in_16_bits(move s))
+}
+
+const WEBM_OPUS_RATE: u64 = 48000
+
+fn read_webm(b: [u8], limit: witness.sound.Limit) -> witness.sound.recording.Recording
+    fails { Refused }
+{
+    let t = witness.sound.webm.read(b)?
+    let ends: Vec<u64> = []
+    let s = if t.codec == "A_OPUS" {
+        let decoded = witness.sound.opus.decode(
+            "a WebM file", t.config, b, t.packets, WEBM_OPUS_RATE, limit
+        )?
+        if 2 * decoded.lost_packets > t.packets.len() { fail damaged("a damaged WebM file") }
+        ends = decoded.ends_of_packets.clone()
+        move decoded.sound
+    } else {
+        witness.sound.aac.decode(b, t.config, t.packets, limit)?
+    }
+    let frames = s.samples.len() / s.channels
+    if ends.is_empty() {
+        let frames_in_packet = frames / t.packets.len()
+        ends = [frames_in_packet * (i + 1) for i in 0..t.packets.len()]
+    }
+    let skipped = std.num.min(in_samples(t.skipped_ns, s.rate), frames)
+    s.samples = without_paddings(move s.samples, s.channels, s.rate, ends, t.paddings, skipped)
+    if s.samples.is_empty() { fail damaged("a WebM file without sound in it") }
+    mixed(in_16_bits(move s))
+}
+
+fn without_paddings(
+    move samples: Vec<f32>,
+    channels: u64,
+    rate: u64,
+    ends_of_packets: [u64],
+    paddings: [witness.sound.webm.Padding],
+    skipped: u64,
+) -> Vec<f32> {
+    let kept = 0u64
+    let place = skipped
+    let all = samples.len() / channels
+    for p in paddings {
+        let from = if p.first_packet == 0 { 0 } else { ends_of_packets[p.first_packet - 1] }
+        let to = ends_of_packets[p.end_packet - 1]
+        let cut = std.num.min(in_samples(p.ns.abs().to_u64(), rate), to - from)
+        let (cut_from, cut_to) = if p.ns < 0 { (from, from + cut) } else { (to - cut, to) }
+        move_frames(mut samples, channels, place, cut_from, mut kept)
+        place = std.num.max(place, cut_to)
+    }
+    move_frames(mut samples, channels, place, all, mut kept)
+    samples.truncate(kept * channels)
+    samples
+}
+
+fn move_frames(mut samples: Vec<f32>, channels: u64, from: u64, to: u64, mut kept: u64) {
+    if from >= to { return }
+    for i in 0..(to - from) * channels {
+        samples[kept * channels + i] = samples[from * channels + i]
+    }
+    kept += to - from
+}
+
+const LONGEST_SKIP_NS: u64 = 1u64 << 40
+
+fn in_samples(ns: u64, rate: u64) -> u64 {
+    (std.num.min(ns, LONGEST_SKIP_NS) * rate + 500000000) / 1000000000
+}

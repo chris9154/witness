@@ -1,0 +1,224 @@
+namespace witness.metal
+
+pub shareable extern service Lib {
+    @indirect fn call(fp: u64, a: u64, b: u64, c: u64, d: u64) -> u64
+    @indirect fn text(fp: u64, a: u64, text: std.ffi.CStr, encoding: u32) -> u64
+    @indirect fn number(fp: u64, v: u64, kind: i64, @ptr mut to: [i64]) -> u8
+    @indirect fn named(fp: u64, name: std.ffi.CStr) -> u64
+    @indirect fn send(fp: u64, to: u64, what: u64, a: u64, b: u64, c: u64, d: u64) -> u64
+    @indirect fn send_text(fp: u64, to: u64, what: u64, text: std.ffi.CStr) -> u64
+    @indirect
+    fn send_bytes(fp: u64, to: u64, what: u64, @ptr bytes: [u8], n: u64, index: u64) -> u64
+    @indirect
+    fn send_sizes(fp: u64, to: u64, what: u64, @ptr groups: [u64], @ptr size: [u64]) -> u64
+    @indirect fn make(fp: u64, to: u64, what: u64, a: u64, mut error: witness.os.U64Box) -> u64
+    @indirect
+    fn make_with(fp: u64, to: u64, what: u64, a: u64, b: u64, mut error: witness.os.U64Box) -> u64
+    @indirect fn path(fp: u64, @ptr mut buf: [u8], mut size: witness.os.U64Box) -> i32
+    @indirect fn data(fp: u64, @ptr bytes: [u8], n: u64, queue: u64, free: u64) -> u64
+}
+
+priv const FRAMEWORK: str = "/System/Library/Frameworks/Metal.framework/Metal"
+priv const RTLD_LAZY: i32 = 1
+const RTLD_DEFAULT: u64 = 18446744073709551614
+
+struct Api {
+    library: u64,
+    send: u64,
+    push: u64,
+    pop: u64,
+    class: u64,
+    selector: u64,
+    data: u64,
+    retain: u64,
+    release: u64,
+    text: u64,
+    describe: u64,
+    buffer: u64,
+    encoder: u64,
+    use_buffer: u64,
+    pipeline: u64,
+    bytes: u64,
+    dispatch: u64,
+    done: u64,
+    commit: u64,
+    wait: u64,
+    status: u64,
+    error: u64,
+    blit: u64,
+    fill: u64,
+    add: u64,
+    shared: u64,
+    threads: u64,
+}
+
+fn Api.none() -> Api {
+    Api {
+        library: 0,
+        send: 0,
+        push: 0,
+        pop: 0,
+        class: 0,
+        selector: 0,
+        data: 0,
+        retain: 0,
+        release: 0,
+        text: 0,
+        describe: 0,
+        buffer: 0,
+        encoder: 0,
+        use_buffer: 0,
+        pipeline: 0,
+        bytes: 0,
+        dispatch: 0,
+        done: 0,
+        commit: 0,
+        wait: 0,
+        status: 0,
+        error: 0,
+        blit: 0,
+        fill: 0,
+        add: 0,
+        shared: 0,
+        threads: 0,
+    }
+}
+
+fn Api.open() -> Api needs { witness.os.Lib, Lib } fails { witness.device.Error } {
+    let library = provide { std.mem.Arena } {
+        witness.os.Lib.dlopen(
+            try { std.ffi.CStr.from_str(FRAMEWORK)? } catch { std.Malformed { .. } => c"" },
+            RTLD_LAZY,
+        )
+    }
+    if library == 0 {
+        fail witness.device.refused("This machine has no Metal", witness.os.NOT_HERE)
+    }
+    let selector = symbol(library, c"sel_registerName", "sel_registerName")?
+    Api {
+        library: library,
+        send: symbol(library, c"objc_msgSend", "objc_msgSend")?,
+        push: symbol(library, c"objc_autoreleasePoolPush", "objc_autoreleasePoolPush")?,
+        pop: symbol(library, c"objc_autoreleasePoolPop", "objc_autoreleasePoolPop")?,
+        class: symbol(library, c"objc_getClass", "objc_getClass")?,
+        selector: selector,
+        data: symbol(library, c"dispatch_data_create", "dispatch_data_create")?,
+        retain: Lib.named(selector, c"retain"),
+        release: Lib.named(selector, c"release"),
+        text: Lib.named(selector, c"UTF8String"),
+        describe: Lib.named(selector, c"localizedDescription"),
+        buffer: Lib.named(selector, c"commandBufferWithUnretainedReferences"),
+        encoder: Lib.named(selector, c"computeCommandEncoder"),
+        use_buffer: Lib.named(selector, c"useResource:usage:"),
+        pipeline: Lib.named(selector, c"setComputePipelineState:"),
+        bytes: Lib.named(selector, c"setBytes:length:atIndex:"),
+        dispatch: Lib.named(selector, c"dispatchThreadgroups:threadsPerThreadgroup:"),
+        done: Lib.named(selector, c"endEncoding"),
+        commit: Lib.named(selector, c"commit"),
+        wait: Lib.named(selector, c"waitUntilCompleted"),
+        status: Lib.named(selector, c"status"),
+        error: Lib.named(selector, c"error"),
+        blit: Lib.named(selector, c"blitCommandEncoder"),
+        fill: Lib.named(selector, c"fillBuffer:range:value:"),
+        add: Lib.named(selector, c"addAllocation:"),
+        shared: Lib.named(selector, c"setThreadgroupMemoryLength:atIndex:"),
+        threads: Lib.named(selector, c"maxTotalThreadsPerThreadgroup"),
+    }
+}
+
+priv fn symbol(library: u64, name: std.ffi.CStr, label: str) -> u64
+    needs { witness.os.Lib }
+    fails { witness.device.Error }
+{
+    let at = witness.os.Lib.dlsym(library, name)
+    if at == 0 { fail failed("dlsym", "Metal has no ${label}") }
+    at
+}
+
+fn Api.pool(a: Api) -> u64 needs { Lib } { Lib.call(a.push, 0, 0, 0, 0) }
+
+fn Api.drain(a: Api, pool: u64) -> () needs { Lib } { let _ = Lib.call(a.pop, pool, 0, 0, 0) }
+
+fn Api.class_of(a: Api, name: std.ffi.CStr) -> u64 needs { Lib } { Lib.named(a.class, name) }
+
+fn Api.tell(a: Api, to: u64, what: std.ffi.CStr) -> u64 needs { Lib } {
+    Lib.send(a.send, to, Lib.named(a.selector, what), 0, 0, 0, 0)
+}
+
+fn Api.tell_with(a: Api, to: u64, what: std.ffi.CStr, x: u64, y: u64 = 0) -> u64 needs { Lib } {
+    Lib.send(a.send, to, Lib.named(a.selector, what), x, y, 0, 0)
+}
+
+fn Api.just(a: Api, to: u64, what: u64) -> u64 needs { Lib } {
+    Lib.send(a.send, to, what, 0, 0, 0, 0)
+}
+
+fn Api.free(a: Api, object: u64) -> () needs { Lib } {
+    if object != 0 { let _ = a.just(object, a.release) }
+}
+
+fn Api.why(a: Api, error: u64) -> str needs { Lib, witness.os.Libc } {
+    if error == 0 {
+        "Metal gives no reason"
+    } else {
+        witness.os.text_at(a.just(a.just(error, a.describe), a.text))
+    }
+}
+
+fn Api.string(a: Api, s: str) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    provide { std.mem.Arena } {
+        let text = try {
+            std.ffi.CStr.from_str(s)?
+        } catch {
+            std.Malformed { .. } => fail failed("a text", "it contains NUL"),
+        }
+        Lib.send_text(
+            a.send, a.class_of(c"NSString"), Lib.named(a.selector, c"stringWithUTF8String:"), text
+        )
+    }
+}
+
+fn Api.device(a: Api) -> u64 needs { witness.device.Drivers } fails { witness.device.Error } {
+    let all = Lib.call(symbol(a.library, c"MTLCopyAllDevices", "MTLCopyAllDevices")?, 0, 0, 0, 0)
+    defer a.free(all)
+    if all != 0 && a.tell(all, c"count") == 1 {
+        return a.just(a.tell_with(all, c"objectAtIndex:", 0), a.retain)
+    }
+    Lib.call(
+        symbol(a.library, c"MTLCreateSystemDefaultDevice", "MTLCreateSystemDefaultDevice")?,
+        0,
+        0,
+        0,
+        0,
+    )
+}
+
+fn Api.residency_set(a: Api, device: u64) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let descriptor = a.tell(a.class_of(c"MTLResidencySetDescriptor"), c"new")
+    if descriptor == 0 {
+        fail witness.device.refused("The GPU needs macOS 15 or later", witness.os.NOT_HERE)
+    }
+    defer a.free(descriptor)
+    let error = witness.os.U64Box { val: 0 }
+    let set = Lib.make(
+        a.send,
+        device,
+        Lib.named(a.selector, c"newResidencySetWithDescriptor:error:"),
+        descriptor,
+        mut error,
+    )
+    if set == 0 { fail failed("newResidencySetWithDescriptor", a.why(error.val)) }
+    set
+}
+
+fn Api.reside(a: Api, set: u64, buffer: u64) -> () needs { Lib } {
+    let _ = Lib.send(a.send, set, a.add, buffer, 0, 0, 0)
+    let _ = a.just(set, a.commit)
+    let _ = a.tell(set, c"requestResidency")
+}

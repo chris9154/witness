@@ -1,0 +1,176 @@
+namespace witness.kernels
+
+const ALL_ONES: u32 = 0x3fffffff
+
+@overflow(wrap)
+fn proof_other(x: f32) -> u32 {
+    let i = std.f32.to_bits(x)
+    let b = (i ^ (i >> 15)) * 2654435769 + 12345
+    b ^ (b >> 13)
+}
+
+@overflow(wrap)
+priv fn proof_other_plain(x: f32) -> u32 {
+    let i = std.f32.to_bits(x)
+    let b = (i ^ (i >> 15)) * 2654435769
+    ((b ^ (b >> 13)) & 8388607) | 1065353216
+}
+
+fn proof_exponent(b: u32) -> u32 { (b >> 23) & 255 }
+
+priv fn proof_splat(a: f32) -> simd<f32, 8> { std.simd.f32x8.splat(a) }
+
+@overflow(wrap)
+priv fn proof_seed(i: u64) -> u64 { ((i >> 16) + 1) * (2047483647 * 1500000001) }
+
+@overflow(wrap)
+priv fn proof_offset(i: u64) -> u64 { ((i >> 16) * 262147) << 2 }
+
+@overflow(wrap)
+priv fn proof_second_of(i: u32) -> u32 {
+    let m = (i ^ (i >> 15)) * 2654435769
+    (i & 2139095040) + ((m >> 27) << 23) - 134217728 ^ (m & 8388607) ^ (m << 8 & 2147483648)
+}
+
+@overflow(wrap)
+fn proof_second(mut k: Kernel, x: V) -> V {
+    let i = k.same_bits(U32, x)
+    let m = k.mul(k.xor(i, k.shr(i, k.u(15))), k.u(2654435769))
+    let e = k.sub(
+        k.add(k.and(i, k.u(2139095040)), k.shl(k.shr(m, k.u(27)), k.u(23))), k.u(134217728)
+    )
+    k.xor(k.xor(e, k.and(m, k.u(8388607))), k.and(k.shl(m, k.u(8)), k.u(2147483648)))
+}
+
+priv fn proof_erf(x: f32) -> f32 {
+    let a = std.f32.abs(x)
+    let y = if a < 1.0 {
+        let t = x * x
+        let q = 0.0f32 - 0.0005618018
+        for c in [0.004913816f32, 0.0 - 0.026707515, 0.11280011, 0.0 - 0.37612295, 0.1283791] {
+            q = std.f32.fma(t, q, c)
+        }
+        std.f32.fma(a, q, a)
+    } else {
+        let q = 0.00001699881f32
+        for c in [
+            0.0f32 - 0.00037867785,
+            0.0038578159,
+            0.0 - 0.024181698,
+            0.10666826,
+            0.6349333,
+            0.12868941,
+        ] {
+            q = std.f32.fma(a, q, c)
+        }
+        1.0 - witness.cpu.math.exp(proof_splat(0.0 - std.f32.fma(a, q, a))).to_array()[0]
+    }
+    std.f32.from_bits(std.f32.to_bits(y) | (std.f32.to_bits(x) & 2147483648))
+}
+
+priv fn proof_hypot(x: f32, y: f32) -> f32 {
+    let top = std.num.max(std.f32.to_bits(x) & 2147483647, std.f32.to_bits(y) & 2147483647) >> 23
+    if top == 0 { return 0.0 }
+    let up = std.f32.from_bits((253 - top) << 23)
+    let (a, b) = (x * up, y * up)
+    witness.cpu.reference.sqrt_one(std.f32.fma(a, a, b * b)) * std.f32.from_bits((top + 1) << 23)
+}
+
+priv fn proof_each(x: simd<f32, 8>, g: |f32| -> f32) -> simd<f32, 8> {
+    let a = x.to_array()
+    let b = [0.0f32; 8]
+    for i in 0..8 { b[i] = g(a[i]) }
+    std.simd.f32x8.from_array(b)
+}
+
+priv fn proof_layer(x: simd<f32, 8>, which: u32) -> simd<f32, 8> {
+    let v = x.to_array()
+    let y = [0.0f32; 8]
+    if which == 0 {
+        witness.cpu.math.gelus(mut y, v, [])
+    } else if which == 1 {
+        witness.cpu.math.silus(mut y, v, [])
+    } else {
+        y = v
+        witness.cpu.math.mishes(mut y)
+    }
+    std.simd.f32x8.from_array(y)
+}
+
+fn proof_want(name: str, x: simd<f32, 8>) -> simd<f32, 8> {
+    match name {
+        "exp" => witness.cpu.math.exp(x),
+        "sin" => witness.cpu.math.sin(x),
+        "cos" => witness.cpu.math.cos(x),
+        "chip_rcp" => witness.cpu.reference.rcp(x),
+        "rsqrt" => witness.cpu.reference.rsq(x),
+        "log2" => witness.cpu.reference.log2(x),
+        "log" => witness.cpu.math.log(x),
+        "log10" => witness.cpu.math.log10(x),
+        "tanh" => witness.cpu.math.tanh(x),
+        "expm1" => witness.cpu.math.expm1(x),
+        "log1p" => witness.cpu.math.log1p(x),
+        "gelu" => proof_layer(x, 0),
+        "silu" => proof_layer(x, 1),
+        "mish" => proof_layer(x, 2),
+        "turn_sin" => witness.cpu.reference.sin_turns(x),
+        "turn_cos" => witness.cpu.reference.cos_turns(x),
+        "exp_native" => witness.cpu.math.exp_native(x),
+        "philox0" | "philox1" | "philox2" | "philox3" => {
+            let which = name.byte(6).to_u64() - 48
+            proof_each(x, { v =>
+                let i = std.f32.to_bits(v).to_u64()
+                std.f32.from_bits(witness.cpu.math.noise.draw(proof_seed(i), proof_offset(i), i)[
+                    which
+                ])
+            })
+        },
+        "normal" => {
+            let i = std.f32.to_bits(x.to_array()[0]).to_u64()
+            std.simd.f32x8.load_slice(
+                witness.cpu.math.noise.normals(proof_seed(i), proof_offset(i), i), 0
+            )
+        },
+        "exponential" => proof_each(x, { v =>
+            let i = std.f32.to_bits(v).to_u64()
+            let u = witness.cpu.math.noise.uniform(
+                witness.cpu.math.noise.draw(proof_seed(i), proof_offset(i), i)[0]
+            )
+            if u >= 0.99999994 {
+                0.000000059604645
+            } else {
+                0.0 - witness.cpu.math.log(std.simd.f32x8.splat(u)).to_array()[0]
+            }
+        }),
+        "uniform" => proof_each(x, { v => witness.cpu.math.noise.uniform(std.f32.to_bits(v)) }),
+        "to_half" => proof_each(x, { v =>
+            std.f32.from_bits(std.f16.to_bits(v.to_f16()).to_u32())
+        }),
+        "gelu_new" => {
+            let v = x
+            v
+                * proof_splat(0.5)
+                * (
+                    witness.cpu.math.tanh(
+                        proof_splat(0.7978846) * (v + proof_splat(0.044715) * (v * v * v))
+                    )
+                        + proof_splat(1.0)
+                )
+        },
+        "hypot" => proof_each(x, { v =>
+            proof_hypot(v, std.f32.from_bits(proof_second_of(std.f32.to_bits(v))))
+        }),
+        "erf" => proof_each(x, { v => proof_erf(v) }),
+        "sqrt" => proof_each(x, { v => std.f32.sqrt(v) }),
+        "rsqrt_near" => proof_each(x, { v => (1.0 / std.f64.sqrt(v.to_f64())).to_f32() }),
+        "inverse" => proof_each(x, { v => 1.0 / v }),
+        "div" => proof_each(x, { v => v / std.f32.from_bits(proof_other(v)) }),
+        "div_by_ones" => proof_each(x, { v => v / std.f32.from_bits(ALL_ONES) }),
+        "inverse_of_ones" => proof_each(x, { v => v * (1.0 / std.f32.from_bits(ALL_ONES)) }),
+        "div_plain" => proof_each(x, { v => v / std.f32.from_bits(proof_other_plain(v)) }),
+        _ => {
+            assert false
+            x
+        },
+    }
+}

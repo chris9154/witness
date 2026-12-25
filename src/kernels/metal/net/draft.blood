@@ -1,0 +1,386 @@
+namespace witness.kernels
+
+fn mac_draft(name: str, can: Can) -> Option<Program> {
+    match name {
+        "check_qkv" => .Some(mac_check_qkv(can, name)),
+        "check_attention" => .Some(mac_check_attention(can, name)),
+        "check_project" => .Some(mac_check_add(can, name, 1024, 64, T3_NORMS + T3_QKV)),
+        "check_contract" => .Some(mac_check_add(
+            can,
+            name,
+            4096,
+            128,
+            T3_NORMS + T3_QKV + T3_OUT + T3_GATE_UP,
+        )),
+        "check_expand" => .Some(mac_check_expand(can, name)),
+        "check_logits" => .Some(mac_check_logits(can, name)),
+        "restore" => .Some(mac_draft_restore(can, name, F32)),
+        "restore_half" => .Some(mac_draft_restore(can, name, F16)),
+        "draft_attend" => .Some(mac_draft_attend(can, name)),
+        "draft_project" => .Some(mac_draft_add(can, name, 1024, MAC_ROWS_QKV * 128)),
+        "draft_contract" => .Some(mac_draft_add(
+            can,
+            name,
+            4096,
+            (MAC_ROWS_QKV + MAC_ROWS_OUT + MAC_ROWS_GATE_UP) * 128,
+        )),
+        "draft_expand" => .Some(mac_draft_expand(can, name)),
+        "draft_head" => .Some(mac_draft_head(can, name)),
+        _ => mac_t3(name, can, .Floats),
+    }
+}
+
+fn mac_draft_one(mut k: Kernel, q: V, by: u32) -> V { k.pick(q, k.u(1u32 << by), k.u(0)) }
+
+fn mac_draft_exponents(mut k: Kernel, x: V) -> V {
+    let t = I32.by(4)
+    k.and(k.shr(k.same_bits(t, x), k.fill(t, k.i(23))), k.fill(t, k.i(255)))
+}
+
+@derive(Copy)
+struct MacRows { scales: Ptr, triples: Ptr }
+
+fn mac_draft_layer(mut k: Kernel, c: T3, i: V) -> Ptr {
+    k.seen_as(k.skip(k.seen_as(c.w, U8), k.mul(k.to(I64, i), k.to(I64, k.i(MAC_DRAFT_LAYER)))), F32)
+}
+
+fn mac_draft_rows(mut k: Kernel, layer: Ptr, scales: i32) -> MacRows {
+    let s = k.skip_bytes(k.seen_as(layer, F16), MAC_PAGE.to_u64())
+    MacRows { scales: s, triples: k.skip_bytes(k.seen_as(s, U32), scales.to_u64() * 2) }
+}
+
+fn mac_draft_times(
+    mut k: Kernel,
+    rows: i32,
+    inputs: i32,
+    x: Ptr,
+    norm: Option<Ptr>,
+    w: MacRows,
+    from: (mut Kernel, i32) -> V,
+) -> Vec<Vec<V>> {
+    let zero = k.f(0.0)
+    let square = [k.var(zero), k.var(zero)]
+    let two = F32.by(2)
+    let a = [k.var(k.fill(two, zero)) for _ in 0..rows]
+    let first = [from(mut k, r) for r in 0..rows]
+    k.loop_to(k.lane(), k.i(inputs / 8), 32) { k, q =>
+        let at = k.times(q, 8)
+        let u = [
+            k.at_many(k.skip_bytes(x, (j / 2 * inputs.to_u64() + j % 2 * 4) * 4), at, 4)
+            for j in 0..4
+        ]
+        if norm is .Some(n) {
+            for j in 0..4 {
+                k.set(square[j / 2], mac_draft_dot(mut k, u[j], u[j], k.get(square[j / 2])))
+            }
+            let of = [k.at_many(k.skip_bytes(n, j * 16), at, 4) for j in 0..2]
+            for j in 0..4 { u[j] = k.mul(u[j], of[j % 2]) }
+        }
+        for r in 0..rows.to_u64() {
+            let n = k.add(first[r], q)
+            let (low, high) = mac_draft_eight(mut k, k.at_many(w.triples, k.times(n, 3), 3), true)
+            let (l, h) = (k.to(F32.by(4), low), k.to(F32.by(4), high))
+            let both = [
+                mac_draft_dot(mut k, h, u[j * 2 + 1], mac_draft_dot(mut k, l, u[j * 2], zero))
+                for j in 0..2
+            ]
+            let s = k.to(F32, k.at(w.scales, k.shr(n, k.i(3))))
+            k.set(a[r], k.fma(k.vec(both), k.fill(two, s), k.get(a[r])))
+        }
+    }
+    let small = k.f(MAC_DRAFT_STEP)
+    let f = [small, small]
+    if norm is .Some(_) {
+        let both = k.sum_at_ease(k.vec([k.get(square[0]), k.get(square[1])]))
+        for j in 0..2 {
+            f[j] = k.mul(
+                k.own_rsqrt(k.add(
+                    k.mul(k.part(both, j.to_u32()), k.f(0.0009765625)),
+                    k.f(0.00001),
+                )),
+                small,
+            )
+        }
+    }
+    let by = k.vec(f)
+    let out: Vec<Vec<V>> = []
+    for one in a {
+        let s = k.mul(k.sum_at_ease(k.get(one)), by)
+        out.push([k.part(s, 0), k.part(s, 1)].to_vec())
+    }
+    out
+}
+
+priv fn mac_draft_dot(mut k: Kernel, a: V, b: V, more: V) -> V {
+    let s = more
+    for j in 0u32..4 { s = k.fma(k.part(a, j), k.part(b, j), s) }
+    s
+}
+
+priv fn mac_draft_exp(mut k: Kernel, x: V) -> V { k.own_exp2(k.mul(x, k.f(1.442695))) }
+
+const MAC_DRAFT_NONE: f32 = -1.0e30
+
+priv fn mac_draft_attend(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let near = k.shared(F32, 384)
+    let part = k.shared(F32, 1088)
+    let c = t3_job(mut k, .Words)
+    let number = k.arg_i32()
+    let layer = mac_draft_layer(mut k, c, number)
+    let (team, lane, h, none, one) = (k.team(), k.lane(), k.group_x(), k.i(0), k.i(1))
+    let pos = k.plus(k.add(c.prompt, c.step), -1)
+    let kv = k.skip(
+        k.seen_by_all(c.kv),
+        k.mul(k.to(I64, k.times(number, T3_HEADS * 2 * 128)), k.to(I64, c.cap)),
+    )
+    let w = mac_draft_rows(mut k, layer, MAC_SCALES)
+    let a = mac_draft_times(mut k, 12, 1024, c.x, .Some(layer), w) { k, r =>
+        let i = k.plus(k.times(team, 12), r)
+        k.times(
+            k.add(k.add(k.times(k.shr(i, k.i(6)), 1024), k.times(h, 64)), k.and(i, k.i(63))), 128
+        )
+    }
+    k.when(k.eq(lane, none)) { k =>
+        for r in 0..3 {
+            let some: Vec<V> = []
+            for j in 0..4 {
+                some.push(a[r * 4 + j][0])
+                some.push(a[r * 4 + j][1])
+            }
+            k.put(near, k.plus(k.times(team, 24), r.to_i32() * 8), k.vec(some.view_of()))
+        }
+    }
+    k.wait()
+    mac_draft_remember(mut k, c, near, kv, pos)
+    k.wait_all()
+    let row = k.and(team, one)
+    let (keys, values) = (
+        k.skip(kv, mac_t3_keys(mut k, c.cap, h, row)),
+        k.skip(kv, mac_t3_values(mut k, c.cap, h, row)),
+    )
+    let four = F32.by(4)
+    let zero = k.f(0.0)
+    let q: Vec<V> = []
+    for d in 0i32..8 {
+        let v = k.at_many(near, k.i(d * 16), 16)
+        for e in 0u32..2 {
+            let own = [
+                k.pick(k.eq(row, none), k.part(v, (e * 4 + j) * 2), k.part(v, (e * 4 + j) * 2 + 1))
+                for j in 0u32..4
+            ]
+            q.push(k.vec(own))
+        }
+    }
+    let sums = [k.var(k.fill(four, zero)) for _ in 0..16]
+    let (top, total) = (k.var(k.f(MAC_DRAFT_NONE)), k.var(zero))
+    k.loop_to(k.times(k.shr(team, one), 32), k.plus(pos, 1), 256) { k, first =>
+        let t = k.add(first, lane)
+        let there = k.le(t, pos)
+        let at = k.times(k.pick(there, t, none), 64)
+        let s = zero
+        for d in 0..16 {
+            s = mac_draft_dot(mut k, q[d], k.at_many(k.skip_bytes(keys, d * 16), at, 4), s)
+        }
+        s = k.pick(there, s, t3_least(mut k))
+        let now = k.max(k.get(top), k.max_at_ease(s))
+        let less = mac_draft_exp(mut k, k.sub(k.get(top), now))
+        let e = k.pick(there, mac_draft_exp(mut k, k.sub(s, now)), zero)
+        k.set(top, now)
+        k.set(total, k.fma(k.get(total), less, e))
+        let (less4, e4) = (k.fill(four, less), k.fill(four, e))
+        for d in 0..16 {
+            k.set(
+                sums[d],
+                k.fma(
+                    k.at_many(k.skip_bytes(values, d * 16), at, 4),
+                    e4,
+                    k.mul(k.get(sums[d]), less4),
+                ),
+            )
+        }
+    }
+    let mine = k.times(team, 68)
+    let all = k.sum_at_ease(k.get(total))
+    let each = [k.sum_at_ease(k.get(x)) for x in sums]
+    k.when(k.eq(lane, none)) { k =>
+        for d in 0..16 { k.put(part, k.plus(mine, d.to_i32() * 4), each[d]) }
+        k.put(part, k.plus(mine, 64), k.vec([k.get(top), all]))
+    }
+    k.wait()
+    mac_draft_join(mut k, c, part)
+    k.done()
+}
+
+priv fn mac_draft_remember(mut k: Kernel, c: T3, near: Ptr, kv: Ptr, pos: V) -> () {
+    let (team, lane, h, none, one) = (k.team(), k.lane(), k.group_x(), k.i(0), k.i(1))
+    k.when(k.lt(team, k.i(2))) { k =>
+        let turn = k.at_many(c.rope, k.times(k.add(k.times(pos, 32), lane), 2), 2)
+        let mine = k.skip(near, k.times(k.add(k.times(team, 64), lane), 2))
+        let (x, y) = (k.at_many(mine, none, 2), k.at_many(mine, k.i(64), 2))
+        for row in 0i32..2 {
+            let turned = mac_t3_rotated(
+                mut k, k.part(x, row.to_u32()), k.part(y, row.to_u32()), turn
+            )
+            k.put(mine, k.i(row), turned.0)
+            k.put(mine, k.i(64 + row), turned.1)
+            k.when(k.eq(team, one)) { k =>
+                let to = k.skip(
+                    kv,
+                    k.add(mac_t3_keys(mut k, c.cap, h, k.i(row)), k.add(k.times(pos, 64), lane)),
+                )
+                k.put(to, none, turned.0)
+                k.put(to, k.i(32), turned.1)
+            }
+        }
+    }
+    k.when(k.both(k.ge(team, k.i(2)), k.lt(team, k.i(4)))) { k =>
+        let d = k.add(k.times(k.plus(team, -2), 32), lane)
+        let v = k.at_many(near, k.times(k.plus(d, 128), 2), 2)
+        for row in 0i32..2 {
+            k.put(
+                k.skip(kv, mac_t3_values(mut k, c.cap, h, k.i(row))),
+                k.add(k.times(pos, 64), d),
+                k.part(v, row.to_u32()),
+            )
+        }
+    }
+}
+
+priv fn mac_draft_join(mut k: Kernel, c: T3, part: Ptr) -> () {
+    let (team, lane, h) = (k.team(), k.lane(), k.group_x())
+    let four = F32.by(4)
+    let zero = k.f(0.0)
+    k.when(k.both(k.lt(team, k.i(2)), k.lt(lane, k.i(16)))) { k =>
+        let from = k.skip(part, k.times(team, 68))
+        let heads = [k.at_many(from, k.i(i * 136 + 64), 2) for i in 0i32..8]
+        let high = t3_least(mut k)
+        for x in heads { high = k.max(high, k.part(x, 0)) }
+        let (sum, s) = (zero, k.fill(four, zero))
+        for i in 0i32..8 {
+            let x = heads[i.to_u64()]
+            let f = k.pick(
+                k.gt(k.part(x, 0), k.f(MAC_DRAFT_NONE)),
+                mac_draft_exp(mut k, k.sub(k.part(x, 0), high)),
+                zero,
+            )
+            sum = k.fma(k.part(x, 1), f, sum)
+            s = k.fma(k.at_many(from, k.plus(k.times(lane, 4), i * 136), 4), k.fill(four, f), s)
+        }
+        k.put(
+            c.att,
+            k.add(k.times(team, T3_DIM), k.add(k.times(h, 64), k.times(lane, 4))),
+            k.own_div(s, k.fill(four, sum)),
+        )
+    }
+}
+
+priv fn mac_draft_add(can: Can, name: str, inputs: i32, from: i32) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let c = t3_job(mut k, .Words)
+    let layer = mac_draft_layer(mut k, c, k.arg_i32())
+    let w = mac_draft_rows(mut k, layer, MAC_SCALES)
+    let first = k.times(k.add(k.times(k.group_x(), 16), k.team()), 4)
+    let a = mac_draft_times(
+        mut k, 4, inputs, if inputs == 1024 { c.att } else { c.hidden }, .None, w
+    ) { k, r => k.plus(k.times(k.plus(first, r), inputs / 8), from) }
+    k.when(k.eq(k.lane(), k.i(0))) { k =>
+        for row in 0i32..2 {
+            let to = k.plus(first, row * T3_DIM)
+            let more = [a[r][row.to_u64()] for r in 0..4]
+            k.put(c.x, to, k.add(k.at_many(c.x, to, 4), k.vec(more)))
+        }
+    }
+    k.done()
+}
+
+priv fn mac_draft_expand(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let c = t3_job(mut k, .Words)
+    let layer = mac_draft_layer(mut k, c, k.arg_i32())
+    let w = mac_draft_rows(mut k, layer, MAC_SCALES)
+    let norm = k.skip(layer, k.i(T3_DIM))
+    let own = k.times(k.add(k.times(k.group_x(), 16), k.team()), 32)
+    k.loop_to(k.i(0), k.i(32), 8) { k, part =>
+        let first = k.add(own, part)
+        let a = mac_draft_times(mut k, 8, 1024, c.x, .Some(norm), w) { k, r =>
+            k.times(k.plus(first, MAC_ROWS_QKV + MAC_ROWS_OUT + r), 128)
+        }
+        k.when(k.eq(k.lane(), k.i(0))) { k =>
+            for row in 0i32..2 {
+                let v: Vec<V> = []
+                for u in 0..4 {
+                    let (gate, up) = (a[u * 2][row.to_u64()], a[u * 2 + 1][row.to_u64()])
+                    v.push(k.mul(
+                        k.own_div(gate, k.add(k.f(1.0), mac_draft_exp(mut k, k.neg(gate)))),
+                        up,
+                    ))
+                }
+                k.put(c.hidden, k.plus(k.shr(first, k.i(1)), row * 4096), k.vec(v.view_of()))
+            }
+        }
+    }
+    k.done()
+}
+
+priv fn mac_draft_head(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let both = k.shared(F32, 4)
+    let c = t3_job(mut k, .Words)
+    let layer = mac_draft_layer(mut k, c, k.i(T3_LAYERS))
+    let w = mac_draft_rows(mut k, layer, MAC_HEAD_SCALES)
+    let (team, lane) = (k.team(), k.lane())
+    k.when_else(k.lt(k.group_x(), k.i(16)), { k =>
+        let own = k.times(k.add(k.times(k.group_x(), 16), team), 32)
+        k.loop_to(k.i(0), k.i(32), 8) { k, part =>
+            let first = k.add(own, part)
+            let a = mac_draft_times(mut k, 8, 1024, c.x, .Some(layer), w) { k, r =>
+                k.times(k.plus(first, r), 128)
+            }
+            k.when(k.lt(lane, k.i(8))) { k =>
+                let mine = [a[0][row] for row in 0..2]
+                for r in 1i32..8 {
+                    for row in 0..2 {
+                        mine[row] = k.pick(k.eq(lane, k.i(r)), a[r.to_u64()][row], mine[row])
+                    }
+                }
+                t3_put_logit(mut k, c, k.add(first, lane), mine[0], mine[1])
+            }
+        }
+    }) { k =>
+        k.when(k.lt(team, k.i(2))) { k =>
+            let x = k.skip(c.x, k.times(team, T3_DIM))
+            let zero = k.f(0.0)
+            let (square, s) = (k.var(zero), [k.var(zero), k.var(zero)])
+            k.loop_to(lane, k.i(256), 32) { k, i =>
+                let at = k.times(i, 4)
+                let v = k.at_many(x, at, 4)
+                let u = k.mul(v, k.at_many(layer, at, 4))
+                k.set(square, mac_draft_dot(mut k, v, v, k.get(square)))
+                let t = k.at_many(k.skip(layer, k.i(1024)), k.times(at, 2), 8)
+                for j in 0u32..4 {
+                    for o in 0u32..2 {
+                        let to = s[o.to_u64()]
+                        k.set(to, k.fma(k.part(u, j), k.part(t, j * 2 + o), k.get(to)))
+                    }
+                }
+            }
+            let sum = k.sum_at_ease(k.vec([k.get(s[0]), k.get(s[1]), k.get(square)]))
+            let f = k.own_rsqrt(k.add(k.mul(k.part(sum, 2), k.f(0.0009765625)), k.f(0.00001)))
+            k.when(k.eq(lane, k.i(0))) { k =>
+                k.put(
+                    both,
+                    k.times(team, 2),
+                    k.vec([k.mul(k.part(sum, 0), f), k.mul(k.part(sum, 1), f)]),
+                )
+            }
+        }
+        k.wait()
+        k.when(k.lt(k.me(), k.i(2))) { k =>
+            t3_put_logit(
+                mut k, c, k.plus(lane, 8192), k.at(both, lane), k.at(both, k.plus(lane, 2))
+            )
+        }
+    }
+    k.done()
+}

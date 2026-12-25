@@ -1,0 +1,452 @@
+namespace witness.kernels
+
+fn t3m_sum_up(mut k: Kernel, v: V) -> V {
+    let s = v
+    for bit in [1i32, 2, 4, 8, 16] {
+        let o = k.other32(s, bit.to_u32())
+        s = k.add(s, o)
+    }
+    s
+}
+
+fn t3m_rms(mut k: Kernel, sum: V) -> V {
+    k.rsqrt_near(k.add(k.mul(sum, k.f(0.0009765625)), k.f(0.00001)))
+}
+
+fn t3m_rotated(mut k: Kernel, x: V, y: V, cos: V, sin: V) -> (V, V) {
+    let (a, b) = t3m_only_turned(mut k, x, y, cos, sin)
+    (k.mul(a, k.f(T3_SCALE)), k.mul(b, k.f(T3_SCALE)))
+}
+
+fn t3m_only_turned(mut k: Kernel, x: V, y: V, cos: V, sin: V) -> (V, V) {
+    let (a, b, c, d) = (k.mul(x, cos), k.mul(y, sin), k.mul(y, cos), k.mul(x, sin))
+    (k.sub(a, b), k.add(c, d))
+}
+
+fn t3m_product(mut k: Kernel, t: Type, a: V, b: V) -> V {
+    let p = k.mul(a, b)
+    if t != F16 { return p }
+    let zero = k.f(0.0)
+    let lost = k.fma(a, b, k.neg(p))
+    let bits = k.same_bits(I32, p)
+    let away = k.pick(k.lt(lost, zero), k.lt(p, zero), k.ge(p, zero))
+    let odd = k.add(bits, k.pick(away, k.i(1), k.i(-1)))
+    let even = k.both(k.ne(lost, zero), k.eq(k.and(bits, k.i(1)), k.i(0)))
+    let nothing = k.both(k.eq(p, zero), k.eq(lost, zero))
+    k.to(F16, k.same_bits(F32, k.pick(nothing, k.i(0), k.pick(even, odd, bits))))
+}
+
+priv fn t3m_inputs(mut k: Kernel, c: T3mBatch, set: V) -> Ptr {
+    t3m_line(mut k, c.input, set, 16384)
+}
+
+fn t3m_squares(mut k: Kernel, c: T3mBatch, row: V) -> Ptr {
+    let set = t3m_inputs(mut k, c, k.shr(row, k.i(3)))
+    let all = k.seen_as(k.skip(set, k.i(8192)), F32)
+    t3m_line(mut k, all, k.and(row, k.i(7)), 32)
+}
+
+priv fn t3m_hand_on(mut k: Kernel, c: T3mBatch, norm: Ptr, row: V, i: V, x: V, mine: V) -> () {
+    let set = t3m_inputs(mut k, c, k.shr(row, k.i(3)))
+    k.when(mine) { k =>
+        let w = k.mul(k.to(F32, k.at(norm, i)), k.f(T3M_HALF_PRODUCT_SCALE))
+        k.put(
+            set,
+            k.add(k.times(i, T3M_ROWS_TOGETHER), k.and(row, k.i(7))),
+            t3m_product(mut k, F16, x, w),
+        )
+    }
+    let s = k.sum32(k.mul(x, x))
+    let squares = t3m_squares(mut k, c, row)
+    k.when(k.both(mine, k.eq(k.lane(), k.i(0)))) { k => k.put(squares, k.shr(i, k.i(5)), s) }
+}
+
+struct T3mLine { words: Vec<Var>, each: i32, half: bool }
+
+fn t3m_line_var(mut k: Kernel, form: T3mForm, outputs: i32) -> T3mLine {
+    let half = form.weight == F16 && k.can.float16
+    let n = if half { outputs / 2 } else { outputs }
+    let each = if n == 6 { 3 } else { std.num.min(n, 4) }
+    let zero = if half { k.i(0) } else { k.f(0.0) }
+    let none = k.fill(zero.t.by(each.to_u32()), zero)
+    T3mLine { words: [k.var(none) for _ in 0..n / each], each: each, half: half }
+}
+
+fn t3m_load(mut k: Kernel, to: T3mLine, p: Ptr, at: V) -> () {
+    let from = if to.half { k.seen_as(p, I32) } else { p }
+    let first = if to.half { k.shr(at, k.i(1)) } else { at }
+    for i in 0..to.words.len() {
+        let v = k.at_many(from, k.plus(first, i.to_i32() * to.each), to.each.to_u32())
+        k.set(to.words[i], if to.half { v } else { k.to(F32.by(to.each.to_u32()), v) })
+    }
+}
+
+priv fn t3m_pair(mut k: Kernel, l: T3mLine, pair: i32) -> V {
+    let all = k.get(l.words[(pair / l.each).to_u64()])
+    let one = k.part(all, (pair % l.each).to_u32())
+    k.same_bits(F16.by(2), one)
+}
+
+fn t3m_weight(mut k: Kernel, l: T3mLine, o: i32) -> V {
+    if l.half {
+        let two = k.to(F32.by(2), t3m_pair(mut k, l, o / 2))
+        return k.part(two, (o % 2).to_u32())
+    }
+    let all = k.get(l.words[(o / l.each).to_u64()])
+    k.part(all, (o % l.each).to_u32())
+}
+
+priv struct T3mRun { lines: Vec<T3mLine>, values: Vec<Var> }
+
+fn t3m_products(
+    mut k: Kernel,
+    form: T3mForm,
+    teams: i32,
+    outputs: i32,
+    apart: i32,
+    inputs: i32,
+    x: Ptr,
+    line: (mut Kernel, V) -> Ptr,
+) -> Vec<Var> {
+    let rounds = inputs / (teams * 4)
+    let sums = [k.var(k.f(0.0)) for _ in 0..T3M_ROWS_TOGETHER * outputs]
+    let small = form.fast && k.can.float16
+    let words = if small { k.seen_as(x, I32) } else { x }
+    let zero = if small { k.i(0) } else { k.f(0.0) }
+    let none = k.fill(zero.t.by(16), zero)
+    let runs = [
+        T3mRun {
+            lines: [t3m_line_var(mut k, form, outputs) for _ in 0i32..4],
+            values: [k.var(none) for _ in 0..if small { 1i32 } else { 2 }],
+        }
+        for _ in 0i32..2
+    ]
+    t3m_fetch(mut k, runs[0], k.i(0), words, teams, outputs, apart, line)
+    t3m_fetch(mut k, runs[1], k.i(1), words, teams, outputs, apart, line)
+    k.loop_to(k.i(0), k.i(rounds), 2) { k, j =>
+        let more = k.plus(j, 2)
+        let next = k.pick(k.lt(more, k.i(rounds)), more, j)
+        for i in 0i32..2 {
+            let run = runs[i.to_u64()]
+            if small {
+                t3m_use_half(mut k, run, sums, outputs)
+            } else {
+                t3m_use(mut k, run, sums, outputs)
+            }
+            t3m_fetch(mut k, run, k.plus(next, i), words, teams, outputs, apart, line)
+        }
+    }
+    sums
+}
+
+priv fn t3m_fetch(
+    mut k: Kernel,
+    to: T3mRun,
+    round: V,
+    x: Ptr,
+    teams: i32,
+    outputs: i32,
+    apart: i32,
+    line: (mut Kernel, V) -> Ptr,
+) -> () {
+    let which = k.add(k.times(round, teams), k.team())
+    let n = to.values.len().to_i32()
+    for i in 0..n {
+        let v = k.at_many(x, k.plus(k.times(which, 16 * n), 16 * i), 16)
+        k.set(to.values[i.to_u64()], if x.t == F16 { k.to(F32.by(16), v) } else { v })
+    }
+    let p = line(mut k, k.times(which, 4))
+    let lane = k.times(k.lane(), outputs)
+    for u in 0i32..4 {
+        let at = k.plus(lane, u * apart)
+        t3m_load(mut k, to.lines[u.to_u64()], p, at)
+    }
+}
+
+priv fn t3m_use(mut k: Kernel, r: T3mRun, sums: Vec<Var>, outputs: i32) -> () {
+    let values = [k.get(v) for v in r.values]
+    for u in 0i32..4 {
+        for o in 0..outputs {
+            let w = t3m_weight(mut k, r.lines[u.to_u64()], o)
+            for row in 0..T3M_ROWS_TOGETHER {
+                let x = k.part(
+                    values[(u / 2).to_u64()], ((u % 2) * T3M_ROWS_TOGETHER + row).to_u32()
+                )
+                let s = sums[(row * outputs + o).to_u64()]
+                k.set(s, k.fma(w, x, k.get(s)))
+            }
+        }
+    }
+}
+
+priv fn t3m_use_half(mut k: Kernel, r: T3mRun, sums: Vec<Var>, outputs: i32) -> () {
+    let words = k.get(r.values[0])
+    for row in 0..T3M_ROWS_TOGETHER {
+        let x: Vec<V> = []
+        for u in 0i32..4 {
+            let two = k.same_bits(F16.by(2), k.part(words, (u * 4 + row / 2).to_u32()))
+            x.push(k.part(two, (row % 2).to_u32()))
+        }
+        for pair in 0..outputs / 2 {
+            let to = [
+                sums[(row * outputs + 2 * pair).to_u64()],
+                sums[(row * outputs + 2 * pair + 1).to_u64()],
+            ]
+            let p = k.mul(t3m_pair(mut k, r.lines[0], pair), k.fill(F16.by(2), x[0]))
+            for u in 1..4 {
+                p = k.fma(t3m_pair(mut k, r.lines[u], pair), k.fill(F16.by(2), x[u]), p)
+            }
+            for e in 0i32..2 {
+                let s = to[e.to_u64()]
+                k.set(s, k.add(k.get(s), k.to(F32, k.part(p, e.to_u32()))))
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct T3mBox { at: Ptr, teams: i32, outputs: i32, rows: i32 }
+
+fn t3m_box(mut k: Kernel, teams: i32, outputs: i32, besides: i32) -> T3mBox {
+    let room = k.can.shared_bytes.to_i32()
+        - besides * 4
+        - if k.can.subgroups_of_32 { 0 } else { teams * 128 }
+    let rows = if outputs == 4 && teams * 32 * outputs * 4 * 4 <= room {
+        4
+    } else if teams * 32 * outputs * 2 * 4 <= room {
+        2
+    } else {
+        1
+    }
+    T3mBox {
+        at: k.shared(F32, (teams * 32 * outputs * rows).to_u32()),
+        teams: teams,
+        outputs: outputs,
+        rows: rows,
+    }
+}
+
+fn t3m_together(mut k: Kernel, b: T3mBox, sums: Vec<Var>, put: (mut Kernel, i32) -> ()) -> () {
+    let mine = k.times(k.me(), b.outputs * b.rows)
+    let row = 0i32
+    while row < T3M_ROWS_TOGETHER {
+        for e in 0..b.rows {
+            for o in 0..b.outputs {
+                let v = k.get(sums[((row + e) * b.outputs + o).to_u64()])
+                k.put(b.at, k.plus(mine, e * b.outputs + o), v)
+            }
+        }
+        k.wait()
+        put(mut k, row)
+        k.wait()
+        row = row + b.rows
+    }
+}
+
+fn t3m_found(mut k: Kernel, b: T3mBox, lane: V, e: V, o: V) -> V {
+    let first = k.add(k.add(k.times(lane, b.outputs * b.rows), k.times(e, b.outputs)), o)
+    let s = k.at(b.at, first)
+    for t in 1..b.teams { s = k.add(s, k.at(b.at, k.plus(first, t * 32 * b.outputs * b.rows))) }
+    s
+}
+
+fn t3m_first_norm(can: Can, name: str, form: T3mForm) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let c = t3m_batch(mut k, form, [.Input])
+    let norm = k.table(form.weight)
+    let row = k.group_x()
+    let (pos, slot) = t3m_row(mut k, c, row)
+    k.leave_if(t3m_idle(mut k, c, pos, slot))
+    let x = t3m_line(mut k, c.x, row, T3_DIM)
+    let yes = k.yes()
+    for j in 0i32..4 {
+        let i = k.plus(k.me(), j * 256)
+        let v = k.at(x, i)
+        t3m_hand_on(mut k, c, norm, row, i, v, yes)
+    }
+    k.done()
+}
+
+fn t3m_norm(can: Can, name: str, form: T3mForm) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let c = t3m_batch(mut k, form, [.Input])
+    let norm = k.table(form.weight)
+    let box = k.shared(F32, 256)
+    let (row, me) = (k.group_x(), k.me())
+    let (pos, slot) = t3m_row(mut k, c, row)
+    k.leave_if(t3m_idle(mut k, c, pos, slot))
+    let x = t3m_line(mut k, c.x, row, T3_DIM)
+    let four = k.times(me, 4)
+    let v = k.at_many(x, four, 4)
+    let w = k.to(F32.by(4), k.at_many(norm, four, 4))
+    let q = k.mul(v, v)
+    k.put(box, me, k.add(k.add(k.add(k.part(q, 0), k.part(q, 1)), k.part(q, 2)), k.part(q, 3)))
+    k.wait()
+    let p = [k.at(box, k.plus(k.lane(), 32 * i)) for i in 0i32..8]
+    let s = k.add(
+        k.add(k.add(p[0], p[4]), k.add(p[2], p[6])), k.add(k.add(p[1], p[5]), k.add(p[3], p[7]))
+    )
+    let r = t3m_rms(mut k, t3m_sum_up(mut k, s))
+    let to = t3m_line(mut k, c.input, k.shr(row, k.i(3)), 8192)
+    let out = k.mul(w, k.mul(v, k.fill(F32.by(4), r)))
+    let first = k.add(k.times(four, T3M_ROWS_TOGETHER), k.and(row, k.i(7)))
+    for j in 0i32..4 {
+        let one = k.part(out, j.to_u32())
+        k.put(to, k.plus(first, j * T3M_ROWS_TOGETHER), one)
+    }
+    k.done()
+}
+
+fn t3m_normed(mut k: Kernel, c: T3mBatch, form: T3mForm, set: V) -> Ptr {
+    if form.fast { t3m_inputs(mut k, c, set) } else { t3m_line(mut k, c.input, set, 8192) }
+}
+
+fn t3m_add(can: Can, name: str, form: T3mForm, inputs: i32, inner: i32) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let c = if form.fast {
+        t3m_batch(mut k, form, [.X, .Input])
+    } else {
+        t3m_batch(mut k, form, [.X])
+    }
+    let layer = k.arg_i32()
+    let (set, tile, me) = (k.group_x(), k.group_y(), k.me())
+    let box = t3m_box(mut k, 16, 4, 0)
+    let project = inputs == 1024
+    let mine = t3m_line(mut k, c.w, layer, T3_LAYER)
+    let w = k.skip(mine, k.i(T3_NORMS + T3_QKV + if project { 0 } else { T3_OUT + T3_GATE_UP }))
+    let norm = k.skip(mine, k.i(if project { T3_DIM } else { T3_LAYER }))
+    let quarter = k.shr(tile, k.i(1))
+    w = k.skip(w, k.times(k.and(tile, k.i(1)), 128))
+    let x = t3m_line(mut k, if project { c.att } else { c.hidden }, set, inputs * T3M_ROWS_TOGETHER)
+    let sums = t3m_products(mut k, form, 16, 4, 256, inputs, x) { k, i =>
+        let (block, rest) =
+            (k.shr(i, k.i(if inner == 64 { 6 } else { 7 })), k.and(i, k.i(inner - 1)))
+        t3m_line(mut k, w, k.add(k.times(k.add(k.times(block, 4), quarter), inner), rest), 256)
+    }
+    let out = k.and(me, k.i(127))
+    let i = k.add(k.times(tile, 128), out)
+    let (e, here) = t3m_half(mut k, box, me)
+    t3m_together(mut k, box, sums) { k, first =>
+        let row = k.add(k.times(set, T3M_ROWS_TOGETHER), k.plus(e, first))
+        let to = t3m_line(mut k, c.x, row, T3_DIM)
+        let v = k.var(k.f(0.0))
+        k.when(here) { k =>
+            let more = t3m_found(mut k, box, k.shr(out, k.i(2)), e, k.and(out, k.i(3)))
+            k.set(v, k.add(k.at(to, i), more))
+            k.put(to, i, k.get(v))
+        }
+        if form.fast { t3m_hand_on(mut k, c, norm, row, i, k.get(v), here) }
+    }
+    k.done()
+}
+
+priv fn t3m_half(mut k: Kernel, box: T3mBox, me: V) -> (V, V) {
+    let part = k.shr(me, k.i(if box.outputs == 8 { 8 } else { 7 }))
+    (if box.rows == 1 { k.i(0) } else { k.and(part, k.i(box.rows - 1)) }, k.lt(part, k.i(box.rows)))
+}
+
+fn t3m_expand(can: Can, name: str, form: T3mForm) -> Program {
+    let teams = if form.fast { 8 } else { 16 }
+    let k = Kernel.new(can, name, (teams * 32).to_u32())
+    let c = t3m_batch(mut k, form, [.Hidden])
+    let layer = k.arg_i32()
+    let (set, slice, me) = (k.group_x(), k.group_y(), k.me())
+    let box = t3m_box(mut k, teams, 8, if form.fast { 8 } else { 0 })
+    let w = k.skip(
+        t3m_line(mut k, c.w, layer, T3_LAYER),
+        k.plus(k.times(slice, 262144), T3_NORMS + T3_QKV + T3_OUT),
+    )
+    let x = t3m_normed(mut k, c, form, set)
+    let sums = t3m_products(mut k, form, teams, 8, 256, T3_DIM, x) { k, i =>
+        t3m_line(mut k, w, i, 256)
+    }
+    let scales = if form.fast { k.shared(F32, 8) } else { box.at }
+    if form.fast { t3m_scales(mut k, c, set, scales) }
+    let unit = k.and(me, k.i(127))
+    let e = if box.rows == 2 { k.and(k.shr(me, k.i(7)), k.i(1)) } else { k.i(0) }
+    let mine = k.lt(me, k.i(128 * box.rows))
+    let to = t3m_line(mut k, c.hidden, set, 32768)
+    let i = k.add(k.times(slice, 128), unit)
+    t3m_together(mut k, box, sums) { k, first =>
+        k.when(mine) { k =>
+            let (lane, o) = (k.shr(unit, k.i(2)), k.and(unit, k.i(3)))
+            let row = k.plus(e, first)
+            let gate = t3m_found(mut k, box, lane, e, o)
+            let up = t3m_found(mut k, box, lane, e, k.plus(o, 4))
+            if form.fast {
+                let s = k.at(scales, row)
+                gate = k.mul(gate, s)
+                up = k.mul(up, s)
+            }
+            let v = t3m_product(mut k, form.kept, k.silu(gate), up)
+            k.put(to, k.add(k.times(i, T3M_ROWS_TOGETHER), row), v)
+        }
+    }
+    k.done()
+}
+
+fn t3m_head(can: Can, name: str, form: T3mForm, at: i32) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let c = t3m_batch(mut k, form, [.Logits])
+    let (set, tile, me, team, lane) = (k.group_x(), k.group_y(), k.me(), k.team(), k.lane())
+    let box = t3m_box(mut k, 16, 8, 0)
+    let x = t3m_normed(mut k, c, form, set)
+    let head = k.skip(c.w, k.i(at))
+    let first_row = k.times(set, T3M_ROWS_TOGETHER)
+    k.when_else(k.lt(tile, k.i(32)), { k =>
+        let w = k.skip(head, k.plus(k.times(tile, 262144), T3M_HEAD_TILES))
+        let sums = t3m_products(mut k, form, 16, 8, 256, T3_DIM, x) { k, i =>
+            t3m_line(mut k, w, i, 256)
+        }
+        let out = k.and(me, k.i(255))
+        let (e, here) = t3m_half(mut k, box, me)
+        t3m_together(mut k, box, sums) { k, first =>
+            let row = k.add(first_row, k.plus(e, first))
+            let scale = if form.fast { t3m_scale_of(mut k, c, row) } else { k.f(1.0) }
+            k.when(here) { k =>
+                let v = t3m_found(mut k, box, k.shr(out, k.i(3)), e, k.and(out, k.i(7)))
+                let to = t3m_line(mut k, c.logits, row, T3_VOCAB)
+                k.put(
+                    to, k.add(k.times(tile, 256), out), if form.fast { k.mul(v, scale) } else { v }
+                )
+            }
+        }
+    }) { k =>
+        let mine = k.lt(team, k.i(8))
+        let r = k.and(team, k.i(7))
+        let (chain, o) = (k.and(lane, k.i(15)), k.shr(lane, k.i(4)))
+        let w = k.skip(head, k.plus(o, T3M_HEAD_TAIL))
+        let a = k.var(k.f(0.0))
+        k.loop_to(k.i(0), k.pick(mine, k.i(64), k.i(0)), 1) { k, i =>
+            let n = if form.fast {
+                k.add(k.times(i, 16), chain)
+            } else {
+                k.add(k.add(k.times(k.shr(i, k.i(2)), 64), k.times(chain, 4)), k.and(i, k.i(3)))
+            }
+            let v = k.to(F32, k.at(x, k.add(k.times(n, T3M_ROWS_TOGETHER), r)))
+            k.set(a, k.fma(k.to(F32, k.at(w, k.times(n, 2))), v, k.get(a)))
+        }
+        let s = k.var(k.get(a))
+        if form.fast {
+            for bit in [8i32, 4, 2, 1] {
+                let other = k.other32(k.get(s), bit.to_u32())
+                k.set(s, k.add(k.get(s), other))
+            }
+            let scale = t3m_scale_of(mut k, c, k.add(first_row, r))
+            k.set(s, k.mul(k.get(s), scale))
+        } else {
+            k.put(box.at, me, k.get(a))
+            k.wait()
+            k.when(k.eq(chain, k.i(0))) { k =>
+                let sum = k.at(box.at, me)
+                for i in 1i32..16 { sum = k.add(sum, k.at(box.at, k.plus(me, i))) }
+                k.set(s, sum)
+            }
+        }
+        k.when(k.both(mine, k.eq(chain, k.i(0)))) { k =>
+            let to = t3m_line(mut k, c.logits, k.add(first_row, r), T3_VOCAB)
+            k.put(to, k.plus(o, 8192), k.get(s))
+        }
+    }
+    k.done()
+}

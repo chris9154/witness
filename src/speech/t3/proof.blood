@@ -1,0 +1,190 @@
+namespace witness.speech.t3
+
+priv fn made_up(trial: u64) -> Vec<f32> {
+    let s = trial * 7919 + 88172645463325252
+    let z: Vec<f32> = Vec.with_capacity(VOCAB)
+    for i in 0..VOCAB {
+        let u = random(mut s)
+        let v = match trial % 5 {
+            0 => 20.0 * u - 10.0,
+            1 => (40.0 * u).floor() * 0.25,
+            2 => if u < 0.002 { 0.0 - 1000.0 * u } else { -1.0e30 },
+            3 => if u < 0.01 { 0.0 - 300.0 * u } else { -8.0 - 10.0 * u },
+            _ => 0.0 - 0.001 * u,
+        }
+        if trial % 25 == 7 && u > 0.999 { v = -1.0e39 }
+        if trial % 50 == 11 && i == 4000 { v = 1.0e39 }
+        z.push(if trial % 50 == 23 && i == 77 { std.f32.from_bits(2143289344) } else { v.to_f32() })
+    }
+    z
+}
+
+priv fn random(mut s: u64) -> f64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    (s >> 11).to_f64() / 9007199254740992.0
+}
+
+priv const TOPS: u64 = 10
+
+pub fn top_sums(gpu: witness.device.Device) -> Vec<u32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let mark = gpu.mark()
+    let null = witness.device.DevPtr.null()
+    let rows = gpu.alloc(VOCAB * 4096)?
+    let s = witness.device.Space.at(gpu.alloc(262144)?)
+    let (z, seen, ranked, x, tokens, state) = (
+        s.take(VOCAB * 4),
+        s.take(VOCAB * 4),
+        s.take(VOCAB * 8),
+        s.take(8192),
+        s.take(256),
+        s.take(512),
+    )
+    gpu.zero(rows, VOCAB * 4096)?
+    let sums: Vec<u32> = []
+    for name in ["t3", "draft"] {
+        let m = gpu.load_kernels(name)?
+        let (rank, sample) = (gpu.function(m, "rank")?, gpu.function(m, "sample")?)
+        let sum = 0u32
+        for trial in 0..TOPS {
+            let how = witness.speech.settings.Settings { top_p: if trial < 5 { 0.95 } else { 0.8 } }
+            gpu.zero(seen, s.used - (seen.raw - z.raw))?
+            gpu.upload_f32(z, made_up(trial).view_of())?
+            let a = context_of(null, rows, rows, Job {
+                step_x: x,
+                z: z,
+                seen: seen,
+                ranked: ranked,
+                tokens: tokens,
+                state: state,
+                seed: trial,
+                knobs: how.knobs(),
+            })
+            a.int(0)
+            a.int(0)
+            gpu.launch_grid(rank, 17, 1, 512, a)?
+            gpu.launch_grid(sample, 1, 1, 512, a)?
+            let got: Vec<i32> = Vec.filled(2 * VOCAB, 0)
+            gpu.download_i32(mut got.items.slice_mut(0, got.len()), ranked)?
+            let token: [i32; 1] = [0; 1]
+            gpu.download_i32(mut token, tokens)?
+            sum = summed(sum.wrapping_mul(31).wrapping_add(token[0].cast_unsigned()), got.view_of())
+        }
+        sums.push(sum)
+    }
+    gpu.reset(mark)
+    sums
+}
+
+@overflow(wrap)
+priv fn summed(sum: u32, bits: [i32]) -> u32 {
+    let s = sum
+    for b in bits { s = s * 31 + b.cast_unsigned() }
+    s
+}
+
+pub const TOGETHER: u64 = 16
+
+pub fn many_sums(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    voice: Voice,
+    ids: Vec<i32>,
+    seed: u64,
+    room: Room,
+) -> Vec<u32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let first = TOGETHER - std.num.min(room.lines, TOGETHER)
+    let b = many(
+        gpu,
+        t,
+        pack,
+        voice,
+        [ids.clone() for _ in first..TOGETHER],
+        seed.wrapping_add(first),
+        witness.speech.settings.Settings {},
+        room,
+    )?
+    let sums: Vec<u32> = Vec.filled(TOGETHER - first, 0)
+    for stay in [8u64, 12, TOGETHER] {
+        b.start(gpu, t)?
+        if !b.waiting.is_empty() { fail many_error("a line of the check found no place") }
+        for slot in 0..b.slots.len() {
+            let line = first + b.slots[slot].index
+            if !b.slots[slot].here() || line >= stay { continue }
+            sums[line - first] = sum_of(
+                gpu,
+                b.at.tokens.add(slot * MAX_TOKENS * 4),
+                b.slots[slot].step,
+                b.at.logits.add(2 * b.slots[slot].pair * VOCAB * 4),
+            )?
+            let _ = b.leave(slot)
+        }
+    }
+    sums
+}
+
+pub fn alone_sum(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    voice: Voice,
+    ids: Vec<i32>,
+    seed: u64,
+    i: u64,
+) -> u32
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    fits(t, voice, ids)?
+    let mark = gpu.mark()
+    let said = 1 + CHUNK * (if i < 8 {
+        1
+    } else if i < 12 {
+        2
+    } else {
+        3
+    })
+    let how = witness.speech.settings.Settings {}
+    let j = new_job(gpu, ids.len(), voice.prompt.len(), seed.wrapping_add(i), how.knobs())?
+    j.logits = gpu.alloc(said * VOCAB * 8)?
+    first_pass(gpu, t, pack, j, voice, ids, how)?
+    generate(gpu, t, j, 0, said)?
+    let state: [i32; 128] = [0; 128]
+    gpu.download_i32(mut state, j.state)?
+    if state[STOP_FLAG] != 0 {
+        fail witness.device.Error {
+            op: "t3.alone",
+            code: -1,
+            msg: "line ${i} of the check ended after ${state[DRAWN]} tokens",
+        }
+    }
+    let sum = sum_of(gpu, j.tokens, said, j.logits.add((said - 1) * VOCAB * 8))?
+    gpu.reset(mark)
+    sum
+}
+
+priv fn sum_of(
+    gpu: witness.device.Device,
+    tokens: witness.device.DevPtr,
+    count: u64,
+    logits: witness.device.DevPtr,
+) -> u32
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let sum = 0u32
+    for (from, n) in [(tokens, count), (logits, 2 * VOCAB)] {
+        let bits: Vec<i32> = Vec.filled(n, 0)
+        gpu.download_i32(mut bits.items.slice_mut(0, n), from)?
+        sum = summed(sum, bits.view_of())
+    }
+    sum
+}

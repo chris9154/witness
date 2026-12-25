@@ -1,0 +1,118 @@
+namespace witness.sound.opus
+
+const HEAD_SIZE: u64 = 19
+const HEAD_CLOCK: u64 = 48000
+
+pub fn is_opus(b: [u8]) -> bool {
+    if !witness.sound.ogg.is_ogg(b) { return false }
+    let at = witness.sound.ogg.first_packet_at(b)
+    at + HEAD_SIZE <= b.len() && witness.sound.has(b, at, "OpusHead")
+}
+
+fn damaged() -> witness.sound.Refused { witness.sound.damaged("a damaged Ogg Opus file") }
+
+fn libsndfile_rate(head: [u8]) -> u64 {
+    let encoded_from = witness.sound.le(head, 12, 4)
+    if encoded_from == 0 { return HEAD_CLOCK }
+    for rate in [8000u64, 12000, 16000, 24000] {
+        if encoded_from <= rate { return rate }
+    }
+    HEAD_CLOCK
+}
+
+pub fn read(
+    b: [u8],
+    limit: witness.sound.Limit = witness.sound.FOR_FILES,
+) -> witness.sound.Interleaved
+    fails { witness.sound.Refused }
+{
+    let s = try { witness.sound.ogg.read(b)? } catch { _ => fail damaged() }
+    if s.packets.len() < 3 { fail damaged() }
+    let head = s.bytes[s.packets[0].from..s.packets[0].to]
+    if head.len() < HEAD_SIZE { fail damaged() }
+    let packets = [witness.sound.Packet { at: p.from, size: p.to - p.from } for p in s.packets[2..]]
+    let decoded = decode("an Ogg Opus file", head, s.bytes, packets, libsndfile_rate(head), limit)?
+    if decoded.lost_packets > 0 { fail damaged() }
+    let sound = move decoded.sound
+    let every = HEAD_CLOCK / sound.rate
+    let frames = sound.samples.len() / sound.channels
+    let from = std.num.min(witness.sound.le(head, 10, 2) / every, frames)
+    let to = match s.end {
+        .Some(end) => std.num.min(frames, end.saturating_sub(start_position(s)) / every),
+        .None => frames,
+    }
+    if to <= from { fail witness.sound.damaged("an Ogg Opus file without sound") }
+    witness.sound.keep_only(mut sound.samples, from * sound.channels, to * sound.channels)
+    sound
+}
+
+fn start_position(s: witness.sound.ogg.Stream) -> u64 {
+    let decoded = 0u64
+    for p in s.packets[2..] {
+        decoded += witness.sound.opus.decoder.packet_samples(s.bytes[p.from..p.to], HEAD_CLOCK)
+        if p.position is .Some(position) {
+            return if p.ends_stream { 0 } else { position.saturating_sub(decoded) }
+        }
+    }
+    0
+}
+
+pub struct Decoded {
+    pub sound: witness.sound.Interleaved,
+    pub lost_packets: u64,
+    pub ends_of_packets: Vec<u64>,
+}
+
+fn samples_in(b: [u8], packets: [witness.sound.Packet], rate: u64) -> u64 {
+    let n = 0u64
+    for p in packets {
+        if p.is_inside(b) {
+            n += witness.sound.opus.decoder.packet_samples(b[p.at..p.at + p.size], rate)
+        }
+    }
+    n
+}
+
+pub fn decode(
+    what: str,
+    head: [u8],
+    b: [u8],
+    packets: [witness.sound.Packet],
+    rate: u64,
+    limit: witness.sound.Limit,
+) -> Decoded
+    fails { witness.sound.Refused }
+{
+    if head.len() < HEAD_SIZE { fail witness.sound.damaged("${what} with a damaged header") }
+    let channels = head[9].to_u64()
+    let mapping_family = head[18]
+    if mapping_family != 0 || channels == 0 || channels > 2 {
+        fail witness.sound.unsupported("${what} with ${channels} channels")
+    }
+    let decoder = witness.sound.opus.decoder.Decoder.new(channels, rate)
+    let loud = output_gain(head)
+    let frames = samples_in(b, packets, rate)
+    limit.check_length(frames, rate)?
+    let expected = frames * channels
+    limit.check_decoded(expected)?
+    let samples: Vec<f32> = Vec.with_capacity(expected)
+    let ends: Vec<u64> = []
+    let lost = 0u64
+    for p in packets {
+        if p.at > b.len() || p.size > b.len() - p.at { break }
+        let part = decoder.decode_packet(b[p.at..p.at + p.size])
+        if part.is_empty() { lost += 1 }
+        for v in part { samples.push(v * loud) }
+        ends.push(samples.len() / channels)
+    }
+    Decoded {
+        sound: witness.sound.Interleaved { rate: rate, channels: channels, samples: move samples },
+        lost_packets: lost,
+        ends_of_packets: move ends,
+    }
+}
+
+fn output_gain(head: [u8]) -> f32 {
+    let gain = witness.sound.sign_extended(witness.sound.le(head, 16, 2), 16)
+    std.f64.pow(10.0, gain.to_f64() / 5120.0).to_f32()
+}

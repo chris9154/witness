@@ -1,0 +1,77 @@
+namespace witness.kernels
+
+@overflow(wrap)
+fn msl_sum(a: u32, b: u32) -> u32 { a + b }
+
+fn msl_type(t: Type) -> str {
+    let s = match t.num {
+        .Bool => "bool",
+        .I8 => "char",
+        .U8 => "uchar",
+        .I16 => "short",
+        .U16 => "ushort",
+        .I32 => "int",
+        .U32 => "uint",
+        .I64 => "long",
+        .U64 => "ulong",
+        .F16 => "half",
+        .F32 => "float",
+    }
+    if t.n == 1 { s.clone() } else { "${s}${t.n}" }
+}
+
+fn msl_stored(t: Type) -> str {
+    if t.n == 1 { msl_type(t) } else { "packed_${msl_type(t)}" }
+}
+
+fn msl_words(t: Type) -> Type {
+    if t.n > 1 && t.num.bytes() < 4 && t.bytes() % 4 == 0 { U32.by(t.bytes() / 4) } else { t }
+}
+
+priv fn Msl.constant(m: Msl, id: u32) -> str {
+    let t = m.type_at(id)
+    let n = m.of(id, 3)
+    match t.num {
+        .I32 => {
+            let v = n.to_i32()
+            if v == std.i32.MIN {
+                "as_type<int>(${n}u)"
+            } else if v < 0 {
+                "(${v})"
+            } else {
+                "${v}"
+            }
+        },
+        .U32 => "${n}u",
+        .F32 => "as_type<float>(${n}u)",
+        .F16 => "as_type<half>(ushort(${n & 65535}))",
+        .I64 | .U64 => {
+            let all = m.of(id, 4).to_u64() << 32 | n.to_u64()
+            if t.num is .I64 { "long(${all}ul)" } else { "${all}ul" }
+        },
+        _ => "${msl_type(t)}(${n.to_i32()})",
+    }
+}
+
+fn Msl.v(m: Msl, id: u32) -> str {
+    match m.made_by(id) {
+        OP_CONSTANT => m.constant(id),
+        OP_CONSTANT_TRUE => "true",
+        OP_CONSTANT_FALSE => "false",
+        _ => "v${id}",
+    }
+}
+
+fn Msl.is_builtin(m: Msl, id: u32, number: u32) -> bool {
+    match m.made_by(id) {
+        OP_BITCAST => m.is_builtin(m.of(id, 3), number),
+        OP_LOAD => m.builtin[m.of(id, 3).to_u64()] == number + 1,
+        _ => false,
+    }
+}
+
+fn Msl.is_wave(m: Msl, id: u32) -> bool {
+    m.made_by(id) == OP_SHIFT_RIGHT_SIGNED
+        && m.is_builtin(m.of(id, 3), BUILTIN_LOCAL_INVOCATION_INDEX)
+        && (m.known(m.of(id, 4)) ?? 0) == 5
+}

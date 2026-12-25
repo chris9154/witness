@@ -1,0 +1,314 @@
+namespace witness.speech.turbo.t3
+
+pub const MAX_TOKENS: u64 = 1001
+const MAX_TEXT: u64 = 1024
+pub const ROWS: u64 = 16
+priv const CHUNK: u64 = 8
+priv const START: i32 = witness.speech.t3.START
+
+pub struct Voice { pub speaker: Vec<f32>, pub prompt: Vec<i32> }
+
+fn Voice.again(v: Voice) -> Voice { Voice { speaker: v.speaker.clone(), prompt: v.prompt.clone() } }
+
+pub struct Line { pub ids: Vec<i32>, pub seed: u64 }
+
+priv fn wrong(msg: str) -> witness.device.Error {
+    witness.device.Error { op: "turbo.t3", code: -1, msg: msg.clone() }
+}
+
+priv fn fault(msg: str) -> witness.device.Error {
+    wrong("Internal error: ${msg}. Please report this")
+}
+
+@derive(Copy)
+struct Row { line: u64, drawn: u64, busy: bool }
+
+@derive(Copy)
+struct Progress { drawn: u64, end: witness.speech.t3.End }
+
+priv fn progress(state: Vec<i32>, row: u64, least: u64, most: u64) -> Progress
+    fails { witness.device.Error }
+{
+    let (drawn, flag) = (state[4 * row], state[4 * row + 1])
+    if witness.speech.t3.end_of(flag) is .Some(end)
+        && drawn >= least.to_i32()
+        && drawn <= std.num.min(most, MAX_TOKENS).to_i32()
+        && !(end is .Open && drawn == MAX_TOKENS.to_i32())
+    {
+        return Progress { drawn: drawn.to_u64(), end: end }
+    }
+    fail wrong("the GPU reports ${drawn} tokens after ${least} of ${most}, stop flag ${flag}")
+}
+
+fn a_voice(v: Voice) -> () fails { witness.device.Error } {
+    if v.speaker.len() != 256
+        || v.prompt.is_empty()
+        || v.prompt.len() > MAX_PROMPT
+        || !witness.speech.t3.inside(v.prompt.view_of(), VOCAB)
+    {
+        fail wrong("not a voice for this model")
+    }
+}
+
+pub fn listen(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    words: witness.pack.Pack,
+    voice: Voice,
+    to: witness.device.DevPtr,
+) -> ()
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    a_voice(voice)?
+    let mark = gpu.mark()
+    let plan = Plan { prompt: voice.prompt.len(), text: 1, rows: 1 }
+    let j = new_job(gpu, t.size, plan, .Some(to))?
+    gpu.zero(to, past_bytes(t.size, voice.prompt.len()))?
+    gpu.upload_i32(j.prefill_live, [1, 0])?
+    let v: Option<Voice> = .Some(voice.again())
+    let b = batch(j, v, [], [])
+    prefill(gpu, t, pack, words, j, v, [], [], b)?
+    gpu.reset(mark)
+}
+
+pub fn speak_and_count(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    words: witness.pack.Pack,
+    voice: Voice,
+    lines: Vec<Line>,
+    o: Settings,
+    rows: u64,
+    past: Option<witness.speech.turbo.voice_cache.VoiceCache>,
+    mut tally: Tally,
+) -> Vec<witness.speech.t3.Speech>
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let text = longest_text(t, voice, lines, rows)?
+    let mark = gpu.mark()
+    let plan = Plan {
+        prompt: voice.prompt.len(),
+        text: text,
+        rows: rows,
+        small: t.small is .Some(_),
+        checked: t.checked,
+        cut: t.cut is .Some(_),
+    }
+    let j = if past is .Some(k) {
+        if gpu.kind != .Cpu || k.bytes != past_bytes(t.size, voice.prompt.len()) {
+            fail fault("${k.bytes} bytes for the cache of the voice")
+        }
+        let j = new_job(gpu, t.size, plan, .Some(k.at))?
+        j.voice_to_lines(gpu)?
+        j
+    } else {
+        new_job(gpu, t.size, plan, .None)?
+    }
+    clear(gpu, j)?
+    let at: Vec<Row> = Vec.filled(rows, Row { line: 0, drawn: 0, busy: false })
+    let said: Vec<Option<witness.speech.t3.Speech>> = [.None for _ in lines]
+    let next: u64 = 0
+    let left = lines.len()
+    let first = past is .None
+    let state: Vec<i32> = Vec.filled(4 * j.places, 0)
+    while left > 0 {
+        let begun = next
+        next = seat_all(gpu, t, pack, words, voice, j, lines, o, mut at, next, first)?
+        first = false
+        if t.checked {
+            if next > begun {
+                gpu.download_i32(mut state.items.slice_mut(0, state.len()), j.state)?
+                let ended = collect(gpu, j, mut at, state, mut said)?
+                left = left - ended
+                if ended > 0 { continue }
+            }
+            if t.cut is .Some(c) {
+                guess_far(gpu, t, c, j, o, at, mut state, mut tally)?
+            } else if t.small is .Some(w) {
+                guess(gpu, t, w, j, o, at, mut state, mut tally)?
+            }
+            check(gpu, t, j, o, lines, mut at, mut state, mut tally)?
+        } else {
+            speak_chunk(gpu, t, j, o, lines, mut at, length(j.prefix, text))?
+            gpu.download_i32(mut state.items.slice_mut(0, state.len()), j.state)?
+        }
+        left = left - collect(gpu, j, mut at, state, mut said)?
+    }
+    gpu.reset(mark)
+    let out: Vec<witness.speech.t3.Speech> = Vec.with_capacity(lines.len())
+    for s in move said {
+        if s is .Some(x) { out.push(move x) }
+    }
+    out
+}
+
+priv fn seat_all(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    words: witness.pack.Pack,
+    voice: Voice,
+    j: Job,
+    lines: Vec<Line>,
+    o: Settings,
+    mut at: Vec<Row>,
+    from: u64,
+    first: bool,
+) -> u64
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let next = from
+    let voice_first = first
+    loop {
+        let seats = free_seats(j, lines, mut at, next, voice_first)
+        next = next + seats.len()
+        if seats.is_empty() { return next }
+        let v: Option<Voice> = if voice_first { .Some(voice.again()) } else { .None }
+        let b = batch(j, v, lines, seats)
+        prefill(gpu, t, pack, words, j, v, lines, seats, b)?
+        if t.small is .Some(w) {
+            hand_over(gpu, w, j, [
+                (s.row, j.prefix + lines[s.line].ids.len() + 1, 0)
+                for s in seats
+            ])?
+        }
+        sit(gpu, t, pack, j, lines, seats, b.last, o)?
+        voice_first = false
+    }
+}
+
+priv fn longest_text(t: T3, voice: Voice, lines: Vec<Line>, rows: u64) -> u64
+    fails { witness.device.Error }
+{
+    let text: u64 = 0
+    for l in lines {
+        if l.ids.is_empty()
+            || l.ids.len() > MAX_TEXT
+            || !witness.speech.t3.inside(l.ids.view_of(), TEXT_VOCAB)
+        {
+            fail wrong("the tokenizer gave ids outside the text table, or too many")
+        }
+        text = std.num.max(text, l.ids.len())
+    }
+    a_voice(voice)?
+    if lines.is_empty() || rows == 0 || rows > (if t.cut is .Some(_) { FEW_ROWS } else { ROWS }) {
+        fail wrong("${lines.len()} lines, ${rows} at once")
+    }
+    text
+}
+
+fn clear(gpu: witness.device.Device, j: Job) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let empty: Vec<i32> = Vec.with_capacity(2 * j.places)
+    for _ in 0..j.places {
+        empty.push(NONE)
+        empty.push(0)
+    }
+    gpu.upload_i32(j.step_where, empty.view_of())?
+    gpu.upload_i32(j.step_list, [i.to_i32() for i in 0..j.places / 16].view_of())?
+    gpu.upload_i32(j.state, Vec.filled(4 * j.places, 0i32).view_of())?
+    gpu.upload_i32(j.live, [0, 0])?
+    gpu.upload_i32(j.prefill_live, [1, 0])?
+}
+
+priv fn free_seats(
+    j: Job,
+    lines: Vec<Line>,
+    mut at: Vec<Row>,
+    from: u64,
+    first: bool,
+) -> Vec<Seat> {
+    let next = from
+    let room = j.most_tokens - if first { witness.device.round_up(j.prefix, 16) } else { 0 }
+    let seats: Vec<Seat> = []
+    for r in 0..at.len() {
+        if at[r].busy || next >= lines.len() { continue }
+        let n = witness.device.round_up(lines[next].ids.len() + 1, 16)
+        if n > room { break }
+        room = room - n
+        at[r] = Row { line: next, drawn: 1, busy: true }
+        seats.push(Seat { line: next, row: r })
+        next = next + 1
+    }
+    seats
+}
+
+priv fn speak_chunk(
+    gpu: witness.device.Device,
+    t: T3,
+    j: Job,
+    o: Settings,
+    lines: Vec<Line>,
+    mut at: Vec<Row>,
+    most: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    for _ in 0..CHUNK {
+        let longest: u64 = 0
+        for r in 0..at.len() {
+            if !at[r].busy { continue }
+            longest = std.num.max(longest, j.prefix + lines[at[r].line].ids.len() + 1 + at[r].drawn)
+            at[r].drawn = std.num.min(at[r].drawn + 1, MAX_TOKENS)
+        }
+        step(gpu, t, j, o, std.num.min(longest, most))?
+    }
+}
+
+priv fn collect(
+    gpu: witness.device.Device,
+    j: Job,
+    mut at: Vec<Row>,
+    state: Vec<i32>,
+    mut said: Vec<Option<witness.speech.t3.Speech>>,
+) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let ended: u64 = 0
+    for r in 0..at.len() {
+        if !at[r].busy { continue }
+        let line = progress(state, r, 1, at[r].drawn)?
+        match line.end {
+            .Open => {
+                if line.drawn != at[r].drawn {
+                    fail wrong("the GPU reports ${line.drawn} tokens of ${at[r].drawn}")
+                }
+                continue
+            },
+            .NoOdds => fail wrong("with these settings no token has a probability"),
+            .Stopped => {},
+        }
+        let all: Vec<i32> = Vec.filled(line.drawn, 0)
+        gpu.download_i32(mut all.items.slice_mut(0, all.len()), j.tokens.add(4096 * r))?
+        if !witness.speech.t3.inside(all.view_of(), VOCAB) {
+            fail wrong("the GPU returned token ids outside the vocabulary")
+        }
+        said[at[r].line] = .Some(witness.speech.t3.Speech {
+            tokens: spoken(all.view_of()),
+            sampled: all.len(),
+            offset: witness.speech.text.philox.after_t3(all.len()),
+            ended: all.len() < MAX_TOKENS || all.contains(START + 1),
+        })
+        at[r].busy = false
+        ended = ended + 1
+    }
+    ended
+}
+
+fn spoken(all: [i32]) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(all.len() + 3)
+    for i in 0..all.len() {
+        if all[i] < START { out.push(all[i]) }
+    }
+    for _ in 0..3 { out.push(witness.speech.t3.SILENCE) }
+    out
+}

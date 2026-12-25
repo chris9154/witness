@@ -1,0 +1,39 @@
+namespace witness.cli
+
+test "Turbo settings: refusals and warnings" {
+    for (name, value, fine) in [
+        ("--temperature", "0", true),
+        ("--temperature", "-1", true),
+        ("--temperature", "1e-40", false),
+        ("--temperature", "0.3", true),
+        ("--temperature", "warm", false),
+        ("--temperature", "nan", false),
+        ("--top-k", "0", true),
+        ("--top-k", "-3", true),
+        ("--top-k", "9999", true),
+        ("--top-k", "1.5", false),
+        ("--top-p", "0", true),
+        ("--top-p", "1.5", true),
+        ("--top-p", "-0.1", false),
+        ("--repetition-penalty", "0", false),
+        ("--repetition-penalty", "-1", false),
+        ("--repetition-penalty", "0.8", true),
+    ] {
+        let why = try {
+            let _ = turbo_settings([Given { name: name.clone(), value: value.clone() }])?
+            ""
+        } catch { WrongSetting { why } => why }
+        assert why.is_empty() == fine && (fine || why.starts_with(name))
+    }
+    let s = turbo_settings([
+        Given { name: "--top-k", value: "50" },
+        Given { name: "--top-p", value: "0.8" },
+    ])?
+    assert s.top_k == 50 && s.top_p == 0.8 && s.temperature == 0.8 && s.repetition_penalty == 1.2
+    assert turbo_warning("nano", [Given { name: "--min-p", value: "0.05" }])
+        == "CFG, min_p and exaggeration are not supported by the Nano version and will be ignored."
+    assert turbo_warning("turbo", [
+        Given { name: "--cfg-weight", value: "0" },
+        Given { name: "--temperature", value: "2" },
+    ]).is_empty()
+}

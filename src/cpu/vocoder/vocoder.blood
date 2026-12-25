@@ -1,0 +1,322 @@
+namespace witness.cpu.vocoder
+
+pub const FIRST: u64 = 32
+pub const FIRST_CONVOLUTION: u64 = 48
+pub const IN_BLOCKS: u64 = 512
+priv const WIDTHS: [u64; 10] = [1, 3, 3, 3, 7, 7, 7, 11, 11, 11]
+priv const APART: [u64; 10] = [1, 1, 3, 5, 1, 3, 5, 1, 3, 5]
+
+@derive(Copy)
+enum Kernel {
+    Mel,
+    F0,
+    Cumsum,
+    Source,
+    Stft,
+    Down,
+    Up,
+    Join,
+    Frames,
+    Overlap,
+    Conv,
+}
+
+priv const KERNELS: [(str, Kernel); 10] = [
+    ("voc_mel", .Mel), ("voc_f0", .F0), ("voc_cumsum", .Cumsum), ("voc_source", .Source),
+    ("voc_stft", .Stft), ("voc_down", .Down), ("voc_up", .Up), ("voc_join", .Join),
+    ("voc_frames", .Frames), ("voc_overlap", .Overlap),
+]
+
+pub fn find(name: str) -> Option<u64> {
+    for i in 0..KERNELS.len() {
+        if KERNELS[i].0 == name { return .Some(FIRST + i) }
+    }
+    for i in 0..WIDTHS.len() {
+        if name == "voc_conv_${WIDTHS[i]}_${APART[i]}" { return .Some(FIRST_CONVOLUTION + i) }
+    }
+    .None
+}
+
+fn kernel_of(j: witness.cpu.kernels.Job) -> Kernel {
+    if j.kernel >= FIRST_CONVOLUTION { .Conv } else { KERNELS[j.kernel - FIRST].1 }
+}
+
+priv const ARG_UP_CHANNELS: u64 = 26
+priv const ARG_JOIN_CHANNELS: u64 = 8
+priv const CHANNELS_IN_A_UNIT: u64 = 128
+priv const SAMPLES_IN_A_UNIT: u64 = 1024
+
+fn divided_up(n: u64, by: u64) -> u64 { (n + by - 1) / by }
+
+fn tiles_in_a_unit(a: witness.cpu.raw.Words) -> u64 {
+    if a.int(16) <= 64 {
+        4
+    } else if a.int(16) <= 128 {
+        2
+    } else {
+        1
+    }
+}
+
+pub fn pieces(kernel: u64, a: witness.cpu.raw.Words) -> u64 {
+    divided_up(length(a), piece_steps(kernel, a))
+}
+
+pub fn length(a: witness.cpu.raw.Words) -> u64 { a.int(18) }
+
+pub fn piece_steps(kernel: u64, a: witness.cpu.raw.Words) -> u64 {
+    if kernel >= IN_BLOCKS {
+        witness.cpu.vocoder.conv_blocks.steps(
+            WIDTHS[kernel - IN_BLOCKS - FIRST_CONVOLUTION], a.int(17)
+        )
+    } else {
+        32 * tiles_in_a_unit(a)
+    }
+}
+
+pub fn kernel_in_blocks(kernel: u64) -> u64 {
+    if kernel > FIRST_CONVOLUTION && kernel < FIRST_CONVOLUTION + WIDTHS.len() {
+        kernel + IN_BLOCKS
+    } else {
+        kernel
+    }
+}
+
+pub fn is_in_a_residual_block(a: witness.cpu.raw.Words) -> bool { a.int(22) > LEAKY }
+
+fn kernel_for(kernel: u64, a: witness.cpu.raw.Words) -> u64 {
+    if kernel >= IN_BLOCKS && !is_in_a_residual_block(a) { kernel - IN_BLOCKS } else { kernel }
+}
+
+pub fn units(j: witness.cpu.kernels.Job) -> u64 needs { witness.cpu.kernels.Kernels } {
+    let a = witness.cpu.raw.words(j.args)
+    match kernel_of(j) {
+        .Mel | .F0 => 1,
+        .Cumsum => 9,
+        .Source => {
+            let samples = a.int(14)
+            divided_up(samples, SAMPLES_IN_A_UNIT)
+        },
+        .Stft => {
+            let frames = a.int(7)
+            divided_up(frames, SAMPLES_IN_A_UNIT)
+        },
+        .Down => {
+            let outputs = a.int(14)
+            let steps = a.int(19)
+            divided_up(steps, 32) * divided_up(outputs, CHANNELS_IN_A_UNIT)
+        },
+        .Up => a.int(ARG_UP_CHANNELS),
+        .Join => a.int(ARG_JOIN_CHANNELS),
+        .Frames => {
+            let frames = a.int(6)
+            divided_up(frames, SAMPLES_IN_A_UNIT)
+        },
+        .Overlap => {
+            let samples = a.int(8)
+            divided_up(samples, SAMPLES_IN_A_UNIT)
+        },
+        .Conv => pieces(kernel_for(j.kernel, a), a) * divided_up(a.int(16), CHANNELS_IN_A_UNIT),
+    }
+}
+
+pub fn run(j: witness.cpu.kernels.Job, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let a = witness.cpu.raw.words(j.args)
+    let from = unit * SAMPLES_IN_A_UNIT
+    match kernel_of(j) {
+        .Mel => mel_launch(a),
+        .F0 => f0_launch(a),
+        .Cumsum => cumsum_launch(a, unit),
+        .Source => source_launch(j, a, from),
+        .Stft => stft_launch(a, from),
+        .Down => downsample_source(a, unit, room),
+        .Up => finish_upsample(a, unit),
+        .Join => join_launch(a, unit),
+        .Frames => frames_launch(a, from),
+        .Overlap => overlap_launch(a, from),
+        .Conv => conv_launch(j, a, unit, room),
+    }
+}
+
+fn mel_launch(a: witness.cpu.raw.Words) -> () needs { witness.cpu.kernels.Kernels } {
+    let padded = a.ptr(0)
+    let mel = a.ptr(2)
+    let channels = a.int(4)
+    let frames = a.int(5)
+    let row_len = a.int(6)
+    write(padded, channels * row_len - 64)
+        .read(mel, channels * frames)
+        .run(witness.cpu.raw.Raw.entry(mel_body, b"\0", NOTHING), [frames, row_len])
+}
+
+fn f0_launch(a: witness.cpu.raw.Words) -> () needs { witness.cpu.kernels.Kernels } {
+    let pitch = a.ptr(0)
+    let hidden = a.ptr(2)
+    let weight = a.ptr(4)
+    let bias = a.ptr(6)
+    let channels = a.int(8)
+    let frames = a.int(9)
+    let row_len = a.int(10)
+    write(pitch, frames)
+        .read(hidden, (channels - 1) * row_len + frames)
+        .read(weight, channels)
+        .read(bias, 1)
+        .run(witness.cpu.raw.Raw.entry(f0_body, b"\0", NOTHING), [row_len])
+}
+
+fn cumsum_launch(a: witness.cpu.raw.Words, unit: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let phases = a.ptr(0)
+    let pitch = a.ptr(2)
+    let n = a.int(4)
+    write(phases + unit * n * 4, n)
+        .read(pitch, n / 480)
+        .run(witness.cpu.raw.Raw.entry(cumsum_body, b"\0", NOTHING), [unit])
+}
+
+fn source_launch(j: witness.cpu.kernels.Job, a: witness.cpu.raw.Words, from: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let source = a.ptr(0)
+    let phases = a.ptr(2)
+    let pitch = a.ptr(4)
+    let harmonic_weights = a.ptr(6)
+    let bias = a.ptr(8)
+    let seed = a.ptr(10)
+    let noise_offset = a.ptr(12)
+    let samples = a.int(14)
+    let n = samples
+    write(source + from * 4, std.num.min(n - from, SAMPLES_IN_A_UNIT))
+        .read(phases, 9 * n)
+        .read(pitch, n / 480)
+        .read(harmonic_weights, 9)
+        .read(j.args + 60, 9)
+        .run(witness.cpu.raw.Raw.entry(source_body, b"\0", NOTHING), [
+            from,
+            n,
+            seed,
+            noise_offset,
+            witness.cpu.raw.read_u32(bias).to_u64(),
+        ])
+}
+
+fn stft_launch(a: witness.cpu.raw.Words, from: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let spectrum = a.ptr(0)
+    let source = a.ptr(2)
+    let window = a.ptr(4)
+    let samples = a.int(6)
+    let frames = a.int(7)
+    let row_len = a.int(8)
+    let n = std.num.min(frames - from, SAMPLES_IN_A_UNIT)
+    write(spectrum + from * 4, 17 * row_len + n)
+        .read(source, samples)
+        .read(window, 16)
+        .run(witness.cpu.raw.Raw.entry(stft_body, b"\0", NOTHING), [from, n, row_len])
+}
+
+fn join_launch(a: witness.cpu.raw.Words, unit: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let joined = a.ptr(0)
+    let first = a.ptr(2)
+    let second = a.ptr(4)
+    let third = a.ptr(6)
+    let row_len = a.int(10)
+    let post = a.int(11)
+    let n = a.int(9)
+    let row = unit * row_len * 4
+    write(joined + row, n)
+        .read(first + row, n)
+        .read(second + row, n)
+        .read(third + row, n)
+        .run(witness.cpu.raw.Raw.entry(join_body, b"\0", NOTHING), [post])
+}
+
+fn frames_launch(a: witness.cpu.raw.Words, from: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let windowed = a.ptr(0)
+    let spectrum = a.ptr(2)
+    let window = a.ptr(4)
+    let frames = a.int(6)
+    let row_len = a.int(7)
+    let n = std.num.min(frames - from, SAMPLES_IN_A_UNIT)
+    write(windowed + from * 64, n * 16)
+        .read(spectrum + from * 4, 17 * row_len + n)
+        .read(window, 16)
+        .run(witness.cpu.raw.Raw.entry(frames_body, b"\0", NOTHING), [n, row_len])
+}
+
+fn overlap_launch(a: witness.cpu.raw.Words, from: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let speech = a.ptr(0)
+    let windowed = a.ptr(2)
+    let window = a.ptr(4)
+    let fade = a.ptr(6)
+    let samples = a.int(8)
+    let frames = a.int(9)
+    write(speech + from * 4, std.num.min(samples - from, SAMPLES_IN_A_UNIT))
+        .read(windowed, frames * 16)
+        .read(window, 16)
+        .read(fade, 960)
+        .run(witness.cpu.raw.Raw.entry(overlap_body, b"\0", NOTHING), [from, frames])
+}
+
+fn conv_launch(j: witness.cpu.kernels.Job, a: witness.cpu.raw.Words, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let k = kernel_for(j.kernel, a)
+    let (piece, block) = (unit % pieces(k, a), unit / pieces(k, a))
+    if k >= IN_BLOCKS {
+        return witness.cpu.vocoder.conv_blocks.conv(
+            a,
+            WIDTHS[k - IN_BLOCKS - FIRST_CONVOLUTION],
+            APART[k - IN_BLOCKS - FIRST_CONVOLUTION],
+            block,
+            piece,
+            room,
+        )
+    }
+    let (tiles, n) = (divided_up(a.int(18), 32), tiles_in_a_unit(a))
+    let first = piece * n
+    for t in first..std.num.min(first + n, tiles) {
+        conv(
+            a, WIDTHS[k - FIRST_CONVOLUTION], APART[k - FIRST_CONVOLUTION], block * tiles + t, room
+        )
+    }
+}
+
+priv const NOTHING: std.ffi.CSize = witness.cpu.raw.NOTHING
+
+@inline(always)
+fn write(at: u64, n: u64) -> witness.cpu.raw.Loop { witness.cpu.raw.write(at, n) }
+
+@inline(always)
+fn write_span(s: witness.cpu.raw.Span) -> witness.cpu.raw.Loop { witness.cpu.raw.write_span(s) }
+
+@inline(always)
+fn span(at: u64, n: u64) -> witness.cpu.raw.Span { witness.cpu.raw.span(at, n) }
+
+@inline(always)
+fn none() -> witness.cpu.raw.Span { witness.cpu.raw.none() }
+
+@inline(always)
+fn at(v: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, i) }
+
+@inline(always)
+fn c(x: f32) -> simd<f32, 8> { witness.cpu.math.c(x) }
+
+@inline(always)
+fn fma(a: simd<f32, 8>, b: simd<f32, 8>, d: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.fma(a, b, d)
+}
+
+@inline(always)
+fn float(x: u64) -> f32 { std.f32.from_bits(x.to_u32()) }
+
+@inline(always)
+pub fn snake(x: simd<f32, 8>, alpha: simd<f32, 8>, inverse: simd<f32, 8>) -> simd<f32, 8> {
+    let s = witness.cpu.math.sin(x * alpha)
+    x + inverse * (s * s)
+}
+
+@inline(always)
+fn leaky(x: simd<f32, 8>, slope: f32) -> simd<f32, 8> {
+    witness.cpu.math.pick(x > c(0.0), x, x * c(slope))
+}

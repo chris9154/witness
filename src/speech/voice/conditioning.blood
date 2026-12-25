@@ -1,0 +1,105 @@
+namespace witness.speech.voice
+
+const PAGE: u64 = 4096
+const SPEAKER_VALUES: u64 = 256
+const X_VECTOR_VALUES: u64 = 192
+const MEL_CHANNELS: u64 = 80
+
+pub struct Conditioning {
+    pub speaker: Vec<f32>,
+    pub speech_tokens: Vec<i32>,
+    pub prompt_tokens: Vec<i32>,
+    pub mel: Vec<f32>,
+    pub embedding: Vec<f32>,
+}
+
+pub struct ForFlow { pub prompt_tokens: Vec<i32>, pub mel: Vec<f32>, pub embedding: Vec<f32> }
+pub struct ForT3 { pub speaker: Vec<f32>, pub speech_tokens: Vec<i32> }
+
+pub fn ForT3.with(move t: ForT3, move f: ForFlow) -> Conditioning {
+    Conditioning {
+        speaker: move t.speaker,
+        speech_tokens: move t.speech_tokens,
+        prompt_tokens: move f.prompt_tokens,
+        mel: move f.mel,
+        embedding: move f.embedding,
+    }
+}
+
+pub fn Conditioning.flow_too(mut c: Conditioning, move f: ForFlow) -> () {
+    c.prompt_tokens = move f.prompt_tokens
+    c.mel = move f.mel
+    c.embedding = move f.embedding
+}
+
+pub fn unpack(p: witness.pack.Pack) -> Conditioning
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    Conditioning {
+        speaker: p.read_f32("t3.speaker_emb")?,
+        speech_tokens: p.read_i32("t3.cond_prompt_speech_tokens")?,
+        prompt_tokens: p.read_i32("gen.prompt_token")?,
+        mel: p.read_f32("gen.prompt_feat")?,
+        embedding: p.read_f32("gen.embedding")?,
+    }
+}
+
+@derive(std.Json)
+struct PackEntry { name: str, dtype: str, shape: Vec<u64>, offset: u64, bytes: u64 }
+
+@derive(std.Json)
+struct PackIndex { tensors: Vec<PackEntry> }
+
+struct PackWriter { index: PackIndex, data: std.bytes.Bytes }
+
+fn PackWriter.begin(mut w: PackWriter, name: str, dtype: str, shape: Vec<u64>, count: u64) -> () {
+    w.index.tensors.push(PackEntry {
+        name: name.clone(),
+        dtype: dtype.clone(),
+        shape: shape.clone(),
+        offset: PAGE + w.data.len(),
+        bytes: count * 4,
+    })
+}
+
+fn PackWriter.floats(mut w: PackWriter, name: str, shape: Vec<u64>, xs: [f32]) -> () {
+    w.begin(name, "f32", shape, xs.len())
+    for x in xs { w.data.push_u32_le(std.f32.to_bits(x)) }
+    pad(mut w.data)
+}
+
+fn PackWriter.whole_numbers(mut w: PackWriter, name: str, shape: Vec<u64>, xs: [i32]) -> () {
+    w.begin(name, "i32", shape, xs.len())
+    for x in xs { w.data.push_u32_le(x.cast_unsigned()) }
+    pad(mut w.data)
+}
+
+fn PackWriter.finish(move w: PackWriter) -> std.bytes.Bytes {
+    let index = std.json.encode(w.index)
+    let size = PAGE + w.data.len()
+    let b = std.bytes.Bytes.with_capacity(size)
+    b.push_str("CBPACK01")
+    b.push_u64_le(index.len())
+    b.push_u64_le(PAGE)
+    b.push_u64_le(size)
+    b.push_str(index)
+    pad(mut b)
+    b.push_bytes(w.data)
+    b
+}
+
+fn pad(mut b: std.bytes.Bytes) -> () { b.resize(ceil_div(b.len(), PAGE) * PAGE, 0) }
+
+pub fn Conditioning.pack(c: Conditioning, emotion: f32 = 0.5) -> std.bytes.Bytes {
+    let w = PackWriter { index: PackIndex { tensors: [] }, data: std.bytes.Bytes.new() }
+    let prompt = c.prompt_tokens.len()
+    w.floats("t3.speaker_emb", [1, SPEAKER_VALUES], c.speaker)
+    w.whole_numbers("t3.cond_prompt_speech_tokens", [1, c.speech_tokens.len()], c.speech_tokens)
+    w.floats("t3.emotion_adv", [1, 1, 1], [emotion])
+    w.whole_numbers("gen.prompt_token", [1, prompt], c.prompt_tokens)
+    w.whole_numbers("gen.prompt_token_len", [1], [prompt.to_i32()])
+    w.floats("gen.prompt_feat", [1, c.mel.len() / MEL_CHANNELS, MEL_CHANNELS], c.mel)
+    w.floats("gen.embedding", [1, X_VECTOR_VALUES], c.embedding)
+    w.finish()
+}

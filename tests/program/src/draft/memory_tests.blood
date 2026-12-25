@@ -1,0 +1,95 @@
+namespace program_tests.draft
+
+test "draft: --check counts the frames of the normal pace" {
+    provide { program_tests.stage.Host } {
+        let d = models("room-pace", program_tests.packs.FORM)?
+        let needs: Vec<u64> = []
+        for mode in ["1", ""] {
+            let name = "room-pace${mode}"
+            let need = needed(run_with_models("${name}-check", d, ["--check", "--language", "de"], [
+                program_tests.stage.card_with(ALL),
+                ("WITNESS_EXACT", mode.clone()),
+            ])?)
+            let r = run_with_models("${name}-just", d, ["--load-only", "--language", "de"], [
+                program_tests.stage.card_with(need + 2),
+                ("WITNESS_EXACT", mode.clone()),
+            ])?
+            assert r.code == 0 && r.fault() == "" && takes(r, need) && r.err.is_empty()
+            let r = run_with_models("${name}-less", d, ["--load-only", "--language", "de"], [
+                program_tests.stage.card_with(need - 1),
+                ("WITNESS_EXACT", mode.clone()),
+            ])?
+            assert r.code == 0
+                && r.fault() == ""
+                && taken(r) < need - BESIDE
+                && r.err.contains("so this one takes longer")
+            needs.push(need)
+        }
+        assert needs[1] > needs[0] && needs[1] < needs[0] + 128
+    }
+}
+
+test "draft: with less memory V3 speaks without it and says so" {
+    provide { program_tests.stage.Host } {
+        let (d, fast, less) = two_ways("room")?
+        for (name, free, room) in [("room-c", fast + 2, fast), ("room-d", fast - 1, less), (
+            "room-e",
+            less + 1,
+            less,
+        )] {
+            let r = run_with_models(name, d, ["--load-only"], [program_tests.stage.card_with(
+                free,
+            )])?
+            assert r.code == 0 && r.fault() == "" && takes(r, room)
+            assert if room == fast {
+                r.err.is_empty()
+            } else {
+                r.err.lines().len() == 1
+                    && r.err.contains("Only ${free} of 8176 MiB of video memory are free")
+            }
+        }
+        let r = run_with_models("room-j", d, ["--load-only"], [
+            program_tests.stage.card_with(less - 1),
+            ("WITNESS_DEVICE", "vulkan"),
+        ])?
+        assert r.code == 1
+            && r.started_no_device()
+            && r.err.contains(
+                "${less} MiB of free video memory are needed, ${less - 1} of 8176 are free. Close a program",
+            )
+        let r = run_with_models("room-n", d, ["--check", "--device", "cpu"], [])?
+        assert r.code == 1
+            && r.err.contains("The processor needs ${d}/t3-v3.cbw, and that is not there")
+            && r.err.ends_with("witness get v3 --device cpu\n")
+    }
+}
+
+test "draft: a new voice counts as memory" {
+    provide { program_tests.stage.Host } {
+        let (d, fast, _) = two_ways("back")?
+        std.sys.Fs.remove("${d}/voices")?
+        std.sys.Fs.make_dir_all("${d}/voices")?
+        std.os.symlink(
+            "${program_tests.stage.dir()}/models/voices/default.cbv", "${d}/voices/default.cbv"
+        )?
+        std.os.symlink("${program_tests.stage.dir()}/models/voice.cbw", "${d}/voice.cbw")?
+        let (recording, pack) = program_tests.voice.new("back.wav", 77)?
+        let made = "${d}/voices/${std.path.file_name(pack) ?? ""}"
+        let r = run_with_models(
+            "back-f",
+            d,
+            ["--load-only", "--voice", recording.clone()],
+            [program_tests.stage.card_with(fast + 256)],
+        )?
+        assert r.code == 0
+            && r.err.contains("so this one takes longer")
+            && program_tests.stage.exists(made)
+        let r = run_with_models(
+            "back-g",
+            d,
+            ["--load-only", "--voice", recording.clone()],
+            [program_tests.stage.card_with(fast + 256)],
+        )?
+        assert r.code == 0 && r.err.is_empty() && takes(r, fast)
+    }
+}

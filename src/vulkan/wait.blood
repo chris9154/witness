@@ -1,0 +1,176 @@
+namespace witness.vulkan
+
+const MAX_FLAGS: u64 = 16
+priv const DRIVER_WAIT_NS: u64 = 1000000
+priv const QUICK_SUBMISSION_MS: u64 = 20
+priv const SLOW_SUBMISSION_MS: u64 = 250
+
+fn Gpu.reached(g: Gpu, submission: u64) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if get(g.completed) >= submission { return true }
+    g.can_wait()?
+    let answer = g.answer()
+    let read_ms = witness.os.Machine.now_ms()
+    g.check_wait(
+        "vkGetSemaphoreCounterValue",
+        Lib.get_counter(g.api.semaphore_counter, g.device, g.semaphore, answer),
+    )?
+    let counter = std.num.min(read_u64(answer), get(g.submitted))
+    let before = get(g.completed)
+    if counter > before {
+        g.grow_if_quick(before, counter)
+        put(g.counter_behind_ms, get(g.counter_read_ms))
+        put(g.completed, counter)
+        put(g.upload_tail, get(g.submission_ends[(counter - 1) % MAX_SUBMISSIONS]))
+    }
+    put(g.counter_read_ms, read_ms)
+    g.release_buffers()
+    g.free_extra_blocks()
+    counter >= submission
+}
+
+priv fn Gpu.grow_if_quick(g: Gpu, before: u64, counter: u64) -> ()
+    needs { witness.device.Drivers }
+{
+    let most = get(g.most_launches)
+    if most >= g.most_wanted() { return () }
+    let any_was_full = false
+    for i in before..counter {
+        any_was_full = any_was_full || get(g.submitted_launches[i % MAX_SUBMISSIONS]) >= most
+    }
+    if !any_was_full { return () }
+    let latest_start_ms = std.num.max(
+        get(g.submitted_ms[before % MAX_SUBMISSIONS]), get(g.counter_behind_ms)
+    )
+    let longest_ms = witness.os.Machine.now_ms() + 1 - latest_start_ms
+    if longest_ms < QUICK_SUBMISSION_MS {
+        put(g.quick_launches, 2 * most)
+        g.limit_launches()
+    }
+}
+
+priv fn Gpu.shrink_if_slow(g: Gpu, shortest_ms: u64) -> () {
+    if shortest_ms > SLOW_SUBMISSION_MS && get(g.most_launches) > 1 {
+        put(g.quick_launches, get(g.most_launches) / 2)
+        g.limit_launches()
+    }
+}
+
+fn Gpu.wait_until(g: Gpu, submission: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let progress_ms = witness.os.Machine.now_ms()
+    let seen = get(g.completed)
+    loop {
+        let is_reached = g.reached(submission)?
+        if !is_reached { g.feed_pause(progress_ms)? }
+        let completed = get(g.completed)
+        if completed > seen {
+            let now_ms = witness.os.Machine.now_ms()
+            g.shrink_if_slow((now_ms - progress_ms) / (completed - seen))
+            progress_ms = now_ms
+            seen = completed
+        }
+        if is_reached { break }
+    }
+    let is_idle = submission == get(g.submitted)
+    if is_idle { put(g.submit_after, std.num.min(FIRST_LAUNCHES, get(g.most_launches))) }
+}
+
+pub fn Gpu.sync(g: Gpu) -> () needs { witness.device.Drivers } fails { witness.device.Error } {
+    g.can_wait()?
+    g.submit()?
+    g.wait_until(get(g.submitted))?
+}
+
+pub fn Gpu.checkpoint(g: Gpu) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.submit()?
+}
+
+pub fn Gpu.lane(g: Gpu) -> u64 {
+    let n = get(g.flag_count)
+    put(g.flag_count, n + 1)
+    n % MAX_FLAGS
+}
+
+pub fn Gpu.flag(g: Gpu, lane: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.usable()?
+    g.submit()?
+    put(g.flags[lane], get(g.submitted))
+}
+
+pub fn Gpu.ended(g: Gpu, lane: u64) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.reached(get(g.flags[lane]))?
+}
+
+pub fn Gpu.stake(g: Gpu) -> () needs { witness.device.Drivers } fails { witness.device.Error } {
+    g.can_wait()?
+    g.submit()?
+    put(g.stake, get(g.submitted))
+}
+
+pub fn Gpu.passed(g: Gpu) -> bool needs { witness.device.Drivers } fails { witness.device.Error } {
+    g.reached(get(g.stake))?
+}
+
+pub fn Gpu.pause(g: Gpu, since: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.can_wait()?
+    witness.device.go_on(g.held)?
+    g.feed_pause(since)?
+}
+
+priv fn Gpu.feed_pause(g: Gpu, since: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.check_patience(since)?
+    if g.feed_step()? { return () }
+    if !g.feed.is_open() && get(g.completed) < get(g.submitted) {
+        if g.wait_in_driver(get(g.completed) + 1)? { return () }
+    }
+    witness.os.Machine.sleep_us(witness.device.feed.POLL_US)
+}
+
+priv fn Gpu.check_patience(g: Gpu, since: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let ms = g.patience.waited(since)
+    if ms > witness.device.feed.SLOW_MS && !g.slowness_told.swap(true, std.sync.Ordering.Relaxed) {
+        witness.os.Notices.say(
+            "The card has been at one piece of work for ${witness.device.feed.SLOW_MS / 1000} s. Still waiting for it",
+        )
+    }
+    if ms > witness.device.feed.STALL_MS {
+        g.wait_error.store(VK_TIMEOUT, std.sync.Ordering.Relaxed)
+        let seconds = witness.device.feed.STALL_MS / 1000
+        fail refused("The GPU did not end its work within ${seconds} s", CARD_STUCK)
+    }
+}
+
+priv fn Gpu.wait_in_driver(g: Gpu, submission: u64) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let info = g.slot(WAIT_SLOT)
+    let _ = write_words(info + WAIT_VALUE_AT, [submission])
+    let rc = Lib.wait_semaphores(g.api.wait_semaphores, g.device, info, DRIVER_WAIT_NS)
+    if rc == VK_TIMEOUT { return false }
+    g.check_wait("vkWaitSemaphores", rc)?
+    true
+}

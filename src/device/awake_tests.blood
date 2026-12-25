@@ -1,0 +1,26 @@
+namespace witness.device.awake
+
+test "logind gives an open file that keeps the PC awake" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, witness.device.Drivers } {
+            if !std.os.linux()
+                || !(std.sys.Fs.exists("/run/systemd/inhibit") ?? false)
+                || !(std.sys.Fs.exists("/run/dbus/system_bus_socket") ?? false)
+            {
+                std.sys.Stdio.eprintln("SKIPPED: there is no logind here")
+                return ()
+            }
+            let held = 0u64
+            let well = stay()
+            for fd in 3..64 {
+                let target = std.sys.Fs.read_link("/proc/self/fd/${fd}") ?? ""
+                if target.starts_with("/run/systemd/inhibit/") { held += 1 }
+            }
+            assert well && held == 1
+        }
+        provide { std.os.Libc, witness.device.fake.Desk.Fake, witness.device.Plain } {
+            witness.device.fake.Desk.put_env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nowhere/bus")
+            assert !stay()
+        }
+    }
+}

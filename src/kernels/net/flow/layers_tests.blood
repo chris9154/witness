@@ -1,0 +1,340 @@
+namespace witness.kernels
+
+priv fn flow_case(what: str) -> () needs { witness.device.Drivers } fails { witness.device.Error } {
+    let tile = 32u64
+    match what {
+        "norm256" | "norm256_mish" | "norm256_mish_add" | "norm512" | "norm512_scale" => {
+            let c = if what.starts_with("norm512") { 512 } else { 256 }
+            let given: Vec<Given> = [
+                flow_out(2 * c * tile),
+                flow_scaled(2 * c * tile, 1, 5.0),
+                flow_scaled(c, 2, 3.0),
+                flow_in(c, 3),
+            ]
+            if what == "norm256_mish_add" { given.push(flow_in(c, 4)) }
+            given.push(Given.F32(if c == 512 { 0.000000000001 } else { 0.00001 }))
+            if what == "norm512_scale" { given.push(Given.F32(22.627416997969522)) }
+            flow_beside(flow_made(what)?, what, [2, 1, 1], given, 0, 0)?
+        },
+        "linear_gelu" => flow_beside(
+            flow_made(what)?,
+            what,
+            [2, 2, 1],
+            [
+                flow_out(2048),
+                flow_in(2 * 64 * tile, 1),
+                flow_in(2048, 2),
+                flow_in(32, 3),
+                flow_i32(64),
+            ],
+            0,
+            0,
+        )?,
+        "linear_act" => {
+            for (act, rows, biased) in [(0u64, 0u64, false), (1, 0, true), (2, 0, true), (
+                0,
+                40,
+                true,
+            )] {
+                flow_beside(
+                    flow_made(what)?,
+                    what,
+                    [2, 2, 1],
+                    [
+                        flow_out(2048),
+                        flow_in(2 * 64 * tile, 1),
+                        flow_in(2048, 2),
+                        if biased { flow_in(32, 3) } else { Given.Null },
+                        flow_i32(64),
+                        flow_i32(act),
+                        flow_i32(rows),
+                    ],
+                    0,
+                    0,
+                )?
+            }
+        },
+        "normalize192" => flow_beside(
+            flow_made(what)?, what, [1, 1, 1], [flow_out(192 * tile), flow_in(192, 1)], 0, 0
+        )?,
+        "embed" => {
+            flow_beside(
+                flow_made(what)?,
+                what,
+                [4, 2, 1],
+                [
+                    flow_out(2 * 16384),
+                    flow_in(11 * 512, 1),
+                    flow_words(20),
+                    flow_words(25),
+                    flow_i32(20),
+                    flow_i32(45),
+                ],
+                512,
+                45,
+            )?
+        },
+        "mel_out" => flow_beside(
+            flow_made(what)?,
+            what,
+            [1, 80, 1],
+            [flow_out(80 * 50), flow_in(3 * 320 * tile, 1), flow_i32(40), flow_i32(90)],
+            0,
+            0,
+        )?,
+        "copy_tile" => flow_beside(
+            flow_made(what)?, what, [16, 1, 1], [flow_out(8192), flow_in(8192, 1)], 0, 0
+        )?,
+        "halves" => {
+            for store in [1u64, 0] {
+                let half = std.bytes.Bytes.with_capacity(131072)
+                let s = 5u32
+                for _ in 0..32768 {
+                    s = (s * 1021 + 7) % 65536
+                    half.push_u32_le((s & 0xbbff) | ((s * 31 % 65536) & 0xbbff) << 16)
+                }
+                flow_beside(
+                    flow_made(what)?,
+                    what,
+                    [16, 2, 1],
+                    [
+                        Given.InOut(std.bytes.Bytes.into_vec(move half)),
+                        flow_out(8 * 3 * 2048),
+                        flow_out(8 * 3 * 2048),
+                        flow_i32(2),
+                        flow_i32(3),
+                        flow_i32(store),
+                    ],
+                    0,
+                    0,
+                )?
+            }
+        },
+        "mean_times" => {
+            let given: Vec<Given> = [flow_out(640 * tile)]
+            for t in [0.0f32, 0.05, 0.15, 0.35, 0.65, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+                given.push(Given.F32(t))
+            }
+            given.push(flow_i32(5))
+            flow_beside(flow_made(what)?, what, [2, 1, 1], given, 0, 0)?
+        },
+        "time_table" => flow_beside(
+            flow_made(what)?, what, [1, 1, 1], [flow_out(320 * tile), flow_out(10)], 320, 10
+        )?,
+        "part_input" => flow_beside(
+            flow_made(what)?,
+            what,
+            [5, 2, 1],
+            [
+                flow_out(640 * tile),
+                flow_out(640 * tile),
+                flow_out(160 * tile),
+                flow_in(4 * 80 * tile, 1),
+                flow_in(80, 2),
+                flow_in(70 * 80, 3),
+                Given.U64(1234),
+                Given.U64(508),
+                flow_i32(64),
+                flow_i32(50),
+                flow_i32(70),
+                flow_i32(900),
+            ],
+            0,
+            0,
+        )?,
+        "estimator_input" => flow_beside(
+            flow_made(what)?,
+            what,
+            [5, 2, 1],
+            [
+                flow_out(1280 * tile),
+                flow_in(160 * tile, 1),
+                flow_in(80, 2),
+                flow_in(40 * 80, 3),
+                Given.U64(8),
+                Given.U64(508),
+                flow_i32(50),
+                flow_i32(40),
+                flow_i32(2),
+            ],
+            0,
+            0,
+        )?,
+        "blend" => {
+            let given: Vec<Given> = [
+                flow_out(640 * tile),
+                flow_out(640 * tile),
+                flow_in(10 * 160 * tile, 1),
+            ]
+            for w in flow_noise(24, 6) { given.push(Given.F32(w)) }
+            for n in [5u64, 50, 20, 2] { given.push(flow_i32(n)) }
+            flow_beside(flow_made(what)?, what, [5, 2, 1], given, 0, 0)?
+        },
+        "project_step" => flow_beside(
+            flow_made(what)?,
+            what,
+            [5, 2, 1],
+            [
+                flow_out(1280 * tile),
+                flow_in(1024 * tile, 1),
+                flow_in(80 * 256, 2),
+                flow_in(80, 3),
+                flow_in(10, 4),
+                flow_i32(3),
+                flow_i32(50),
+                flow_i32(2),
+                Given.Null,
+            ],
+            0,
+            0,
+        )?,
+        "mean_input" => flow_beside(
+            flow_made(what)?,
+            what,
+            [5, 2, 1],
+            [
+                flow_out(640 * tile),
+                flow_in(160 * tile, 1),
+                flow_in(80, 2),
+                flow_in(20 * 80, 3),
+                Given.U64(77),
+                Given.U64(508),
+                Given.U64(1016),
+                flow_i32(50),
+                flow_i32(20),
+                flow_i32(27),
+            ],
+            0,
+            0,
+        )?,
+        "mean_start" => for (first, frames) in [(0u64, 60u64), (64, 50)] {
+            flow_beside(
+                flow_made(what)?,
+                what,
+                [5, 2, 1],
+                [
+                    flow_out(640 * tile),
+                    flow_in(4 * 80 * tile, 1),
+                    flow_in(80, 2),
+                    flow_in(40 * 80, 3),
+                    Given.U64(77),
+                    Given.U64(508),
+                    flow_i32(first),
+                    flow_i32(frames),
+                    flow_i32(40),
+                    flow_i32(66),
+                    flow_i32(74),
+                ],
+                0,
+                0,
+            )?
+        },
+        "mean_step" => flow_beside(
+            flow_made(what)?,
+            what,
+            [5, 2, 1],
+            [
+                flow_out(640 * tile),
+                flow_in(512 * tile, 1),
+                flow_in(80 * 256, 2),
+                flow_in(80, 3),
+                Given.F32(0.35),
+                flow_i32(50),
+            ],
+            0,
+            0,
+        )?,
+        "recall" => flow_beside(
+            flow_made(what)?,
+            what,
+            [16, 2, 1],
+            [
+                flow_out(8 * 3 * 2048),
+                flow_out(8 * 3 * 2048),
+                flow_in(65536, 1),
+                flow_i32(2),
+                flow_i32(3),
+            ],
+            0,
+            0,
+        )?,
+        _ => { assert false },
+    }
+}
+
+priv fn flow_all_of(names: Vec<str>) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    for n in names { flow_case(n)? }
+}
+
+@tag("gpu")
+test "flow: norms" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_all_of(["norm256", "norm512", "norm512_scale"])?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow: norms with mish" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_all_of(["norm256_mish", "norm256_mish_add"])?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow: linear layers with an activation" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_all_of(["linear_gelu", "linear_act"])?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow: copies" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_all_of(["normalize192", "embed", "mel_out", "copy_tile", "halves"])?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow: time embedding and noise" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_all_of(["mean_times", "time_table", "part_input", "estimator_input"])?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow: next state" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_all_of(["blend", "project_step"])?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow: mean flow" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_all_of(["mean_input", "mean_start", "mean_step", "recall"])?
+        }
+    }
+}

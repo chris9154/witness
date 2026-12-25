@@ -1,0 +1,55 @@
+namespace witness.speech.t3
+
+priv fn weight_at(row: u64, j: u64) -> f32 { ((row * 37 + j) % 512).to_f32() / 64.0 - 3.0 }
+
+priv fn table(rows: u64, half: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for i in 0..rows {
+        for j in 0..1024 {
+            let v = weight_at(i + rows, j)
+            let u = v.to_bits()
+            if !half {
+                b.push_u32_le(u)
+                continue
+            }
+            let h = u >> 16 & 32768 | if v == 0.0 { 0 } else { (u >> 13 & 262143) - 114688 }
+            b.push_byte((h & 255).to_u8())
+            b.push_byte((h >> 8).to_u8())
+        }
+    }
+    b.view_of().to_vec()
+}
+
+test "voice file: stored rows against T3's table" {
+    provide { std.sys.Host, witness.os.Io } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let tokens: Vec<i32> = [3, 0, 9]
+        let x: Vec<f32> = []
+        for i in 0..3 {
+            for j in 0..1024 { x.push(weight_at(tokens[i].to_u64() + 10, j) + weight_at(i + 4, j)) }
+        }
+        for half in [true, false] {
+            let kind: str = if half { "f16" } else { "f32" }
+            let path = "${dir.path()}/${kind}.cbw"
+            std.sys.Fs.write(
+                path,
+                witness.pack.file_of([
+                    ("t3.speech_emb", kind.clone(), [10, 1024], table(10, half)),
+                    ("t3.speech_pos", kind, [4, 1024], table(4, half)),
+                ])
+                    .view_of()
+                    .to_vec(),
+            )?
+            let p = witness.pack.open(path)?
+            assert embeds(p, tokens, x)?
+            let other = x.clone()
+            other[2050] = other[2050] + 0.5
+            assert !embeds(p, tokens, other)?
+                && !embeds(p, [3, 1, 9], x)?
+                && !embeds(p, [3, 0], x)?
+                && !embeds(p, [3, 0, 10], x)?
+            witness.pack.Pack.close(move p)
+        }
+    }
+}

@@ -1,0 +1,99 @@
+namespace witness.speech.sound
+
+pub const TOO_SHORT: u64 = 768
+
+@derive(Copy)
+pub struct Wave { priv at: witness.device.DevPtr, pub samples: u64 }
+
+pub fn Wave.none() -> Wave { Wave { at: witness.device.DevPtr.null(), samples: 0 } }
+
+pub fn start(
+    gpu: witness.device.Device,
+    flow: witness.speech.flow.Flow,
+    vocoder: witness.speech.vocoder.Vocoder,
+    voice: witness.speech.flow.Voice,
+    said: witness.speech.t3.Speech,
+    seed: u64,
+    trims_end: bool,
+    tl: witness.base.timeline.Timeline,
+) -> Wave
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let at = tl.now()
+    tl.spoken(said.tokens.view_of())
+    let mel = witness.speech.flow.run(gpu, flow, voice, said.tokens.view_of(), seed, said.offset)?
+    gpu.release(witness.device.OF_FLOW)?
+    let w = voiced(gpu, flow, vocoder, voice, said, mel, seed, trims_end)?
+    tl.add(witness.base.timeline.FLOW, at)
+    w
+}
+
+pub fn voiced(
+    gpu: witness.device.Device,
+    flow: witness.speech.flow.Flow,
+    vocoder: witness.speech.vocoder.Vocoder,
+    voice: witness.speech.flow.Voice,
+    said: witness.speech.t3.Speech,
+    mel: witness.speech.flow.Mel,
+    seed: u64,
+    trims_end: bool,
+) -> Wave
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let wav = witness.speech.vocoder.run(
+        gpu,
+        vocoder,
+        mel.at,
+        mel.frames,
+        seed,
+        witness.speech.flow.after(flow, voice, said.tokens.len(), said.offset),
+    )?
+    let all = mel.frames * witness.speech.vocoder.SAMPLES_PER_FRAME
+    Wave {
+        at: wav,
+        samples: if trims_end {
+            std.num.min(
+                all,
+                witness.speech.text.pace.samples(
+                    samples_before_trim(said.tokens.len()), flow.way.pace
+                ),
+            )
+        } else {
+            all
+        },
+    }
+}
+
+priv const SAMPLES_PER_TOKEN: u64 = 960
+
+fn samples_before_trim(tokens: u64) -> u64 { (std.num.max(tokens, 2) - 1) * SAMPLES_PER_TOKEN }
+
+pub fn fetch(gpu: witness.device.Device, w: Wave) -> Vec<f32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let xs: Vec<f32> = Vec.filled(w.samples, 0.0)
+    gpu.download_f32(mut xs.items.slice_mut(0, w.samples), w.at)?
+    xs
+}
+
+pub fn marked(xs: [f32], marks: [f32], tl: witness.base.timeline.Timeline) -> Vec<f32>
+    needs { std.tasks.Tasks }
+{
+    if xs.len() <= TOO_SHORT { return Vec.new() }
+    let at = tl.now()
+    let out = witness.speech.watermark.run(xs, marks)
+    tl.add(witness.base.timeline.WATERMARK, at)
+    out
+}
+
+pub fn is_speech(xs: [f32]) -> bool {
+    let top = 0.0f32
+    for x in xs {
+        if !x.is_finite() { return false }
+        top = std.num.max(top, x.abs())
+    }
+    top > 0.0001
+}

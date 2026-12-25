@@ -1,0 +1,177 @@
+namespace witness.speech.watermark
+
+const NUMBERS_SHA256: str = "9bebbf6f132e8eb9fc58e793e526e1c101461229b7009e314e13a068e6cd1e15"
+const MIXED_RADIX: u64 = 2048
+const ROUND_TRIP_TOLERANCE: f32 = 0.00001
+const SINE_TOLERANCE: f64 = 0.0001
+const SINE_HERTZ: f64 = 1000.0
+const SLOW_RATE: f64 = 24000.0
+const FAST_RATE: f64 = 32000.0
+const SEVERAL_CHUNKS: u64 = 60001
+const EDGE: u64 = 1000
+
+test "numbers have the known checksum" {
+    let bytes = Vec.new<u8>()
+    for number in numbers() { bytes.push_u32_le(number.to_bits()) }
+    assert bytes.len() == 40968
+    assert std.enc.hex_str(std.crypto.sha256(bytes)) == NUMBERS_SHA256
+}
+
+test "numbers have the known bits at sample places" {
+    let table = numbers()
+    assert table[4].to_bits() == 0x3F6C835E
+    assert table[5].to_bits() == 0x3EC3EF16
+    assert table[16].to_bits() == 0x3F7EC46D
+    assert table[17].to_bits() == 0x3DC8BD36
+    assert table[1020].to_bits() == 0xBF31A81D
+    assert table[1021].to_bits() == 0x3F385216
+    assert table[5120].to_bits() == 0x3A800000
+    assert table[5121].to_bits() == 0x00000000
+    assert table[5122].to_bits() == 0x3A53FAC3
+    assert table[5123].to_bits() == 0x3A0F8784
+    assert table[6145].to_bits() == 0x80000000
+    assert table[9215].to_bits() == 0x2E000000
+    assert table[9216].to_bits() == 0x3A400000
+    assert table[9217].to_bits() == 0x2E000000
+    assert table[9218].to_bits() == 0x3A1F506C
+    assert table[10241].to_bits() == 0x2F03E1DB
+}
+
+test "forward then inverse multiplies by the length" {
+    assert round_trip_error(twiddles(SHORT)) < ROUND_TRIP_TOLERANCE
+    assert round_trip_error(mixed_radix_twiddles()) < ROUND_TRIP_TOLERANCE
+    assert round_trip_error(twiddles(LONG)) < ROUND_TRIP_TOLERANCE
+}
+
+test "forward puts a cosine and a sine into their packed bins" {
+    assert packed_bin_error(twiddles(SHORT)) < ROUND_TRIP_TOLERANCE
+    assert packed_bin_error(mixed_radix_twiddles()) < ROUND_TRIP_TOLERANCE
+    assert packed_bin_error(twiddles(LONG)) < ROUND_TRIP_TOLERANCE
+}
+
+test "short inputs give the described output lengths" {
+    let table = numbers()
+    for len in 0..=20 {
+        let x = Vec.filled(len, 0.5f32)
+        let (raised, lowered) = provide { std.tasks.PoolTasks } {
+            (resample(x, table, true), resample(x, table, false))
+        }
+        assert raised.len() == (4 * len + 2) / 3
+        assert lowered.len() == (3 * len + 2) / 4
+        if len % 3 == 1 { assert raised[raised.len() - 1].to_bits() == 0 }
+    }
+}
+
+test "the result does not depend on the threads" {
+    let table = numbers()
+    let x = sine(SEVERAL_CHUNKS, SLOW_RATE)
+    for up in [true, false] {
+        let threaded = provide { std.tasks.PoolTasks } { resample(x, table, up) }
+        let sequential = provide { std.tasks.Tasks.Deterministic } { resample(x, table, up) }
+        assert same_bits(threaded, sequential)
+    }
+}
+
+test "a sine keeps its height and place" {
+    let table = numbers()
+    let slow = sine(SEVERAL_CHUNKS, SLOW_RATE)
+    let fast = sine(SEVERAL_CHUNKS, FAST_RATE)
+    let raised = provide { std.tasks.PoolTasks } { resample(slow, table, true) }
+    let lowered = provide { std.tasks.PoolTasks } { resample(fast, table, false) }
+    assert sine_error(raised, FAST_RATE) < SINE_TOLERANCE
+    assert sine_error(lowered, SLOW_RATE) < SINE_TOLERANCE
+}
+
+priv fn mixed_radix_twiddles() -> Vec<f32> {
+    let table = Vec.filled(MIXED_RADIX, 0.0f32)
+    let width: u64 = 4
+    while width < MIXED_RADIX {
+        let radix = std.num.min(4, MIXED_RADIX / width)
+        for m in 1..radix {
+            for k in 1..width / 2 {
+                let angle = std.f64.TAU * (m * k).to_f64() / (radix * width).to_f64()
+                table[m * width + 2 * k - 2] = std.f64.cos(angle).to_f32()
+                table[m * width + 2 * k - 1] = std.f64.sin(angle).to_f32()
+            }
+        }
+        width *= 4
+    }
+    table
+}
+
+priv fn test_signal(at: u64, lane: u64) -> f32 {
+    ((at * at * 7 + at * 13 + lane * 101) % 257).to_f32() / 128.0 - 1.0
+}
+
+priv fn test_signals(n: u64) -> Vec<simd<f32, 8>> {
+    let signals = Vec.with_capacity<simd<f32, 8>>(n)
+    for at in 0..n {
+        let lanes: [f32; 8] = [0.0; 8]
+        for lane in 0..LANES { lanes[lane] = test_signal(at, lane) }
+        signals.push(std.simd.f32x8.from_array(lanes))
+    }
+    signals
+}
+
+priv fn round_trip_error(tw: [f32]) -> f32 {
+    let n = tw.len()
+    let values = test_signals(n)
+    let scratch = Vec.filled(n, spl(0.0))
+    transform(mut values, mut scratch, tw, false)
+    transform(mut values, mut scratch, tw, true)
+    let worst: f32 = 0.0
+    for at in 0..n {
+        for lane in 0..LANES {
+            let returned = std.simd.f32x8.lane(values[at], lane) / n.to_f32()
+            worst = std.f32.max(worst, (returned - test_signal(at, lane)).abs())
+        }
+    }
+    worst
+}
+
+priv fn packed_bin_error(tw: [f32]) -> f32 {
+    let n = tw.len()
+    let worst: f32 = 0.0
+    for k in [1u64, 2, 7, 128, 300, n / 2 - 1] {
+        let values = Vec.with_capacity<simd<f32, 8>>(n)
+        for at in 0..n {
+            let angle = std.f64.TAU * (at * k % n).to_f64() / n.to_f64()
+            values.push(spl((std.f64.cos(angle) + 0.5 * std.f64.sin(angle)).to_f32()))
+        }
+        let scratch = Vec.filled(n, spl(0.0))
+        transform(mut values, mut scratch, tw, false)
+        for at in 0..n {
+            let found = std.simd.f32x8.lane(values[at], 0) / n.to_f32()
+            worst = std.f32.max(worst, (found - expected_packed(at, k)).abs())
+        }
+    }
+    worst
+}
+
+priv fn expected_packed(at: u64, k: u64) -> f32 {
+    if at == 2 * k - 1 { return 0.5 }
+    if at == 2 * k { return -0.25 }
+    0.0
+}
+
+priv fn sine_at(at: u64, rate: f64) -> f64 {
+    0.5 * std.f64.sin(std.f64.TAU * SINE_HERTZ * at.to_f64() / rate)
+}
+
+priv fn sine(len: u64, rate: f64) -> Vec<f32> { [sine_at(at, rate).to_f32() for at in 0..len] }
+
+priv fn sine_error(y: [f32], rate: f64) -> f64 {
+    let worst: f64 = 0.0
+    for at in EDGE..y.len() - EDGE {
+        worst = std.f64.max(worst, (y[at].to_f64() - sine_at(at, rate)).abs())
+    }
+    worst
+}
+
+priv fn same_bits(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for at in 0..a.len() {
+        if a[at].to_bits() != b[at].to_bits() { return false }
+    }
+    true
+}

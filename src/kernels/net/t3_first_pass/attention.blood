@@ -1,0 +1,321 @@
+namespace witness.kernels
+
+fn t3b_qkv(can: Can, name: str, weight: Type) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let (layer, x, q, kv, rope) =
+        (k.table(weight), k.table(F32), k.arg(F32), k.arg(F32), k.table(F32))
+    let (cap, n, row_len) = (k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let b = t3b_block(mut k, k.group_x())
+    let head = k.add(k.times(k.group_y(), 4), k.team())
+    let a = t3b_three(mut k, weight, layer, x, b, head)
+    let (lane, scale) = (k.lane(), k.f(T3_SCALE))
+    for t in 0i32..16 {
+        let token = k.plus(k.times(b, 16), t)
+        let to = t3b_query(mut k, q, b, head, t)
+        k.when_else(k.lt(token, n), { k =>
+            let (row, pos) = t3b_place(mut k, token, row_len)
+            let three = t3b_turned(mut k, a, t, rope, pos)
+            k.put(to, k.i(0), three[0])
+            k.put(to, k.i(512), three[1])
+            for r in 0i32..2 {
+                k.when(k.either(k.lt(token, k.i(T3B_VOICE_POSITIONS)), k.eq(row, k.i(r)))) { k =>
+                    let keys = t3m_line(mut k, kv, k.mul(k.plus(k.times(head, 2), r), cap), 128)
+                    let values = t3m_line(mut k, keys, cap, 64)
+                    for e in 0i32..2 {
+                        let d = k.plus(lane, 32 * e)
+                        let (i, j) = (t3_k_at(mut k, pos, d), t3_v_at(mut k, pos, d))
+                        k.put(keys, i, t3m_product(mut k, F32, three[(2 + e).to_u64()], scale))
+                        k.put(values, j, three[(4 + e).to_u64()])
+                    }
+                }
+            }
+        }) { k =>
+            k.put(to, k.i(0), k.f(0.0))
+            k.put(to, k.i(512), k.f(0.0))
+        }
+    }
+    k.done()
+}
+
+priv fn t3b_three(mut k: Kernel, weight: Type, layer: Ptr, x: Ptr, b: V, head: V) -> Vec<Var> {
+    let w = k.skip(layer, k.plus(k.times(head, 196608), T3_NORMS))
+    let start = k.times(k.shr(head, k.i(1)), 64)
+    let from = t3m_line(mut k, x, b, 16384)
+    t3b_chain(mut k, weight, 1024, 6, 192, from, { k, i =>
+        k.and(k.add(start, i), k.i(1023))
+    }) { k, n => t3m_line(mut k, w, n, 192) }
+}
+
+priv fn t3b_turned(mut k: Kernel, a: Vec<Var>, t: i32, rope: Ptr, pos: V) -> [V; 6] {
+    let turn = k.at_many(rope, k.times(k.add(k.times(pos, 32), k.lane()), 2), 2)
+    let v = [k.get(a[(t * 6 + o).to_u64()]) for o in 0i32..6]
+    let (qa, qb) = t3m_rotated(mut k, v[0], v[1], k.part(turn, 0), k.part(turn, 1))
+    let (ka, kb) = t3m_only_turned(mut k, v[2], v[3], k.part(turn, 0), k.part(turn, 1))
+    [qa, qb, ka, kb, v[4], v[5]]
+}
+
+priv fn t3b_query(mut k: Kernel, q: Ptr, b: V, head: V, t: i32) -> Ptr {
+    let block = t3m_line(mut k, q, b, 16384)
+    k.skip(block, k.plus(k.times(k.add(k.times(head, 64), k.lane()), 16), t))
+}
+
+fn t3b_many_qkv(can: Can, name: str, form: T3mForm) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let c = t3m_batch(mut k, form, [.Pool])
+    let (tokens, x, q, layer) = (k.table(I32), k.table(F32), k.arg(F32), k.arg_i32())
+    let b = k.group_x()
+    let head = k.add(k.times(k.group_y(), 4), k.team())
+    let w = t3m_line(mut k, c.w, layer, T3_LAYER)
+    let a = t3b_three(mut k, form.weight, w, x, b, head)
+    let (lane, scale) = (k.lane(), k.f(T3_SCALE))
+    for t in 0i32..16 {
+        let (row, pos) = t3b_token(mut k, tokens, k.plus(k.times(b, 16), t))
+        let to = t3b_query(mut k, q, b, head, t)
+        k.when_else(k.ge(row, k.i(0)), { k =>
+            let three = t3b_turned(mut k, a, t, c.rope, pos)
+            k.put(to, k.i(0), three[0])
+            k.put(to, k.i(512), three[1])
+            let keys = t3m_page(mut k, c, row, k.shr(pos, k.i(5)), layer, head)
+            let p = k.and(pos, k.i(31))
+            for e in 0i32..2 {
+                let d = k.plus(lane, 32 * e)
+                let (i, j) = (t3_k_at(mut k, p, d), t3_v_at(mut k, p, d))
+                k.put(keys, i, t3m_product(mut k, form.kept, three[(2 + e).to_u64()], scale))
+                k.put(keys, k.plus(j, 2048), k.to(form.kept, three[(4 + e).to_u64()]))
+            }
+        }) { k =>
+            k.put(to, k.i(0), k.f(0.0))
+            k.put(to, k.i(512), k.f(0.0))
+        }
+    }
+    k.done()
+}
+
+priv fn t3b_token(mut k: Kernel, tokens: Ptr, n: V) -> (V, V) {
+    let two = k.at_many(tokens, k.times(n, 3), 2)
+    (k.part(two, 0), k.part(two, 1))
+}
+
+fn t3b_pre_attention(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (out, q, kv) = (k.arg(F32), k.table(F32), k.table(F32))
+    let (cap, n, row_len) = (k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let b = t3b_block(mut k, k.group_x())
+    let head = k.group_y()
+    let past = T3bPast {
+        one: true,
+        kv: kv,
+        size: cap,
+        n: n,
+        row_len: row_len,
+        pages: kv,
+        tokens: kv,
+        head: head,
+        first: k.times(b, 16),
+    }
+    t3b_look(mut k, out, q, b, past)
+    k.done()
+}
+
+fn t3b_many_attention(can: Can, name: str, form: T3mForm) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let c = t3m_batch(mut k, form, [])
+    let (tokens, out, q, layer) = (k.table(I32), k.arg(F32), k.table(F32), k.arg_i32())
+    let (b, head) = (k.group_x(), k.group_y())
+    let none = k.i(0)
+    let past = T3bPast {
+        one: false,
+        kv: c.pool,
+        size: layer,
+        n: none,
+        row_len: none,
+        pages: c.pages,
+        tokens: tokens,
+        head: head,
+        first: k.times(b, 16),
+    }
+    t3b_look(mut k, out, q, b, past)
+    k.done()
+}
+
+@derive(Copy)
+priv struct T3bPast {
+    one: bool,
+    kv: Ptr,
+    size: V,
+    n: V,
+    row_len: V,
+    pages: Ptr,
+    tokens: Ptr,
+    head: V,
+    first: V,
+}
+
+priv fn t3b_spot(mut k: Kernel, c: T3bPast, t: V) -> (V, V) {
+    let token = k.add(c.first, t)
+    if !c.one { return t3b_token(mut k, c.tokens, token) }
+    let (row, pos) = t3b_place(mut k, token, c.row_len)
+    (k.pick(k.lt(token, c.n), row, k.i(-1)), pos)
+}
+
+priv fn t3b_keys(mut k: Kernel, c: T3bPast, row: V, n: V) -> Ptr {
+    if !c.one { return t3m_page_at(mut k, c.kv, c.pages, row, n, c.size, c.head) }
+    let line = t3m_line(mut k, c.kv, k.mul(k.add(k.times(c.head, 2), row), c.size), 128)
+    t3m_line(mut k, line, n, 2048)
+}
+
+priv fn t3b_line_of_values(mut k: Kernel, c: T3bPast, row: V, n: V) -> Ptr {
+    let keys = t3b_keys(mut k, c, row, n)
+    k.skip(keys, if c.one { k.times(c.size, 64) } else { k.i(2048) })
+}
+
+priv fn t3b_look(mut k: Kernel, out: Ptr, q: Ptr, b: V, past: T3bPast) -> () {
+    let head = past.head
+    let box = k.shared(F32, (16 * T3B_POSITIONS_IN_ONE_PASS).to_u32())
+    let small = k.shared(F32, 128)
+    let team = k.team()
+    let who = [t3b_spot(mut k, past, k.i(t)) for t in 0i32..16]
+    let length = k.i(1)
+    for w in who { length = k.pick(k.ge(w.0, k.i(0)), k.max(length, k.plus(w.1, 1)), length) }
+    let blocks = k.shr(k.plus(length, 31), k.i(5))
+    let from = k.add(k.times(b, 1024), k.times(head, 64))
+    let queries = t3m_line(mut k, q, from, 16)
+    let whole = k.le(k.times(blocks, 32), k.i(T3B_POSITIONS_IN_ONE_PASS))
+    let four = k.times(k.shr(team, k.i(1)), 4)
+    let mine = [t3b_spot(mut k, past, k.plus(four, t)) for t in 0i32..4]
+    k.loop_to(k.i(0), k.pick(whole, k.i(1), k.i(2)), 1) { k, turn =>
+        let r = token_rows(mut k, box, small, blocks, whole, turn, 16)
+        let tops = t3b_scores(mut k, r, queries, who, past)
+        softmax_of_tokens(mut k, r, tops)
+        let here = row_is_here(mut k, r, four)
+        let a = [k.var(k.f(0.0)) for _ in 0i32..4]
+        for g in 0..4 { t3b_values(mut k, r, mine, four, g, here, a, past) }
+        k.when(here) { k =>
+            let i = k.add(from, k.add(k.times(k.and(team, k.i(1)), 32), k.lane()))
+            let all = [k.get(x) for x in a]
+            k.put(out, k.add(k.times(i, 16), four), k.vec(all))
+        }
+        k.wait()
+    }
+}
+
+priv fn t3b_scores(
+    mut k: Kernel,
+    r: TokenRows,
+    queries: Ptr,
+    who: [(V, V)],
+    past: T3bPast,
+) -> Vec<Var> {
+    let (lane, least) = (k.lane(), t3_least(mut k))
+    each_weight(mut k, r) { k, _, at => k.put(r.weights, at, least) }
+    let tops = [k.var(least) for _ in 0i32..16]
+    k.loop_to(k.i(0), k.i(16), 1) { k, g =>
+        let (row, end) = t3b_spot(mut k, past, g)
+        let (after, _) = t3b_spot(mut k, past, k.min(k.plus(g, 1), k.i(15)))
+        let last_of_row = k.either(k.eq(g, k.i(15)), k.ne(after, row))
+        k.when(k.both(last_of_row, k.ge(row, k.i(0)))) { k =>
+            t3_team_rounds(mut k, k.plus(k.shr(end, k.i(5)), 1)) { k, n =>
+                let from = t3b_keys(mut k, past, row, n)
+                let s = t3b_products_with_keys(mut k, from, queries, lane)
+                let p = k.add(k.times(n, 32), lane)
+                for t in 0..16 {
+                    let visible = k.both(k.eq(who[t].0, row), k.le(p, who[t].1))
+                    k.when(k.both(r.halves[t / 8], visible)) { k =>
+                        k.put(r.weights, k.add(r.starts[t], p), s[t])
+                        k.set(tops[t], k.max(k.get(tops[t]), s[t]))
+                    }
+                }
+            }
+        }
+    }
+    tops
+}
+
+priv fn t3b_products_with_keys(mut k: Kernel, keys: Ptr, queries: Ptr, position: V) -> Vec<V> {
+    let key = [
+        k.to(F32.by(4), k.at_many(keys, k.plus(k.times(position, 4), 128 * d), 4))
+        for d in 0i32..16
+    ]
+    let s = [k.f(0.0) for _ in 0i32..16]
+    for d in 0i32..64 {
+        let x = k.at_many(queries, k.i(16 * d), 16)
+        let one = k.part(key[(d / 4).to_u64()], (d % 4).to_u32())
+        for t in 0i32..16 { s[t.to_u64()] = k.fma(one, k.part(x, t.to_u32()), s[t.to_u64()]) }
+    }
+    s
+}
+
+priv fn t3b_values(
+    mut k: Kernel,
+    r: TokenRows,
+    mine: [(V, V)],
+    four: V,
+    g: u64,
+    here: V,
+    a: [Var],
+    past: T3bPast,
+) -> () {
+    let (team, lane, nothing) = (k.team(), k.lane(), k.f(0.0))
+    let row = mine[g].0
+    let new = if g == 0 { k.yes() } else { k.ne(mine[g - 1].0, row) }
+    k.when(k.both(here, k.both(new, k.ge(row, k.i(0))))) { k =>
+        let end = mine[g].1
+        for t in g + 1..4 { end = k.pick(k.eq(mine[t].0, row), mine[t].1, end) }
+        k.loop_to(k.i(0), k.plus(k.shr(end, k.i(5)), 1), 1) { k, n =>
+            let from = t3b_line_of_values(mut k, past, row, n)
+            let d = k.add(k.times(k.and(team, k.i(1)), 32), lane)
+            let now = [
+                k.to(F32.by(4), k.at_many(from, k.plus(k.times(d, 4), 256 * u), 4))
+                for u in 0i32..8
+            ]
+            let first = k.times(n, 32)
+            for u in 0i32..8 {
+                let e: Vec<V> = []
+                for t in 0i32..4 {
+                    let p = k.add(row_start(mut k, r, k.plus(four, t)), k.plus(first, 4 * u))
+                    let none = k.constant(F32.by(4), 0.0)
+                    e.push(k.pick(k.eq(mine[t.to_u64()].0, row), k.at_many(r.weights, p, 4), none))
+                }
+                for j in 0i32..4 {
+                    let v = k.pick(
+                        k.le(k.plus(first, u * 4 + j), end),
+                        k.part(now[u.to_u64()], j.to_u32()),
+                        nothing,
+                    )
+                    for t in 0..4 { k.set(a[t], k.fma(k.part(e[t], j.to_u32()), v, k.get(a[t]))) }
+                }
+            }
+        }
+    }
+}
+
+fn t3b_add(can: Can, name: str, weight: Type, inputs: i32, inner: i32, from: i32) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let (layer, given, x) = (k.table(weight), k.table(F32), k.arg(F32))
+    let b = t3b_block(mut k, k.group_x())
+    let strip = k.add(k.times(k.group_y(), 4), k.team())
+    let start = k.times(k.shr(strip, k.i(1)), 64)
+    let w = k.skip(layer, k.plus(k.times(k.and(strip, k.i(3)), 64), from))
+    let tile = k.shr(strip, k.i(2))
+    let a = t3b_chain(
+        mut k,
+        weight,
+        inputs,
+        2,
+        256,
+        t3m_line(mut k, given, b, inputs * 16),
+        { k, i => k.and(k.add(start, i), k.i(inputs - 1)) },
+    ) { k, n =>
+        let (block, rest) =
+            (k.shr(n, k.i(if inner == 64 { 6 } else { 7 })), k.and(n, k.i(inner - 1)))
+        t3m_line(mut k, w, k.add(k.times(k.add(k.times(block, 4), tile), inner), rest), 256)
+    }
+    let to = t3m_line(mut k, x, b, 16384)
+    let o = k.add(k.times(strip, 64), k.times(k.lane(), 2))
+    for t in 0i32..16 {
+        let i = k.plus(o, t * 1024)
+        let more = k.vec([k.get(a[(2 * t).to_u64()]), k.get(a[(2 * t + 1).to_u64()])])
+        k.put(to, i, k.add(k.at_many(to, i, 2), more))
+    }
+    k.done()
+}

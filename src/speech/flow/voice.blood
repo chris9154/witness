@@ -1,0 +1,42 @@
+namespace witness.speech.flow
+
+@derive(Copy)
+pub struct Voice {
+    pub tokens: witness.device.DevPtr,
+    pub token_count: u64,
+    pub mel: witness.device.DevPtr,
+    pub mel_frames: u64,
+    pub speaker: witness.device.DevPtr,
+    pub kept: VoiceCache = VoiceCache {},
+    priv run: Option<VoiceRun> = .None,
+}
+
+pub fn load_voice(
+    gpu: witness.device.Device,
+    m: Flow,
+    tokens: [i32],
+    mel: [f32],
+    embedding: [f32],
+) -> Voice
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let v = Voice {
+        tokens: gpu.alloc(tokens.len() * 4)?,
+        token_count: tokens.len(),
+        mel: gpu.alloc(mel.len() * 4)?,
+        mel_frames: mel.len() / 80,
+        speaker: gpu.alloc(320)?,
+    }
+    let e = gpu.alloc(768)?
+    let unit = gpu.alloc(192 * 128)?
+    gpu.upload_i32(v.tokens, tokens)?
+    gpu.upload_f32(v.mel, mel)?
+    gpu.upload_f32(e, embedding)?
+    let a = witness.device.Args.with_capacity(16)
+    a.ptr(unit)
+    a.ptr(e)
+    waves(gpu, m.k.normalize192, 1, 1, a)?
+    linear(gpu, m, v.speaker, unit, m.w.speaker, 192, 80, PLAIN, 1, 1)?
+    v
+}

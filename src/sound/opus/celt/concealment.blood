@@ -1,0 +1,182 @@
+namespace witness.sound.opus.celt
+
+const EXCITATION: u64 = 1024
+const MOST_REPEATED_LOSSES: u64 = 40
+const MOST_COUNTED_LOSSES: u64 = 10000
+
+fn Celt.conceal(mut c: Celt, n: u64, f: witness.sound.opus.bands.Frame) {
+    let lost = c.lost
+    c.lost = std.num.min(MOST_COUNTED_LOSSES, lost + (1u64 << f.log_blocks))
+    if lost >= MOST_REPEATED_LOSSES || f.start != 0 || c.has_only_one_block {
+        c.play_background_noise(n, f, if lost == 0 { 1.5 } else { 0.5 })
+        return
+    }
+    if lost == 0 { c.lag = c.find_lag() }
+    for channel in 0..c.channels { c.repeat_last_period(channel, n, lost == 0) }
+}
+
+fn Celt.play_background_noise(mut c: Celt, n: u64, f: witness.sound.opus.bands.Frame, decay: f32) {
+    for channel in 0..c.channels {
+        c.shift_past(ROW * channel, n, PAST - n + OVERLAP / 2)
+        for band in f.start..f.end {
+            let k = 21 * channel + band
+            c.loudness[k] = std.f32.max(c.background[k], c.loudness[k] - decay)
+        }
+    }
+    for channel in 0..c.channels {
+        for band in f.start..f.end {
+            let at = LINES * channel + witness.sound.opus.bands.band_start(band, f.log_blocks)
+            c.shapes.fill_with_noise(at, band_lines(band, f.log_blocks), 1.0)
+        }
+    }
+    let all_channels = witness.sound.opus.bands.Frame {
+        start: f.start,
+        end: f.end,
+        channels: c.channels,
+        log_blocks: f.log_blocks,
+        is_transient: false,
+    }
+    c.synthesize(all_channels, false)
+}
+
+fn Celt.repeat_last_period(mut c: Celt, channel: u64, n: u64, is_first_loss: bool) {
+    let base = ROW * channel
+    let known = std.num.min(2 * c.lag, EXCITATION)
+    let x = c.past[base + PAST - EXCITATION - PREDICTOR_TAPS..base + PAST].to_vec()
+    if is_first_loss { c.find_predictor(channel, x[PREDICTOR_TAPS..]) }
+    let first_tap = PREDICTOR_TAPS * channel
+    let a = c.predictor[first_tap..first_tap + PREDICTOR_TAPS].to_vec()
+    let excitation = excitation_of(x, a, known)
+    let decay = decay_of(excitation)
+    c.shift_past(base, n, PAST - n)
+    let at = base + PAST - n
+    let count = n + OVERLAP
+    let gain = if is_first_loss { decay } else { 0.8 * decay }
+    let energy_before = 0.0f32
+    let j = 0u64
+    for i in 0..count {
+        if j >= c.lag {
+            j -= c.lag
+            gain = gain * decay
+        }
+        c.past[at + i] = gain * excitation[known - c.lag + j]
+        let v = c.past[at - c.lag + j]
+        energy_before += v * v
+        j += 1
+    }
+    let energy = c.predict(at, count, a)
+    c.limit_energy(at, count, energy_before, energy)
+    c.remove_pitch_from_overlap(base + PAST)
+}
+
+fn Celt.find_predictor(mut c: Celt, channel: u64, x: [f32]) {
+    let windowed = x.to_vec()
+    for i in 0..OVERLAP {
+        windowed[i] = windowed[i] * c.window[i]
+        windowed[EXCITATION - 1 - i] = windowed[EXCITATION - 1 - i] * c.window[i]
+    }
+    let correlations = autocorrelation(windowed, PREDICTOR_TAPS)
+    correlations[0] = correlations[0] * 1.0001
+    for i in 1..PREDICTOR_TAPS + 1 {
+        correlations[i] =
+            correlations[i] - correlations[i] * (0.008 * 0.008) * i.to_f32() * i.to_f32()
+    }
+    let a = linear_predictor(correlations, PREDICTOR_TAPS)
+    for i in 0..PREDICTOR_TAPS { c.predictor[PREDICTOR_TAPS * channel + i] = a[i] }
+}
+
+fn excitation_of(x: [f32], a: [f32], known: u64) -> Vec<f32> {
+    let out = Vec.filled(known, 0.0)
+    for i in 0..known {
+        let at = PREDICTOR_TAPS + EXCITATION - known + i
+        let s = x[at]
+        for j in 0..PREDICTOR_TAPS { s += a[j] * x[at - 1 - j] }
+        out[i] = s
+    }
+    out
+}
+
+fn decay_of(x: [f32]) -> f32 {
+    let half = x.len() / 2
+    let last = 1.0f32
+    let before = 1.0f32
+    for i in 0..half {
+        let u = x[x.len() - half + i]
+        let v = x[x.len() - 2 * half + i]
+        last += u * u
+        before += v * v
+    }
+    std.f32.sqrt(std.f32.min(last, before) / before)
+}
+
+fn Celt.predict(mut c: Celt, at: u64, count: u64, a: [f32]) -> f32 {
+    let energy = 0.0f32
+    for i in at..at + count {
+        let s = c.past[i]
+        for j in 0..PREDICTOR_TAPS { s = s - a[j] * c.past[i - 1 - j] }
+        c.past[i] = s
+        energy += s * s
+    }
+    energy
+}
+
+fn Celt.limit_energy(mut c: Celt, at: u64, count: u64, before: f32, now: f32) {
+    if !(before > 0.2 * now) {
+        for i in at..at + count { c.past[i] = 0.0 }
+        return
+    }
+    if !(before < now) { return }
+    let ratio = std.f32.sqrt((before + 1.0) / (now + 1.0))
+    for i in 0..count {
+        let gain = if i < OVERLAP { 1.0 - c.window[i] * (1.0 - ratio) } else { ratio }
+        c.past[at + i] = c.past[at + i] * gain
+    }
+}
+
+fn Celt.remove_pitch_from_overlap(mut c: Celt, end: u64) {
+    let p = std.num.max(c.pitch.period, LEAST_PERIOD)
+    let taps = c.pitch.taps()
+    let g = [-taps[0], -taps[1], -taps[2]]
+    let y = Vec.filled(OVERLAP, 0.0f32)
+    for i in 0..OVERLAP {
+        let k = end + i
+        y[i] = c.past[k]
+            + g[0] * c.past[k - p]
+            + g[1] * (c.past[k - p + 1] + c.past[k - p - 1])
+            + g[2] * (c.past[k - p + 2] + c.past[k - p - 2])
+    }
+    for i in 0..OVERLAP / 2 {
+        c.past[end + i] = c.window[i] * y[OVERLAP - 1 - i] + c.window[OVERLAP - 1 - i] * y[i]
+    }
+}
+
+fn autocorrelation(x: [f32], taps: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for k in 0..taps + 1 {
+        let s = 0.0f32
+        for i in k..x.len() { s += x[i] * x[i - k] }
+        out.push(s)
+    }
+    out
+}
+
+fn linear_predictor(correlations: [f32], taps: u64) -> Vec<f32> {
+    let a = Vec.filled(taps, 0.0)
+    let error = correlations[0]
+    if !(correlations[0] > 1e-10) { return a }
+    for i in 0..taps {
+        let s = correlations[i + 1]
+        for j in 0..i { s += a[j] * correlations[i - j] }
+        let r = -(s / error)
+        a[i] = r
+        for j in 0..(i + 1) / 2 {
+            let u = a[j]
+            let v = a[i - 1 - j]
+            a[j] = u + r * v
+            a[i - 1 - j] = v + r * u
+        }
+        error = error - r * r * error
+        if error <= 0.001 * correlations[0] { break }
+    }
+    a
+}

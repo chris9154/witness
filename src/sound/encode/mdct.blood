@@ -1,0 +1,31 @@
+namespace witness.sound.encode
+
+pub fn fold(x: [f64], mut y: [f64]) {
+    let n = x.len() / 2
+    let half = n / 2
+    for i in 0..half {
+        y[i] = 0.0 - x[3 * half - 1 - i] - x[3 * half + i]
+        y[half + i] = x[i] - x[n - 1 - i]
+    }
+}
+
+pub fn cosine_table(n: u64) -> Vec<f64> {
+    let table: Vec<f64> = Vec.with_capacity(n * n)
+    for k in 0..n {
+        for i in 0..n {
+            table.push(std.f64.cos(
+                std.f64.PI / n.to_f64() * (i.to_f64() + 0.5) * (k.to_f64() + 0.5),
+            ))
+        }
+    }
+    table
+}
+
+pub fn dct_4(table: [f64], y: [f64], mut out: [f64]) {
+    let n = y.len()
+    for k in 0..n {
+        let sum = 0.0f64
+        for i in 0..n { sum += y[i] * table[k * n + i] }
+        out[k] = sum
+    }
+}

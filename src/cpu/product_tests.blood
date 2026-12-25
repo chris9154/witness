@@ -1,0 +1,191 @@
+namespace witness.cpu
+
+pub fn numbers(n: u64, seed: u64) -> Vec<f32> {
+    let s = seed
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        s = (s * 1103515245 + 12345) % 2147483648
+        out.push(((s >> 8).to_f32() - 4194304.0) / 1048576.0)
+    }
+    out
+}
+
+pub fn chain(x: [f32], lane: u64, w: [f32], o: witness.cpu.product.Order) -> f32 {
+    let sum = 0.0f32
+    for (from, to) in [(o.start, o.main), (0, o.start), (o.main, o.k)] {
+        for k in from..to { sum = std.f32.fma(w[k * 16], x[k * 32 + lane], sum) }
+    }
+    sum
+}
+
+test "products add in the reference's order" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            let first = ""
+            for (k, column, unroll, panels) in [(100u64, 0u64, 8u64, 1u64), (300, 256, 12, 3), (
+                512,
+                384,
+                8,
+                2,
+            )] {
+                let o = witness.cpu.product.order(k, column, unroll)
+                let x = numbers(k * 32, 1)
+                defer witness.cpu.raw.keep(x.view_of())
+                let w = numbers(k * 16 * panels, 2)
+                defer witness.cpu.raw.keep(w.view_of())
+                for vectors in [false, true] {
+                    let acc: Vec<f32> = Vec.filled(panels * 512, 7.0)
+                    defer witness.cpu.raw.keep(acc.view_of())
+                    let (to, px, pw) = (
+                        witness.cpu.raw.address_of(acc.view_of()),
+                        witness.cpu.raw.address_of(x.view_of()),
+                        witness.cpu.raw.address_of(w.view_of()),
+                    )
+                    if vectors {
+                        witness.cpu.product.by_vectors(to, px, pw, 16, k * 16, panels, 1, 0, o)
+                    } else {
+                        witness.cpu.product.product(to, px, pw, 16, k * 16, panels, o)
+                    }
+                    for c in 0..panels * 16 {
+                        for l in 0..32 {
+                            let want = chain(
+                                x.view_of(), l, w.view_of()[c / 16 * k * 16 + c % 16..], o
+                            )
+                            if std.f32.to_bits(acc[c * 32 + l]) != std.f32.to_bits(want)
+                                && first == ""
+                            {
+                                let place = "k ${k}, output ${c}, lane ${l}, vectors ${vectors}"
+                                first = "${place}: ${acc[c * 32 + l]} instead of ${want}"
+                            }
+                        }
+                    }
+                }
+            }
+            assert first == ""
+        }
+    }
+}
+
+test "a step has one column for each sentence" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            let first = ""
+            for (k, column, unroll) in [(100u64, 0u64, 8u64), (300, 256, 12), (768, 640, 8)] {
+                let o = witness.cpu.product.order(k, column, unroll)
+                let x = numbers(k * 32, 5)
+                defer witness.cpu.raw.keep(x.view_of())
+                let w = numbers(k * 16, 6)
+                defer witness.cpu.raw.keep(w.view_of())
+                for count in 1..17 {
+                    let acc: Vec<f32> = Vec.filled(512, 7.0)
+                    defer witness.cpu.raw.keep(acc.view_of())
+                    witness.cpu.product.columns_by_vectors(
+                        witness.cpu.raw.address_of(acc.view_of()),
+                        witness.cpu.raw.address_of(x.view_of()),
+                        witness.cpu.raw.address_of(w.view_of()),
+                        count,
+                        o,
+                    )
+                    for c in 0..16 {
+                        for l in 0..32 {
+                            let want = if c < count {
+                                chain(x.view_of(), l, w.view_of()[c..], o)
+                            } else {
+                                7.0
+                            }
+                            if std.f32.to_bits(acc[c * 32 + l]) != std.f32.to_bits(want)
+                                && first == ""
+                            {
+                                let place = "k ${k}, ${count} sentences, column ${c}, lane ${l}"
+                                first = "${place}: ${acc[c * 32 + l]} instead of ${want}"
+                            }
+                        }
+                    }
+                }
+            }
+            assert first == ""
+        }
+    }
+}
+
+test "the matrix unit takes weights from their place" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            witness.cpu.raw.Raw,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            if !has_matrix_unit() {
+                std.sys.Stdio.eprintln("SKIPPED: this processor has no matrix unit")
+                return ()
+            }
+            let first = ""
+            for (k, column, pitch, run, gap, outputs) in [
+                (1024u64, 384u64, 192u64, 1024u64, 0u64, 192u64),
+                (512, 640, 256, 64, 192, 64),
+                (300, 256, 128, 128, 128, 128),
+            ] {
+                let o = witness.cpu.product.order(k, column, 8)
+                let x = numbers(k * 48, 3)
+                defer witness.cpu.raw.keep(x.view_of())
+                let w = numbers((k + (k - 1) / run * gap) * pitch, 4)
+                defer witness.cpu.raw.keep(w.view_of())
+                let acc: Vec<f32> = Vec.filled(2 * outputs * 32, 7.0)
+                defer witness.cpu.raw.keep(acc.view_of())
+                let (to, px, pw) = (
+                    witness.cpu.raw.address_of(acc.view_of()),
+                    witness.cpu.raw.address_of(x.view_of()),
+                    witness.cpu.raw.address_of(w.view_of()),
+                )
+                let took = witness.cpu.arm.mac.lines(
+                    to,
+                    px,
+                    witness.cpu.t3.Lines { at: pw, pitch: pitch, run: run, gap: gap },
+                    outputs,
+                    3,
+                    o,
+                )
+                if !took {
+                    first = "the unit refuses k ${k}"
+                    break
+                }
+                for l in 0..48 {
+                    for c in 0..outputs {
+                        let (from, lanes, lane) = if l < 32 {
+                            (0u64, 32u64, l)
+                        } else {
+                            (k * 32, 16u64, l - 32)
+                        }
+                        let want = 0.0f32
+                        for (start, end) in [(o.start, o.main), (0, o.start), (o.main, o.k)] {
+                            for i in start..end {
+                                want = std.f32.fma(
+                                    w[(i + i / run * gap) * pitch + c],
+                                    x[from + i * lanes + lane],
+                                    want,
+                                )
+                            }
+                        }
+                        let got = acc[(l / 32 * outputs + c) * 32 + lane]
+                        if std.f32.to_bits(got) != std.f32.to_bits(want) && first == "" {
+                            first = "k ${k}, output ${c}, lane ${l}: ${got} instead of ${want}"
+                        }
+                    }
+                }
+            }
+            assert first == ""
+        }
+    }
+}

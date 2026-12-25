@@ -1,0 +1,94 @@
+namespace witness.cpu.turbo
+
+@derive(Copy)
+struct Stat { mean: f32, spread: f32 }
+
+@inline(always)
+fn join_pairs(a: Stat, b: Stat, more: f32, less: f32, by: f32) -> Stat {
+    let (x, y) = (more * by, less * by)
+    let d = b.mean - a.mean
+    Stat {
+        mean: std.f32.fma(x, a.mean, y * b.mean),
+        spread: std.f32.fma((d * d) * more, y, a.spread + b.spread),
+    }
+}
+
+fn norm(a: witness.cpu.raw.Words, unit: u64, room: u64, n: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let count = token_count(a.ptr(8))
+    let b = witness.cpu.raw.read_u32(a.ptr(6) + unit / 2 * 4).to_u64()
+    for t in unit % 2 * 8..std.num.min(unit % 2 * 8 + 8, count) {
+        write(room, n)
+            .read(a.ptr(2) + (b * 16 + t) * n * 4, n)
+            .read(a.ptr(4), n)
+            .read(a.ptr(4) + n * 4, n)
+            .run(witness.cpu.raw.Raw.entry(norm_body, b"\0", NOTHING), [])
+        write(a.ptr(0) + (b * n * 16 + t) * 4, n * 16 - 15)
+            .read(room, n)
+            .run(witness.cpu.raw.Raw.entry(apart_body, b"\0", NOTHING), [])
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn stat_of_group(x: [f32]) -> Stat {
+    let l = [Stat { mean: 0.0, spread: 0.0 }; 32]
+    for i in 0..32 {
+        let v = x[i * 4..i * 4 + 4]
+        let (mean, spread) = (v[0], 0.0f32)
+        for (j, by) in [(1u64, 0.5f32), (2, 0.33333331), (3, 0.25)] {
+            let d = v[j] - mean
+            mean = std.f32.fma(d, by, mean)
+            spread = std.f32.fma(d, v[j] - mean, spread)
+        }
+        l[i] = Stat { mean: mean, spread: spread }
+    }
+    let half = 16u64
+    let count = 4.0f32
+    while half > 0 {
+        for i in 0..half { l[i] = join_pairs(l[i], l[i + half], count, count, 0.5 / count) }
+        half = half / 2
+        count = count * 2.0
+    }
+    l[0]
+}
+
+@overflow(wrap)
+fn norm_body(mut out: [f32], x: [f32], weight: [f32], bias: [f32], d0: [f32], p: [u64]) -> () {
+    let s = [Stat { mean: 0.0, spread: 0.0 }; 8]
+    let groups = x.len() / 128
+    for w in 0..groups { s[w] = stat_of_group(x[w * 128..(w + 1) * 128]) }
+    let third = 0.0026041665f32
+    let m = if groups == 8 {
+        let e = 0.00390625f32
+        let (g, h) =
+            (join_pairs(s[0], s[4], 128.0, 128.0, e), join_pairs(s[2], s[6], 128.0, 128.0, e))
+        let (i, j) =
+            (join_pairs(s[1], s[5], 128.0, 128.0, e), join_pairs(s[3], s[7], 128.0, 128.0, e))
+        join_pairs(
+            join_pairs(g, h, 256.0, 256.0, e / 2.0),
+            join_pairs(i, j, 256.0, 256.0, e / 2.0),
+            512.0,
+            512.0,
+            e / 4.0,
+        )
+    } else {
+        let e = 0.00390625f32
+        let (g, i) =
+            (join_pairs(s[0], s[4], 128.0, 128.0, e), join_pairs(s[1], s[5], 128.0, 128.0, e))
+        join_pairs(
+            join_pairs(g, s[2], 256.0, 128.0, third),
+            join_pairs(i, s[3], 256.0, 128.0, third),
+            384.0,
+            384.0,
+            third / 2.0,
+        )
+    }
+    let spread = m.spread / x.len().to_f32() + 0.00001
+    if !(spread < std.f32.INFINITY) {
+        for v in mut out { v = 0.0 }
+        return
+    }
+    let r = witness.cpu.reference.rsq_one(spread)
+    for i in 0..out.len() { out[i] = std.f32.fma(weight[i], r * (x[i] - m.mean), bias[i]) }
+}

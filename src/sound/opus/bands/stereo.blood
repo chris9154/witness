@@ -1,0 +1,111 @@
+namespace witness.sound.opus.bands
+
+@overflow(wrap)
+fn Shapes.read_stereo_band(mut s: Shapes, mut r: witness.sound.opus.range.Range, p: Piece) -> u32 {
+    let other = p.at + LINES
+    if p.lines == 1 {
+        s.read_sign(mut r, p.at)
+        s.read_sign(mut r, other)
+        if p.kept_at is .Some(kept) { s.x[kept] = s.x[p.at] }
+        return 1
+    }
+    let y = s.read_split(mut r, p.lines, p.budget, p.blocks, p.blocks, p.log_blocks, true, p.filled)
+    let mask = if p.lines == 2 {
+        s.read_stereo_pair(mut r, p, y)
+    } else {
+        s.read_mid_and_side(mut r, p, y)
+    }
+    if y.is_inverted {
+        for i in other..other + p.lines { s.x[i] = -s.x[i] }
+    }
+    mask
+}
+
+fn Shapes.read_stereo_pair(
+    mut s: Shapes,
+    mut r: witness.sound.opus.range.Range,
+    p: Piece,
+    y: Split,
+) -> u32 {
+    let sign_bits = if y.angle != 0 && y.angle != FULL_ANGLE { 8 } else { 0 }
+    let (louder, softer) = if y.angle > HALF_ANGLE {
+        (p.at + LINES, p.at)
+    } else {
+        (p.at, p.at + LINES)
+    }
+    s.bits_left -= y.cost + sign_bits
+    let sign = if sign_bits > 0 && r.read_plain(1) == 1 { -1.0 } else { 1.0 }
+    let q = p
+    q.at = louder
+    q.budget = y.bits - sign_bits
+    let mask = s.read_band(mut r, q)
+    s.x[softer] = -sign * s.x[louder + 1]
+    s.x[softer + 1] = sign * s.x[louder]
+    let (mid_gain, side_gain) = y.gains()
+    for i in p.at..p.at + 2 {
+        let mid = mid_gain * s.x[i]
+        let side = side_gain * s.x[LINES + i]
+        s.x[i] = mid - side
+        s.x[LINES + i] = mid + side
+    }
+    mask
+}
+
+@overflow(wrap)
+fn Shapes.read_mid_and_side(
+    mut s: Shapes,
+    mut r: witness.sound.opus.range.Range,
+    p: Piece,
+    y: Split,
+) -> u32 {
+    let (mid_gain, side_gain) = y.gains()
+    let mid = p
+    mid.budget = y.bits_with_imbalance(y.imbalance)
+    mid.filled = y.filled
+    let side = p
+    side.at = p.at + LINES
+    side.budget = y.bits - mid.budget
+    side.gain = side_gain
+    side.filled = y.filled >> p.blocks.to_u32()
+    side.folded_from = .None
+    side.kept_at = .None
+    s.bits_left -= y.cost
+    let start = s.bits_left
+    let mask = 0u32
+    if mid.budget >= side.budget {
+        mask = s.read_band(mut r, mid)
+        side.budget += y.spare_after_first(mid.budget, start - s.bits_left)
+        mask = mask | s.read_band(mut r, side)
+    } else {
+        mask = s.read_band(mut r, side)
+        mid.budget += y.spare_after_second(side.budget, start - s.bits_left)
+        mask = mask | s.read_band(mut r, mid)
+    }
+    s.mid_side_to_left_right(p.at, p.lines, mid_gain)
+    mask
+}
+
+fn Shapes.mid_side_to_left_right(mut s: Shapes, at: u64, n: u64, mid_gain: f32) {
+    let other = at + LINES
+    let product = 0.0f32
+    let side_energy = 0.0f32
+    for i in 0..n {
+        product += s.x[other + i] * s.x[at + i]
+        side_energy += s.x[other + i] * s.x[other + i]
+    }
+    product = mid_gain * product
+    let left_energy = mid_gain * mid_gain + side_energy - 2.0 * product
+    let right_energy = mid_gain * mid_gain + side_energy + 2.0 * product
+    if right_energy < 6e-4 || left_energy < 6e-4 {
+        for i in 0..n { s.x[other + i] = s.x[at + i] }
+        return
+    }
+    let left_gain = 1.0 / std.f32.sqrt(left_energy)
+    let right_gain = 1.0 / std.f32.sqrt(right_energy)
+    for i in 0..n {
+        let mid = mid_gain * s.x[at + i]
+        let side = s.x[other + i]
+        s.x[at + i] = left_gain * (mid - side)
+        s.x[other + i] = right_gain * (mid + side)
+    }
+}

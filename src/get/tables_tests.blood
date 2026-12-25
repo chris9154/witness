@@ -1,0 +1,202 @@
+namespace witness.get.tables
+
+priv const PI: f64 = 3.141592653589793
+
+priv fn cos(x: f32) -> f32 { witness.get.flow.cos(x, false) }
+
+priv fn exp(x: f32) -> f32 {
+    let q = std.f32.round_ties_even(
+        x * 1.442695040888963407359924681001892137426645954152985934135449406931
+    )
+    let s = std.f32.fma(q, -1.428606765330187045e-06, std.f32.fma(q, -0.693145751953125, x))
+    let u = 0.000198527617612853646278381f32
+    for k in [
+        0.00139304355252534151077271f32,
+        0.00833336077630519866943359,
+        0.0416664853692054748535156,
+        0.166666671633720397949219,
+        0.5,
+    ] {
+        u = std.f32.fma(u, s, k)
+    }
+    (1.0 + std.f32.fma(s * s, u, s)) * std.f32.from_bits(((q.to_i32() + 127) << 23).to_u32())
+}
+
+priv fn hann(size: u64) -> Vec<f32> {
+    let step = (2.0 * PI / size.to_f64()).to_f32()
+    [cos(i.to_f32() * step) * -0.5 + 0.5 for i in 0..size]
+}
+
+priv fn fade() -> Vec<f32> {
+    let from = PI.to_f32()
+    let by = (0.0 - from) / 479.0
+    let out: Vec<f32> = std.Vec.filled(480, 0.0)
+    for i in 0..480 {
+        out.push(
+            (
+                cos(
+                    if i < 240 {
+                        std.f32.fma(by, i.to_f32(), from)
+                    } else {
+                        std.f32.fma(-by, (479 - i).to_f32(), 0.0)
+                    },
+                )
+                    + 1.0
+            )
+                / 2.0,
+        )
+    }
+    out
+}
+
+priv fn mel(rate: f64, size: u64, bands: u64) -> Vec<f32> {
+    let width = 200.0 / 3.0
+    let step = std.f64.ln(6.4) / 27.0
+    let start = 1000.0 / width
+    let end = start + std.f64.ln(8000.0 / 1000.0) / step
+    let edges: Vec<f64> = []
+    for i in 0..bands + 2 {
+        let m = if i == bands + 1 { end } else { i.to_f64() * (end / (bands + 1).to_f64()) }
+        edges.push(if m >= start { 1000.0 * std.f64.exp(step * (m - start)) } else { width * m })
+    }
+    let bin = 1.0 / (size.to_f64() * (1.0 / rate))
+    let out: Vec<f32> = []
+    for b in 0..bands {
+        for i in 0..size / 2 + 1 {
+            let f = i.to_f64() * bin
+            let up = -(edges[b] - f) / (edges[b + 1] - edges[b])
+            let down = (edges[b + 2] - f) / (edges[b + 2] - edges[b + 1])
+            let w = if down < up { down } else { up }
+            out.push(
+                (
+                    (if w < 0.0 { 0.0 } else { w }).to_f32().to_f64()
+                        * (2.0 / (edges[b + 2] - edges[b]))
+                ).to_f32(),
+            )
+        }
+    }
+    out
+}
+
+priv fn sinc() -> Vec<f32> {
+    let base = 2.0 * 0.99
+    let out: Vec<f32> = []
+    for phase in [0.0f64, -0.5] {
+        for i in 0..23 {
+            let t = std.f64.min(std.f64.max((phase + (i.to_f64() - 10.0) / 3.0) * base, -6.0), 6.0)
+            let c = std.f64.cos(t * PI / 6.0 / 2.0)
+            let x = t * PI
+            out.push(
+                (
+                    (if x == 0.0 { 1.0 } else { std.f64.sin(x) / x }) * (c * c) * (base / 3.0)
+                ).to_f32(),
+            )
+        }
+    }
+    out
+}
+
+priv fn twiddles() -> Vec<f32> {
+    let out: Vec<f32> = std.Vec.filled(2048, 0.0)
+    for d in [4u64, 16, 64, 256, 1024] {
+        for j in 1..(if d == 1024 { 2u64 } else { 4 }) {
+            for k in 1..d / 2 {
+                let a = 2.0
+                    * PI
+                    * j.to_f64()
+                    * k.to_f64()
+                    / (if d == 1024 { 2048 } else { 4 * d }).to_f64()
+                out[j * d + 2 * k - 2] = std.f64.cos(a).to_f32()
+                out[j * d + 2 * k - 1] = std.f64.sin(a).to_f32()
+            }
+        }
+    }
+    out
+}
+
+priv fn hann_16() -> Vec<f32> {
+    [(0.5 + 0.5 * std.f64.cos(i.to_f64() * (2.0 * PI / 16.0) - PI)).to_f32() for i in 0..16]
+}
+
+priv fn turns(base: f64) -> Vec<f32> {
+    [1.0 / std.f64.pow(base, (2 * k).to_f64() / 64.0).to_f32() for k in 0..32]
+}
+
+priv fn rope() -> Vec<f32> {
+    let out: Vec<f32> = []
+    for f in turns(500000.0) {
+        let wave = (2.0 * PI).to_f32() / f
+        let smooth = (8192.0 / wave - 1.0) / (4.0 - 1.0)
+        out.push(
+            if wave > 8192.0 {
+                f / 8.0
+            } else if wave < 2048.0 {
+                f
+            } else {
+                (1.0 - smooth) * f / 8.0 + smooth * f
+            },
+        )
+    }
+    out
+}
+
+priv fn waves() -> Vec<f32> {
+    let step = (-std.f64.ln(10000.0) / 512.0).to_f32()
+    [exp((2 * i).to_f32() * step) for i in 0..256]
+}
+
+priv fn runs(x: Vec<f32>) -> Vec<u32> {
+    let b: Vec<u32> = [std.f32.to_bits(v) for v in x]
+    let out: Vec<u32> = []
+    let at = 0u64
+    while at < b.len() {
+        let start = at
+        while at < b.len() && b[at] == 0 { at += 1 }
+        let first = at
+        while at < b.len()
+            && (b[at] != 0 || at + 2 < b.len() && (b[at + 1] != 0 || b[at + 2] != 0))
+        {
+            at += 1
+        }
+        out.push((first - start).to_u32())
+        out.push((at - first).to_u32())
+        for i in first..at { out.push(b[i]) }
+    }
+    out
+}
+
+priv fn add(mut to: str, name: str, x: Vec<f32>) -> () {
+    let r = runs(x)
+    to.push("\npub const ${name}: [u32; ${r.len()}] = [\n")
+    let line = "   "
+    for n in r {
+        let word = " ${n},"
+        if line.len() + word.len() > 100 {
+            to.push(line)
+            to.push("\n")
+            line = "   "
+        }
+        line.push(word)
+    }
+    to.push(line)
+    to.push("\n]\n")
+}
+
+test "the file of tables is what is calculated here" {
+    provide { std.sys.Host } {
+        let t = "namespace witness.get.tables\n"
+        add(mut t, "MEL_S3GEN", mel(24000.0, 1920, 80))
+        add(mut t, "HANN_1920", hann(1920))
+        add(mut t, "HANN_400", hann(400))
+        add(mut t, "SINC", sinc())
+        add(mut t, "VE_MEL", mel(16000.0, 400, 40))
+        add(mut t, "S3_MEL", mel(16000.0, 400, 128))
+        add(mut t, "TWIDDLES", twiddles())
+        add(mut t, "HANN_16", hann_16())
+        add(mut t, "FADE", fade())
+        add(mut t, "ROPE", rope())
+        add(mut t, "TURN", turns(10000.0))
+        add(mut t, "WAVES", waves())
+        assert std.sys.Fs.read_text("src/get/tables.blood")? == t
+    }
+}

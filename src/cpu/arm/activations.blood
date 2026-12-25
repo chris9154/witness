@@ -1,0 +1,173 @@
+namespace witness.cpu.arm.exponentials
+
+const MOST_FAR_VALUES: u64 = 320
+
+pub fn gelu(to: u64, s: u64, n: u64, bias: u64) -> ()
+    needs { witness.cpu.native.Exp, witness.cpu.raw.Raw }
+    requires n > 0 && n % 64 == 0 && n <= 4096
+{
+    let masks = [0.0f32; 128]
+    defer witness.cpu.raw.keep(masks)
+    let _ = run_instructions(
+        GELU + if bias > 0 { 1 } else { 0 },
+        s,
+        s + n * 4,
+        bias,
+        witness.cpu.raw.address_of_scratch(mut masks),
+        to,
+    )
+    let (who, from) = ([0u64; 65], [0u64; 65])
+    let (blocks, count) = (0u64, 0u64)
+    for b in 0..n / 64 {
+        let w = std.f32.to_bits(masks[2 * b]).to_u64()
+            | std.f32.to_bits(masks[2 * b + 1]).to_u64() << 32
+        who[blocks] = w
+        from[blocks] = b * 64
+        blocks = blocks + if w != 0 { 1 } else { 0 }
+        count = count + w.popcount()
+        if count > MOST_FAR_VALUES - 64 || (b + 1 == n / 64 && count > 0) {
+            who[blocks] = 0
+            repair_far_values(to, s, n, bias, who, from, count)
+            blocks = 0
+            count = 0
+        }
+    }
+}
+
+fn repair_far_values(
+    to: u64,
+    s: u64,
+    n: u64,
+    bias: u64,
+    who: [u64; 65],
+    from: [u64; 65],
+    count: u64,
+) -> ()
+    needs { witness.cpu.native.Exp, witness.cpu.raw.Raw }
+    requires count <= MOST_FAR_VALUES
+{
+    let (x, e, place) = ([2.0f32; 320], [0.0f32; 320], [0u64; 320])
+    defer {
+        witness.cpu.raw.keep(x)
+        witness.cpu.raw.keep(e)
+    }
+    let (w, b) = (who[0], 0u64)
+    for i in 0..count {
+        let k = w.trailing_zeros()
+        place[i] = from[b] + (15 - k % 16) * 4 + k / 16
+        w = w & (w - 1)
+        b = b + if w == 0 { 1 } else { 0 }
+        w = if w == 0 { who[b] } else { w }
+    }
+    let all = (count + 31) / 32 * 32
+    let at = witness.cpu.raw.address_of_scratch(mut x)
+    witness.cpu.raw.write(at, count)
+        .read(s, n)
+        .read(bias, if bias > 0 { n / 32 } else { 0 })
+        .run(witness.cpu.raw.Raw.entry(gather_body, b"\0", witness.cpu.raw.NOTHING), place)
+    for i in 0..all / 8 {
+        let v = std.simd.f32x8.load_slice(x, i * 8)
+        witness.cpu.math.erf_far_exponent(witness.cpu.math.magnitude(
+            v * witness.cpu.math.c(0.70710677),
+        ))
+            .store_slice(mut e, i * 8)
+    }
+    let powers = witness.cpu.raw.address_of_scratch(mut e)
+    exps(powers, all, 0, 0)
+    for i in 0..all / 8 {
+        let (v, p) = (
+            std.simd.f32x8.load_slice(x, i * 8),
+            witness.cpu.math.c(1.0) - std.simd.f32x8.load_slice(e, i * 8),
+        )
+        let r = witness.cpu.math.with_sign_of(witness.cpu.math.magnitude(p), v)
+        (v * witness.cpu.math.c(0.5) * (r + witness.cpu.math.c(1.0))).store_slice(mut e, i * 8)
+    }
+    witness.cpu.raw.write(to, n)
+        .read(witness.cpu.raw.address_of_scratch(mut e), count)
+        .run(witness.cpu.raw.Raw.entry(scatter_body, b"\0", witness.cpu.raw.NOTHING), place)
+}
+
+fn gather_body(mut x: [f32], s: [f32], bias: [f32], c: [f32], d: [f32], place: [u64]) -> () {
+    if bias.len() > 0 {
+        for i in 0..x.len() {
+            let j = place[i]
+            x[i] = s[j] + bias[j / 32]
+        }
+    } else {
+        for i in 0..x.len() { x[i] = s[place[i]] }
+    }
+}
+
+fn scatter_body(mut out: [f32], e: [f32], b: [f32], c: [f32], d: [f32], place: [u64]) -> () {
+    for i in 0..e.len() { out[place[i]] = e[i] }
+}
+
+pub fn mish(y: u64, n: u64, add: u64) -> ()
+    needs { witness.cpu.native.Exp, witness.cpu.raw.Raw }
+    requires n % 64 == 0
+{
+    let (e, l, two, near) = ([0.0f32; 512], [0.0f32; 512], [0.0f32; 512], [0.0f32; 64])
+    defer {
+        for scratch in [e, l, two] { witness.cpu.raw.keep(scratch) }
+        witness.cpu.raw.keep(near)
+    }
+    let (at_e, at_l, at_two) = (
+        witness.cpu.raw.address_of_scratch(mut e),
+        witness.cpu.raw.address_of_scratch(mut l),
+        witness.cpu.raw.address_of_scratch(mut two),
+    )
+    let i = 0u64
+    while i < n {
+        let m = std.num.min(n - i, 512)
+        witness.cpu.raw.read_floats(mut e[0..m], y + i * 4)
+        exps(at_e, m, 0, 0)
+        if run_instructions(LOGS, at_e, at_e + m * 4, at_l, 0, at_two) < LOG_CLOSE_TO_A_CHANGE {
+            for k in 0..m / 8 {
+                let v = witness.cpu.math.log1p(std.simd.f32x8.load_slice(e, k * 8))
+                v.store_slice(mut l, k * 8)
+                (v + v).store_slice(mut two, k * 8)
+            }
+        }
+        exps(at_two, m, 0, 0)
+        let from = 0u64
+        while from < m {
+            from = (
+                run_instructions(
+                    RECIPROCALS,
+                    at_two + from * 4,
+                    at_two + m * 4,
+                    0,
+                    witness.cpu.raw.address_of_scratch(mut near),
+                    at_e + from * 4,
+                )
+                    - at_two
+            )
+                / 4
+            if from < m {
+                repair_reciprocals(mut e, two, near, from)
+                from = from + 64
+            }
+        }
+        let to = y + i * 4
+        let _ = run_instructions(
+            MISH + if add > 0 { 1 } else { 0 },
+            to,
+            to + m * 4,
+            at_l,
+            if add > 0 { add + i / 32 * 4 } else { 0 },
+            witness.cpu.raw.address_of_scratch(mut e),
+        )
+        i = i + m
+    }
+}
+
+@inline(never)
+fn repair_reciprocals(mut r: [f32], x: [f32], near: [f32], from: u64) -> ()
+    requires r.len() == 512 && x.len() == 512 && near.len() == 64
+{
+    for i in 0..64 {
+        if std.f32.to_bits(near[i]) & 65535 >= RECIPROCAL_CLOSE_TO_A_CHANGE {
+            r[from + i] = witness.cpu.reference.rcp_one(x[from + i] + 1.0)
+        }
+    }
+}

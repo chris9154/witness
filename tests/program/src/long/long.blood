@@ -1,0 +1,135 @@
+namespace program_tests.long
+
+const EIGHT: [str; 8] = [
+    "This is the first sentence.",
+    "The second one is a little longer than that.",
+    "Here is the third sentence of them.",
+    "The fourth one stands in the middle of it all.",
+    "Now comes the fifth.",
+    "And after that the sixth one, as it should be.",
+    "This is number seven.",
+    "The eighth sentence is the last one.",
+]
+
+struct Alone { sound: Vec<u8>, launches: u64, noises: Vec<Vec<u64>> }
+
+fn book() -> str {
+    let many = ["", "many, many ", "many, many many, many ", "many, many many, many many, many "]
+    std.text.join(
+        ["This is sentence number ${i} of a text that has ${many[i % 4]}of them." for i in 0..23],
+        " ",
+    )
+}
+
+fn lines(name: str, free: u64, tokens: str, more: Vec<(str, str)>) -> Vec<(str, str)>
+    needs { program_tests.stage.Machine }
+{
+    let env: Vec<(str, str)> = [
+        program_tests.stage.card_with(free),
+        ("WITNESS_DEVICE", "vulkan"),
+        ("STANDIN_TOKENS", tokens.clone()),
+        ("STANDIN_EXTRA_TOKENS", "9"),
+    ]
+    for (k, v) in more { env.push((k.clone(), v.clone())) }
+    env
+}
+
+pub fn tape(name: str) -> (str, str) needs { program_tests.stage.Machine } {
+    ("STANDIN_TAPE", "${program_tests.stage.dir()}/${name}.tape")
+}
+
+pub fn launched(name: str) -> Vec<program_tests.tape.Launch> needs { program_tests.stage.Machine } {
+    program_tests.tape.launched(program_tests.proc.text(tape(name).1))
+}
+
+fn noise(all: Vec<program_tests.tape.Launch>) -> Vec<Vec<u64>> {
+    [
+        [l.at(32), l.at(36), l.at(40), l.at(44), l.at(48)].to_vec()
+        for l in all
+        if l.kernel == "estimator_input"
+    ]
+}
+
+fn before_the_first_sound(all: Vec<program_tests.tape.Launch>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in all {
+        if l.kernel == "voc_mel" { return out }
+        if l.kernel.ends_with("sample") { out = [] } else { out.push(l.kernel.clone()) }
+    }
+    out
+}
+
+fn no_file(name: str) -> bool needs { program_tests.stage.Machine } {
+    for f in program_tests.stage.names_in(program_tests.stage.dir()) {
+        if f.starts_with("${name}.wav") { return false }
+    }
+    true
+}
+
+fn each_alone(name: str, pace: str, text: Vec<str>, pause: u64) -> Alone
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, program_tests.proc.Failed }
+{
+    let out = Alone { sound: [], launches: 0, noises: [] }
+    for i in 0..text.len() {
+        let own = "${name}-${i}"
+        let to = program_tests.stage.out(own)
+        let args = ["--pace", pace.clone(), "--seed", "${i + 1}", "-o", to.clone(), text[i].clone()]
+        let env = lines(own, 7000, "40", [tape(own), ("WITNESS_EXACT", "1")])
+        let r = program_tests.program.run(own, args.to_vec(), env)?
+        assert r.code == 0
+        for n in noise(launched(own)) { out.noises.push(n.clone()) }
+        out.launches = out.launches + r.count("launch")
+        for _ in 0..if i > 0 { 2 * pause } else { 0 } { out.sound.push(0) }
+        for b in program_tests.page.samples(std.sys.Fs.read(to)?) { out.sound.push(b) }
+    }
+    out
+}
+
+fn knobs(cfg: f64, temperature: f64, penalty: f64, min_p: f64, top_p: f64) -> Vec<u64> {
+    [
+        x.to_bits().to_u64()
+        for x in [
+            cfg.to_f32(),
+            penalty.to_f32(),
+            1.0 / penalty.to_f32(),
+            1.0 / temperature.to_f32(),
+            min_p.to_f32(),
+            (1.0 - top_p).to_f32(),
+        ]
+    ]
+}
+
+fn odd(x: u64) -> bool { (x + (x >> 1) + (x >> 2)) % 2 == 1 }
+
+fn promises(pid: i32) -> Vec<str>
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed }
+{
+    let all = program_tests.proc.run(
+        ["/usr/bin/pmset", "-g", "assertions"], [], "", program_tests.stage.dir(), 20000
+    )?.out
+    [
+        l.clone()
+        for l in all.lines()
+        if l.contains("pid ${pid}(") && l.contains("PreventUserIdleSystemSleep")
+    ]
+}
+
+fn awake_for(pid: i32) -> Vec<str>
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed }
+{
+    let all = program_tests.proc.run(
+        ["systemd-inhibit", "--list", "--no-pager", "--no-legend"],
+        [],
+        "",
+        program_tests.stage.dir(),
+        20000,
+    )?.out
+    [
+        l.clone()
+        for l in all.lines()
+        if l.contains("Witness") && l.contains(" ${pid} ") && l.contains("idle")
+    ]
+}

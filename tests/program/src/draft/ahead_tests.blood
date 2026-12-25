@@ -1,0 +1,297 @@
+namespace program_tests.draft
+
+test "draft: several sentences give the same file on any disk" {
+    provide { program_tests.stage.Host } {
+        let d = models("lines", program_tests.packs.FORM)?
+        let least = least(d, "lines-check")?
+        let runs: Vec<program_tests.program.Run> = []
+        for (name, free, slow) in [
+            ("lines-one", least, false),
+            ("lines-some", least + 700, false),
+            ("lines-all", ALL, false),
+            ("lines-one-slow", least, true),
+            ("lines-some-slow", least + 700, true),
+            ("lines-all-slow", ALL, true),
+        ] {
+            runs.push(start_with_models(name, d, SEVEN, free, if slow { slowly([]) } else { [] })?)
+        }
+        let seen: Vec<(u64, u64, u64)> = []
+        for r in move runs {
+            let r = program_tests.program.Run.end(move r)?
+            assert r.code == 0 && r.fault() == "" && r.err.contains("Speaking 7/7\n")
+            seen.push(ahead(r))
+        }
+        let one = std.sys.Fs.read(program_tests.stage.out("lines-one"))?
+        assert one.len() > 400000
+        for name in ["some", "all", "some-slow", "all-slow"] {
+            assert std.sys.Fs.read(program_tests.stage.out("lines-${name}"))? == one
+        }
+        for at in [0u64, 3] {
+            let (one, some, all) = (seen[at], seen[at + 1], seen[at + 2])
+            assert some.0 > one.0 && all.0 > 2 * one.0
+            assert one.2 == 7 && some.2 == 7 && all.2 == 7
+        }
+        assert seen[5].1 > 0
+    }
+}
+
+test "draft: with enough memory the exact model speaks all lines at once" {
+    provide { program_tests.stage.Host } {
+        let d = models("many", program_tests.packs.FORM)?
+        let little = without(d, "v3-many-check", [])?
+        let runs: Vec<program_tests.program.Run> = []
+        let usual: Vec<(str, str)> = []
+        for (name, free, more) in [
+            ("one", little, usual.clone()),
+            ("some", little + SOME, usual.clone()),
+            ("all", ALL, usual),
+            ("all-slow", ALL, slowly([])),
+        ] {
+            let env: Vec<(str, str)> = [ALL_LINES_AT_ONCE]
+            for (key, value) in more { env.push((key.clone(), value.clone())) }
+            runs.push(start_with_models("v3-many-${name}", d, ten(), free, env)?)
+        }
+        let launches: Vec<u64> = []
+        for r in move runs {
+            let r = program_tests.program.Run.end(move r)?
+            let k = launches.len()
+            let fault = r.fault()
+            assert fault == ""
+            assert r.code == 0
+                && r.err.contains("Speaking 10/10\n")
+                && (k < 2) == r.err.contains("so this one takes longer")
+            launches.push(r.count("launch"))
+        }
+        assert launches[2] < launches[1]
+        assert launches[1] < launches[0]
+        let one = std.sys.Fs.read(program_tests.stage.out("v3-many-one"))?
+        assert one.len() > 400000 && program_tests.wav.fault(one.view_of()) == ""
+        for name in ["some", "all", "all-slow"] {
+            let apart = parted("v3-many-${name}", one)?
+            assert apart == ""
+        }
+        let r = start_with_models("v3-many-stop", d, SEVEN, ALL, [
+            ALL_LINES_AT_ONCE,
+            ("STANDIN_LAUNCH_US", "60"),
+        ])?
+        assert r.wait_for_message("Speaking 3/7")
+        r.child.signal(program_tests.proc.INT)
+        let r = program_tests.program.Run.end(move r)?
+        assert r.code == 130
+            && r.fault() == ""
+            && r.err.contains("stopped by SIGINT")
+            && !program_tests.stage.exists(program_tests.stage.out("v3-many-stop"))
+    }
+}
+
+test "draft: all lines at once with a voice that is computed once" {
+    provide { program_tests.stage.Host } {
+        let d = models("many-kept", program_tests.packs.FORM)?
+        std.os.symlink("${program_tests.stage.dir()}/models/flow_turbo.cbw", "${d}/flow_turbo.cbw")?
+        for (name, free, modules) in [
+            ("v3-kept-one", without(d, "v3-kept-check", ["--sound", "two-steps-kept"])?, 3u64),
+            ("v3-kept-all", ALL, 4),
+        ] {
+            let r = run_with_models(
+                name,
+                d,
+                [SEVEN, "--sound", "two-steps-kept", "-o", program_tests.stage.out(name)],
+                [
+                    program_tests.stage.card_with(free),
+                    ("STANDIN_TOKENS", "30"),
+                    ("STANDIN_EXTRA_TOKENS", "9"),
+                    ("STANDIN_LAUNCH_US", "0"),
+                    ("STANDIN_READ_AHEAD_US", "0"),
+                ],
+            )?
+            let fault = r.fault()
+            assert fault == ""
+            assert r.code == 0 && r.err.contains("Speaking 7/7\n")
+        }
+        let one = std.sys.Fs.read(program_tests.stage.out("v3-kept-one"))?
+        assert one.len() > 400000
+        let apart = parted("v3-kept-all", one)?
+        assert apart == ""
+    }
+}
+
+test "draft: a voice that is computed once fits beside it" {
+    provide { program_tests.stage.Host } {
+        let d = models("kept", program_tests.packs.FORM)?
+        std.os.symlink("${program_tests.stage.dir()}/models/flow_turbo.cbw", "${d}/flow_turbo.cbw")?
+        let plain = least(d, "kept-plain")?
+        let more = needed(
+            run_with_models(
+                "kept-check",
+                d,
+                ["--check", "--sound", "two-steps-kept"],
+                [program_tests.stage.card_with(ALL)],
+            )?,
+        )
+            + 1
+        assert more > plain + 150
+        for (name, free) in [("kept-one", more), ("kept-all", ALL)] {
+            let r = run_with_models(
+                name,
+                d,
+                [SEVEN, "--sound", "two-steps-kept", "-o", program_tests.stage.out(name)],
+                [
+                    program_tests.stage.card_with(free),
+                    ("STANDIN_TOKENS", "30"),
+                    ("STANDIN_EXTRA_TOKENS", "9"),
+                    ("STANDIN_LAUNCH_US", "0"),
+                    ("STANDIN_READ_AHEAD_US", "0"),
+                ],
+            )?
+            assert r.code == 0 && r.fault() == "" && r.err.contains("Speaking 7/7\n")
+        }
+        let one = std.sys.Fs.read(program_tests.stage.out("kept-one"))?
+        assert one.len() > 400000 && std.sys.Fs.read(program_tests.stage.out("kept-all"))? == one
+        let r = run_with_models(
+            "kept-less",
+            d,
+            ["--load-only", "--sound", "two-steps-kept"],
+            [program_tests.stage.card_with(more - 2)],
+        )?
+        assert r.code == 0 && r.fault() == "" && r.err.contains("so this one takes longer")
+    }
+}
+
+test "draft: with less memory the voice is computed for each sentence" {
+    provide { program_tests.stage.Host } {
+        let d = models("turns", program_tests.packs.FORM)?
+        let plain = least(d, "turns-plain")?
+        let whole = needed(
+            run_with_models(
+                "turns-check",
+                d,
+                ["--check", "--sound", "fast"],
+                [program_tests.stage.card_with(ALL)],
+            )?,
+        )
+            + 1
+        assert whole > plain + 250
+        let files: Vec<Vec<u8>> = []
+        let launches: Vec<u64> = []
+        for (name, free) in [("turns-whole", whole), ("turns-less", whole - 2), (
+            "turns-all",
+            ALL,
+        )] {
+            let r = run_with_models(
+                name,
+                d,
+                [SEVEN, "--sound", "fast", "-o", program_tests.stage.out(name)],
+                [
+                    program_tests.stage.card_with(free),
+                    WITH_DRAFTS,
+                    ("STANDIN_TOKENS", "30"),
+                    ("STANDIN_EXTRA_TOKENS", "9"),
+                    ("STANDIN_LAUNCH_US", "0"),
+                    ("STANDIN_READ_AHEAD_US", "0"),
+                ],
+            )?
+            assert r.code == 0
+                && r.fault() == ""
+                && r.err.contains("Speaking 7/7\n")
+                && !r.err.contains("takes longer")
+            files.push(std.sys.Fs.read(program_tests.stage.out(name))?)
+            launches.push(r.count("launch"))
+        }
+        assert files[0].len() > 400000 && files[1] == files[0] && files[2] == files[0]
+        assert launches[1] > launches[0]
+        let more = launches[1] - launches[0]
+        assert more / 6 > launches[0] / 30
+        let r = run_with_models(
+            "turns-none",
+            d,
+            ["--load-only", "--sound", "fast"],
+            [program_tests.stage.card_with(plain)],
+        )?
+        assert r.code == 0 && r.fault() == "" && r.err.contains("so this one takes longer")
+    }
+}
+
+@timeout(secs: 300)
+test "draft: wrong drafts of several sentences give the same file" {
+    provide { program_tests.stage.Host } {
+        let d = models("spoiled", program_tests.packs.FORM)?
+        for slow in [false, true] {
+            let runs: Vec<(bool, program_tests.program.Run)> = []
+            for how in ["", "first", "last", "some", "stop"] {
+                let run = start_with_models(
+                    "spoiled-${how}-${slow}",
+                    d,
+                    SEVEN,
+                    ALL,
+                    if slow {
+                        slowly([("STANDIN_DRAFT_MISTAKES", how.clone())])
+                    } else {
+                        [("STANDIN_DRAFT_MISTAKES", how.clone())]
+                    },
+                    ["--timeline"],
+                )?
+                runs.push((!how.is_empty(), move run))
+            }
+            let sentences: Vec<u64> = []
+            for (is_spoiled, run) in move runs {
+                let r = program_tests.program.Run.end(move run)?
+                assert r.code == 0 && r.fault() == "" && r.err.contains("Speaking 7/7\n")
+                let (looked, exact) = corrections_in(r.err) ?? (0, 0)
+                assert (looked + exact > 0) == is_spoiled
+                let tokens = r.tokens_heard()
+                assert tokens.len() >= 7
+                if sentences.is_empty() { sentences = tokens.clone() }
+                for sentence in sentences { assert tokens.contains(sentence) }
+            }
+        }
+        let right = std.sys.Fs.read(program_tests.stage.out("spoiled--false"))?
+        for how in ["", "first", "last", "some", "stop"] {
+            for slow in [false, true] {
+                assert std.sys.Fs.read(program_tests.stage.out("spoiled-${how}-${slow}"))? == right
+            }
+        }
+        let r = program_tests.program.Run.end(start_with_models("spoiled-late", d, TWO, ALL, [
+            ("STANDIN_DRAFT_MISTAKES", "stop"),
+            ("STANDIN_READ_AHEAD_US", "400"),
+            ("STANDIN_LAUNCH_US", "50"),
+        ])?)?
+        let (_, late, sounds) = ahead(r)
+        assert r.code == 0 && r.fault() == "" && late > 0 && sounds > 2
+        let r = program_tests.program.Run.end(start_with_models(
+            "spoiled-two",
+            d,
+            TWO,
+            least(d, "spoiled-check")?,
+            [],
+        )?)?
+        assert r.code == 0
+            && std.sys.Fs.read(program_tests.stage.out("spoiled-two"))?
+                == std.sys.Fs.read(program_tests.stage.out("spoiled-late"))?
+    }
+}
+
+test "draft: wrong tokens and SIGINT" {
+    provide { program_tests.stage.Host } {
+        let d = models("trouble", program_tests.packs.FORM)?
+        for (name, free) in [("trouble-odd", least(d, "trouble-check")?), (
+            "trouble-odd-ahead",
+            ALL,
+        )] {
+            let r = program_tests.program.Run.end(start_with_models(name, d, SEVEN, free, [
+                ("STANDIN_NO_STOP_TOKEN", "1"),
+                ("STANDIN_DRAFT_MISTAKES", "last"),
+            ])?)?
+            assert r.code == 1
+                && r.fault() == ""
+                && r.err.contains("t3.check failed (code -1): the GPU reports")
+        }
+        let r = start_with_models("trouble-stop", d, SEVEN, ALL, [("STANDIN_LAUNCH_US", "20")])?
+        assert r.wait_for_message("Speaking 3/7")
+        r.child.signal(program_tests.proc.INT)
+        let r = program_tests.program.Run.end(move r)?
+        assert r.code == 130 && r.fault() == "" && r.err.contains("stopped by SIGINT")
+        for f in program_tests.stage.names_in(program_tests.stage.dir()) {
+            assert !f.starts_with("trouble-stop.wav")
+        }
+    }
+}

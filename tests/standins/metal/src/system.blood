@@ -1,0 +1,73 @@
+namespace metal_standin
+
+pub shareable extern service Sys {
+    fn state() -> u64 = "standin_state"
+    fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn dlopen(path: u64, how: i32) -> u64 = "dlopen"
+    fn dladdr(at: u64, @ptr mut info: [u64]) -> i32 = "dladdr"
+    fn getenv(name: std.ffi.CStr) -> u64 = "getenv"
+    fn strdup(text: u64) -> u64 = "strdup"
+    fn strlen(text: u64) -> std.ffi.CSize = "strlen"
+    fn strcmp(a: u64, b: u64) -> i32 = "strcmp"
+    fn calloc(n: std.ffi.CSize, each: std.ffi.CSize) -> u64 = "calloc"
+    fn realloc(at: u64, n: std.ffi.CSize) -> u64 = "realloc"
+    fn copy(to: u64, from: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn get(@ptr mut to: [u8], from: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn same(a: u64, b: u64, n: std.ffi.CSize) -> i32 = "memcmp"
+    fn fill(to: u64, byte: i32, n: std.ffi.CSize) -> u64 = "memset"
+    fn mmap(at: u64, n: std.ffi.CSize, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn open(path: u64, flags: i32, ...mode: u32) -> i32 = "open"
+    fn write(fd: i32, @ptr b: [u8], n: std.ffi.CSize) -> i64 = "write"
+    fn usleep(us: u32) -> i32 = "usleep"
+    @target(os: "macos") fn clock(id: i32) -> u64 = "clock_gettime_nsec_np"
+    @target(os: "macos") fn lock(at: u64) -> () = "os_unfair_lock_lock"
+    @target(os: "macos") fn unlock(at: u64) -> () = "os_unfair_lock_unlock"
+    fn quit(code: i32) -> () = "_exit"
+    @indirect fn sleeps(f: u64, seconds: i32) -> ()
+}
+
+bundle Host = { Sys, std.Unsafe }
+
+fn r64(at: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.read_at(std.ffi.Ptr.from_raw<u64>(at), 0)
+}
+
+fn w64(at: u64, v: u64) -> () needs { std.Unsafe } {
+    std.ffi.MutPtr.write_at(std.ffi.MutPtr.from_raw<u64>(at), 0, v)
+}
+
+fn r32(at: u64) -> i32 needs { std.Unsafe } {
+    std.ffi.Ptr.read_at(std.ffi.Ptr.from_raw<i32>(at), 0)
+}
+
+fn w32(at: u64, v: i32) -> () needs { std.Unsafe } {
+    std.ffi.MutPtr.write_at(std.ffi.MutPtr.from_raw<i32>(at), 0, v)
+}
+
+fn rf(at: u64) -> f32 needs { std.Unsafe } { std.ffi.Ptr.read_at(std.ffi.Ptr.from_raw<f32>(at), 0) }
+
+fn wf(at: u64, v: f32) -> () needs { std.Unsafe } {
+    std.ffi.MutPtr.write_at(std.ffi.MutPtr.from_raw<f32>(at), 0, v)
+}
+
+fn w8(at: u64, v: u8) -> () needs { std.Unsafe } {
+    std.ffi.MutPtr.write_at(std.ffi.MutPtr.from_raw<u8>(at), 0, v)
+}
+
+fn size(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
+
+fn room(bytes: u64) -> u64 needs { Host } { Sys.calloc(size(1), size(bytes)) }
+
+fn bytes_at(at: u64, n: u64) -> Vec<u8> needs { Host } {
+    let b: Vec<u8> = Vec.filled(n, 0)
+    let _ = Sys.get(mut b, at, size(n))
+    b
+}
+
+fn text_at(at: u64) -> str needs { Host } {
+    if at == 0 {
+        ""
+    } else {
+        std.bytes.Bytes.from_vec(bytes_at(at, Sys.strlen(at).to_u64())).into_str_lossy()
+    }
+}

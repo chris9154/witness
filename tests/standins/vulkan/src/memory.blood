@@ -1,0 +1,208 @@
+namespace vulkan_standin
+
+const MEMORY_ADDRESS: u64 = 0
+const MEMORY_BYTES: u64 = 8
+const MEMORY_KIND: u64 = 16
+const MEMORY_GONE: u64 = 24
+const ON_CARD: u64 = 0
+
+const BUFFER_BYTES: u64 = 0
+const BUFFER_MEMORY: u64 = 8
+const BUFFER_ADDRESS: u64 = 24
+const BUFFER_PREVIOUS: u64 = 32
+const BUFFER_GONE: u64 = 40
+const BUFFER_LAST_SUBMIT: u64 = 48
+
+priv const GAP_AFTER_MEMORY: u64 = 1073741824
+
+priv fn whole_pages(bytes: u64) -> u64 { (bytes + 65535) / 65536 * 65536 }
+
+fn memory(bytes: u64, kind: u64) -> u64 needs { Host } {
+    let at = get(CARD_MEMORY_END)
+    let whole = whole_pages(bytes)
+    let place = mapped_at(at, whole)
+    if place != at {
+        if place != std.u64.MAX { let _ = Sys.munmap(place, size(whole)) }
+        return 0
+    }
+    set(CARD_MEMORY_END, at + whole + GAP_AFTER_MEMORY)
+    if kind == ON_CARD { let _ = add(CARD_BYTES_USED, bytes) }
+    let m = made(32)
+    w64(m + MEMORY_ADDRESS, at)
+    w64(m + MEMORY_BYTES, bytes)
+    w64(m + MEMORY_KIND, kind)
+    m
+}
+
+fn holds(at: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let b = get(BUFFERS)
+    while b != 0 {
+        if r64(b + BUFFER_GONE) == 0
+            && r64(b + BUFFER_ADDRESS) != 0
+            && at >= r64(b + BUFFER_ADDRESS)
+            && n <= r64(b)
+            && at - r64(b + BUFFER_ADDRESS) <= r64(b) - n
+        {
+            return b
+        }
+        b = r64(b + BUFFER_PREVIOUS)
+    }
+    0
+}
+
+fn used_by(q: u64, at: u64) -> () needs { std.Unsafe } {
+    let b = holds(at, 1)
+    if b != 0 { w64(b + BUFFER_LAST_SUBMIT, q) }
+}
+
+priv fn freed_under_way(b: u64) -> () needs { Host } {
+    if is_under_way(r64(b + BUFFER_LAST_SUBMIT)) { wrong(FREED_IN_USE) }
+}
+
+fn seen_by_both(b: u64) -> bool needs { std.Unsafe } {
+    let m = r64(b + BUFFER_MEMORY)
+    m != 0 && r64(m + MEMORY_KIND) != ON_CARD
+}
+
+fn allocate(info: u64, to: u64) -> i32 needs { Host } {
+    let bytes = r64(info + 16)
+    let r = call("vkAllocateMemory", bytes)
+    if r != 0 { return r }
+    if bytes > piece() {
+        wrong(OUT_OF_BOUNDS)
+        return OUT_OF_DEVICE_MEMORY
+    }
+    let m = memory(bytes, r32(info + 24).to_u64())
+    if m == 0 { return OUT_OF_DEVICE_MEMORY }
+    w64(to, m)
+    0
+}
+
+@export("vkAllocateMemory")
+pub fn vk_allocate(d: u64, info: u64, how: u64, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { allocate(info, to) }
+    }
+}
+
+fn free(m: u64) -> () needs { Host } {
+    let _ = call("vkFreeMemory", 0)
+    if m == 0 { return () }
+    if r64(m + MEMORY_GONE) != 0 {
+        wrong(FREED_TWICE)
+        return ()
+    }
+    w64(m + MEMORY_GONE, 1)
+    let b = get(BUFFERS)
+    while b != 0 {
+        if r64(b + BUFFER_MEMORY) == m { freed_under_way(b) }
+        b = r64(b + BUFFER_PREVIOUS)
+    }
+    if r64(m + MEMORY_KIND) == ON_CARD {
+        set(CARD_BYTES_USED, get(CARD_BYTES_USED) - r64(m + MEMORY_BYTES))
+    }
+    let _ = Sys.munmap(r64(m), size(whole_pages(r64(m + MEMORY_BYTES))))
+}
+
+@export("vkFreeMemory")
+pub fn vk_free(d: u64, m: u64, how: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { free(m) }
+    }
+}
+
+fn mapped(m: u64, off: u64, to: u64) -> i32 needs { Host } {
+    let r = call("vkMapMemory", off)
+    if r != 0 { return r }
+    if r64(m + MEMORY_KIND) == ON_CARD {
+        wrong(OUT_OF_BOUNDS)
+        return MEMORY_MAP_FAILED
+    }
+    w64(to, r64(m) + off)
+    0
+}
+
+@export("vkMapMemory")
+pub fn vk_map(d: u64, m: u64, off: u64, n: u64, flags: u32, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { mapped(m, off, to) }
+    }
+}
+
+fn buffer(info: u64, to: u64) -> i32 needs { Host } {
+    let r = new("vkCreateBuffer", to, 64)
+    if r != 0 { return r }
+    if r64(info + 24) > most_of_a_buffer() {
+        wrong(OUT_OF_BOUNDS)
+        return OUT_OF_DEVICE_MEMORY
+    }
+    let b = r64(to)
+    w64(b, r64(info + 24))
+    w64(b + BUFFER_PREVIOUS, get(BUFFERS))
+    set(BUFFERS, b)
+    0
+}
+
+@export("vkCreateBuffer")
+pub fn vk_buffer(d: u64, info: u64, how: u64, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { buffer(info, to) }
+    }
+}
+
+@export("vkDestroyBuffer")
+pub fn vk_no_buffer(d: u64, b: u64, how: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            let _ = call("vkDestroyBuffer", 0)
+            if b != 0 {
+                freed_under_way(b)
+                if r64(b + BUFFER_GONE) != 0 { wrong(FREED_TWICE) }
+                w64(b + BUFFER_GONE, 1)
+            }
+        }
+    }
+}
+
+fn needs_of(b: u64, to: u64) -> () needs { Host } {
+    let _ = call("vkGetBufferMemoryRequirements", r64(b))
+    w64(to, (r64(b) + 255) / 256 * 256)
+    w64(to + 8, 256)
+    w32(to + 16, 7)
+}
+
+@export("vkGetBufferMemoryRequirements")
+pub fn vk_needs(d: u64, b: u64, to: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { needs_of(b, to) }
+    }
+}
+
+fn bind_buffer(b: u64, m: u64, off: u64) -> i32 needs { Host } {
+    let r = call("vkBindBufferMemory", off)
+    if r != 0 { return r }
+    if off % 256 != 0 || off + r64(b) > r64(m + MEMORY_BYTES) { wrong(OUT_OF_BOUNDS) }
+    w64(b + BUFFER_MEMORY, m)
+    w64(b + BUFFER_ADDRESS, r64(m) + off)
+    0
+}
+
+@export("vkBindBufferMemory")
+pub fn vk_bind(d: u64, b: u64, m: u64, off: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { bind_buffer(b, m, off) }
+    }
+}
+
+fn address(info: u64) -> u64 needs { Host } {
+    let _ = call("vkGetBufferDeviceAddress", 0)
+    if !enabled(BUFFER_ADDRESSES) { wrong(NOT_ENABLED) }
+    r64(r64(info + 16) + BUFFER_ADDRESS)
+}
+
+@export("vkGetBufferDeviceAddress")
+pub fn vk_address(d: u64, info: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Sys } { address(info) }
+    }
+}

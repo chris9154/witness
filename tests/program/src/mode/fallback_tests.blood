@@ -1,0 +1,175 @@
+namespace program_tests.mode
+
+priv const DIFFERS: str = "!"
+priv const FAST_DIFFERS: str = "#"
+
+priv fn note_chip(place: str, notes: str) -> ()
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError }
+{
+    for look in ["t3", "t3-v2", "turbo", "flow"] { program_tests.proc.remove("${place}${look}") }
+    for n in notes.split(" ") {
+        if !n.is_empty() {
+            let wrong = if n.ends_with(DIFFERS) {
+                "the sentence it says for this"
+            } else if n.ends_with(FAST_DIFFERS) {
+                "the sound of the fast way"
+            } else {
+                ""
+            }
+            std.sys.Fs.write_atomic(
+                "${place}${n.replace(DIFFERS, "").replace(FAST_DIFFERS, "")}",
+                std.bytes.of_str("${wrong}\n1\n"),
+            )?
+        }
+    }
+}
+
+pub fn speak_on_chip(name: str, models: str, more: Vec<(str, str)> = []) -> program_tests.proc.Done
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, program_tests.proc.Failed }
+{
+    let s = program_tests.stage.dir()
+    let runtime = "${s}/run-${name}"
+    std.sys.Fs.make_dir_all(runtime)?
+    program_tests.proc.remove(program_tests.stage.out(name))
+    let argv: Vec<str> = ["${s}/bin/witness"]
+    for a in hello("--model english --exact --device metal", name) { argv.push(a.clone()) }
+    let env = program_tests.stage.around_metal(s, runtime, "${s}/${name}.log")
+    let own = program_tests.stage.with(env, "WITNESS_MODELS", models)
+    own.push(("STANDIN_TOKENS", "24"))
+    for (k, v) in more { own.push((k.clone(), v.clone())) }
+    program_tests.proc.run(argv, own, "", s, 120000)?
+}
+
+@target(os: "macos")
+test "own weights: refused on a Mac's chip that differs" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let home = "${s}/mode-mac"
+        let half = without("mac/own/half", "")?
+        let whole = without("mac/own/whole", "t3.cbw")?
+        std.os.symlink("${s}/models/t3-v2.cbw", "${whole}/t3.cbw")?
+        std.sys.Fs.make_dir_all("${home}/.known")?
+        for d in [half.clone(), whole.clone()] {
+            program_tests.stage.write("${d}/own.txt", "witness get english --from /somewhere\n")?
+        }
+        for d in [half.clone(), whole.clone(), home.clone()] {
+            program_tests.stage.vouch_metal([
+                ("WITNESS_MODELS", d.clone()),
+                ("WITNESS_KERNELS", "${s}/bin/kernels"),
+            ])?
+        }
+        let place = program_tests.stage.metal_note(home, "${s}/bin/kernels")?
+        for (i, d, notes, speaks) in [
+            (1u64, half.clone(), "", true),
+            (2, half.clone(), "t3!", false),
+            (3, half.clone(), "t3 turbo!", true),
+            (4, half.clone(), "turbo!", false),
+            (5, half.clone(), "flow#", true),
+            (6, half.clone(), "t3! flow", false),
+            (7, whole.clone(), "t3 t3-v2!", false),
+            (8, whole.clone(), "t3! t3-v2", true),
+        ] {
+            note_chip(place, notes)?
+            let name = "mac-trained-${i}"
+            let r = speak_on_chip(name, d)?
+            let said = r.err.contains(
+                "calculates differently (the sentence it says for this). The processor can do it, too: --device cpu",
+            )
+            assert r.code == (if speaks { 0 } else { 1 })
+                && said == !speaks
+                && program_tests.stage.exists(program_tests.stage.out(name)) == speaks
+                && !r.err.contains("Checking once")
+        }
+    }
+}
+
+priv fn hello(way: str, out: str) -> Vec<str> needs { program_tests.stage.Machine } {
+    [
+        a.clone()
+        for a in "Hello. --pace 1 --seed 1 ${way} -o ${program_tests.stage.out(out)}".split(" ")
+        if !a.is_empty()
+    ]
+}
+
+test "mode: the usual fast way falls back to the exact one" {
+    provide { program_tests.stage.Host } {
+        let (exact, fast) = (
+            needed_for("room-exact", ["Hello.", "--pace", "1", "--exact"])?,
+            needed_for("room-fast", ["Hello.", "--pace", "1", "--fast"])?,
+        )
+        assert exact > 0 && fast > exact + 1
+        exact = exact + 1
+        fast = fast + 1
+        let files: Vec<Vec<u8>> = []
+        for (name, way, free) in [
+            ("exact", "--exact", exact),
+            ("by-itself", "", exact),
+            ("room", "", fast),
+            ("asked", "--fast", fast),
+            ("too-little", "--fast", exact),
+        ] {
+            let r = program_tests.program.run("room-${name}", hello(way, "room-${name}"), [
+                ("WITNESS_EXACT", ""),
+                ("STANDIN_TOKENS", "24"),
+                ("WITNESS_DEVICE", "vulkan"),
+                program_tests.stage.card_with(free),
+            ])?
+            if name == "too-little" {
+                assert r.code == 1 && r.err.contains("MiB of free video memory are needed")
+                continue
+            }
+            if r.code != 0 { std.sys.Stdio.eprintln("${name}, ${exact} and ${fast} MiB: ${r.err}") }
+            assert r.code == 0
+                && r.fault() == ""
+                && r.err.contains("Too little video memory is free") == (name == "by-itself")
+                && r.err.contains("Way: ") == way.is_empty()
+                && r.err.contains("Way: exact") == (name == "by-itself")
+            files.push(std.sys.Fs.read(program_tests.stage.out("room-${name}"))?)
+        }
+        assert files[0] == files[1] && files[2] == files[3] && files[0] != files[2]
+    }
+}
+
+@target(os: "macos")
+test "mode: a Mac's chip with another fast sound falls back" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let home = without("mac-fast", "")?
+        program_tests.stage.vouch_metal([
+            ("WITNESS_MODELS", home.clone()),
+            ("WITNESS_KERNELS", "${s}/bin/kernels"),
+        ])?
+        std.sys.Fs.write_atomic(
+            "${program_tests.stage.metal_note(home, "${s}/bin/kernels")?}flow",
+            std.bytes.of_str("the sound of the fast way\n1\n"),
+        )?
+        for way in ["", "--fast"] {
+            let name = "mac-fast${way}"
+            let env = program_tests.stage.with(
+                program_tests.stage.with(
+                    program_tests.stage.with(
+                        program_tests.stage.around_metal(s, "${s}/run-${name}", "${s}/${name}.log"),
+                        "WITNESS_MODELS",
+                        home,
+                    ),
+                    "WITNESS_EXACT",
+                    "",
+                ),
+                "STANDIN_TOKENS",
+                "24",
+            )
+            std.sys.Fs.make_dir_all("${s}/run-${name}")?
+            let all: Vec<str> = ["${s}/bin/witness", "--model", "english", "--device", "metal"]
+            for a in hello(way, name) { all.push(a.clone()) }
+            let r = program_tests.proc.run(all, env, "", s, 120000)?
+            assert r.code == (if way.is_empty() { 0 } else { 1 })
+                && r.err.contains(
+                    "calculates the sound of the fast way differently, so the sound is made the exact way",
+                )
+                    == way.is_empty()
+                && r.err.contains("Way: exact") == way.is_empty()
+        }
+    }
+}

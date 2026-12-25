@@ -1,0 +1,299 @@
+namespace program_tests.choose
+
+priv const ONE_CARD: str = "discrete:Acme Graphics 16:16368"
+priv const CHIP: str = "integrated:Globex Integrated:15000"
+priv const BESIDE: str =
+    "integrated:Globex Integrated:15000,discrete:Acme Graphics 12:12288,cpu:llvmpipe:32000"
+
+priv fn env(cards: str, more: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("STANDIN_CARDS", cards.clone()), ("WITNESS_EXACT", "")]
+    for m in more { out.push(m.clone()) }
+    out
+}
+
+priv fn show(r: program_tests.program.Outcome, want: str) -> bool needs { std.sys.Stdio } {
+    if !r.err.contains(want) { std.sys.Stdio.eprintln("wanted: ${want}\ncode ${r.code}\n${r.err}") }
+    r.err.contains(want)
+}
+
+test "device: which Vulkan card is taken" {
+    provide { program_tests.stage.Host } {
+        for (name, cards, args, want) in [
+            ("one", ONE_CARD, "", "vulkan\n            Acme Graphics 16"),
+            ("chip", CHIP, "", if std.os.linux() { "cpu\n" } else { "metal\n" }),
+            ("chip-named", CHIP, "--device=vulkan", "vulkan\n            Globex Integrated"),
+            ("laptop", BESIDE, "", "vulkan\n            Acme Graphics 12"),
+            ("named", BESIDE, "--card=globex", "vulkan\n            Globex Integrated"),
+            ("asked", BESIDE, "--device=cpu", "cpu\n"),
+        ] {
+            let a: Vec<str> = ["--check"]
+            if !args.is_empty() { a.push(args.clone()) }
+            let r = program_tests.program.run("choose-${name}", a, env(cards, []))?
+            assert show(r, "device      ${want}")
+        }
+        let r = program_tests.program.run(
+            "choose-blank", ["--check"], env(BESIDE, [("WITNESS_CARD", " ")])
+        )?
+        assert show(r, "device      vulkan\n            Acme Graphics 12")
+        let r = program_tests.program.run(
+            "choose-nobody", ["--check", "--card=Arc"], env(BESIDE, [])
+        )?
+        assert r.code == 1 && show(r, "No graphics card here is called Arc: here is ")
+        let r = program_tests.program.run(
+            "choose-asked-none",
+            ["--check", "--device=vulkan"],
+            env(ONE_CARD, [("STANDIN_WITHOUT", "bufferDeviceAddress")]),
+        )?
+        assert r.code == 1
+            && show(
+                r,
+                "The Acme Graphics 16 lacks something that this program needs: addresses of buffers",
+            )
+    }
+}
+
+test "device: the processor takes over unless the card was named" {
+    provide { program_tests.stage.Host } {
+        for (name, cards, more, why) in [
+            (
+                "feature",
+                ONE_CARD,
+                ("STANDIN_WITHOUT", "bufferDeviceAddress"),
+                "lacks something that this program needs: addresses of buffers",
+            ),
+            (
+                "small",
+                "discrete:Acme Graphics 2:2048",
+                ("STANDIN_FREE_MIB", ""),
+                "MiB of memory, and ",
+            ),
+            (
+                "full",
+                ONE_CARD,
+                ("STANDIN_FREE_MIB", "300"),
+                "MiB of free video memory are needed, 300 of",
+            ),
+            (
+                "lost",
+                ONE_CARD,
+                ("STANDIN_FAIL", "vkQueueSubmit:3:-4"),
+                "driver has lost the graphics card",
+            ),
+        ] {
+            if std.os.linux() || name != "feature" {
+                let r = program_tests.program.run(
+                    "choose-${name}", ["--load-only"], env(cards, [more.clone()])
+                )?
+                if r.code != 0 { std.sys.Stdio.eprintln("${name}: ${r.code}\n${r.err}") }
+                assert r.code == 0
+                    && show(r, why)
+                    && r.err.split("So the processor does this, which takes longer").len() == 2
+            }
+            let r = program_tests.program.run(
+                "choose-${name}-asked", ["--load-only", "--card=e"], env(cards, [more.clone()])
+            )?
+            assert r.code == 1 && show(r, why) && !r.err.contains("So the processor")
+        }
+    }
+}
+
+test "devices: lists cards, what they lack and what would speak" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.run("choose-list", ["devices"], env(BESIDE, []))?
+        let said = program_tests.proc.text("${program_tests.stage.dir()}/choose-list.out")
+        if r.code != 0 { std.sys.Stdio.eprintln("${r.code}\n${r.err}${said}") }
+        assert r.code == 0
+            && said.contains(
+                "This would speak: the Acme Graphics 12 with Vulkan  (--device vulkan)"
+            )
+            && said.contains("only if it is named: Globex Integrated")
+            && said.contains("To try it: --card \"Globex Integrated\"")
+            && said.contains("only if it is named: llvmpipe")
+    }
+}
+
+priv fn alone(exact: str, more: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("STANDIN_CARDS", ONE_CARD.clone()), (
+        "WITNESS_EXACT",
+        exact.clone(),
+    )]
+    for m in more { out.push(m.clone()) }
+    out
+}
+
+priv fn largest(r: program_tests.program.Outcome, what: str) -> u64 {
+    let most = 0u64
+    for l in r.lines {
+        if l.what == what { most = std.num.max(most, l.n) }
+    }
+    most
+}
+
+priv fn same_in_blocks(
+    name: str,
+    model: Vec<str>,
+    env: Vec<(str, str)>,
+    way: str,
+    text: str,
+    piece: str,
+    larger: str = "8192",
+) -> bool
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, program_tests.proc.Failed }
+{
+    let heard: Vec<Vec<u8>> = []
+    for (n, most) in [("large", larger.clone()), ("small", piece.clone())] {
+        let to = program_tests.stage.out("vulkan-blocks-${name}-${n}")
+        let args = model.clone()
+        for a in ["--seed", "1", way.clone(), "--device=vulkan", "-o", to.clone(), text.clone()] {
+            args.push(a.clone())
+        }
+        let more: Vec<(str, str)> = [("STANDIN_TOKENS", "60"), ("STANDIN_EXTRA_TOKENS", "1"), (
+            "STANDIN_LARGEST_ALLOCATION_MIB",
+            most.clone(),
+        )]
+        for e in env { more.push(e.clone()) }
+        let r = program_tests.program.run("vulkan-blocks-${name}-${n}", args, alone("", more))?
+        let (asked, limit) =
+            (largest(r, "AllocateMemory"), (std.num.parse_u64(most) ?? 0) * 1048576)
+        if r.code != 0 || r.count("wrong") != 0 || asked == 0 || asked > limit {
+            std.sys.Stdio.eprintln(
+                "${name}, ${most} MiB at once: ${r.code}, at most ${asked} bytes, ${r.count("wrong")} wrong calls\n${r.err}",
+            )
+            return false
+        }
+        heard.push(std.sys.Fs.read(to)?)
+    }
+    let same = heard[0].len() > 1000 && heard[0] == heard[1]
+    if !same { std.sys.Stdio.eprintln("${name}: another sound with ${piece} MiB at once") }
+    same
+}
+
+priv fn v3() -> Vec<str> { ["--model", "multilingual-v3", "--language", "en"] }
+
+priv fn six_lines() -> str {
+    std.text.join(
+        [
+            "Number ${n} goes on for a good while before it comes to its end, as it should."
+            for n in 1..7
+        ],
+        " ",
+    )
+}
+
+test "small buffers: one sentence sounds the same" {
+    provide { program_tests.stage.Host } {
+        let env = [(
+            "WITNESS_MODELS",
+            program_tests.draft.models("vulkan-blocks", program_tests.packs.FORM)?,
+        )].to_vec()
+        assert same_in_blocks("fast", v3(), env, "--fast", "One sentence.", "2048")?
+        assert same_in_blocks("exact", v3(), env, "--exact", "One sentence.", "2048")?
+        assert same_in_blocks(
+            "english", ["--model", "english"], [], "--exact", "One sentence.", "2048"
+        )?
+    }
+}
+
+test "small buffers: many lines with --fast and English sound the same" {
+    provide { program_tests.stage.Host } {
+        let env = [(
+            "WITNESS_MODELS",
+            program_tests.draft.models("vulkan-blocks-fast", program_tests.packs.FORM)?,
+        )].to_vec()
+        assert same_in_blocks("many-fast", v3(), env, "--fast", six_lines(), "4095")?
+            && same_in_blocks(
+                "many-fast-in-turn", v3(), env, "--fast", six_lines(), "2048", "2049"
+            )?
+        assert same_in_blocks(
+            "many-english", ["--model", "english"], [], "--exact", six_lines(), "2048"
+        )?
+    }
+}
+
+test "small buffers: Turbo and Nano sound the same" {
+    provide { program_tests.stage.Host } {
+        let text = std.text.join(
+            ["This is line ${n}, and it is a line like all the others." for n in 1..19], " "
+        )
+        for model in ["turbo", "nano"] {
+            for (name, t) in [("one", "One sentence."), ("many", text.clone())] {
+                assert same_in_blocks(
+                    "${model}-${name}", ["--model", model.clone()], [], "--exact", t, "2048"
+                )?
+            }
+        }
+    }
+}
+
+test "small buffers: many lines with --exact sound the same" {
+    provide { program_tests.stage.Host } {
+        let env = [(
+            "WITNESS_MODELS",
+            program_tests.draft.models("vulkan-blocks-exact", program_tests.packs.FORM)?,
+        )].to_vec()
+        assert same_in_blocks("many-exact", v3(), env, "--exact", six_lines(), "4095")?
+        assert same_in_blocks("many-in-turn", v3(), env, "--exact", six_lines(), "2048", "2049")?
+    }
+}
+
+test "--exact: a card that gives other bytes is refused" {
+    provide { program_tests.stage.Host } {
+        let to = program_tests.stage.out("vulkan-other-bytes")
+        let r = program_tests.program.Run.end(
+            program_tests.program.start("vulkan-other-bytes", program_tests.program.Options {
+                args: ["Hello.", "--exact", "--device=vulkan", "--seed", "1", "-o", to.clone()],
+                env: program_tests.program.short_speech(),
+                unchecked_card: true,
+            })?,
+        )?
+        assert r.code == 1 && r.fault() == "" && r.err.contains("--exact is refused")
+        assert !program_tests.stage.exists(to)
+    }
+}
+
+test "device: a card that calculates differently is refused" {
+    provide { program_tests.stage.Host } {
+        let to = program_tests.stage.out("vulkan-wrong-answers")
+        let r = program_tests.program.Run.end(
+            program_tests.program.start("vulkan-wrong-answers", program_tests.program.Options {
+                args: ["Hello.", "--card=stand", "--seed", "1", "-o", to.clone()],
+                env: program_tests.program.short_speech(),
+                unknown_answers: true,
+            })?,
+        )?
+        assert r.code == 1
+            && r.fault() == ""
+            && r.err.contains("This graphics card (Stand-in) calculates differently (")
+        assert !program_tests.stage.exists(to)
+    }
+}
+
+test "--fast: several sentences are spoken whatever the card gives at once" {
+    provide { program_tests.stage.Host } {
+        let models = program_tests.draft.models("vulkan-many", program_tests.packs.FORM)?
+        for (name, piece, free) in [("plain", "8176", "8000"), ("blocks", "2048", "8000"), (
+            "small",
+            "4096",
+            "4600",
+        )] {
+            let args = v3()
+            let to = program_tests.stage.out("vulkan-many-${name}")
+            for a in ["--seed", "1", "--fast", "--device=vulkan", six_lines(), "-o", to.clone()] {
+                args.push(a.clone())
+            }
+            let r = program_tests.program.run(
+                "vulkan-many-${name}",
+                args,
+                alone("", [
+                    ("WITNESS_MODELS", models.clone()),
+                    ("STANDIN_TOKENS", "60"),
+                    ("STANDIN_LARGEST_ALLOCATION_MIB", piece.clone()),
+                    ("STANDIN_FREE_MIB", free.clone()),
+                ]),
+            )?
+            assert r.code == 0 && r.fault() == "" && r.err.contains("Speaking 6/6\n")
+            assert program_tests.wav.fault(std.sys.Fs.read(to)?.view_of()) == ""
+        }
+    }
+}

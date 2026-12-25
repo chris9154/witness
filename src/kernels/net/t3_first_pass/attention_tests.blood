@@ -1,0 +1,323 @@
+namespace witness.kernels
+
+@derive(Copy)
+struct T3bWho { row: i32, pos: u64, both: bool }
+
+priv fn t3b_packed(n: u64, row_len: u64) -> Vec<T3bWho> {
+    let all: Vec<T3bWho> = []
+    for t in 0..(n + 15) / 16 * 16 {
+        all.push(
+            if t >= n {
+                T3bWho { row: -1, pos: 0, both: false }
+            } else if t < 34 + row_len {
+                T3bWho { row: 0, pos: t, both: t < 34 }
+            } else {
+                T3bWho { row: 1, pos: t - row_len, both: false }
+            },
+        )
+    }
+    all
+}
+
+fn t3b_rope() -> Vec<f32> {
+    [
+        (if i % 2 == 0 {
+            std.f64.cos((i / 2).to_f64() * 0.1)
+        } else {
+            std.f64.sin((i / 2).to_f64() * 0.1)
+        }).to_f32()
+        for i in 0..64u64 * 64
+    ]
+}
+
+priv const T3B_PAGES: [u64; 4] = [2, 0, 1, 0]
+
+fn t3b_at(cap: u64, r: u64, h: u64, p: u64) -> (u64, u64) {
+    if cap == 0 {
+        let page = T3B_PAGES[r * 2 + p / 32] * 1966080 + h * 4096
+        return (page, page + 2048)
+    }
+    let line = (h * 2 + r) * cap * 128 + p / 32 * 2048
+    (line, line + cap * 64)
+}
+
+priv fn t3b_qkv_wrong(
+    name: str,
+    who: Vec<T3bWho>,
+    w: [f32],
+    x: [f32],
+    rope: [f32],
+    q: [f32],
+    kv: [f32],
+    cap: u64,
+) -> bool {
+    let (bad, of) = (0u64, 0u64)
+    for token in 0..who.len() {
+        let (b, t, here) = (token / 16, token % 16, who[token])
+        let mine = x[b * 16384..(b + 1) * 16384]
+        for h in 0..4 {
+            for l in [0u64, 13, 31] {
+                let to = (b * 1024 + h * 64 + l) * 16 + t
+                if here.row < 0 {
+                    of = of + 1
+                    if q[to] != 0.0 || q[to + 512] != 0.0 { bad = bad + 1 }
+                }
+                if here.row >= 0 {
+                    let (c, s) = (rope[(here.pos * 32 + l) * 2], rope[(here.pos * 32 + l) * 2 + 1])
+                    for kind in 0..3 {
+                        let v = [0.0f32, 0.0]
+                        for e in 0..2 {
+                            v[e] = t3b_chained(1024, h / 2 * 64, 1024, mine, t) { k =>
+                                w[h * 196608 + k * 192 + l * 6 + kind * 2 + e]
+                            }
+                        }
+                        if kind < 2 {
+                            v = [(v[0] * c - v[1] * s) * T3_SCALE, (v[1] * c + v[0] * s) * T3_SCALE]
+                        }
+                        for e in 0..2 {
+                            let d = l + 32 * e
+                            of = of + 1
+                            if kind == 0 {
+                                if q[to + 512 * e].to_bits() != v[e].to_bits() { bad = bad + 1 }
+                            }
+                            if kind > 0 {
+                                for r in 0..2 {
+                                    let place = t3b_at(cap, r, h, here.pos)
+                                    if here.both || r == here.row.to_u64() {
+                                        let p = here.pos % 32
+                                        let i = if kind == 1 {
+                                            place.0 + d / 4 * 128 + p * 4 + d % 4
+                                        } else {
+                                            place.1 + (p / 4 * 64 + d) * 4 + p % 4
+                                        }
+                                        if kv[i].to_bits() != v[e].to_bits() { bad = bad + 1 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    t3b_ids(name, bad, of)
+}
+
+fn t3b_attention_wrong(
+    name: str,
+    who: Vec<T3bWho>,
+    first: u64,
+    heads: u64,
+    q: [f32],
+    kv: [f32],
+    got: [f32],
+    cap: u64,
+) -> bool {
+    let (bad, of) = (0u64, 0u64)
+    for token in first..who.len() {
+        if who[token].row >= 0 {
+            for h in 0..heads {
+                let (b, t, here) = (token / 16, token % 16, who[token])
+                let from = (b * 1024 + h * 64) * 16 + t
+                let e: Vec<f64> = []
+                let sum = 0.0f64
+                for p in 0..here.pos + 1 {
+                    let (keys, _) = t3b_at(cap, here.row.to_u64(), h, p)
+                    let s = 0.0f64
+                    for d in 0..64 {
+                        s = s
+                            + q[from + d * 16].to_f64()
+                                * kv[keys + d / 4 * 128 + p % 32 * 4 + d % 4].to_f64()
+                    }
+                    e.push(std.f64.exp(s))
+                    sum = sum + std.f64.exp(s)
+                }
+                for d in 0..64 {
+                    let a = 0.0f64
+                    for p in 0..here.pos + 1 {
+                        let (_, values) = t3b_at(cap, here.row.to_u64(), h, p)
+                        a = a + e[p] / sum * kv[values + (p % 32 / 4 * 64 + d) * 4 + p % 4].to_f64()
+                    }
+                    of = of + 1
+                    if !t3b_close(got[from + d * 16], a, 0.00001, 0.000003) {
+                        bad = bad + 1
+                        if bad < 4 {
+                            dbg(
+                                "${name}: token ${token}, head ${h}, dimension ${d}: ${got[from + d * 16]} for ${a}",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    t3b_ids(name, bad, of)
+}
+
+@tag("gpu")
+test "first pass: qkv and attention" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let cap = 64u64
+            let w = t3m_random(4 * 196608, 61, 0.1)
+            let layer = t3b_behind(4096, t3m_halves(w))
+            let x = t3m_random(4 * 16384, 62, 0.5)
+            let rope = t3b_rope()
+            let who = t3b_packed(50, 8)
+            let out = launched(
+                t3b_program("t3", "pre_qkv", witness.vulkan.abilities_for_tests()?),
+                [4, 1, 1],
+                [
+                    Given.In(layer.clone()),
+                    Given.In(floats(x)),
+                    Given.InOut(floats(t3m_zeros(65536))),
+                    Given.InOut(floats(t3m_zeros(8 * cap * 128))),
+                    Given.In(floats(rope)),
+                    Given.I32(64),
+                    Given.I32(50),
+                    Given.I32(8),
+                    Given.I32(0),
+                    Given.I32(1),
+                ],
+            )?
+            let (q, kv) = (as_floats(out[0]), as_floats(out[1]))
+            assert t3b_qkv_wrong(
+                "pre_qkv",
+                who,
+                w.view_of(),
+                x.view_of(),
+                rope.view_of(),
+                q.view_of(),
+                kv.view_of(),
+                cap,
+            )
+            let att = launched(
+                t3b_program("t3", "pre_attention", witness.vulkan.abilities_for_tests()?),
+                [4, 4, 1],
+                [
+                    Given.InOut(floats(t3m_zeros(65536))),
+                    Given.In(out[0].clone()),
+                    Given.In(out[1].clone()),
+                    Given.I32(64),
+                    Given.I32(50),
+                    Given.I32(8),
+                    Given.I32(0),
+                    Given.I32(1),
+                ],
+            )?
+            let got = as_floats(att[0])
+            assert t3b_attention_wrong(
+                "pre_attention", who, 0, 4, q.view_of(), kv.view_of(), got.view_of(), cap
+            )
+        }
+    }
+}
+
+@tag("gpu")
+test "first pass: qkv and attention over pages" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let w = t3m_random(4 * 196608, 61, 0.1)
+            let layer = t3b_behind(4096, t3m_halves(w))
+            let x = t3m_random(4 * 16384, 62, 0.5)
+            let rope = t3b_rope()
+            let new: Vec<T3bWho> = []
+            for (row, n) in [(0i32, 20u64), (1, 40)] {
+                for p in 0..n { new.push(T3bWho { row: row, pos: p, both: false }) }
+            }
+            for _ in 0..4 { new.push(T3bWho { row: -1, pos: 0, both: false }) }
+            let tokens: Vec<i32> = []
+            for a in new {
+                tokens.push(a.row)
+                tokens.push(a.pos.to_i32())
+                tokens.push(0)
+            }
+            let pages: Vec<i32> = Vec.filled(2 * 48, 0)
+            pages[0] = 2
+            pages[48] = 1
+            pages[49] = 0
+            let given = t3m_given([
+                (0, Given.In(layer)),
+                (3, Given.InOut(Vec.filled(3 * 1966080 * 4, 0))),
+                (4, Given.In(ints(pages))),
+                (12, Given.In(floats(rope))),
+            ])
+            given.push(Given.In(ints(tokens)))
+            given.push(Given.In(floats(x)))
+            given.push(Given.InOut(floats(t3m_zeros(65536))))
+            given.push(Given.I32(0))
+            let two = launched(
+                t3b_program("t3_batch", "batch_pre_qkv", witness.vulkan.abilities_for_tests()?),
+                [4, 1, 1],
+                given,
+            )?
+            let (pool, q2) = (as_floats(two[0]), as_floats(two[1]))
+            assert t3b_qkv_wrong(
+                "batch_pre_qkv",
+                new,
+                w.view_of(),
+                x.view_of(),
+                rope.view_of(),
+                q2.view_of(),
+                pool.view_of(),
+                0,
+            )
+            let look = t3m_given([(3, Given.In(two[0].clone())), (4, Given.In(ints(pages)))])
+            look.push(Given.In(ints(tokens)))
+            look.push(Given.InOut(floats(t3m_zeros(65536))))
+            look.push(Given.In(two[1].clone()))
+            look.push(Given.I32(0))
+            let seen = launched(
+                t3b_program(
+                    "t3_batch", "batch_pre_attention", witness.vulkan.abilities_for_tests()?
+                ),
+                [4, 4, 1],
+                look,
+            )?
+            let got2 = as_floats(seen[0])
+            assert t3b_attention_wrong(
+                "batch_pre_attention", new, 0, 4, q2.view_of(), pool.view_of(), got2.view_of(), 0
+            )
+        }
+    }
+}
+
+@tag("gpu")
+test "first pass: attention over more than 480 positions" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let cap = 544u64
+            let q = t3m_random(32 * 16384, 63, 0.4)
+            let kv = t3m_random(2 * cap * 128, 64, 0.4)
+            let who = t3b_packed(994, 480).slice(0, 512)
+            let out = launched(
+                t3b_program("t3", "pre_attention", witness.vulkan.abilities_for_tests()?),
+                [1, 1, 1],
+                [
+                    Given.InOut(floats(t3m_zeros(32 * 16384))),
+                    Given.In(floats(q)),
+                    Given.In(floats(kv)),
+                    Given.I32(544),
+                    Given.I32(994),
+                    Given.I32(480),
+                    Given.I32(31),
+                    Given.I32(1),
+                ],
+            )?
+            let got = as_floats(out[0])
+            assert t3b_attention_wrong(
+                "pre_attention in two turns",
+                who,
+                496,
+                1,
+                q.view_of(),
+                kv.view_of(),
+                got.view_of(),
+                cap,
+            )
+        }
+    }
+}

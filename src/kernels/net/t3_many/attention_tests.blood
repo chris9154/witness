@@ -1,0 +1,207 @@
+namespace witness.kernels
+
+priv const T3M_AT: [i32; 8] = [5, 37, 70, 95, 40, 41, -1, -1]
+
+priv fn t3m_table() -> Vec<u8> {
+    let v: Vec<i32> = []
+    for r in 0..8 {
+        v.push(T3M_AT[r])
+        v.push([0i32, 0, 1, 1, 2, 2, 0, 0][r])
+    }
+    ints(v)
+}
+
+priv fn t3m_states() -> Vec<i32> {
+    let v: Vec<i32> = Vec.filled(384, 0)
+    v[2 * 128 + 32] = 1
+    v
+}
+
+priv fn t3m_page_of(row: u64, block: u64) -> u64 { (row * 3 + block * 5) % 24 }
+
+priv fn t3m_pages() -> Vec<u8> {
+    let v: Vec<i32> = Vec.filled(8 * 48, 0)
+    for r in 0..8 {
+        for b in 0..3 { v[r * 48 + b] = t3m_page_of(r, b).to_i32() }
+    }
+    ints(v)
+}
+
+@tag("gpu")
+test "t3 many: attention over pages" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let q = t3m_random(8 * 1024, 31, 1.0)
+            let used = t3m_random(24 * 8192, 32, 1.0)
+            let bytes: Vec<u8> = Vec.filled((23 * 1966080 + 8192) * 2, 0)
+            let some = t3m_halves(used)
+            for p in 0..24 {
+                for i in 0..16384 { bytes[p * 3932160 + i] = some[p * 16384 + i] }
+            }
+            for can in [t3m_floats16()?, witness.vulkan.abilities_for_tests()?] {
+                if can.float16 && !card_has_float16()? { continue }
+                let .Some(p) = kernel("many", "batch_attention", can, 64) else {
+                    assert false
+                    return ()
+                }
+                let given = t3m_given([
+                    (3, Given.In(bytes.clone())),
+                    (4, Given.In(t3m_pages())),
+                    (5, Given.In(t3m_table())),
+                    (9, Given.In(floats(q))),
+                    (10, Given.InOut(t3m_halves(t3m_zeros(8192)))),
+                    (17, Given.In(ints(t3m_states()))),
+                ])
+                given.push(Given.I32(1))
+                given.push(Given.I32(0))
+                let out = launched(p, [8, 2, 1], given)?
+                let got = t3m_as_halves(out[0])
+                let bad = 0u64
+                for r in 0..8 {
+                    for h in 0..2 {
+                        let n = if r < 4 { (T3M_AT[r] + 2).to_u64() } else { 0 }
+                        let e: Vec<f64> = []
+                        let sum = 0.0f64
+                        for i in 0..n {
+                            let s = 0.0f64
+                            for d in 0..64 {
+                                s = s
+                                    + q[(r * 16 + h) * 64 + d].to_f64()
+                                        * used[
+                                            t3m_page_of(r, i / 32) * 8192
+                                                + h * 4096
+                                                + d / 4 * 128
+                                                + i % 32 * 4
+                                                + d % 4
+                                        ].to_f64()
+                            }
+                            e.push(std.f64.exp(s))
+                            sum = sum + std.f64.exp(s)
+                        }
+                        for d in 0..64 {
+                            let a = 0.0f64
+                            for i in 0..n {
+                                a = a
+                                    + e[i]
+                                        / sum
+                                        * used[
+                                            t3m_page_of(r, i / 32) * 8192
+                                                + h * 4096
+                                                + 2048
+                                                + (i % 32 / 4 * 64 + d) * 4
+                                                + i % 4
+                                        ].to_f64()
+                            }
+                            let g = got[(h * 64 + d) * 8 + r].to_f64()
+                            let off = if g > a { g - a } else { a - g }
+                            if !(off <= 0.0003) {
+                                bad = bad + 1
+                                if bad < 4 {
+                                    dbg("row ${r}, head ${h}, dimension ${d}: ${g} for ${a}")
+                                }
+                            }
+                        }
+                    }
+                }
+                assert bad == 0
+            }
+        }
+    }
+}
+
+@tag("gpu")
+test "t3 many: many_qkv" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            if !card_has_float16()? { return () }
+            let w = t3m_random(196608, 41, 0.1)
+            let layer = t3m_zeros(2048)
+            for v in w { layer.push(v) }
+            let x = t3m_random(8192, 42, 0.5)
+            let sums = [0.02 * (i + 1).to_f32() for i in 0..256]
+            let input = t3m_halves(x)
+            std.Vec.append_move(mut input, floats(sums))
+            let rope = [
+                (if i % 2 == 0 {
+                    std.f64.cos((i / 2).to_f64() * 0.1)
+                } else {
+                    std.f64.sin((i / 2).to_f64() * 0.1)
+                }).to_f32()
+                for i in 0..128u64 * 64
+            ]
+            let .Some(p) = kernel("many", "many_qkv", t3m_floats16()?, 256) else {
+                assert false
+                return ()
+            }
+            let given = t3m_given([
+                (0, Given.In(t3m_halves(layer))),
+                (3, Given.InOut(Vec.filled((23 * 1966080 + 4096) * 2, 0))),
+                (4, Given.In(t3m_pages())),
+                (5, Given.In(t3m_table())),
+                (8, Given.In(input)),
+                (9, Given.InOut(floats(t3m_zeros(8192)))),
+                (12, Given.In(floats(rope))),
+                (17, Given.In(ints(t3m_states()))),
+            ])
+            given.push(Given.I32(2))
+            given.push(Given.I32(0))
+            let out = launched(p, [1, 1, 1], given)?
+            let (pool, q) = (t3m_as_halves(out[0]), as_floats(out[1]))
+            let way = t3m_sums16()?
+            let v = t3m_expected(way, 8, 192, 1024, x.view_of()) { i, o => w[i * 192 + o] }
+            let bad = 0u64
+            let written = 0u64
+            for y in pool {
+                if y != 0.0 { written = written + 1 }
+            }
+            for r in 0..4 {
+                let s = 0.0f64
+                for i in 0..32 { s = s + sums[r * 32 + i].to_f64() }
+                let scale = 16.0 / std.f64.sqrt(s / 1024.0 + 0.00001)
+                let pos = (T3M_AT[r] + 2).to_u64()
+                let at = t3m_page_of(r, pos / 32) * 1966080
+                for l in 0..32 {
+                    let (c, n) =
+                        (rope[(pos * 32 + l) * 2].to_f64(), rope[(pos * 32 + l) * 2 + 1].to_f64())
+                    for kind in 0..3 {
+                        let (a, b) = (
+                            v[r * 192 + l * 6 + kind * 2].to_f64() * scale,
+                            v[r * 192 + l * 6 + kind * 2 + 1].to_f64() * scale,
+                        )
+                        if kind < 2 {
+                            let t = (a * c - b * n) * 0.3535533905932738
+                            b = (b * c + a * n) * 0.3535533905932738
+                            a = t
+                        }
+                        for (d, want) in [(l, a), (l + 32, b)] {
+                            let got = if kind == 0 {
+                                q[r * 1024 + d]
+                            } else if kind == 1 {
+                                pool[at + d / 4 * 128 + pos % 32 * 4 + d % 4]
+                            } else {
+                                pool[at + 2048 + (pos % 32 / 4 * 64 + d) * 4 + pos % 4]
+                            }
+                            let off = if got.to_f64() > want {
+                                got.to_f64() - want
+                            } else {
+                                want - got.to_f64()
+                            }
+                            if !(off <= 0.001 * std.f64.abs(want) + 0.0001) {
+                                bad = bad + 1
+                                if bad < 4 {
+                                    dbg(
+                                        "row ${r}, kind ${kind}, dimension ${d}: ${got} for ${want}",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if written > 512 { dbg("${written} numbers written for four rows that speak") }
+            assert bad == 0 && written <= 512
+        }
+    }
+}

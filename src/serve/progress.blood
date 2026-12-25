@@ -1,0 +1,44 @@
+namespace witness.serve
+
+pub const STARTING: str = "starting"
+const SPEAKING: str = "speaking"
+
+pub fn event_of(line: str) -> Option<witness.base.Event> {
+    try { .Some(std.json.decode(line)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn enter_phase(mut t: Take, phase: str, note: str, now_ms: u64) -> () {
+    t.phase = phase.clone()
+    t.note = note.clone()
+    t.since = now_ms
+}
+
+pub fn note(mut t: Take, e: witness.base.Event, now_ms: u64) -> () {
+    match e.event {
+        "way" => { t.way = e.text.clone() },
+        "seed" => { t.seed = e.text.clone() },
+        "card" => enter_phase(mut t, "card", e.text, now_ms),
+        "memory" | "checking" | "voice" => enter_phase(mut t, e.event, "", now_ms),
+        "parts" => { t.lines = sentences_of(t.wish) },
+        "sentence" => note_sentence(mut t, e.line ?? 0, now_ms),
+        "starts" => {
+            if e.line is .Some(line) && e.at is .Some(at) && line == t.starts.len() + 1 {
+                t.starts.push(at)
+            }
+        },
+        "notice" => {
+            let hint = in_words_of_the_page(e.message)
+            t.hint = if t.hint.is_empty() { hint } else { "${t.hint}. ${hint}" }
+        },
+        "finished" => {
+            t.speech = e.text.clone()
+            t.took = e.took.clone()
+        },
+        _ => (),
+    }
+}
+
+fn note_sentence(mut t: Take, line: u64, now_ms: u64) -> () {
+    if t.phase != SPEAKING { enter_phase(mut t, SPEAKING, "", now_ms) }
+    t.line = std.num.max(t.line, line)
+}

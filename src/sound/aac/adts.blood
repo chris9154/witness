@@ -1,0 +1,107 @@
+namespace witness.sound.aac
+
+const ADTS_HEADER_BYTES: u64 = 7
+const CHECKSUM_BYTES: u64 = 2
+const FRAMES_THAT_PROVE_A_STREAM: u64 = 3
+const MOST_BYTES_BEFORE_THE_FIRST_FRAME: u64 = 8192
+
+fn rate_index(b: [u8], at: u64) -> u64 { (b[at + 2] >> 2 & 15).to_u64() }
+
+fn frame_bytes(b: [u8], at: u64) -> u64 {
+    if at + ADTS_HEADER_BYTES > b.len() { return 0 }
+    let has_sync = b[at] == 255 && b[at + 1] & 246 == 240
+    if !has_sync || rate_index(b, at) >= RATES.len() { return 0 }
+    let high = (b[at + 3].to_u64() & 3) << 11
+    let n = high | b[at + 4].to_u64() << 3 | b[at + 5].to_u64() >> 5
+    if n < ADTS_HEADER_BYTES { 0 } else { n }
+}
+
+fn end_of_id3_tag(b: [u8]) -> u64 {
+    let header_bytes = 10u64
+    if b.len() < header_bytes || !witness.sound.has(b, 0, "ID3") { return 0 }
+    let size = 0u64
+    for v in b[6..10] { size = size << 7 | v.to_u64() & 127 }
+    header_bytes + size
+}
+
+fn first_frame(b: [u8]) -> Option<u64> {
+    let from = end_of_id3_tag(b)
+    if from >= b.len() { return .None }
+    for at in from..std.num.min(from + MOST_BYTES_BEFORE_THE_FIRST_FRAME, b.len()) {
+        let next = at
+        let n = 0u64
+        while n < FRAMES_THAT_PROVE_A_STREAM && frame_bytes(b, next) > 0 {
+            next += frame_bytes(b, next)
+            n += 1
+        }
+        let fills_the_file = n > 0 && at == from && next >= b.len()
+        if n == FRAMES_THAT_PROVE_A_STREAM || fills_the_file { return .Some(at) }
+    }
+    .None
+}
+
+pub fn is_adts(b: [u8]) -> bool { first_frame(b) is .Some(_) }
+
+fn starts_with_lead_in_of_faac(b: [u8], at: u64) -> bool {
+    let end = std.num.min(at + frame_bytes(b, at), b.len())
+    std.bytes.find(b, at, end, std.bytes.of_str("libfaac")) < end
+}
+
+fn Stream.decode_adts_frame(mut s: Stream, b: [u8], at: u64, bytes: u64) -> ()
+    fails { witness.sound.Refused }
+{
+    let blocks = (b[at + 6] & 3).to_u64() + 1
+    let has_checksums = b[at + 1] & 1 == 0
+    let checksum_bytes = if has_checksums { CHECKSUM_BYTES * blocks } else { 0 }
+    let checksum_bits_after_block = if has_checksums && blocks > 1 { 8 * CHECKSUM_BYTES } else { 0 }
+    let r = witness.sound.Bits {
+        at: 8 * (at + ADTS_HEADER_BYTES + checksum_bytes),
+        end: 8 * (at + bytes),
+    }
+    for _ in 0..blocks {
+        s.decode_frame(mut r, b)?
+        r.align()
+        r.at += checksum_bits_after_block
+    }
+}
+
+pub fn read(
+    b: [u8],
+    limit: witness.sound.Limit = witness.sound.FOR_FILES,
+) -> witness.sound.Interleaved
+    fails { witness.sound.Refused }
+{
+    let .Some(first) = first_frame(b) else {
+        fail witness.sound.Refused { msg: "no AAC file that can be read", reason: .Unknown }
+    }
+    let kind = (b[first + 2] >> 6).to_u64() + 1
+    let index = rate_index(b, first)
+    if kind != LOW_COMPLEXITY { fail unsupported("an AAC file of the kind ${kind}, not AAC-LC") }
+    let s = Stream.new(
+        Header {
+            rate_row: std.num.min(index, LAST_RATE_ROW),
+            rate: RATES[index],
+            is_core_of_he_aac: false,
+        },
+        limit,
+    )
+    let at = first
+    while at + ADTS_HEADER_BYTES <= b.len() {
+        let bytes = frame_bytes(b, at)
+        let is_damaged = bytes == 0 || rate_index(b, at) != index
+        if is_damaged {
+            at += 1
+            continue
+        }
+        if at + bytes > b.len() { break }
+        s.decode_adts_frame(b, at, bytes)?
+        at += bytes
+    }
+    let sound = s.finish()?
+    let lead_in = LONG_BLOCK * sound.channels
+    if starts_with_lead_in_of_faac(b, first) && sound.samples.len() > lead_in {
+        let end = sound.samples.len()
+        witness.sound.keep_only(mut sound.samples, lead_in, end)
+    }
+    sound
+}

@@ -1,0 +1,155 @@
+namespace witness.speech.long
+
+@derive(Copy)
+priv enum Stage { Idle, Input, Steps, Voice }
+
+@derive(Copy)
+priv enum Progress { Waits, Moved, Broken }
+
+struct Helper {
+    lane: witness.device.Lane,
+    first: u64,
+    stage: Stage = .Idle,
+    line: Option<witness.speech.t3.Finished> = .None,
+    work: Option<witness.speech.flow.HelperRun> = .None,
+    mark: u64 = 0,
+    wave: witness.speech.sound.Wave,
+    began: u64 = 0,
+}
+
+fn Schedule.advance_helper(
+    mut s: Schedule,
+    gpu: witness.device.Device,
+    flow: witness.speech.flow.Flow,
+    vocoder: witness.speech.vocoder.Vocoder,
+    reading: bool,
+    announce: (u64) -> (),
+    tl: witness.base.timeline.Timeline,
+) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let voice = s.voice ?? return false
+    let h = std.mem.take(mut s.helper) ?? return false
+    let progress = match h.stage {
+        .Idle => h.begin(mut s, gpu, flow, voice, reading, announce, tl)?,
+        .Input => if gpu.ended(h.lane)? {
+            h.stage = .Steps
+            Progress.Moved
+        } else {
+            Progress.Waits
+        },
+        .Steps => if !reading && !s.sound.busy && s.first() is .None {
+            h.hand_over(mut s, gpu, flow)?
+        } else {
+            h.go_on(mut s, gpu, flow, vocoder, voice)?
+        },
+        .Voice => h.finish(mut s, gpu, tl)?,
+    }
+    if !(progress is .Broken) { s.helper = .Some(move h) }
+    !(progress is .Waits)
+}
+
+priv fn Helper.begin(
+    mut h: Helper,
+    mut s: Schedule,
+    gpu: witness.device.Device,
+    flow: witness.speech.flow.Flow,
+    voice: witness.speech.flow.Voice,
+    reading: bool,
+    announce: (u64) -> (),
+    tl: witness.base.timeline.Timeline,
+) -> Progress
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if gpu.beside[0].busy() || !reading && !s.sound.busy { return .Waits }
+    let k = s.first() ?? return .Waits
+    let line = s.ready.swap_remove(k) ?? return .Waits
+    gpu.within(h.first, beside_sound_workspace(flow.way.pace))
+    h.began = tl.now()
+    h.work = .Some(witness.speech.flow.begin_aside(
+        gpu,
+        flow,
+        voice,
+        line.speech.tokens.view_of(),
+        s.seed.wrapping_add(line.index),
+        line.speech.offset,
+    )?)
+    h.mark = gpu.mark()
+    gpu.flag(h.lane)?
+    s.begun[line.index] = true
+    s.announce_next(announce)
+    h.line = .Some(move line)
+    h.stage = .Input
+    .Moved
+}
+
+priv fn Helper.hand_over(
+    mut h: Helper,
+    mut s: Schedule,
+    gpu: witness.device.Device,
+    flow: witness.speech.flow.Flow,
+) -> Progress
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let work = std.mem.take(mut h.work) ?? return .Waits
+    let line = std.mem.take(mut h.line) ?? return .Waits
+    gpu.within(s.workspace(), sound_workspace(flow.way.pace))
+    let (run, done) = work.take_in(gpu, flow)?
+    s.sound.began = h.began
+    s.take_steps(move run, move line, done, gpu.mark())
+    h.stage = .Idle
+    .Moved
+}
+
+priv fn Helper.go_on(
+    mut h: Helper,
+    mut s: Schedule,
+    gpu: witness.device.Device,
+    flow: witness.speech.flow.Flow,
+    vocoder: witness.speech.vocoder.Vocoder,
+    voice: witness.speech.flow.Voice,
+) -> Progress
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let work = std.mem.take(mut h.work) ?? return .Waits
+    let line = std.mem.take(mut h.line) ?? return .Waits
+    let done = try { work.go_on(gpu, flow)? } catch {
+        witness.device.Error { .. } => {
+            s.ready.push(move line)
+            return .Broken
+        },
+    }
+    if !done {
+        h.work = .Some(move work)
+        h.line = .Some(move line)
+        return .Waits
+    }
+    gpu.within(h.mark, h.first + beside_sound_workspace(flow.way.pace) - h.mark)
+    let mel = work.finish(gpu, flow)?
+    h.wave = s.voiced(gpu, flow, vocoder, voice, line, mel)?
+    gpu.flag(h.lane)?
+    h.line = .Some(move line)
+    h.stage = .Voice
+    .Moved
+}
+
+priv fn Helper.finish(
+    mut h: Helper,
+    mut s: Schedule,
+    gpu: witness.device.Device,
+    tl: witness.base.timeline.Timeline,
+) -> Progress
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if !gpu.ended(h.lane)? { return .Waits }
+    let line = std.mem.take(mut h.line) ?? return .Waits
+    s.done.push((line.index, witness.speech.sound.fetch(gpu, h.wave)?))
+    tl.add(witness.base.timeline.HELPER, h.began)
+    h.stage = .Idle
+    .Moved
+}

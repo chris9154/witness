@@ -1,0 +1,114 @@
+namespace witness.speech.t3
+
+const VOICE_CACHE_POSITIONS: u64 = 256
+pub const VOICE_CACHE_BYTES: u64 = VOICE_CACHE_HEAD + LAYERS * 16 * VOICE_CACHE_POSITIONS * 512
+priv const VOICE_CACHE_HEAD: u64 = 4096
+
+@derive(Copy)
+pub struct VoiceCache { at: witness.device.DevPtr, room: u64, known: u64 }
+
+priv fn no_voice_cache() -> VoiceCache {
+    VoiceCache { at: witness.device.DevPtr.null(), room: 0, known: 0 }
+}
+
+pub fn T3.keeps(mut t: T3, gpu: witness.device.Device, room: witness.device.DevPtr) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    gpu.zero(room, VOICE_CACHE_HEAD)?
+    if t.at_once is .Some(_) { t.voice_cache = room }
+}
+
+priv fn voice_sum(voice: Voice, emotion: f32) -> [i32; 2] {
+    let bytes = std.bytes.Bytes.new()
+    for x in voice.speaker { bytes.push_u32_le(x.to_bits()) }
+    for x in voice.prompt { bytes.push_u32_le(x.to_u32()) }
+    bytes.push_u32_le(emotion.to_bits())
+    let sum = std.crypto.sha256(bytes.view_of())
+    [
+        (std.bytes.load_u32_le(sum, 0) & 2147483647).to_i32(),
+        (std.bytes.load_u32_le(sum, 4) & 2147483647).to_i32(),
+    ]
+}
+
+priv fn voice_cache_of(gpu: witness.device.Device, t: T3, voice: Voice, emotion: f32) -> VoiceCache
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if t.voice_cache.is_null() { return no_voice_cache() }
+    let head: [i32; 3] = [0; 3]
+    gpu.download_i32(mut head, t.voice_cache)?
+    let sum = voice_sum(voice, emotion)
+    if head[2] == 0 || head[0] != sum[0] || head[1] != sum[1] { return no_voice_cache() }
+    VoiceCache {
+        at: t.voice_cache.add(VOICE_CACHE_HEAD),
+        room: VOICE_CACHE_POSITIONS,
+        known: head[2].to_u64(),
+    }
+}
+
+priv fn update_voice_cache(
+    gpu: witness.device.Device,
+    t: T3,
+    j: Job,
+    cache: VoiceCache,
+    voice: Voice,
+    emotion: f32,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if t.voice_cache.is_null()
+        || std.num.min(COND + j.row - 2, VOICE_CACHE_POSITIONS) <= cache.known
+    {
+        return ()
+    }
+    let .Some(whole) = t.at_once else { return () }
+    let new = save_voice_cache(
+        gpu, whole, j, t.voice_cache.add(VOICE_CACHE_HEAD), VOICE_CACHE_POSITIONS
+    )?
+    let sum = voice_sum(voice, emotion)
+    gpu.upload_i32(t.voice_cache, [sum[0], sum[1], new.known.to_i32()])?
+}
+
+priv fn layers_at_once(
+    gpu: witness.device.Device,
+    t: T3,
+    whole: FirstPassKernels,
+    j: Job,
+    cache: VoiceCache,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(160)
+    for p in [t.layers.at[0], j.x, j.normed, j.a, j.h, j.kv, j.rope] { a.ptr(p) }
+    a.int(j.capacity)
+    a.int(COND + 2 * j.row)
+    a.int(j.row)
+    a.int(std.num.min(cache.known, COND + j.row - 2))
+    a.ptr(cache.at)
+    a.int(cache.room)
+    gpu.launch_grid(whole.run, LAYERS, t.bits(), 1, a)?
+}
+
+priv fn save_voice_cache(
+    gpu: witness.device.Device,
+    whole: FirstPassKernels,
+    j: Job,
+    at: witness.device.DevPtr,
+    room: u64,
+) -> VoiceCache
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let known = std.num.min(COND + j.row - 2, room)
+    let a = witness.device.Args.new()
+    a.ptr(j.kv)
+    a.ptr(at)
+    a.int(j.capacity)
+    a.int(room)
+    a.int(known)
+    gpu.launch_grid(whole.keep, LAYERS, 1, 1, a)?
+    VoiceCache { at: at, room: room, known: known }
+}

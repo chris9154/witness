@@ -1,0 +1,145 @@
+namespace witness.cli
+
+priv const WRONG_ARGUMENTS: u8 = 2
+priv const SENTENCES_MISSING: u8 = 3
+priv const SIGNAL_BASE: i32 = 128
+
+@derive(Copy)
+pub enum Reason {
+    Failed,
+    DeviceCannot,
+    DeviceLost,
+    UnfitKernel,
+    Undecided,
+    Silent,
+    TooLongForOnePiece,
+    OtherBytes,
+    NotCompared,
+    ReceiverClosed,
+    OtherModel,
+    ShortRecording,
+}
+
+pub struct Stop {
+    pub msg: str,
+    pub code: u8 = 1,
+    pub reason: Reason = .Failed,
+    pub option: str = "",
+}
+
+pub fn Stop.error_code(s: Stop) -> str {
+    if s.code == WRONG_ARGUMENTS { return "option" }
+    match s.reason {
+        .DeviceCannot | .UnfitKernel => "no-card",
+        .OtherModel => "other-model",
+        .ShortRecording => "short-recording",
+        _ => "failed",
+    }
+}
+
+pub fn Stop.event(s: Stop) -> witness.base.Event {
+    let is_usage = s.code == WRONG_ARGUMENTS
+    witness.base.Event {
+        event: "error",
+        code: s.error_code(),
+        option: s.option.clone(),
+        message: if is_usage { s.msg.lines()[0].replace(SAID_BY, "") } else { s.msg.clone() },
+    }
+}
+
+pub fn Stop.another_device_can(s: Stop) -> bool {
+    s.reason is .DeviceCannot | .DeviceLost | .UnfitKernel
+}
+
+pub fn Stop.leaves_text_open(s: Stop) -> bool {
+    s.another_device_can() || s.reason is .TooLongForOnePiece
+}
+
+pub fn Stop.is_signal(s: Stop) -> bool { s.code.to_i32() > SIGNAL_BASE }
+
+priv fn device_stop(op: str, code: i32, msg: str, kind: witness.device.ErrorKind) -> Stop {
+    let signal = witness.os.STOPPED - code
+    Stop {
+        msg: witness.device.Error.format(witness.device.Error {
+            op: op.clone(),
+            code,
+            msg: msg.clone(),
+            kind,
+        }),
+        code: if signal > 0 && signal < 65 { (SIGNAL_BASE + signal).to_u8() } else { 1 },
+        reason: match kind {
+            .DeviceLost => .DeviceLost,
+            .UnfitKernel => .UnfitKernel,
+            .DeviceCannot | .NoVulkan => .DeviceCannot,
+            .Stopped | .Other => .Failed,
+        },
+    }
+}
+
+priv fn let_signals_after(held: witness.os.Held, stop: Stop) -> () needs { witness.os.Machine } {
+    if !stop.is_signal() { witness.os.Machine.let_signals(held) }
+}
+
+priv fn pack_stop(path: str, msg: str) -> Stop { Stop { msg: "${path}: ${msg}" } }
+
+priv fn receiver_closed() -> Stop { Stop { msg: "", reason: .ReceiverClosed } }
+
+priv fn missing_pack(r: Request, path: str, msg: str) -> Stop needs { std.sys.Fs } {
+    let dir = r.models.folder
+    if !path.starts_with("${dir}/") { return pack_stop(path, msg) }
+    let file = path[dir.len() + 1..path.len()].clone()
+    let name = file.replace(".cbw", "")
+    let there = exists(path)
+    if r.command == .Watermark {
+        let packs: Vec<str> = if there {
+            [name]
+        } else {
+            [p.clone() for p in ["watermark", "detector"] if !exists(r.models.pack(p))]
+        }
+        return bring(file, dir, "file", there, path, msg, std.text.join(packs, " "))
+    }
+    let owners = witness.get.list.models_with(file)
+    if owners.is_empty() { return pack_stop(path, msg) }
+    let present: Vec<str> = [m.clone() for m in owners if r.models.has(m)]
+    let model = if r.model_named {
+        r.model.clone()
+    } else if present.is_empty() {
+        witness.get.list.DEFAULT.clone()
+    } else {
+        present[0].clone()
+    }
+    let device = if r.device.is_empty() { "" } else { " --device ${r.device}" }
+    if !there && file == witness.get.list.TWO_STEPS && !is_small_model(model) {
+        return Stop {
+            msg: "${file}, which --sound ${r.sound} needs, is not in ${dir}. Load it with witness get flow_turbo${device}",
+        }
+    }
+    let short = witness.get.list.short(model)
+    if owners.contains(short)
+        && r.command != .Convert
+        && r.command != .Voice
+        && !r.models.has(model)
+    {
+        return Stop {
+            msg: "The model ${short} is not in ${dir}. This loads the original's files and makes it: witness get ${short}${device}",
+        }
+    }
+    let wanted = if owners.contains(short) {
+        short
+    } else if witness.get.list.of(name, .Cpu) is .Some(_) {
+        name
+    } else {
+        owners[0].clone()
+    }
+    bring(file, dir, "files", there, path, msg, "${wanted}${device}")
+}
+
+priv fn bring(file: str, dir: str, what: str, there: bool, path: str, msg: str, get: str) -> Stop {
+    Stop {
+        msg: if there {
+            "${path}: ${msg}. If the file is damaged, this makes it again: witness get ${get}"
+        } else {
+            "${file} is not in ${dir}. This loads the original's ${what} and makes it: witness get ${get}"
+        },
+    }
+}

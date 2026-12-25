@@ -1,0 +1,223 @@
+namespace witness.cpu.t3
+
+priv const BACK_48_LINES: u64 = 0u64.wrapping_sub(48)
+priv const ARG_FIRST_STEP: u64 = 38
+priv const ARG_STEP_COUNT: u64 = 39
+priv const ARG_GUESSES: u64 = 40
+priv const ARG_LANES: u64 = 42
+priv const ARG_NORMED: u64 = 44
+priv const ARG_SMALL_PAST: u64 = 46
+
+pub const MOST_STEPS: u64 = 48
+priv const UNITS_OF_A_CHECKED_LAYER: u64 = 112
+priv const EMBED_UNITS: u64 = 16
+priv const OUT_PHASE: u64 = 16
+priv const HEARD_NORM_PHASE: u64 = 32
+priv const GATE_PHASE: u64 = 48
+priv const DOWN_PHASE: u64 = 80
+priv const HIDDEN_NORM_PHASE: u64 = 96
+priv const CHECK_PHASES: [u64; 6] = [
+    0, OUT_PHASE, HEARD_NORM_PHASE, GATE_PHASE, DOWN_PHASE, HIDDEN_NORM_PHASE
+]
+priv const LAST_TWO_UNIT: u64 = 32
+priv const SAMPLER_UNIT: u64 = 33
+priv const HEAD_UNITS: u64 = 34
+
+priv const FOUR_CHAINS_AT: u64 = 131072
+priv const QUERIES_AT: u64 = 524288
+priv const HEARD_AT: u64 = 589824
+priv const SCORES_AT: u64 = 655360
+priv const WIDENED_AT: u64 = 1835008
+
+fn size_of(j: witness.cpu.kernels.Job) -> u64 {
+    if j.y == 2 || j.y == SCALED_INTEGERS { j.y } else { 4 }
+}
+
+fn check_units(j: witness.cpu.kernels.Job) -> u64 {
+    EMBED_UNITS + j.x * UNITS_OF_A_CHECKED_LAYER + HEAD_UNITS
+}
+
+fn check_after(j: witness.cpu.kernels.Job, unit: u64) -> u64 {
+    if unit < EMBED_UNITS { return 0 }
+    let head = EMBED_UNITS + j.x * UNITS_OF_A_CHECKED_LAYER
+    if unit >= head {
+        return if unit >= head + SAMPLER_UNIT { head + SAMPLER_UNIT } else { head }
+    }
+    let u = (unit - EMBED_UNITS) % UNITS_OF_A_CHECKED_LAYER
+    let first = 0u64
+    for p in CHECK_PHASES {
+        if p <= u { first = p }
+    }
+    unit - u + first
+}
+
+struct Steps {
+    from: u64,
+    count: u64,
+    lanes: u64,
+    wide: u64,
+    size: u64,
+    x: u64,
+    sums: u64,
+    normed: u64,
+    heard: u64,
+    hidden: u64,
+    logits: u64 = 0,
+}
+
+fn steps_in(a: witness.cpu.raw.Words, size: u64) -> Steps needs { witness.cpu.kernels.Kernels } {
+    steps_at(
+        a.int(ARG_FIRST_STEP),
+        a.int(ARG_STEP_COUNT),
+        size,
+        a.ptr(ARG_LANES),
+        a.ptr(ARG_NORMED),
+        a.ptr(ARG_TRACE),
+    )
+}
+
+fn steps_at(from: u64, count: u64, size: u64, x: u64, normed: u64, logits: u64) -> Steps
+    needs { witness.cpu.kernels.Kernels }
+{
+    let lanes = 2 * count
+    Steps {
+        from: from,
+        count: count,
+        lanes: lanes,
+        wide: if witness.cpu.product.unit() { 32 } else { (lanes + 7) / 8 * 8 },
+        size: size,
+        logits: logits,
+        x: x,
+        sums: x + 2 * MOST_STEPS * 4096,
+        normed: normed,
+        heard: normed + 1048576,
+        hidden: normed + 1572864,
+    }
+}
+
+@inline(always)
+fn input_at(x: u64, k: u64, s: Steps, i: u64, lane: u64) -> u64 {
+    x + (lane / s.wide * s.wide * k + i * s.wide + lane % s.wide) * 4
+}
+
+fn stride(k: u64, s: Steps) -> u64 { (k - 1) * s.wide + 1 }
+
+fn check_run(j: witness.cpu.kernels.Job, a: witness.cpu.raw.Words, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    if has_stopped(a) { return }
+    let size = size_of(j)
+    let s = steps_in(a, size)
+    let w = a.ptr(ARG_WEIGHTS)
+    if unit < EMBED_UNITS {
+        let lane = unit
+        while lane < s.lanes {
+            embed_lane(a, s, lane, room)
+            norm_lane(s, w, lane, room)
+            lane = lane + 16
+        }
+        return
+    }
+    let layer = (unit - EMBED_UNITS) / UNITS_OF_A_CHECKED_LAYER
+    let u = (unit - EMBED_UNITS) % UNITS_OF_A_CHECKED_LAYER
+    let at = layer_at(w, layer, size)
+    if layer >= j.x {
+        if u < LAST_TWO_UNIT {
+            check_slice(s, at, u, room)
+        } else if u == LAST_TWO_UNIT {
+            check_last_two(s, at, room)
+        } else {
+            check_choose(a, s, room)
+        }
+        return
+    }
+    if u < OUT_PHASE {
+        check_attend(a, s, at, layer, u, room)
+    } else {
+        behind_attention(s, at, u, room)
+    }
+}
+
+fn behind_attention(s: Steps, at: u64, u: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let (size, whole) = (s.size, whole_tiles(s))
+    if whole && u < HEARD_NORM_PHASE {
+        if u % 4 == 0 {
+            whole_tile(
+                s,
+                at + (OUT_AT + (u - OUT_PHASE) / 4 * 16384) * size,
+                64,
+                s.heard,
+                DIM,
+                (u - OUT_PHASE) / 4,
+                room,
+            )
+        }
+    } else if whole && u >= DOWN_PHASE && u < HIDDEN_NORM_PHASE {
+        if u % 4 == 0 {
+            whole_tile(
+                s,
+                at + (DOWN_AT + (u - DOWN_PHASE) / 4 * 32768) * size,
+                128,
+                s.hidden,
+                4096,
+                (u - DOWN_PHASE) / 4,
+                room,
+            )
+        }
+    } else if u < HEARD_NORM_PHASE {
+        chains_apart(
+            s, out_lines(at, (u - OUT_PHASE) / 4 * 4, size), s.heard, DIM, u - OUT_PHASE, room
+        )
+    } else if u < GATE_PHASE {
+        let lane = u - HEARD_NORM_PHASE
+        while lane < s.lanes {
+            if !whole { add_chains_to(s, lane) }
+            norm_lane(s, at + DIM * plain(size), lane, room)
+            lane = lane + 16
+        }
+    } else if u < DOWN_PHASE {
+        check_gate(s, at, u - GATE_PHASE, room)
+    } else if u < HIDDEN_NORM_PHASE {
+        chains_apart(
+            s, down_lines(at, (u - DOWN_PHASE) / 4 * 4, size), s.hidden, 4096, u - DOWN_PHASE, room
+        )
+    } else {
+        let lane = u - HIDDEN_NORM_PHASE
+        while lane < s.lanes {
+            if !whole { add_chains_to(s, lane) }
+            norm_lane(s, layer_at(at, 1, size), lane, room)
+            lane = lane + 16
+        }
+    }
+}
+
+fn embed_lane(a: witness.cpu.raw.Words, s: Steps, lane: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let step = s.from + lane % s.count
+    let token = witness.cpu.raw.read_u32(a.ptr(ARG_GUESSES) + (step - 1) * 4).to_u64()
+    let one = DIM * plain(s.size)
+    witness.cpu.raw.sum(
+        s.x + lane * 4096,
+        floats(a.ptr(ARG_TOKEN_VECTORS) + token * one, DIM, room, s.size),
+        floats(a.ptr(ARG_PLACE_VECTORS) + step * one, DIM, room + 4096, s.size),
+        DIM,
+    )
+}
+
+fn norm_lane(s: Steps, weight: u64, lane: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    write(input_at(s.normed, DIM, s, 0, lane), stride(DIM, s))
+        .read(s.x + lane * 4096, DIM)
+        .read(floats(weight, DIM, room, s.size), DIM)
+        .run(witness.cpu.raw.Raw.entry(norm_lane_body, b"\0", NOTHING), [s.wide])
+}
+
+fn norm_lane_body(mut out: [f32], x: [f32], w: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let width = p[0]
+    let scale = scale_of(x)
+    for i in 0..1024 { out[i * width] = w[i] * (x[i] * scale) }
+}

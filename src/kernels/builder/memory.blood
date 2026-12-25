@@ -1,0 +1,273 @@
+namespace witness.kernels
+
+fn Kernel.pointer_at(mut k: Kernel, base: u32, offset: u32, t: Type) -> u32 {
+    let wide = k.emit(U64, OP_U_CONVERT, [offset])
+    let at = k.emit(U64, OP_I_ADD, [base, wide])
+    let of = k.type_id(t)
+    let p = k.pointer_to(STORAGE_CLASS_PHYSICAL_STORAGE_BUFFER, of)
+    let i = k.id()
+    put_op(mut k.words.body, OP_CONVERT_U_TO_PTR, [p, i, at])
+    i
+}
+
+priv fn alignment(t: Type) -> u32 {
+    if t.num.bytes() < 4 && t.n > 1 && t.bytes() % 4 == 0 { 4 } else { t.num.bytes() }
+}
+
+fn Kernel.read_at(
+    mut k: Kernel,
+    base: u32,
+    offset: u32,
+    t: Type,
+    fixed: bool = false,
+    coherent: bool = false,
+) -> V {
+    let p = if fixed {
+        k.marked_pointer_at(base, offset, t, DECORATION_NON_WRITABLE)
+    } else if coherent {
+        k.marked_pointer_at(base, offset, t, DECORATION_COHERENT)
+    } else {
+        k.pointer_at(base, offset, t)
+    }
+    scalar(k.emit(t, OP_LOAD, [p, ALIGNED, alignment(t)]), t)
+}
+
+fn Kernel.marked_pointer_at(mut k: Kernel, base: u32, offset: u32, t: Type, mark: u32) -> u32 {
+    if mark == DECORATION_COHERENT { k.has_coherent = true }
+    let of = k.type_id(t)
+    let whole = k.made_once("member ${mark} ${of}") { k =>
+        let i = k.id()
+        put_op(mut k.words.globals, OP_TYPE_STRUCT, [i, of])
+        put_op(mut k.words.marks, OP_DECORATE, [i, DECORATION_BLOCK])
+        put_op(mut k.words.marks, OP_MEMBER_DECORATE, [i, 0, DECORATION_OFFSET, 0])
+        put_op(mut k.words.marks, OP_MEMBER_DECORATE, [i, 0, mark])
+        i
+    }
+    let wide = k.emit(U64, OP_U_CONVERT, [offset])
+    let at = k.emit(U64, OP_I_ADD, [base, wide])
+    let to_whole = k.pointer_to(STORAGE_CLASS_PHYSICAL_STORAGE_BUFFER, whole)
+    let to = k.pointer_to(STORAGE_CLASS_PHYSICAL_STORAGE_BUFFER, of)
+    let first = k.u(0).ids[0]
+    let i = k.id()
+    put_op(mut k.words.body, OP_CONVERT_U_TO_PTR, [to_whole, i, at])
+    let m = k.id()
+    put_op(mut k.words.body, OP_ACCESS_CHAIN, [to, m, i, first])
+    m
+}
+
+fn Kernel.index_u32(mut k: Kernel, i: V) -> V {
+    if i.t != I32 && i.t != U32 {
+        k.bad("an index of ${i.t.name()}")
+        return k.u(0)
+    }
+    k.same_bits(U32, i)
+}
+
+priv fn Kernel.byte_offset(mut k: Kernel, i: V, t: Type) -> V {
+    if i.t != I32 && i.t != U32 {
+        k.bad("an index of ${i.t.name()}")
+        return k.i(0)
+    }
+    k.times(k.same_bits(I32, i), t.bytes().to_i32())
+}
+
+fn Kernel.shared_pointer_at(mut k: Kernel, p: Ptr, i: V, n: u32) -> u32 {
+    let at = if p.from == 0 { i } else { k.add(scalar(p.from, U32), i) }
+    let last = k.plus(at, n.to_i32())
+    let of = k.type_id(p.own)
+    let to = k.pointer_to(STORAGE_CLASS_WORKGROUP, of)
+    let id = k.id()
+    put_op(mut k.words.body, OP_ACCESS_CHAIN, [to, id, p.id, last.ids[0]])
+    id
+}
+
+priv fn Kernel.read_shared(mut k: Kernel, p: Ptr, i: V, n: u32) -> V {
+    let c = k.shared_pointer_at(p, i, n)
+    k.same_bits(p.t, scalar(k.emit(p.own, OP_LOAD, [c]), p.own))
+}
+
+pub fn Kernel.at(mut k: Kernel, p: Ptr, i: V) -> V { k.at_many(p, i, 1) }
+
+pub fn Kernel.at_many(mut k: Kernel, p: Ptr, i: V, n: u32) -> V {
+    if !(n is 1 | 2 | 3 | 4 | 8 | 16) {
+        k.bad("at_many of ${n}")
+        return k.u(0)
+    }
+    if p.shared {
+        let at = k.index_u32(i)
+        let all = [k.read_shared(p, at, j) for j in 0..n]
+        return k.vec(all)
+    }
+    let t = p.t.by(n)
+    let offset = k.byte_offset(i, p.t)
+    let out: [u32; 4] = [0; 4]
+    for c in 0..chunks(n) {
+        let from = k.plus(offset, (c * CHUNK_WIDTH * p.t.bytes()).to_i32())
+        out[c.to_u64()] = k.read_at(p.id, from.ids[0], chunk_type(t, c), p.fixed, p.coherent).ids[0]
+    }
+    V { ids: out, t: t }
+}
+
+pub fn Kernel.put(mut k: Kernel, p: Ptr, i: V, v: V) -> () {
+    if v.t.by(1) != p.t {
+        k.bad("put ${v.t.name()} where ${p.t.name()} is")
+        return ()
+    }
+    if p.fixed {
+        k.bad("put into a table")
+        return ()
+    }
+    if p.shared {
+        let at = k.index_u32(i)
+        for j in 0..v.t.n {
+            let x = k.same_bits(p.own, k.part(v, j))
+            let c = k.shared_pointer_at(p, at, j)
+            put_op(mut k.words.body, OP_STORE, [c, x.ids[0]])
+        }
+        return ()
+    }
+    let offset = k.byte_offset(i, p.t)
+    for c in 0..chunks(v.t.n) {
+        let t = chunk_type(v.t, c)
+        let from = k.plus(offset, (c * CHUNK_WIDTH * p.t.bytes()).to_i32())
+        let to = if p.coherent {
+            k.marked_pointer_at(p.id, from.ids[0], t, DECORATION_COHERENT)
+        } else {
+            k.pointer_at(p.id, from.ids[0], t)
+        }
+        put_op(mut k.words.body, OP_STORE, [to, v.ids[c.to_u64()], ALIGNED, alignment(t)])
+    }
+}
+
+pub fn Kernel.add_to(mut k: Kernel, p: Ptr, i: V, v: V) -> () {
+    if p.shared || p.fixed || v.t != p.t || !(v.t == I32 || v.t == U32) {
+        k.bad("add_to of ${v.t.name()} where ${p.t.name()} is")
+        return ()
+    }
+    let offset = k.byte_offset(i, p.t)
+    let to = k.pointer_at(p.id, offset.ids[0], v.t)
+    let (whole, order) = (k.u(SCOPE_DEVICE).ids[0], k.u(RELAXED).ids[0])
+    let _ = k.emit(v.t, OP_ATOMIC_ADD, [to, whole, order, v.ids[0]])
+}
+
+pub fn Kernel.pick_at(mut k: Kernel, q: V, a: Ptr, b: Ptr) -> Ptr {
+    if a.shared || b.shared || a.t != b.t { k.bad("pick_at of ${a.t.name()} and ${b.t.name()}") }
+    Ptr {
+        id: k.pick(q, scalar(a.id, U64), scalar(b.id, U64)).ids[0],
+        fixed: a.fixed && b.fixed,
+        coherent: a.coherent || b.coherent,
+        ..a,
+    }
+}
+
+pub fn Kernel.at_or(mut k: Kernel, p: Ptr, i: V, always_readable: Ptr, none: V) -> V {
+    let there = k.is_there(p)
+    k.at_if(there, p, i, always_readable, none)
+}
+
+pub fn Kernel.at_if(mut k: Kernel, there: V, p: Ptr, i: V, always_readable: Ptr, none: V) -> V {
+    let from = k.pick_at(there, k.skip(p, i), always_readable)
+    k.pick(there, k.at_many(from, k.i(0), none.t.n), none)
+}
+
+pub fn Kernel.skip(mut k: Kernel, p: Ptr, n: V) -> Ptr {
+    if p.shared {
+        let at = k.index_u32(n)
+        return Ptr {
+            from: if p.from == 0 { at.ids[0] } else { k.add(scalar(p.from, U32), at).ids[0] },
+            ..p,
+        }
+    }
+    let bytes = k.times(k.to(U64, n), p.t.bytes().to_i32())
+    Ptr { id: k.add(scalar(p.id, U64), bytes).ids[0], ..p }
+}
+
+pub fn Kernel.address_after(mut k: Kernel, address: Ptr, shared_value: V) -> Ptr {
+    let is_aligned_buffer = !address.shared && address.t.bytes() >= 2
+    if !is_aligned_buffer || shared_value.t.bytes() != 4 {
+        k.bad("address_after of ${address.t.name()} and ${shared_value.t.name()}")
+        return address
+    }
+    let low_word = k.to(U32, scalar(address.id, U64))
+    let zero_by_alignment = k.and(low_word, k.u(1))
+    let zero_after_value = k.and(k.same_bits(U32, shared_value), zero_by_alignment)
+    k.skip(address, k.same_bits(I32, zero_after_value))
+}
+
+pub fn Kernel.skip_bytes(mut k: Kernel, p: Ptr, n: u64) -> Ptr {
+    if p.shared {
+        k.bad("skip_bytes in shared memory")
+        return p
+    }
+    if n == 0 { return p }
+    let by = k.const_of(U64, [(n & 0xffffffff).to_u32(), (n >> 32).to_u32()])
+    Ptr { id: k.add(scalar(p.id, U64), by).ids[0], ..p }
+}
+
+pub fn Kernel.walk(mut k: Kernel, from: Ptr) -> Var { k.var(scalar(from.id, U64)) }
+
+pub fn Kernel.walked(mut k: Kernel, p: Ptr, at: Var) -> Ptr { Ptr { id: k.get(at).ids[0], ..p } }
+
+pub fn Kernel.seen_as(mut k: Kernel, p: Ptr, t: Type) -> Ptr {
+    if p.shared && t.bytes() != 4 { k.bad("shared memory seen as ${t.name()}") }
+    Ptr { t: t, ..p }
+}
+
+pub fn Kernel.is_there(mut k: Kernel, p: Ptr) -> V {
+    if p.shared {
+        k.yes()
+    } else {
+        let none = k.whole(U64, 0)
+        k.ne(scalar(p.id, U64), none)
+    }
+}
+
+pub fn Kernel.shared(mut k: Kernel, t: Type, count: u32) -> Ptr {
+    if t.n != 1 || !(t.num is .I32 | .U32 | .F32) { k.bad("shared memory of ${t.name()}") }
+    k.shared_bytes = k.shared_bytes + 4 * count
+    let of = k.type_id(t)
+    let n = k.u(count).ids[0]
+    let array = k.made_once("array ${of} ${count}") { k =>
+        let i = k.id()
+        put_op(mut k.words.globals, OP_TYPE_ARRAY, [i, of, n])
+        i
+    }
+    let name = if count == 0 { "shared by launch" } else { "shared ${k.shared_bytes}" }
+    Ptr { shared: true, id: k.global(name, STORAGE_CLASS_WORKGROUP, array), from: 0, t: t, own: t }
+}
+
+pub fn Kernel.wait(mut k: Kernel) -> () {
+    let (group, order) = (k.u(SCOPE_WORKGROUP).ids[0], k.u(ACQUIRE_RELEASE_SHARED).ids[0])
+    put_op(mut k.words.body, OP_BARRIER, [group, group, order])
+}
+
+pub fn Kernel.wait_team(mut k: Kernel) -> () {
+    if !k.can.subgroups_of_32 { k.bad("wait_team, and this card has no groups of 32") }
+    k.need_capability(CAP_GROUP_NON_UNIFORM)
+    let (near, order) = (k.u(SCOPE_SUBGROUP).ids[0], k.u(ACQUIRE_RELEASE_SHARED).ids[0])
+    put_op(mut k.words.body, OP_BARRIER, [near, near, order])
+}
+
+pub fn Kernel.wait_all(mut k: Kernel) -> () {
+    k.waits_all = true
+    let (group, order) =
+        (k.u(SCOPE_WORKGROUP).ids[0], k.u(ACQUIRE_RELEASE_SHARED | UNIFORM_MEMORY).ids[0])
+    put_op(mut k.words.body, OP_BARRIER, [group, group, order])
+}
+
+priv const RELAXED: u32 = 0
+priv const SCOPE_DEVICE: u32 = 1
+priv const SCOPE_WORKGROUP: u32 = 2
+const SCOPE_SUBGROUP: u32 = 3
+priv const ACQUIRE_RELEASE_SHARED: u32 = 0x108
+priv const UNIFORM_MEMORY: u32 = 0x40
+
+pub fn Kernel.shared_by_launch(mut k: Kernel, t: Type) -> Ptr {
+    if !k.can.is_metal {
+        k.bad("shared memory by the launch, which only Apple's GPUs have")
+        return k.shared(t, 1)
+    }
+    if k.has_launch_sized_memory { k.bad("shared memory by the launch for a second time") }
+    k.has_launch_sized_memory = true
+    k.shared(t, 0)
+}

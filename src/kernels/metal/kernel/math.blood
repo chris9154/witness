@@ -1,0 +1,304 @@
+namespace witness.kernels
+
+fn mac_exp_table() -> u32 { CONSTANT_BYTES + 4 * voice_angles().len().to_u32() }
+
+fn mac_rcp_table() -> u32 { mac_exp_table() + 512 }
+
+fn mac_ln2_table() -> u32 { mac_exp_table() + 1024 }
+
+@overflow(wrap)
+priv fn mac_less(a: u32) -> u32 { a - 2 * 0x4B800000 }
+
+priv fn mac_scaled(x: u32, by: f32) -> u32 { std.f32.to_bits(std.f32.from_bits(x) * by) }
+
+pub fn mac_tables() -> Vec<u32> {
+    let v: Vec<u32> = []
+    let e = witness.cpu.reference.tables.EXP_ROWS
+    for i in 0..32 {
+        v.push(mac_less(e[4 * i]))
+        for j in 1..4 { v.push(e[4 * i + j]) }
+    }
+    let r = witness.cpu.reference.tables.RCP_ROWS
+    for i in 0..32 {
+        v.push(r[4 * i])
+        v.push(mac_scaled(r[4 * i + 1], 64.0))
+        v.push(mac_scaled(r[4 * i + 2], 0.25))
+        v.push(mac_scaled(r[4 * i + 3], 16.0))
+    }
+    for x in [
+        0.0f32, 0.0, 0.6931472, -0.0000000019046542, 1.3862944, -0.0000000038093084, 2.0794415,
+        -0.0000000057139626, 2.7725887, -0.000000007618617, 3.465736, -0.000000009523271, 4.158883,
+        -0.000000011427925, 4.8520303, -0.0000000133325795, 5.5451775, -0.000000015237234,
+        6.2383246, -0.000000017141888, 6.931472, -0.000000019046542, 7.624619, -0.000000020951196,
+        8.317766, -0.00000002285585, 9.010913, 0.00000045207668, 9.704061, -0.000000026665159,
+        10.397207, 0.00000044826734,
+    ] {
+        v.push(std.f32.to_bits(x))
+    }
+    v
+}
+
+priv fn mac_row(mut k: Kernel, table: u32, i: V) -> [V; 4] {
+    let t = k.known(U32, table)
+    let r = k.at_many(t, k.times(i, 4), 4)
+    [
+        k.same_bits(I32, k.part(r, 0)),
+        math_float(mut k, k.part(r, 1)),
+        math_float(mut k, k.part(r, 2)),
+        math_float(mut k, k.part(r, 3)),
+    ]
+}
+
+priv fn mac_any(mut k: Kernel, q: Vec<V>) -> V {
+    let a = q[0]
+    for i in 1..q.len() { a = k.either(a, q[i]) }
+    a
+}
+
+fn mac_exps(mut k: Kernel, x: Vec<V>) -> Vec<V> {
+    let f: Vec<V> = []
+    let low: Vec<V> = []
+    let rest: Vec<V> = []
+    let out: Vec<Var> = []
+    let close: Vec<V> = []
+    for v in x {
+        let p = k.mul(v, k.f(1.442695))
+        let e = k.fma(v, k.f(0.000000019259629), k.fma(v, k.f(1.442695), k.neg(p)))
+        let up = k.add(p, k.f(12583038.0))
+        let a = k.add(k.sub(p, k.sub(up, k.f(12583038.0))), e)
+        let g = k.to(I32, k.mul(a, k.f(536870912.0)))
+        let below = k.le(g, k.i(-32))
+        let place = k.pick(below, k.plus(g, -1), k.max(g, k.i(0)))
+        let c = mac_row(mut k, mac_exp_table(), k.and(k.shr(place, k.i(24)), k.i(31)))
+        let at = k.to(F32, k.and(place, k.i(0x00FFFFFF)))
+        let h = k.floor(k.mul(at, k.f(0.015625)))
+        let w = k.mul(k.fma(c[3], at, c[2]), k.mul(h, h))
+        let u = k.sub(k.ceil(w), k.f(1.0))
+        let sum = k.fma(c[1], at, k.f(16777216.0))
+        let near = k.sub(sum, k.f(16777216.0))
+        let cut = k.floor(k.add(
+            k.fma(c[1], at, k.neg(near)),
+            k.pick(k.ge(sum, k.f(25165824.0)), k.f(0.5), k.f(0.25)),
+        ))
+        let z = k.add(k.add(c[0], k.times(math_int(mut k, sum), 2)), k.to(I32, k.add(cut, u)))
+        let left = k.sub(w, u)
+        let five = k.and(z, k.i(31))
+        f.push(place)
+        rest.push(left)
+        low.push(five)
+        out.push(k.var(k.add(
+            k.shl(k.sub(math_int(mut k, up), k.pick(below, k.i(1), k.i(0))), k.i(23)),
+            k.shr(z, k.i(5)),
+        )))
+        close.push(k.both(
+            k.ge(k.same_bits(U32, k.plus(five, -1)), k.u(30)),
+            k.gt(k.abs(k.sub(left, k.f(0.5))), k.f(0.4835)),
+        ))
+    }
+    k.when(mac_any(mut k, close)) { k =>
+        for i in 0..x.len() {
+            let first = k.eq(low[i], k.i(0))
+            let last = k.eq(low[i], k.i(31))
+            let edge = k.either(
+                k.both(first, k.le(rest[i], k.f(EXP_CLOSE))),
+                k.both(last, k.ge(rest[i], k.f(1.0 - EXP_CLOSE))),
+            )
+            k.when(edge) { k =>
+                let known = k.known(U32, AT_BITS_EXP)
+                let bit = math_pick(
+                    mut k,
+                    known,
+                    witness.cpu.reference.tables.THIRD_EXP,
+                    k.same_bits(U32, k.and(f[i], k.i(0x1FFFFFFF))),
+                )
+                k.when(k.ne(bit, k.u(0))) { k =>
+                    k.set(out[i], k.add(k.get(out[i]), k.pick(first, k.i(-1), k.i(1))))
+                }
+            }
+        }
+    }
+    [
+        k.pick(k.lt(x[i], k.f(-87.33654)), k.f(0.0), math_float(mut k, k.get(out[i])))
+        for i in 0..x.len()
+    ]
+}
+
+fn mac_exp(mut k: Kernel, x: V) -> V {
+    let y = mac_exps(mut k, [x])
+    k.pick(k.lt(x, k.f(88.72284)), y[0], k.add(x, k.f(std.f32.INFINITY)))
+}
+
+@derive(Copy)
+struct MacBy { b: V, y: V, more: V }
+
+fn mac_by(mut k: Kernel, b: V) -> MacBy {
+    let one = k.f(1.0)
+    let y = k.own_div(one, b)
+    MacBy { b: b, y: y, more: k.mul(y, k.fma(k.neg(b), y, one)) }
+}
+
+fn mac_quotient(mut k: Kernel, a: V, by: MacBy) -> V {
+    let q = k.fma(a, by.y, k.mul(a, by.more))
+    k.fma(k.fma(k.neg(q), by.b, a), by.y, q)
+}
+
+fn mac_rcps(mut k: Kernel, x: Vec<V>) -> Vec<V> {
+    let out: Vec<Var> = []
+    let close: Vec<V> = []
+    for v in x {
+        let b = math_bits(mut k, v)
+        let m = math_and(mut k, b, 0x007FFFFF)
+        let c = mac_row(mut k, mac_rcp_table(), math_int(mut k, math_right(mut k, m, 18)))
+        let at = k.to(F32, math_and(mut k, m, 262143))
+        let h = k.mul(k.f(2.0), k.floor(k.mul(at, k.f(0.5))))
+        let w = k.mul(k.fma(c[3], at, c[2]), k.mul(h, h))
+        let u = k.floor(w)
+        let q = k.mul(c[1], at)
+        let whole = k.floor(q)
+        let part = k.add(
+            k.sub(q, whole),
+            k.add(
+                k.fma(c[1], at, k.neg(q)),
+                k.pick(k.ge(k.abs(q), k.f(8388608.0)), k.f(0.5), k.f(0.25)),
+            ),
+        )
+        let more = k.ceil(part)
+        let z = k.add(c[0], k.to(I32, k.add(whole, k.add(k.sub(more, k.f(1.0)), u))))
+        let rest = k.sub(w, u)
+        let low = k.and(z, k.i(31))
+        close.push(k.either(
+            k.eq(part, more),
+            k.either(
+                k.both(k.eq(low, k.i(0)), k.lt(rest, k.f(0.065))),
+                k.both(k.eq(low, k.i(31)), k.gt(rest, k.f(0.98))),
+            ),
+        ))
+        out.push(k.var(math_float(
+            mut k,
+            k.add(
+                k.add(
+                    math_and(mut k, b, 0x80000000),
+                    k.sub(k.u(0x7E000000), math_and(mut k, b, 0x7F800000)),
+                ),
+                k.same_bits(U32, k.shr(z, k.i(5))),
+            ),
+        )))
+    }
+    k.when(mac_any(mut k, close)) { k =>
+        for i in 0..x.len() { k.when(close[i]) { k => k.set(out[i], math_chip_rcp(mut k, x[i])) } }
+    }
+    [k.get(o) for o in out]
+}
+
+fn mac_log1ps(mut k: Kernel, x: Vec<V>) -> Vec<V> {
+    let one = k.f(1.0)
+    let out: Vec<Var> = []
+    let near: Vec<V> = []
+    for v in x {
+        let a = k.add(v, one)
+        let b = k.sub(a, one)
+        let lost = k.add(k.sub(v, b), k.add(k.sub(b, a), one))
+        let n = k.plus(
+            math_int(
+                mut k,
+                math_right(mut k, k.add(math_bits(mut k, a), k.u(0x3F800000 - 0x3F2AAAAB)), 23),
+            ),
+            -127,
+        )
+        let scale = math_float(mut k, k.shl(k.sub(k.i(127), n), k.i(23)))
+        let (m, r) = (k.mul(a, scale), k.mul(lost, scale))
+        let m1 = k.sub(m, one)
+        let over = k.add(m1, r)
+        let over2 = k.sub(r, k.sub(over, m1))
+        let m2 = k.add(m, one)
+        let low = k.add(r, k.sub(m, k.sub(m2, one)))
+        let under = k.add(m2, low)
+        let under2 = k.sub(low, k.sub(under, m2))
+        let y0 = k.fma(under, k.fma(under, k.f(0.124), k.f(-0.7445)), k.f(1.4925))
+        let e = k.fma(k.neg(under), y0, one)
+        let y = k.fma(y0, k.fma(e, e, e), y0)
+        let q = k.mul(over, y)
+        let more = k.mul(k.add(k.fma(k.neg(q), under2, k.fma(k.neg(q), under, over)), over2), y)
+        let s = k.add(q, more)
+        let s2 = k.sub(more, k.sub(s, q))
+        let ss = k.mul(s, s)
+        let c = k.mul(
+            k.mul(s, ss), k.fma(ss, k.fma(ss, k.f(0.3035711), k.f(0.39957914)), k.f(0.6666695))
+        )
+        let twice = k.mul(k.f(2.0), s)
+        let p = k.add(twice, c)
+        let p2 = k.add(k.mul(k.f(2.0), s2), k.sub(c, k.sub(p, twice)))
+        let h = k.add(p, p2)
+        let h2 = k.sub(p2, k.sub(h, p))
+        let t = k.known(F32, mac_ln2_table())
+        let l = k.at_many(t, k.times(k.and(n, k.i(15)), 2), 2)
+        let (l1, l2) = (k.part(l, 0), k.part(l, 1))
+        let z = k.add(l1, h)
+        let rest = k.add(k.add(l2, h2), k.sub(h, k.sub(z, l1)))
+        let w = k.add(z, rest)
+        let left = k.sub(rest, k.sub(w, z))
+        near.push(k.ne(k.add(w, k.mul(left, k.f(1.00001))), w))
+        out.push(k.var(k.pick(k.lt(v, k.f(0.000000059604645)), v, w)))
+    }
+    k.when(mac_any(mut k, near)) { k =>
+        for i in 0..x.len() { k.when(near[i]) { k => k.set(out[i], math_log1p(mut k, x[i])) } }
+    }
+    [k.get(o) for o in out]
+}
+
+fn mac_mishes(mut k: Kernel, x: Vec<V>) -> Vec<V> {
+    let ten = k.f(10.0)
+    let l = mac_log1ps(mut k, mac_exps(mut k, [k.pick(k.gt(v, ten), ten, v) for v in x]))
+    let e = mac_exps(mut k, [k.mul(k.f(2.0), v) for v in l])
+    let r = mac_rcps(mut k, [k.add(v, k.f(1.0)) for v in e])
+    let out: Vec<V> = []
+    for i in 0..x.len() {
+        let a = l[i]
+        let t = k.mul(a, a)
+        let q = math_poly(mut k, t, [
+            -0.3333328, 0.13331416, -0.05373793, 0.020634072, -0.0057000206,
+        ])
+        let y = k.pick(
+            k.lt(a, k.f(0.625)), k.fma(t, k.mul(a, q), a), k.fma(r[i], k.f(-2.0), k.f(1.0))
+        )
+        out.push(k.pick(k.gt(x[i], ten), x[i], k.mul(x[i], y)))
+    }
+    out
+}
+
+fn mac_gelus(mut k: Kernel, x: Vec<V>) -> Vec<V> {
+    let q: Vec<V> = []
+    let y: Vec<Var> = []
+    let high: Vec<V> = []
+    for v in x {
+        let a = k.abs(k.mul(v, k.f(0.70710677)))
+        let l = k.lt(a, k.f(1.0))
+        let t = k.pick(l, k.mul(a, a), a)
+        let p = k.pick(l, k.f(-0.0005618018), k.fma(t, k.f(0.00001699881), k.f(-0.00037867785)))
+        for (below, above) in [
+            (0.004913816f32, 0.0038578159f32),
+            (-0.026707515, -0.024181698),
+            (0.11280011, 0.10666826),
+            (-0.37612295, 0.6349333),
+            (0.1283791, 0.12868941),
+        ] {
+            p = k.fma(t, p, k.pick(l, k.f(below), k.f(above)))
+        }
+        let s = k.fma(a, p, a)
+        q.push(s)
+        y.push(k.var(k.neg(s)))
+        high.push(k.isnt(l))
+    }
+    k.when(mac_any(mut k, high)) { k =>
+        let e = mac_exps(mut k, [k.get(v) for v in y])
+        for i in 0..x.len() { k.set(y[i], e[i]) }
+    }
+    let (one, half) = (k.f(1.0), k.f(0.5))
+    [
+        k.mul(
+            k.mul(x[i], half),
+            k.add(one, math_signed(mut k, k.pick(high[i], k.sub(one, k.get(y[i])), q[i]), x[i])),
+        )
+        for i in 0..x.len()
+    ]
+}

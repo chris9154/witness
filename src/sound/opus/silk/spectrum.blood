@@ -1,0 +1,132 @@
+namespace witness.sound.opus.silk
+
+const UNIT_FREQUENCY: i32 = 32768
+const NO_INTERPOLATION: i32 = 4
+const SPACING_ROUNDS: u64 = 20
+
+@derive(Copy)
+struct ResidualCoding { book: u64, prediction: i32 }
+
+fn residual_coding(is_wide: bool, entry: u64, line: u64) -> ResidualCoding {
+    let at = entry * (if is_wide { 8 } else { 5 }) + line / 2
+    let pair = if is_wide {
+        witness.sound.opus.tables.SPECTRUM_BOOKS_WIDE[at]
+    } else {
+        witness.sound.opus.tables.SPECTRUM_BOOKS_NARROW[at]
+    }
+    let own = (if line & 1 == 0 { pair } else { pair >> 4 }).to_u64() & 15
+    let weight = line + (own & 1) * (if is_wide { 15 } else { 9 })
+    ResidualCoding {
+        book: own >> 1,
+        prediction: if is_wide {
+            witness.sound.opus.tables.SPECTRUM_PREDICTION_WIDE[weight]
+        } else {
+            witness.sound.opus.tables.SPECTRUM_PREDICTION_NARROW[weight]
+        },
+    }
+}
+
+@overflow(wrap)
+fn line_spectrum(indices: Indices, is_wide: bool) -> [i32; 16] {
+    let n = if is_wide { 16u64 } else { 10 }
+    let step = if is_wide { 9830 } else { 11796 }
+    let entry = indices.spectrum[0].to_u64()
+    let x: [i32; 16] = [0; 16]
+    let residual = 0i32
+    for j in 0..n {
+        let i = n - 1 - j
+        let prediction = residual_coding(is_wide, entry, i).prediction
+        let predicted = witness.sound.opus.fixed.times_low(residual, prediction) >> 8
+        residual = indices.spectrum[i + 1] << 10
+        if residual > 0 {
+            residual -= 102
+        } else if residual < 0 {
+            residual += 102
+        }
+        residual = predicted + witness.sound.opus.fixed.times_low_q16(residual, step)
+        let at = entry * n + i
+        let base = if is_wide {
+            witness.sound.opus.tables.SPECTRUM_WIDE[at]
+        } else {
+            witness.sound.opus.tables.SPECTRUM_NARROW[at]
+        }
+        let weight = if is_wide {
+            witness.sound.opus.tables.SPECTRUM_WEIGHT_WIDE[at]
+        } else {
+            witness.sound.opus.tables.SPECTRUM_WEIGHT_NARROW[at]
+        }
+        let v = (residual.to_i16().to_i32() << 14) / weight + (base << 7)
+        x[i] = std.num.max(0, std.num.min(32767, v))
+    }
+    if is_wide {
+        keep_lines_apart(mut x, witness.sound.opus.tables.SPECTRUM_GAP_WIDE[0..])
+    } else {
+        keep_lines_apart(mut x, witness.sound.opus.tables.SPECTRUM_GAP_NARROW[0..])
+    }
+    x
+}
+
+@overflow(wrap)
+fn keep_lines_apart(mut x: [i32; 16], gaps: [i32]) {
+    let n = gaps.len() - 1
+    for _ in 0..SPACING_ROUNDS {
+        let (least, at) = narrowest_gap(x, gaps)
+        if least >= 0 { return }
+        if at == 0 {
+            x[0] = gaps[0]
+        } else if at == n {
+            x[n - 1] = UNIT_FREQUENCY - gaps[n]
+        } else {
+            move_pair_apart(mut x, gaps, at)
+        }
+    }
+    sort_lines(mut x, n)
+    x[0] = std.num.max(x[0], gaps[0])
+    for i in 1..n { x[i] = std.num.max(x[i], std.num.min(32767, x[i - 1] + gaps[i])) }
+    x[n - 1] = std.num.min(x[n - 1], UNIT_FREQUENCY - gaps[n])
+    for j in 1..n {
+        let i = n - 1 - j
+        x[i] = std.num.min(x[i], x[i + 1] - gaps[i + 1])
+    }
+}
+
+@overflow(wrap)
+fn narrowest_gap(x: [i32; 16], gaps: [i32]) -> (i32, u64) {
+    let n = gaps.len() - 1
+    let least = x[0] - gaps[0]
+    let at = 0u64
+    for i in 1..n + 1 {
+        let gap = (if i == n { UNIT_FREQUENCY } else { x[i] }) - (x[i - 1] + gaps[i])
+        if gap < least {
+            least = gap
+            at = i
+        }
+    }
+    (least, at)
+}
+
+@overflow(wrap)
+fn move_pair_apart(mut x: [i32; 16], gaps: [i32], at: u64) {
+    let half = gaps[at] >> 1
+    let lowest = half
+    for i in 0..at { lowest += gaps[i] }
+    let highest = UNIT_FREQUENCY - half
+    for i in at + 1..gaps.len() { highest -= gaps[i] }
+    let middle = witness.sound.opus.fixed.clamp_between(
+        witness.sound.opus.fixed.round_shift(x[at - 1] + x[at], 1), lowest, highest
+    )
+    x[at - 1] = middle - half
+    x[at] = x[at - 1] + gaps[at]
+}
+
+fn sort_lines(mut x: [i32; 16], n: u64) {
+    for i in 1..n {
+        let v = x[i]
+        let j = i
+        while j > 0 && v < x[j - 1] {
+            x[j] = x[j - 1]
+            j -= 1
+        }
+        x[j] = v
+    }
+}

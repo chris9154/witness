@@ -1,0 +1,136 @@
+namespace witness.speech.long
+
+priv struct Drafted {
+    index: u64,
+    place: witness.device.DevPtr,
+    draft: witness.speech.draft.Draft,
+}
+
+pub fn speak_drafts(
+    gpu: witness.device.Device,
+    two: witness.speech.draft.DraftAndExact,
+    draft_pack: witness.pack.Pack,
+    exact_pack: witness.pack.Pack,
+    sound: SoundModels,
+    lines: Lines,
+    places: DraftPlaces,
+    sounds: std.sync.Channel<Vec<f32>>,
+    announce: (u64) -> (),
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError, Closed }
+{
+    let reading_lane = gpu.default_lane()
+    let free = places.allocate(gpu)?
+    let s = Schedule.of(gpu, lines, voice_room(sound.flow, lines.conditioning, gpu.kind), false)
+    let open: Vec<Drafted> = []
+    let next: u64 = 0
+    let ahead = true
+    let since = witness.os.Machine.now_ms()
+    s.announce_next(announce)
+    while s.next < s.lines {
+        let moved = false
+        let exact_is_there = witness.speech.draft.has_landed(gpu, two, exact_pack)?
+        s.takes_drafts = !exact_is_there
+        if !open.is_empty() { witness.speech.draft.take_over(mut open[0].draft) }
+        if exact_is_there && !open.is_empty() {
+            match witness.speech.draft.attend(
+                gpu, two, exact_pack, mut open[0].draft, reading_lane
+            )? {
+                .Open => {},
+                .Right => {
+                    free.push(s.confirm(open.remove(0) ?? break, tl))
+                    moved = true
+                },
+                .Wrong => {
+                    s.read_again(gpu, two, exact_pack, mut open[0], tl)?
+                    moved = true
+                },
+            }
+        }
+        ahead = next < s.lines && (exact_is_there || !free.is_empty()) && s.reads_on(ahead)
+        let first_goes_ahead = lines.first_soon && next > 0 && !s.begun[0]
+        if first_goes_ahead { ahead = false }
+        if ahead && !free.is_empty() && (open.is_empty() || !exact_is_there) {
+            let at = tl.now()
+            let place = free.pop() ?? places.first
+            let draft = witness.speech.draft.begin_beside(
+                gpu,
+                two,
+                draft_pack,
+                exact_pack,
+                place,
+                places.first.add(places.bytes),
+                open.is_empty(),
+                lines.voice,
+                lines.ids[next],
+                lines.seed.wrapping_add(next),
+                lines.settings,
+            )?
+            witness.speech.draft.speak(gpu, two, exact_pack, mut draft)?
+            s.ready.push(witness.speech.t3.Finished { index: next, speech: draft.speech() })
+            open.push(Drafted { index: next, place: place, draft: move draft })
+            next = next + 1
+            tl.add(witness.base.timeline.T3, at)
+            moved = true
+        }
+        let begins = !ahead
+        if s.advance(gpu, sound, lines.conditioning, begins, sounds, announce, tl)? { moved = true }
+        if !moved && !exact_is_there && !open.is_empty() && !s.sound.busy {
+            if !witness.speech.draft.judge(gpu, two, exact_pack, mut open[0].draft)? {
+                s.read_again(gpu, two, exact_pack, mut open[0], tl)?
+            }
+            moved = true
+        }
+        if moved { since = witness.os.Machine.now_ms() } else { gpu.pause(since)? }
+    }
+}
+
+priv fn DraftPlaces.allocate(
+    p: DraftPlaces,
+    gpu: witness.device.Device,
+) -> Vec<witness.device.DevPtr>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let free: Vec<witness.device.DevPtr> = [p.first]
+    gpu.allocate_from(witness.device.OF_PLACES)
+    defer { gpu.allocate_from(0) }
+    for _ in 1..p.count { free.push(gpu.alloc(p.bytes)?) }
+    free
+}
+
+priv fn Schedule.confirm(
+    mut s: Schedule,
+    move line: Drafted,
+    tl: witness.base.timeline.Timeline,
+) -> witness.device.DevPtr {
+    s.confirmed[line.index] = true
+    tl.drafted(
+        line.draft.speech().tokens.len(),
+        line.draft.changed.len(),
+        line.draft.corrected.len(),
+        line.draft.looks,
+        line.draft.looked,
+    )
+    line.place
+}
+
+priv fn Schedule.read_again(
+    mut s: Schedule,
+    gpu: witness.device.Device,
+    two: witness.speech.draft.DraftAndExact,
+    exact: witness.pack.Pack,
+    mut line: Drafted,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let at = tl.now()
+    s.forget(line.index)
+    witness.speech.draft.speak(gpu, two, exact, mut line.draft)?
+    s.ready.push(witness.speech.t3.Finished { index: line.index, speech: line.draft.speech() })
+    tl.add(witness.base.timeline.T3, at)
+}

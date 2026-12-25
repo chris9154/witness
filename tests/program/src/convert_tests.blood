@@ -1,0 +1,294 @@
+namespace program_tests.convert
+
+priv fn speech(name: str, frames: u64, seed: u64) -> str
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError }
+{
+    program_tests.voice.fresh(name, program_tests.stage.recording(frames, seed).view_of())?.0
+}
+
+priv const NOT_FOR: str = "Exact is for the built-in voices. With a voice from a recording the speech is as good, but not byte for byte Chatterbox's\n"
+
+priv fn behind(err: str) -> str { err.replace(NOT_FOR, "") }
+
+test "convert: seed, voice and recording decide the file" {
+    provide { program_tests.stage.Host } {
+        let (one, two) =
+            (speech("from-say-one.wav", 48000, 201)?, speech("from-say-two.wav", 60000, 202)?)
+        let hashes: Vec<str> = []
+        for (name, from, voice, seed) in [
+            ("a", one.clone(), "SpeakerB", "7"),
+            ("again", one.clone(), "SpeakerB", "7"),
+            ("seed", one.clone(), "SpeakerB", "8"),
+            ("other", two.clone(), "SpeakerB", "7"),
+            ("default", one.clone(), "", "7"),
+        ] {
+            let args = [
+                "convert",
+                from.clone(),
+                "--seed",
+                seed.clone(),
+                "-o",
+                program_tests.stage.out("say-${name}"),
+            ].to_vec()
+            if !voice.is_empty() {
+                args.push("--voice")
+                args.push(voice.clone())
+            }
+            let r = program_tests.program.run(
+                "say-${name}",
+                args,
+                program_tests.stage.with(
+                    program_tests.program.short_speech(),
+                    "STANDIN_TAPE",
+                    "${program_tests.stage.dir()}/say-${name}.tape",
+                ),
+            )?
+            assert r.code == 0 && r.out == "${program_tests.stage.out("say-${name}")}\n"
+            let err = behind(r.err)
+            assert err.lines().len() == 2
+                && err.starts_with("Converting ${from}\n")
+                && r.last_line().contains(" seconds of speech in ")
+            assert r.fault() == ""
+            let wav = std.sys.Fs.read(program_tests.stage.out("say-${name}"))?
+            assert program_tests.wav.fault(wav.view_of()) == ""
+            hashes.push(
+                "${program_tests.stage.sha256(wav.view_of())} ${program_tests.program.launches("say-${name}", "")}",
+            )
+        }
+        assert hashes[0] == hashes[1]
+        for i in 2..5 { assert hashes[i] != hashes[0] }
+        for kernel in ["estimator_input", "voc_source"] {
+            let of = [
+                program_tests.program.launches("say-${n}", kernel)
+                for n in ["a", "again", "seed"]
+            ]
+            assert !of[0].is_empty() && of[0] == of[1] && of[0] != of[2]
+        }
+    }
+}
+
+test "convert: a new voice is kept, and a random seed is told" {
+    provide { program_tests.stage.Host } {
+        let from = speech("from-say-new.wav", 48000, 203)?
+        let (recording, pack) = program_tests.voice.new("say-voice.wav", 204)?
+        let r = program_tests.program.run(
+            "say-new",
+            [
+                "convert",
+                from,
+                "--voice",
+                recording.clone(),
+                "-o",
+                program_tests.stage.out("say-new"),
+            ],
+            [],
+        )?
+        assert r.code == 0
+            && r.err.contains("New voice: making the voice pack of ${recording}, once\n")
+            && behind(r.err).starts_with("seed ")
+        assert program_tests.stage.exists(pack) && program_tests.voice.leftovers(pack) == 0
+        assert r.fault() == ""
+    }
+}
+
+priv fn refused(s: str, fine: str, short: str, long: str, o: str) -> Vec<(Vec<str>, i32, str)> {
+    [
+        (["convert", "-o", o.clone()], 2, "witness: give one recording to convert"),
+        (
+            ["convert", fine.clone(), fine.clone(), "-o", o.clone()],
+            2,
+            "witness: give one recording to convert",
+        ),
+        (["convert", fine.clone()], 2, "witness: say which file to make: -o speech.wav"),
+        (
+            ["convert", "${s}/say-nothing.wav", "--seed", "1", "-o", o.clone()],
+            1,
+            "Cannot read ${s}/say-nothing.wav",
+        ),
+        (
+            ["convert", short.clone(), "--seed", "1", "-o", o.clone()],
+            1,
+            "The recording ${short} cannot be converted: it is shorter than 13 ms",
+        ),
+        (
+            ["convert", long.clone(), "--seed", "1", "-o", o.clone()],
+            1,
+            "The recording ${long} is 200 seconds long. In one piece it can be 151 seconds, so cut it in two at a pause",
+        ),
+        (
+            ["convert", fine.clone(), "--seed", "1", "-o", fine.clone()],
+            1,
+            "Already exists: ${fine}. Choose a new output name.",
+        ),
+    ]
+}
+
+test "convert: wrong recordings and options are refused before the card is used" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let fine = speech("from-say-fine.wav", 24000, 205)?
+        let (short, long) =
+            (speech("from-say-short.wav", 300, 1)?, speech("from-say-long.wav", 200 * 24000, 1)?)
+        let o = program_tests.stage.out("say-wrong")
+        let nth = 0u64
+        for (args, code, said) in refused(s, fine, short, long, o) {
+            nth = nth + 1
+            let r = program_tests.program.run("say-wrong-${nth}", args, [])?
+            assert r.err.replace(NOT_FOR, "").lines()[0] == said
+            assert r.code == code && r.started_no_device() && r.out.is_empty()
+        }
+        for option in ["--model=nano", "--exact", "--fast", "--first-soon", "--pace=1"] {
+            let name = option.split("=")[0]
+            let r = program_tests.program.run(
+                "say-wrong${name}", ["convert", fine.clone(), option.clone(), "-o", o.clone()], []
+            )?
+            let said = r.err.lines()[0].clone()
+            assert said.starts_with("witness: convert takes ") && said.contains(name)
+            assert r.code == 2 && r.started_no_device() && r.out.is_empty()
+        }
+        assert !program_tests.stage.exists(o)
+    }
+}
+
+test "convert: too short a recording is refused" {
+    provide { program_tests.stage.Host } {
+        let (from, voice) =
+            (speech("from-say-tiny.wav", 600, 208)?, speech("say-odd.wav", 48480, 209)?)
+        let o = program_tests.stage.out("say-tiny")
+        let r = program_tests.program.run(
+            "say-tiny",
+            ["convert", from.clone(), "--voice", voice, "--seed", "1", "-o", o.clone()],
+            [],
+        )?
+        assert r.code == 1
+            && r.last_line()
+                == "The recording ${from} is too short to convert: 32 ms of speech or less would come out"
+            && r.out.is_empty()
+        assert !program_tests.stage.exists(o)
+    }
+}
+
+test "convert: stopped or failed, it leaves no file" {
+    provide { program_tests.stage.Host } {
+        let from = speech("from-say-stop.wav", 48000, 206)?
+        let o = program_tests.stage.out("say-stop")
+        let r = program_tests.program.start("say-stop", program_tests.program.Options {
+            args: ["convert", from.clone(), "--seed", "1", "-o", o.clone()],
+            env: [("STANDIN_DEVICE_MS", "15"), ("STANDIN_LAUNCH_US", "100")],
+        })?
+        assert r.wait_for_call("launch", 1)
+        r.child.signal(program_tests.proc.TERM)
+        let r = program_tests.program.Run.end(move r)?
+        assert r.code == 143 && r.last_line() == "stopped by SIGTERM" && r.fault() == ""
+        let r = program_tests.program.run(
+            "say-fails",
+            ["convert", from, "--seed", "1", "-o", o.clone()],
+            [("STANDIN_FAIL", "vkQueueSubmit:3"), ("WITNESS_DEVICE", "vulkan")],
+        )?
+        assert r.code == 1
+            && r.err.contains("vkQueueSubmit failed")
+            && r.count("DestroyDevice") == 1
+        assert !program_tests.stage.exists(o)
+        for f in program_tests.stage.names_in(program_tests.stage.dir()) {
+            assert !f.starts_with("say-stop.wav.")
+        }
+    }
+}
+
+test "watermark: prints the original's numbers without a card" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let sound = speech("from-mark-sound.wav", 24000, 207)?
+        let r = program_tests.program.run("mark-yes", ["watermark", sound.clone()], [])?
+        assert r.code == 0
+            && r.out == "1.0\n"
+            && r.err == "${sound} has Perth's watermark (1.0 before rounding)\n"
+            && r.lines.is_empty()
+        let m = "${s}/models-deaf"
+        std.sys.Fs.make_dir_all(m)?
+        std.os.symlink("${s}/models/watermark.cbw", "${m}/watermark.cbw")?
+        let r = program_tests.program.run("mark-without", ["watermark", sound.clone()], [(
+            "WITNESS_MODELS",
+            m.clone(),
+        )])?
+        assert r.code == 1
+            && r.out.is_empty()
+            && r.last_line().starts_with("detector.cbw is not in ${m}. ")
+            && r.last_line().ends_with("witness get detector")
+        let empty = "${s}/models-none"
+        std.sys.Fs.make_dir_all(empty)?
+        let r = program_tests.program.run("mark-none", ["watermark", sound.clone()], [(
+            "WITNESS_MODELS",
+            empty.clone(),
+        )])?
+        assert r.code == 1
+            && r.last_line().starts_with("watermark.cbw is not in ${empty}. ")
+            && r.last_line().ends_with("witness get watermark detector")
+        program_tests.stage.write("${empty}/watermark.cbw", "no pack")?
+        let r = program_tests.program.run("mark-broken", ["watermark", sound.clone()], [(
+            "WITNESS_MODELS",
+            empty.clone(),
+        )])?
+        assert r.code == 1
+            && r.last_line().starts_with("${empty}/watermark.cbw: ")
+            && r.last_line().ends_with(" makes it again: witness get watermark")
+        program_tests.packs.write_detector("${m}/detector.cbw", 0.25)?
+        let r = program_tests.program.run("mark-no", ["watermark", sound.clone()], [(
+            "WITNESS_MODELS",
+            m,
+        )])?
+        assert r.code == 0
+            && r.out == "0.0\n"
+            && r.err == "${sound} does not have Perth's watermark (0.25 before rounding)\n"
+        let silent = program_tests.voice.fresh(
+            "mark-silent.wav",
+            {
+                let w = program_tests.wav.header(24000, 1, 16, 1, 48000)
+                for _ in 0..24000 { w.push_u16_le(0) }
+                w
+            }.view_of(),
+        )?.0
+        let r = program_tests.program.run("mark-silent", ["watermark", silent.clone()], [])?
+        assert r.code == 0
+            && r.out == "nan\n"
+            && r.err == "${silent} is silent, so there is nothing to find\n"
+    }
+}
+
+test "watermark: wrong recordings and options are refused" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let short = speech("from-mark-short.wav", 700, 1)?
+        for (i, args, code, said) in [
+            (
+                0u64,
+                ["watermark"].to_vec(),
+                2i32,
+                "witness: give one recording to look for the watermark in",
+            ),
+            (
+                1,
+                ["watermark", short.clone(), "--seed", "1"].to_vec(),
+                2,
+                "witness: watermark takes no --seed",
+            ),
+            (
+                2,
+                ["watermark", "${s}/mark-nothing.wav"].to_vec(),
+                1,
+                "Cannot read ${s}/mark-nothing.wav",
+            ),
+            (
+                3,
+                ["watermark", short.clone()].to_vec(),
+                1,
+                "Cannot look for the watermark in ${short}: it is shorter than 33 ms",
+            ),
+        ] {
+            let r = program_tests.program.run("mark-wrong-${i}", args, [])?
+            assert r.err.replace(NOT_FOR, "").lines()[0] == said
+            assert r.code == code && r.lines.is_empty() && r.out.is_empty()
+        }
+    }
+}

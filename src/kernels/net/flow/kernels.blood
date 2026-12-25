@@ -1,0 +1,66 @@
+namespace witness.kernels
+
+pub fn flow_kernel(name: str, can: Can) -> Option<Program> {
+    match name {
+        "linear_res" => .Some(flow_linear_res(can)),
+        "qkv" => .Some(flow_qkv(can, name, .Estimator)),
+        "qkv_bias" => .Some(flow_qkv(can, name, .Encoder)),
+        "qkv_parts" => .Some(flow_qkv(can, name, .EstimatorOfSeveralSentences)),
+        "conv3" => .Some(flow_conv3(can, name, false)),
+        "conv3_pair" => .Some(flow_conv3(can, name, true)),
+        "conv1_res" => .Some(flow_conv1_res(can)),
+        "lookahead" => .Some(flow_encoder_conv(can, name, 4, false)),
+        "conv3_res" => .Some(flow_encoder_conv(can, name, 3, false)),
+        "upsample" => .Some(flow_encoder_conv(can, name, 5, true)),
+        "linear_gelu" => .Some(flow_linear_gelu(can)),
+        "linear_act" => .Some(flow_linear_act(can)),
+        "norm256" => .Some(flow_norm(can, name, 256)),
+        "norm256_mish" => .Some(flow_norm(can, name, 256, .Mish)),
+        "norm256_mish_add" => .Some(flow_norm(can, name, 256, .MishPlusTensor)),
+        "norm512" => .Some(flow_norm(can, name, 512)),
+        "norm512_scale" => .Some(flow_norm(can, name, 512, .Scaled)),
+        "normalize192" => .Some(flow_normalize192(can)),
+        "embed" => .Some(flow_embed(can)),
+        "mel_out" => .Some(flow_mel_out(can)),
+        "copy_tile" => .Some(flow_copy_tile(can)),
+        "stretch" => .Some(flow_stretch(can)),
+        "halves" => .Some(flow_halves(can)),
+        "mean_times" => .Some(flow_mean_times(can)),
+        "part_input" => .Some(flow_part_input(can)),
+        "blend" => .Some(flow_blend(can)),
+        "time_table" => .Some(flow_time_table(can)),
+        "estimator_input" => .Some(flow_estimator_input(can)),
+        "project_step" => .Some(flow_project_step(can)),
+        "conv3_parts" => .Some(flow_conv3_parts(can)),
+        "conv1_res_parts" => .Some(flow_conv1_res_parts(can)),
+        "mean_input" => .Some(flow_mean_input(can)),
+        "mean_start" => .Some(flow_mean_start(can)),
+        "mean_step" => .Some(flow_mean_step(can)),
+        "recall" => .Some(flow_recall(can)),
+        _ => flow_attention_kernel(name, can),
+    }
+}
+
+priv fn flow_attention_kernel(name: str, can: Can) -> Option<Program> {
+    for (rows, most_frames, long) in [
+        (16u32, 992u32, FlowLong.Never),
+        (8, 2016, FlowLong.Never),
+        (4, 2560, FlowLong.Both),
+        (2, 8064, FlowLong.Always),
+    ] {
+        let kind = if name == "attention${rows}" {
+            FlowKeys.OwnAll
+        } else if name == "attention_rel${rows}" {
+            FlowKeys.WithPositions
+        } else if name == "attention_half${rows}" {
+            FlowKeys.BehindKeptVoice
+        } else if name == "attention_parts${rows}" && long == .Never {
+            FlowKeys.OfSeveralSentences
+        } else {
+            continue
+        }
+        let rows_at_once = flow_rows_at_once(can, rows, most_frames)
+        return .Some(flow_attention(can, name, rows, most_frames, rows_at_once, kind, long))
+    }
+    .None
+}

@@ -1,0 +1,127 @@
+namespace witness.kernels
+
+@derive(Copy, Eq)
+pub enum Num { Bool, I8, U8, I16, U16, I32, U32, I64, U64, F16, F32 }
+
+@derive(Copy, Eq)
+pub struct Type { num: Num, n: u32 }
+
+pub const BOOL: Type = Type { num: .Bool, n: 1 }
+pub const I8: Type = Type { num: .I8, n: 1 }
+pub const U8: Type = Type { num: .U8, n: 1 }
+pub const I16: Type = Type { num: .I16, n: 1 }
+pub const U16: Type = Type { num: .U16, n: 1 }
+pub const I32: Type = Type { num: .I32, n: 1 }
+pub const U32: Type = Type { num: .U32, n: 1 }
+pub const I64: Type = Type { num: .I64, n: 1 }
+pub const U64: Type = Type { num: .U64, n: 1 }
+pub const F16: Type = Type { num: .F16, n: 1 }
+pub const F32: Type = Type { num: .F32, n: 1 }
+
+pub fn Type.by(t: Type, n: u32) -> Type { Type { num: t.num, n: n } }
+
+fn Num.name(n: Num) -> str {
+    match n {
+        .Bool => "BOOL",
+        .I8 => "I8",
+        .U8 => "U8",
+        .I16 => "I16",
+        .U16 => "U16",
+        .I32 => "I32",
+        .U32 => "U32",
+        .I64 => "I64",
+        .U64 => "U64",
+        .F16 => "F16",
+        .F32 => "F32",
+    }
+}
+
+pub fn Type.name(t: Type) -> str {
+    if t.n == 1 { t.num.name() } else { "${t.num.name()} x ${t.n}" }
+}
+
+fn Num.bytes(n: Num) -> u32 {
+    match n {
+        .Bool => 0,
+        .I8 | .U8 => 1,
+        .I16 | .U16 | .F16 => 2,
+        .I32 | .U32 | .F32 => 4,
+        .I64 | .U64 => 8,
+    }
+}
+
+pub fn Type.bytes(t: Type) -> u32 { t.num.bytes() * t.n }
+
+fn Type.is_float(t: Type) -> bool { t.num is .F16 | .F32 }
+
+fn Type.is_signed(t: Type) -> bool { t.num is .I8 | .I16 | .I32 | .I64 }
+
+fn Type.unsigned(t: Type) -> Type {
+    Type {
+        num: match t.num {
+            .I8 => .U8,
+            .I16 => .U16,
+            .I32 => .U32,
+            .I64 => .U64,
+            _ => t.num,
+        },
+        n: t.n,
+    }
+}
+
+fn Type.is_int(t: Type) -> bool { !t.is_float() && !(t.num is .Bool) }
+
+@derive(Copy)
+pub struct V { ids: [u32; 4], t: Type }
+
+@derive(Copy)
+pub struct Var { ids: [u32; 4], t: Type }
+
+const CHUNK_WIDTH: u32 = 4
+
+fn chunks(n: u32) -> u32 { (n + CHUNK_WIDTH - 1) / CHUNK_WIDTH }
+
+@derive(Copy)
+pub struct Ptr {
+    shared: bool,
+    id: u32,
+    from: u32,
+    t: Type,
+    own: Type,
+    fixed: bool = false,
+    coherent: bool = false,
+}
+
+@derive(Copy)
+pub struct Can {
+    pub subgroups_of_32: bool,
+    pub float16: bool,
+    pub fused: bool,
+    pub preserves_denormals: bool,
+    pub rounds_even: bool,
+    pub preserves_nan: bool,
+    pub shared_bytes: u32,
+    pub threads: u32,
+    pub own_exp2: bool = false,
+    pub is_metal: bool = false,
+    pub own_rsqrt: bool = false,
+}
+
+pub fn Can.least() -> Can {
+    Can {
+        subgroups_of_32: false,
+        float16: false,
+        fused: false,
+        preserves_denormals: false,
+        rounds_even: false,
+        preserves_nan: false,
+        shared_bytes: 32768,
+        threads: 512,
+    }
+}
+
+fn chunk_type(t: Type, c: u32) -> Type {
+    Type { num: t.num, n: std.num.min(t.n - c * CHUNK_WIDTH, CHUNK_WIDTH) }
+}
+
+fn scalar(id: u32, t: Type) -> V { V { ids: [id, 0, 0, 0], t: t } }

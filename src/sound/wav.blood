@@ -1,0 +1,54 @@
+namespace witness.sound.wav
+
+pub const RATE: u32 = 24000
+pub const HEADER: u64 = 44
+
+@inline
+pub fn sample(x: f32) -> i16 {
+    let full_scale_of_32_bits = 2147483648.0
+    let v = x.to_f64() * full_scale_of_32_bits
+    if v >= full_scale_of_32_bits { return 32767 }
+    let is_negative_full_or_nan = !(v > -full_scale_of_32_bits)
+    if is_negative_full_or_nan { return -32768 }
+    let rounded = v.round_ties_even().to_i64()
+    (rounded >> 16).to_i16()
+}
+
+pub fn put_samples(mut out: std.bytes.Bytes, xs: [f32]) -> () {
+    for x in xs { out.push_u16_le(sample(x).to_u16()) }
+}
+
+pub fn put_floats(mut out: std.bytes.Bytes, xs: [f32]) -> () {
+    for x in xs { out.push_u32_le(std.f32.to_bits(x)) }
+}
+
+pub fn put_silence(mut out: std.bytes.Bytes, samples: u64) -> () {
+    for _ in 0..samples { out.push_u16_le(0) }
+}
+
+pub fn header(samples: u64) -> std.bytes.Bytes {
+    let sound_bytes = (2 * samples).to_u32()
+    let out = std.bytes.Bytes.with_capacity(HEADER)
+    out.push_str("RIFF")
+    out.push_u32_le((2 * samples + HEADER - 8).to_u32())
+    out.push_str("WAVEfmt ")
+    let format_bytes = 16u32
+    let pcm = 1u16
+    let channels = 1u16
+    let bytes_per_frame = 2u16
+    out.push_u32_le(format_bytes)
+    out.push_u16_le(pcm)
+    out.push_u16_le(channels)
+    out.push_u32_le(RATE)
+    out.push_u32_le(RATE * bytes_per_frame.to_u32())
+    out.push_u16_le(bytes_per_frame)
+    out.push_u16_le(8 * bytes_per_frame)
+    out.push_str("data")
+    out.push_u32_le(sound_bytes)
+    out
+}
+
+const LARGEST_32_BIT_SIZE: u64 = 4294967295
+pub const MOST: u64 = (LARGEST_32_BIT_SIZE - HEADER + 8) / 2
+
+pub fn seconds(samples: u64) -> f64 { samples.to_f64() / RATE.to_f64() }

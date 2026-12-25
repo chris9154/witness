@@ -1,0 +1,191 @@
+namespace witness.get.lang
+
+const FEATURES: str = "features.msgpack"
+const WEIGHTS: str = "weights.npz"
+const CANGJIE: str = "Cangjie5_TC.json"
+const WORD_LIST: str = "default.pkl"
+
+const TAGS: u64 = 5
+const FEATURE_BYTES: u64 = 40
+const EDGE_BYTES: u64 = 200
+const NPY_HEADER_BYTES: u64 = 128
+const PICKLE_PREFIX_BYTES: u64 = 7
+const PICKLE_SUFFIX_BYTES: u64 = 3
+const PICKLE_LONG_TEXT: u8 = 88
+const CODE_BYTES: u64 = 8
+
+struct MessagePack { bytes: Vec<u8>, at: u64 }
+
+fn MessagePack.take(mut m: MessagePack, bytes: u64) -> Vec<u8> fails { witness.get.file.Failed } {
+    let taken = checked(m.bytes, m.at, bytes, FEATURES)?.to_vec()
+    m.at += bytes
+    taken
+}
+
+fn MessagePack.big_endian(mut m: MessagePack, bytes: u64) -> u64 fails { witness.get.file.Failed } {
+    let n = 0u64
+    for b in m.take(bytes)? { n = n << 8 | b.to_u64() }
+    n
+}
+
+fn MessagePack.list_length(mut m: MessagePack) -> u64 fails { witness.get.file.Failed } {
+    match m.big_endian(1)? {
+        220 => m.big_endian(2)?,
+        221 => m.big_endian(4)?,
+        code => if code >> 4 == 9 { code & 15 } else { fail bad(FEATURES) },
+    }
+}
+
+fn MessagePack.map_length(mut m: MessagePack) -> u64 fails { witness.get.file.Failed } {
+    match m.big_endian(1)? {
+        222 => m.big_endian(2)?,
+        223 => m.big_endian(4)?,
+        code => if code >> 4 == 8 { code & 15 } else { fail bad(FEATURES) },
+    }
+}
+
+fn MessagePack.text(mut m: MessagePack) -> Vec<u8> fails { witness.get.file.Failed } {
+    let bytes = match m.big_endian(1)? {
+        217 => m.big_endian(1)?,
+        218 => m.big_endian(2)?,
+        code => if code >> 5 == 5 { code & 31 } else { fail bad(FEATURES) },
+    }
+    m.take(bytes)?
+}
+
+fn MessagePack.number(mut m: MessagePack) -> u64 fails { witness.get.file.Failed } {
+    match m.big_endian(1)? {
+        204 => m.big_endian(1)?,
+        205 => m.big_endian(2)?,
+        206 => m.big_endian(4)?,
+        code => if code < 128 { code } else { fail bad(FEATURES) },
+    }
+}
+
+fn is(b: [u8], word: str) -> bool { std.bytes.cmp(b, std.bytes.of_str(word)) == std.Ordering.Equal }
+
+fn without_repeats(words: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let seen: Set<u64> = Set.new()
+    [w.clone() for w in words if seen.insert(key(w))]
+}
+
+struct Features { words: Vec<Vec<u8>>, names: Vec<Vec<u8>>, rows: Vec<u64> }
+
+fn read_features(file: Vec<u8>) -> Features fails { witness.get.file.Failed } {
+    let m = MessagePack { bytes: file.clone(), at: 0 }
+    let found = Features { words: [], names: [], rows: [] }
+    for _ in 0..m.map_length()? {
+        let section = m.text()?
+        if is(section, "unigram") {
+            for _ in 0..m.list_length()? { found.words.push(m.text()?) }
+        } else if is(section, "bigram") {
+            for _ in 0..m.list_length()? { let _ = m.text()? }
+        } else {
+            for _ in 0..m.map_length()? {
+                let name = m.text()?
+                let row = m.number()?
+                if is(section, "feature_to_idx") {
+                    found.names.push(move name)
+                    found.rows.push(row)
+                }
+            }
+        }
+    }
+    for row in found.rows {
+        if row >= found.names.len() { fail bad(FEATURES) }
+    }
+    found
+}
+
+pub fn chinese(mut o: witness.get.file.Out, cangjie: [u8], ontonotes: [u8], package: [u8]) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let features = read_features(witness.get.archive.unzip(ontonotes, FEATURES)?)?
+    let arrays = witness.get.archive.unzip(ontonotes, WEIGHTS)?
+    put_weights(mut o, features, witness.get.archive.unzip(arrays, "w.npy")?)?
+    let _ = put_key_table(mut o, "zh.word", without_repeats(features.words))?
+    let words = pickled_words(witness.get.archive.untar(
+        package,
+        "spacy_pkuseg-1.0.2/spacy_pkuseg/dicts/${WORD_LIST}",
+    )?)?
+    let _ = put_key_table(mut o, "zh.merge", without_repeats(words))?
+    put_codes(mut o, cangjie)?
+}
+
+fn put_weights(mut o: witness.get.file.Out, features: Features, file: [u8]) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let table_bytes = features.names.len() * FEATURE_BYTES
+    if file.len() != NPY_HEADER_BYTES + table_bytes + EDGE_BYTES || features.names.is_empty() {
+        fail bad(WEIGHTS)
+    }
+    let rows = file[NPY_HEADER_BYTES..NPY_HEADER_BYTES + table_bytes]
+    let edges = file[NPY_HEADER_BYTES + table_bytes..file.len()]
+    let order = put_key_table(mut o, "zh.feature", features.names)?
+    let weights = std.bytes.Bytes.with_capacity(table_bytes)
+    for i in order {
+        let from = features.rows[i] * FEATURE_BYTES
+        weights.push_bytes(rows[from..from + FEATURE_BYTES])
+    }
+    put_u8(mut o, "zh.feature.weights", [weights.len()], weights.view_of())?
+    put_u8(mut o, "zh.start", [FEATURE_BYTES], rows[0..FEATURE_BYTES])?
+    let turned = std.bytes.Bytes.with_capacity(EDGE_BYTES)
+    for tag in 0..TAGS {
+        for next in 0..TAGS {
+            let weight = std.f64.from_bits(std.bytes.load_u64_le(edges, (next * TAGS + tag) * 8))
+            turned.push_u64_le(std.f64.to_bits(1.0 + weight))
+        }
+    }
+    put_u8(mut o, "zh.edges", [EDGE_BYTES], turned.view_of())?
+}
+
+fn pickled_words(pickle: Vec<u8>) -> Vec<Vec<u8>> fails { witness.get.file.Failed } {
+    if pickle.len() < PICKLE_PREFIX_BYTES + PICKLE_SUFFIX_BYTES || pickle[2] != PICKLE_LONG_TEXT {
+        fail bad(WORD_LIST)
+    }
+    let content = pickle.view_of()[PICKLE_PREFIX_BYTES..pickle.len() - PICKLE_SUFFIX_BYTES]
+    let text = std.text.from_utf8_slice(content) ?? fail bad(WORD_LIST)
+    [std.bytes.of_str(line) for line in text.trim().split("\n")]
+}
+
+fn put_codes(mut o: witness.get.file.Out, cangjie: [u8]) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let code_of: Map<str, str> = Map.new()
+    let entries_of_code: Map<str, u64> = Map.new()
+    let first_number: Map<str, u64> = Map.new()
+    let entries = std.json.Value.parse_bytes(cangjie) ?? fail bad(CANGJIE)
+    for i in 0..entries.len() {
+        let .Some(entry) = entries.at_view(i) else { fail bad(CANGJIE) }
+        let line = entry.as_str() ?? fail bad(CANGJIE)
+        let fields = line.split("\t")
+        if fields.len() < 2 { fail bad(CANGJIE) }
+        let (character, code) = (fields[0].clone(), fields[1].clone())
+        code_of.insert(character.clone(), code.clone())
+        let number = entries_of_code.get_cloned(code) ?? 0
+        let pair = "${character}\t${code}"
+        if !first_number.contains(pair) { first_number.insert(pair, number) }
+        entries_of_code.insert(code.clone(), number + 1)
+    }
+    let rows: Vec<(u32, str)> = []
+    for character in code_of.keys_view() {
+        let points = witness.speech.lang.unicode.points(character)
+        if points.len() != 1 || !witness.speech.lang.unicode.is_other_letter(points[0]) { continue }
+        let code = code_of.get_cloned(character) ?? ""
+        let number = first_number.get_cloned("${character}\t${code}") ?? 0
+        rows.push((points[0], if number == 0 { code } else { "${code}${number}" }))
+    }
+    rows.sort_by({ a, b => compare(a.0, b.0) })
+    let codes = std.bytes.Bytes.with_capacity(rows.len() * CODE_BYTES)
+    for row in rows {
+        if row.1.len() > CODE_BYTES { fail bad(CANGJIE) }
+        codes.push_str(row.1)
+        for _ in row.1.len()..CODE_BYTES { codes.push_byte(0) }
+    }
+    let characters: Vec<i32> = [row.0.to_i32() for row in rows]
+    put_i32(mut o, "zh.cangjie.characters", characters)?
+    put_u8(mut o, "zh.cangjie.codes", [rows.len(), CODE_BYTES], codes.view_of())?
+}

@@ -1,0 +1,291 @@
+namespace witness.cpu.t3
+
+fn check_attend(a: witness.cpu.raw.Words, s: Steps, w: u64, layer: u64, h: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    slice_of(s, qkv_lines(w, h, s.size), s.normed, room)
+    let cap = a.int(ARG_CAP)
+    let kv = a.ptr(ARG_CACHE) + layer * cap * 16384
+    let first = a.int(ARG_PROMPT) + s.from - 1
+    for g in 0..(s.lanes + 31) / 32 { witness.cpu.raw.clear(room + QUERIES_AT + g * 8192, 2048) }
+    for lane in 0..s.lanes {
+        let made = span(room + lane * 768, 192)
+        let (r, pos) = (lane / s.count, first + lane % s.count)
+        let rope = span(a.ptr(ARG_ROPE) + pos * 256, 64)
+        write(room + QUERIES_AT + lane / 32 * 8192 + lane % 32 * 4, 2017)
+            .read_span(made)
+            .read_span(rope)
+            .run(witness.cpu.raw.Raw.entry(turn_body, b"\0", NOTHING), [0, 32, 6])
+        write(cache_k(kv, cap, h, r) + (pos / 32 * 2048 + pos % 32) * 4, 2017)
+            .read_span(made)
+            .read_span(rope)
+            .run(witness.cpu.raw.Raw.entry(turn_body, b"\0", NOTHING), [2, 32, 6])
+        write(cache_v(kv, cap, h, r) + pos * 256, 64)
+            .read_span(made)
+            .run(witness.cpu.raw.Raw.entry(value_body, b"\0", NOTHING), [4, 6])
+        if a.ptr(ARG_SMALL_PAST) != 0 {
+            keep(
+                past_of(a.ptr(ARG_SMALL_PAST), cap, layer, h, r),
+                cap,
+                pos,
+                cache_k(kv, cap, h, r) + (pos / 32 * 2048 + pos % 32) * 4,
+                32,
+                cache_v(kv, cap, h, r) + pos * 256,
+            )
+        }
+    }
+    attend_lanes(
+        s,
+        first,
+        h,
+        [cache_k(kv, cap, h, 0), cache_k(kv, cap, h, 1)],
+        [cache_v(kv, cap, h, 0), cache_v(kv, cap, h, 1)],
+        room,
+    )
+}
+
+fn attend_lanes(s: Steps, first: u64, h: u64, keys: [u64; 2], values: [u64; 2], room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let e = room + SCORES_AT
+    for g in 0..(s.lanes + 31) / 32 {
+        let ends: [[u64; 32]; 2] = [[0; 32]; 2]
+        let length = [0u64, 0]
+        for l in 0..32 {
+            let lane = g * 32 + l
+            if lane >= s.lanes { continue }
+            let r = lane / s.count
+            ends[r][l] = first + lane % s.count + 1
+            length[r] = std.num.max(length[r], ends[r][l])
+        }
+        let tiles = (std.num.max(length[0], length[1]) + 31) / 32
+        let one = witness.cpu.native.is_arm() && length[0] > 0 && length[1] > 0 && tiles <= 64
+        if one {
+            let other = e + tiles * 4096
+            scores(e, room + QUERIES_AT + g * 8192, keys[0], tiles)
+            scores(other, room + QUERIES_AT + g * 8192, keys[1], tiles)
+            let both = ends[0]
+            let second = s.count - g * 32
+            for l in second..32 { both[l] = ends[1][l] }
+            write(e, tiles * 1024)
+                .read(other, tiles * 1024)
+                .run(witness.cpu.raw.Raw.entry(columns_from_body, b"\0", NOTHING), [second])
+            shares(e, tiles * 32, both)
+        }
+        for r in 0..2 {
+            if length[r] == 0 { continue }
+            if !one {
+                let tiles = (length[r] + 31) / 32
+                scores(e, room + QUERIES_AT + g * 8192, keys[r], tiles)
+                shares(e, tiles * 32, ends[r])
+            }
+            witness.cpu.product.product(
+                room + HEARD_AT,
+                e,
+                values[r],
+                64,
+                16,
+                4,
+                witness.cpu.product.Order { k: length[r], start: 0, main: length[r] },
+            )
+            for l in 0..32 {
+                if ends[r][l] > 0 {
+                    write(input_at(s.heard, DIM, s, h * 64, g * 32 + l), stride(64, s))
+                        .read(room + HEARD_AT + l * 4, 2017)
+                        .run(witness.cpu.raw.Raw.entry(lane_to_lane_body, b"\0", NOTHING), [s.wide])
+                }
+            }
+        }
+    }
+}
+
+fn scores(e: u64, q: u64, keys: u64, tiles: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    witness.cpu.product.products(e, q, keys, 32, 16, 2, tiles, 2048, witness.cpu.product.Order {
+        k: 64,
+        start: 0,
+        main: 64,
+    })
+}
+
+fn columns_from_body(mut e: [f32], other: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let first_column = p[0]
+    for k in 0..e.len() / 32 {
+        let (to, from) = (k * 32 + first_column, k * 32 + 32)
+        for i in to..from { e[i] = other[i] }
+    }
+}
+
+fn shares(e: u64, rows: u64, ends: [u64; 32]) -> () needs { witness.cpu.kernels.Kernels } {
+    if witness.cpu.native.is_arm() {
+        if rows <= 2048 {
+            let all = rows
+            for l in 0..32 {
+                if ends[l] > 0 { all = std.num.min(all, ends[l] / 32 * 32) }
+            }
+            let (last, rest) = (e + all * 128, (rows - all) * 32)
+            let less = e + rows * 128
+            let sums = less + 128
+            witness.cpu.raw.copy(less, e, 32)
+            write(last, rest)
+                .read(less, 32)
+                .run(witness.cpu.raw.Raw.entry(unseen_body, b"\0", NOTHING), seen_from(ends, all))
+            witness.cpu.native.greatest(e, rows, less)
+            witness.cpu.raw.clear(sums, 1024)
+            witness.cpu.native.exps_less(e, all * 32, less, sums)
+            witness.cpu.native.exps_less(last, rest, less, 0)
+            write(last, rest).run(
+                witness.cpu.raw.Raw.entry(unseen_body, b"\0", NOTHING), seen_from(ends, all)
+            )
+            write(sums, 1024)
+                .read(last, rest)
+                .run(witness.cpu.raw.Raw.entry(add_rows_body, b"\0", NOTHING), [])
+            write(e, rows * 32)
+                .read(sums, 1024)
+                .run(witness.cpu.raw.Raw.entry(witness.cpu.flow.shares_body, b"\0", NOTHING), [
+                    rows,
+                ])
+            return
+        }
+    }
+    write(e, rows * 32).run(witness.cpu.raw.Raw.entry(mask_body, b"\0", NOTHING), ends)
+    write(e, rows * 32).run(
+        witness.cpu.raw.Raw.entry(witness.cpu.flow.short_softmax_body, b"\0", NOTHING), [rows]
+    )
+}
+
+fn seen_from(ends: [u64; 32], all: u64) -> [u64; 32] {
+    let seen = ends
+    for l in 0..32 {
+        seen[l] = if ends[l] == 0 { std.u64.MAX } else { ends[l] - all }
+    }
+    seen
+}
+
+fn unseen_body(mut e: [f32], with: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for k in 0..e.len() / 32 {
+        for l in 0..32 {
+            if k >= p[l] {
+                e[k * 32 + l] = if with.len() > 0 { with[l] } else { 0.0 }
+            }
+        }
+    }
+}
+
+fn add_rows_body(mut sums: [f32], e: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let i = 0u64
+    while i < e.len() {
+        (at(sums, i % 1024) + at(e, i)).store_slice(mut sums, i % 1024)
+        i = i + 8
+    }
+}
+
+fn lane_to_lane_body(mut out: [f32], v: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let width = p[0]
+    for i in 0..64 { out[i * width] = v[i * 32] }
+}
+
+fn check_gate(s: Steps, w: u64, slice: u64, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    slice_of(s, gate_lines(w, slice, s.size), s.normed, room)
+    if witness.cpu.native.is_arm() {
+        let e = room + FOUR_CHAINS_AT
+        write(e, s.lanes * 128)
+            .read(room, s.lanes * 256)
+            .run(witness.cpu.raw.Raw.entry(gates_body, b"\0", NOTHING), [])
+        witness.cpu.native.exps_less(e, s.lanes * 128, 0, 0)
+        for lane in 0..s.lanes {
+            write(input_at(s.hidden, 4096, s, slice * 128, lane), stride(128, s))
+                .read(room + lane * 1024, 256)
+                .read(e + lane * 512, 128)
+                .run(witness.cpu.raw.Raw.entry(gated_body, b"\0", NOTHING), [s.wide])
+        }
+        return
+    }
+    for lane in 0..s.lanes {
+        write(input_at(s.hidden, 4096, s, slice * 128, lane), stride(128, s))
+            .read(room + lane * 1024, 256)
+            .run(witness.cpu.raw.Raw.entry(gate_lane_body, b"\0", NOTHING), [s.wide])
+    }
+}
+
+fn gates_body(mut out: [f32], v: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..out.len() / 4 {
+        for l in 0..4 { out[i * 4 + l] = 0.0 - v[i * 8 + l] }
+    }
+}
+
+fn gated_body(mut out: [f32], v: [f32], e: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let width = p[0]
+    for i in 0..32 {
+        for l in 0..4 {
+            out[(i * 4 + l) * width] = v[i * 8 + l] / (e[i * 4 + l] + 1.0) * v[i * 8 + 4 + l]
+        }
+    }
+}
+
+fn gate_lane_body(mut out: [f32], v: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let width = p[0]
+    let (x, gate) = ([0.0f32; 128], [0.0f32; 128])
+    for i in 0..32 {
+        for l in 0..4 { x[i * 4 + l] = v[i * 8 + l] }
+    }
+    witness.cpu.math.silus(mut gate, x, [])
+    for i in 0..32 {
+        for l in 0..4 { out[(i * 4 + l) * width] = gate[i * 4 + l] * v[i * 8 + 4 + l] }
+    }
+}
+
+fn logits_at(s: Steps, lane: u64) -> u64 {
+    s.logits + (lane % s.count * 2 + lane / s.count) * VOCAB * 4
+}
+
+fn check_slice(s: Steps, w: u64, slice: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    slice_of(
+        s,
+        lines_in(w, 2048 + slice * 262144, HEAD_SCALES_AT + slice * 4096, 256, DIM, 0, s.size),
+        s.normed,
+        room,
+    )
+    for lane in 0..s.lanes {
+        witness.cpu.raw.copy(logits_at(s, lane) + slice * 1024, room + lane * 1024, 256)
+    }
+}
+
+fn check_last_two(s: Steps, w: u64, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    for lane in 0..s.lanes {
+        write(logits_at(s, lane) + 8192 * 4, 2)
+            .read(floats(last_two_at(w, s.size), 2048, room, s.size), 2048)
+            .read(input_at(s.normed, DIM, s, 0, lane), stride(DIM, s))
+            .run(witness.cpu.raw.Raw.entry(last_two_body, b"\0", NOTHING), [s.wide])
+    }
+}
+
+fn last_two_body(mut out: [f32], w: [f32], x: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let width = p[0]
+    for o in 0..2 {
+        let s: [f32; 16] = [0.0; 16]
+        for i in 0..64 {
+            for t in 0..16 {
+                let k = i / 4 * 64 + t * 4 + i % 4
+                s[t] = std.f32.fma(w[k * 2 + o], x[k * width], s[t])
+            }
+        }
+        let sum = s[0]
+        for t in 1..16 { sum = sum + s[t] }
+        out[o] = sum
+    }
+}
+
+fn check_choose(a: witness.cpu.raw.Words, s: Steps, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    for i in 0..s.count {
+        if has_stopped(a) { return }
+        let one = a
+        one.w[ARG_STEP] = (s.from + i).to_u32()
+        process_logits(one, 0, VOCAB, a.ptr(ARG_TRACE) + i * 2 * VOCAB * 4)
+        if float(a.int(ARG_TAIL)) > 0.0 { rank(one, room) }
+        sample(one, room, plain(s.size))
+    }
+}

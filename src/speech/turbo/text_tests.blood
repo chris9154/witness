@@ -1,0 +1,32 @@
+namespace witness.speech.turbo.text
+
+@derive(std.Json)
+priv struct Row { text: str, norm: str, ids: Vec<i32> }
+
+priv fn rows() -> Vec<Row>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed }
+{
+    let all = std.json.decode<Vec<Row>>(std.sys.Fs.read_text("tests/data/turbo_text.json")?)?
+    assert all.len() > 400
+    all
+}
+
+test "Turbo text: cleaned like the original" {
+    provide { std.sys.Host } {
+        for r in rows()? { assert clean(r.text) == r.norm }
+    }
+}
+
+@tag("models")
+test "Turbo text: tokens of the original" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.os.Io } {
+            if !witness.device.has_weights(["turbo_words.cbw"]) { return () }
+            let words = witness.pack.open("${witness.os.places.models()}/turbo_words.cbw")?
+            defer words.close()
+            let t = load(words)?
+            for r in rows()? { assert tokens(t, r.text) == r.ids }
+        }
+    }
+}

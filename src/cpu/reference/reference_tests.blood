@@ -1,0 +1,5 @@
+namespace witness.cpu.reference
+
+pub fn sin_turns(x: simd<f32, 8>) -> simd<f32, 8> { eight(x, { v => turn_one(v, false) }) }
+
+pub fn cos_turns(x: simd<f32, 8>) -> simd<f32, 8> { eight(x, { v => turn_one(v, true) }) }

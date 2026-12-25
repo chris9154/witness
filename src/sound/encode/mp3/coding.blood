@@ -1,0 +1,311 @@
+namespace witness.sound.encode.mp3
+
+struct Coding {
+    gain: u64,
+    is_coarse: bool,
+    scale: Vec<u64>,
+    scale_bits: [u64; 4],
+    quantized: Vec<u64>,
+    pairs: u64,
+    end_of_quads: u64,
+    tables: [u64; 3],
+    regions: [u64; 2],
+    has_plain_quads: bool,
+    bits: u64,
+}
+
+fn bands_by_scale_size(block: witness.sound.encode.Block) -> [u64; 4] {
+    if block == .Short { [9, 9, 9, 9] } else { [6, 5, 5, 5] }
+}
+
+const GAIN_OF_ONE: i64 = 210
+const MASKED: i64 = 1000
+
+struct Steps { wanted: Vec<i64>, gain: i64 }
+
+fn wanted_steps(g: witness.sound.encode.Spectrum, bands_without_scale: u64, offset: f64) -> Steps {
+    let n = g.starts.len() - 1
+    let factor = std.f64.exp2(offset)
+    let wanted = Vec.filled(n, MASKED)
+    let gain: i64 = 0
+    for b in 0..n {
+        let noise = g.allowed_noise[b] * factor
+        if g.is_masked(b, noise) { continue }
+        wanted[b] = std.num.max(g.quarter_steps(b, noise) + GAIN_OF_ONE, 0)
+        gain = std.num.max(gain, wanted[b])
+    }
+    for b in n - bands_without_scale..n { gain = std.num.min(gain, wanted[b] + 6) }
+    Steps { wanted: move wanted, gain: std.num.min(gain, 255) }
+}
+
+fn attempt(
+    t: Tables,
+    g: witness.sound.encode.Spectrum,
+    block: witness.sound.encode.Block,
+    offset: f64,
+) -> Coding {
+    let bands_without_scale = if block == .Short { WINDOWS } else { 1 }
+    let steps = wanted_steps(g, bands_without_scale, offset)
+    let scaled_bands = g.starts.len() - 1 - bands_without_scale
+    let c = Coding {
+        gain: steps.gain.to_u64(),
+        is_coarse: false,
+        scale: Vec.filled(g.starts.len() - 1, 0),
+        scale_bits: [0; 4],
+        quantized: Vec.filled(FRAME, 0),
+        pairs: 0,
+        end_of_quads: 0,
+        tables: [0; 3],
+        regions: [0; 2],
+        has_plain_quads: false,
+        bits: 0,
+    }
+    c.choose_scales(steps, scaled_bands, block)
+    let end = c.quantize(g, steps)
+    c.drop_scales_of_empty_bands(g, scaled_bands)
+    c.count_scale_bits(block)
+    let end_of_pairs = c.count_quads(t, end)
+    let costs = PairCosts.of(t, g, c.quantized.view_of(), end_of_pairs)
+    c.choose_tables(costs, block)
+    c
+}
+
+fn Coding.choose_scales(
+    mut c: Coding,
+    s: Steps,
+    scaled_bands: u64,
+    block: witness.sound.encode.Block,
+) {
+    let bands_with_4_bits = if block == .Short { 18 } else { 11 }
+    for b in 0..scaled_bands {
+        let most_fine_steps = if b < bands_with_4_bits { 30 } else { 14 }
+        if s.gain - s.wanted[b] > most_fine_steps { c.is_coarse = true }
+    }
+    let unit = c.scale_unit()
+    for b in 0..scaled_bands {
+        if s.wanted[b] < s.gain {
+            let most = if b < bands_with_4_bits { 15 } else { 7 }
+            let scale = (s.gain - s.wanted[b] + unit - 1) / unit
+            c.scale[b] = std.num.min(scale, most).to_u64()
+        }
+    }
+}
+
+fn Coding.scale_unit(c: Coding) -> i64 {
+    if c.is_coarse { 4 } else { 2 }
+}
+
+fn Coding.quantize(mut c: Coding, g: witness.sound.encode.Spectrum, s: Steps) -> u64 {
+    let end: u64 = 0
+    for b in 0..g.starts.len() - 1 {
+        if s.wanted[b] == MASKED { continue }
+        let quarter_steps = s.gain - GAIN_OF_ONE - c.scale_unit() * c.scale[b].to_i64()
+        let step = witness.sound.encode.step_scale(quarter_steps)
+        for i in g.starts[b]..g.starts[b + 1] {
+            c.quantized[i] = g.quantized(i, step)
+            if c.quantized[i] > 0 { end = i + 1 }
+        }
+    }
+    end
+}
+
+fn Coding.drop_scales_of_empty_bands(
+    mut c: Coding,
+    g: witness.sound.encode.Spectrum,
+    scaled_bands: u64,
+) {
+    for b in 0..scaled_bands {
+        let is_empty = true
+        for i in g.starts[b]..g.starts[b + 1] { is_empty = is_empty && c.quantized[i] == 0 }
+        if is_empty { c.scale[b] = 0 }
+    }
+}
+
+fn Coding.count_scale_bits(mut c: Coding, block: witness.sound.encode.Block) {
+    let b: u64 = 0
+    let part: u64 = 0
+    for bands in bands_by_scale_size(block) {
+        let most: u64 = 0
+        for _ in 0..bands {
+            most = std.num.max(most, c.scale[b])
+            b += 1
+        }
+        while 1u64 << c.scale_bits[part] <= most { c.scale_bits[part] += 1 }
+        c.bits += bands * c.scale_bits[part]
+        part += 1
+    }
+}
+
+const LARGEST_IN_PAIR_CODE: u64 = 15
+
+@inline
+fn Tables.pair_code(t: Tables, table: u64, x: u64, y: u64) -> u32 {
+    let low = std.num.min(x, LARGEST_IN_PAIR_CODE)
+    let high = std.num.min(y, LARGEST_IN_PAIR_CODE)
+    t.pair_codes[table][low | high << 4]
+}
+
+fn length_of(code: u32) -> u64 { (code & 31).to_u64() }
+
+fn put_code(mut w: witness.sound.encode.Bits, code: u32) {
+    w.put((code >> 5).to_u64(), length_of(code))
+}
+
+fn quad_at(quantized: [u64], at: u64) -> u64 {
+    let v = 0u64
+    for k in 0..4 {
+        if at + k < FRAME && quantized[at + k] > 0 { v = v | 8u64 >> k }
+    }
+    v
+}
+
+fn Coding.count_quads(mut c: Coding, t: Tables, end: u64) -> u64 {
+    let even_end = (end + 1) / 2 * 2
+    let end_of_pairs = even_end
+    while end_of_pairs >= 4 && has_only_ones(c.quantized[end_of_pairs - 4..end_of_pairs]) {
+        end_of_pairs = end_of_pairs - 4
+    }
+    let (coded_bits, plain_bits) = (0u64, 0u64)
+    let i = end_of_pairs
+    while i < even_end {
+        let quad = quad_at(c.quantized.view_of(), i)
+        let signs = quad.popcount()
+        coded_bits += length_of(t.quad_codes[quad]) + signs
+        plain_bits += 4 + signs
+        i += 4
+    }
+    c.pairs = end_of_pairs / 2
+    c.end_of_quads = even_end
+    c.has_plain_quads = plain_bits < coded_bits
+    c.bits += std.num.min(coded_bits, plain_bits)
+    end_of_pairs
+}
+
+fn has_only_ones(quantized: [u64]) -> bool {
+    for v in quantized {
+        if v > 1 { return false }
+    }
+    true
+}
+
+struct PairCosts {
+    bands: u64,
+    bits_before_band: Vec<u64>,
+    large_before_band: Vec<u64>,
+    largest_in_band: Vec<u64>,
+}
+
+@derive(Copy)
+struct TableChoice { bits: u64, table: u64 }
+
+fn PairCosts.of(
+    t: Tables,
+    g: witness.sound.encode.Spectrum,
+    quantized: [u64],
+    end: u64,
+) -> PairCosts {
+    let n = g.starts.len() - 1
+    let c = PairCosts {
+        bands: n,
+        bits_before_band: Vec.filled((n + 1) * TABLES.len(), 0),
+        large_before_band: Vec.filled(n + 1, 0),
+        largest_in_band: Vec.filled(n, 0),
+    }
+    for b in 0..n {
+        let bits = [0u64; 15]
+        let i = g.starts[b]
+        while i < g.starts[b + 1] && i < end {
+            let (x, y) = (quantized[i], quantized[i + 1])
+            let largest = std.num.max(x, y)
+            c.largest_in_band[b] = std.num.max(c.largest_in_band[b], largest)
+            for v in [x, y] {
+                if v >= LARGEST_IN_PAIR_CODE { c.large_before_band[b + 1] += 1 }
+            }
+            for k in 0..TABLES.len() { bits[k] += bits_of_pair(t, k, x, y) }
+            i += 2
+        }
+        c.large_before_band[b + 1] += c.large_before_band[b]
+        for k in 0..TABLES.len() {
+            let before = c.bits_before_band[TABLES.len() * b + k]
+            c.bits_before_band[TABLES.len() * (b + 1) + k] = before + bits[k]
+        }
+    }
+    c
+}
+
+fn bits_of_pair(t: Tables, k: u64, x: u64, y: u64) -> u64 {
+    if std.num.max(x, y) > LARGEST_IN_TABLE[k] && k < TABLES_WITHOUT_EXTRA_BITS {
+        return IMPOSSIBLE
+    }
+    let signs = std.num.min(x, 1) + std.num.min(y, 1)
+    length_of(t.pair_code(k, x, y)) + signs
+}
+
+fn PairCosts.cheapest(c: PairCosts, from: u64, to: u64) -> TableChoice {
+    let largest: u64 = 0
+    for b in from..to { largest = std.num.max(largest, c.largest_in_band[b]) }
+    if largest == 0 { return TableChoice { bits: 0, table: 0 } }
+    let best = TableChoice { bits: IMPOSSIBLE, table: 0 }
+    for k in 0..TABLES.len() {
+        let has_extra_bits = k >= TABLES_WITHOUT_EXTRA_BITS
+        if has_extra_bits && largest < LARGEST_IN_PAIR_CODE { continue }
+        if !has_extra_bits && LARGEST_IN_TABLE[k] < largest { continue }
+        let table = TABLES[k]
+        let bits =
+            c.bits_before_band[TABLES.len() * to + k] - c.bits_before_band[TABLES.len() * from + k]
+        if has_extra_bits {
+            let excess = largest - LARGEST_IN_PAIR_CODE
+            while excess >= 1u64 << witness.sound.mp3.EXTRA_BITS[table] { table += 1 }
+            bits += (c.large_before_band[to] - c.large_before_band[from])
+                * witness.sound.mp3.EXTRA_BITS[table]
+        }
+        if bits < best.bits { best = TableChoice { bits: bits, table: table } }
+    }
+    best
+}
+
+fn Coding.choose_tables(mut c: Coding, costs: PairCosts, block: witness.sound.encode.Block) {
+    if block == .Long { return c.choose_regions(costs) }
+    let split = first_region_bands(block)
+    let first = costs.cheapest(0, split)
+    let second = costs.cheapest(split, costs.bands)
+    c.bits += first.bits + second.bits
+    c.tables = [first.table, second.table, 0]
+}
+
+fn first_region_bands(block: witness.sound.encode.Block) -> u64 {
+    if block == .Short { SHORT_FIRST_REGION_BANDS } else { LONG_FIRST_REGION_BANDS }
+}
+
+const MOST_BANDS_IN_FIRST_REGION: u64 = 16
+const MOST_BANDS_IN_SECOND_REGION: u64 = 8
+
+fn Coding.choose_regions(mut c: Coding, costs: PairCosts) {
+    let n = costs.bands
+    let row = n + 1
+    let none = TableChoice { bits: 0, table: 0 }
+    let known = Vec.filled(row * row, none)
+    for from in 0..n {
+        for to in from + 1..n + 1 {
+            if from <= MOST_BANDS_IN_FIRST_REGION || to == n {
+                known[from * row + to] = costs.cheapest(from, to)
+            }
+        }
+    }
+    let least = 100 * IMPOSSIBLE
+    for i in 1..MOST_BANDS_IN_FIRST_REGION + 1 {
+        for j in 1..MOST_BANDS_IN_SECOND_REGION + 1 {
+            if i + j > n { break }
+            let first = known[i]
+            let second = known[i * row + i + j]
+            let third = known[(i + j) * row + n]
+            let bits = first.bits + second.bits + third.bits
+            if bits < least {
+                least = bits
+                c.regions = [i - 1, j - 1]
+                c.tables = [first.table, second.table, third.table]
+            }
+        }
+    }
+    c.bits += least
+}

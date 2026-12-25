@@ -1,0 +1,188 @@
+namespace witness.kernels
+
+fn voice_layer_norm(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (y, x, gamma, beta) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let n = k.arg_i32()
+    let eps = k.arg_f32()
+    let (means, squares) = (k.shared(F32, 256), k.shared(F32, 256))
+    let (me, row) = (k.me(), k.mul(k.group_x(), n))
+    let from = k.skip(x, row)
+    let (mean, square) = (k.var(k.f(0.0)), k.var(k.f(0.0)))
+    for turn in 0i32..2 {
+        k.when(k.lt(k.plus(me, 256 * turn), k.i(320))) { k =>
+            let four = k.at_many(from, k.times(k.plus(me, 256 * turn), 4), 4)
+            for q in 0i32..4 {
+                let one = k.part(four, q.to_u32())
+                let off = k.sub(one, k.get(mean))
+                k.set(mean, k.fma(off, k.f(voice_rcp(4 * turn + q + 1)), k.get(mean)))
+                k.set(square, k.fma(off, k.sub(one, k.get(mean)), k.get(square)))
+            }
+        }
+    }
+    k.put(means, me, k.get(mean))
+    k.put(squares, me, k.get(square))
+    k.wait()
+    let halves = k.f(0.5)
+    let few = 4i32
+    for o in [16i32, 8, 4, 2, 1] {
+        k.when(k.lt(k.lane(), k.i(o))) { k =>
+            let count = k.pick(k.lt(me, k.i(64)), k.f((2 * few).to_f32()), k.f(few.to_f32()))
+            voice_combine(mut k, means, squares, o, false, count, halves, halves)
+        }
+        k.wait()
+        few = 2 * few
+    }
+    for (o, a, b, late) in [(4i32, 128i32, 256i32, 128i32), (2, 256, 384, 384), (
+        1,
+        640,
+        640,
+        640,
+    )] {
+        k.when(k.both(k.eq(k.lane(), k.i(0)), k.lt(k.team(), k.i(o)))) { k =>
+            let (r, l) = (voice_rcp(a + b), voice_rcp(a + late))
+            let early = k.lt(k.team(), k.i(2))
+            let (an, bn) = (
+                k.pick(early, k.f(a.to_f32() * r), k.f(a.to_f32() * l)),
+                k.pick(early, k.f(b.to_f32() * r), k.f(late.to_f32() * l)),
+            )
+            voice_combine(mut k, means, squares, 32 * o, true, k.f(a.to_f32()), an, bn)
+        }
+        k.wait()
+    }
+    let m = k.at(means, k.i(0))
+    let r = k.rsqrt(k.add(k.div(k.at(squares, k.i(0)), k.to(F32, n)), eps))
+    k.loop_to(me, n, 256) { k, i =>
+        k.put(
+            k.skip(y, row),
+            i,
+            k.fma(k.at(gamma, i), k.mul(r, k.sub(k.at(from, i), m)), k.at(beta, i)),
+        )
+    }
+    k.done()
+}
+
+priv fn voice_rcp(n: i32) -> f32 { witness.cpu.reference.rcp_one(n.to_f32()) }
+
+priv fn voice_combine(
+    mut k: Kernel,
+    means: Ptr,
+    squares: Ptr,
+    o: i32,
+    warps: bool,
+    count: V,
+    an: V,
+    bn: V,
+) -> () {
+    let me = k.me()
+    let (b, a) = (k.at(means, me), k.at(means, k.plus(me, o)))
+    let d = k.sub(b, a)
+    let mean = if warps { k.fma(bn, b, k.mul(an, a)) } else { k.fma(an, a, k.mul(bn, b)) }
+    let square = k.fma(
+        k.mul(k.mul(d, d), count), bn, k.add(k.at(squares, k.plus(me, o)), k.at(squares, me))
+    )
+    k.put(means, me, mean)
+    k.put(squares, me, square)
+}
+
+fn voice_rotary(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 32)
+    let (all, angles) = (k.arg(F32), k.table(F32))
+    let x = k.skip(all, k.times(k.add(k.times(k.group_x(), 20), k.group_y()), 64))
+    let table = k.skip(angles, k.times(k.group_x(), 128))
+    let i = k.me()
+    let (a, b) = (k.at(x, i), k.at(x, k.plus(i, 32)))
+    let (u, v) = (voice_complex(mut k, table, i), voice_complex(mut k, table, k.plus(i, 32)))
+    k.put(x, i, k.add(k.mul(a, u.x), k.mul(k.neg(b), u.y)))
+    k.put(x, k.plus(i, 32), k.add(k.mul(b, v.x), k.mul(a, v.y)))
+    k.done()
+}
+
+fn voice_softmax(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 32)
+    let all = k.arg(F32)
+    let (n, valid) = (k.arg_i32(), k.arg_i32())
+    let x = k.skip(all, k.mul(k.group_x(), n))
+    let (m, sum) = (k.var(k.constant(F32, -std.f32.INFINITY)), k.var(k.f(0.0)))
+    k.loop_to(k.me(), valid, 32) { k, i => k.set(m, k.max(k.get(m), k.at(x, i))) }
+    let top = k.max32(k.get(m))
+    k.loop_to(k.me(), n, 32) { k, i =>
+        let e = k.pick(k.lt(i, valid), k.exp(k.sub(k.at(x, i), top)), k.f(0.0))
+        k.put(x, i, e)
+        k.set(sum, k.add(k.get(sum), e))
+    }
+    let s = k.sum32(k.get(sum))
+    k.loop_to(k.me(), valid, 32) { k, i => k.put(x, i, k.div(k.at(x, i), s)) }
+    k.done()
+}
+
+fn voice_quantize(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (code, x) = (k.arg(I32), k.table(F32))
+    let steps = k.arg_i32()
+    let t = voice_mine(mut k)
+    k.leave_if(k.ge(t, steps))
+    let (sum, power) = (k.i(0), 1i32)
+    for i in 0i32..8 {
+        let v = k.round(k.mul(k.tanh(k.at(x, k.plus(k.times(t, 8), i))), k.f(0.9990000128746033)))
+        sum = k.add(sum, k.times(k.plus(k.to(I32, v), 1), power))
+        power = power * 3
+    }
+    k.put(code, t, sum)
+    k.done()
+}
+
+fn voice_lstm(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (all, xs, wi, wh, bi, bh) =
+        (k.arg(F32), k.table(F32), k.table(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (steps, inputs) = (k.arg_i32(), k.arg_i32())
+    let state = k.shared(F32, 256)
+    let (me, twelve) = (k.me(), k.i(12))
+    let bias = [(k.at(bi, k.plus(me, 256 * g)), k.at(bh, k.plus(me, 256 * g))) for g in 0i32..4]
+    let seen = voice_order(mut k, inputs, me, twelve)
+    let held = voice_order(mut k, k.i(256), me, twelve)
+    let cell = k.var(k.f(0.0))
+    k.put(state, me, k.f(0.0))
+    k.wait()
+    let line = k.mul(k.group_x(), steps)
+    let x = k.skip(xs, k.mul(line, inputs))
+    let out = k.skip(all, k.times(line, 256))
+    k.loop_to(k.i(0), steps, 1) { k, t =>
+        let a = voice_gates(mut k, k.skip(x, k.mul(t, inputs)), wi, seen)
+        let b = voice_gates(mut k, state, wh, held)
+        let g = [k.add(k.add(k.add(a[i], b[i]), bias[i].0), bias[i].1) for i in 0..4]
+        let (enter, forget, leave) =
+            (voice_sigmoid(mut k, g[0]), voice_sigmoid(mut k, g[1]), voice_sigmoid(mut k, g[3]))
+        let c = k.fma(forget, k.get(cell), k.mul(enter, k.tanh(g[2])))
+        k.set(cell, c)
+        let y = k.mul(leave, k.tanh(c))
+        k.wait()
+        k.put(state, me, y)
+        k.put(k.skip(out, k.times(t, 256)), me, y)
+        k.wait()
+    }
+    k.done()
+}
+
+priv fn voice_gates(mut k: Kernel, v: Ptr, w: Ptr, o: VoiceOrder) -> Vec<V> {
+    let sums = [k.var(k.f(0.0)) for _ in 0..4]
+    voice_chain(mut k, o, 4, 4) { k, i, some =>
+        let s = k.at_many(v, i, some.to_u32())
+        let row = k.skip(w, k.times(i, 1024))
+        for u in 0..some {
+            for g in 0i32..4 {
+                let sum = sums[g.to_u64()]
+                k.set(
+                    sum,
+                    k.fma(
+                        k.part(s, u.to_u32()),
+                        k.at(row, k.plus(k.me(), 1024 * u + 256 * g)),
+                        k.get(sum),
+                    ),
+                )
+            }
+        }
+    }
+    [k.get(s) for s in sums]
+}

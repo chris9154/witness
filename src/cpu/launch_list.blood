@@ -1,0 +1,494 @@
+namespace witness.cpu.launch_list
+
+pub const OWN_TILE: u64 = 0
+pub const NEIGHBOUR_TILES: u64 = 1
+pub const ALL_TILES: u64 = 2
+
+@derive(Copy)
+pub struct Touch {
+    pub at: u64 = 0,
+    pub pitch: u64 = 0,
+    pub bytes: u64 = 0,
+    pub bytes_behind: u64 = 0,
+    pub reach: u64 = 0,
+    pub writes: bool = false,
+}
+
+@derive(Copy)
+pub struct Touches {
+    pub t: [Touch; 5],
+    pub n: u64,
+    pub tiles: u64,
+    pub half: u64 = 0,
+    pub spans_halves: bool = false,
+    pub heads: u64 = 1,
+}
+
+priv fn end_of(t: Touch, tiles: u64) -> u64 {
+    t.at + t.pitch * (tiles - 1) + t.bytes + t.bytes_behind
+}
+
+priv fn meet(a: Touch, at: u64, b: Touch, bt: u64) -> bool {
+    a.at < end_of(b, bt) && b.at < end_of(a, at)
+}
+
+fn aligned(a: Touch, b: Touch) -> bool {
+    let (low, high) = if a.at <= b.at { (a, b) } else { (b, a) }
+    let ahead = high.at - low.at
+    a.pitch == b.pitch && ahead + high.bytes <= a.pitch && low.bytes <= a.pitch + ahead
+}
+
+priv fn depend(a: Touches, b: Touches) -> bool {
+    for i in 0..a.n {
+        for j in 0..b.n {
+            let (x, y) = (a.t[i], b.t[j])
+            if (x.writes || y.writes)
+                && meet(x, a.tiles, y, b.tiles)
+                && !(x.reach == OWN_TILE && y.reach == OWN_TILE && aligned(x, y))
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub const MOST_LAUNCHES: u64 = 1152
+pub const LAUNCH_BYTES: u64 = 256
+priv const MOST_TILES: u64 = 2048
+priv const HALVES: u64 = 2
+priv const LEFT_WORDS: u64 = MOST_TILES / 64
+priv const TILES_OF_A_HALF: u64 = MOST_TILES / 2
+priv const HEADS_LEFT_FOR_SLOW_CORES: u64 = 24
+priv const MOST_HEADS: u64 = 8
+priv const CACHE_LINE_WORDS: u64 = 16
+priv const STAGE_WORDS: u64 = 4
+priv const FIRST_LAUNCH: u64 = 0
+priv const LAUNCH_COUNT: u64 = 1
+priv const TILES_OF_HALF: u64 = 2
+priv const HEADS_AND_MEETING: u64 = 3
+priv const ONE_STAGE: u64 = 4294967296
+
+pub struct Joined {
+    pub count: std.sync.Atomic<u64>,
+    priv plan: Vec<std.sync.Atomic<u64>>,
+    priv launch_sides: Vec<std.sync.Atomic<u64>>,
+    priv order: Vec<std.sync.Atomic<u64>>,
+    priv halves_are_sides: std.sync.Atomic<bool>,
+    priv first_stages: Vec<std.sync.Atomic<u64>>,
+    priv stage_counts: Vec<std.sync.Atomic<u64>>,
+    priv half_count: std.sync.Atomic<u64>,
+    priv turns: Vec<std.sync.Atomic<u64>>,
+    priv tiles_done: Vec<std.sync.Atomic<u64>>,
+    priv heads_done: Vec<std.sync.Atomic<u64>>,
+    priv tiles_given: Vec<std.sync.Atomic<u64>>,
+    priv resume_at: Vec<std.sync.Atomic<u64>>,
+    priv left_tiles: Vec<std.sync.Atomic<u64>>,
+    priv left_count: std.sync.Atomic<u64>,
+}
+
+pub fn new() -> Joined {
+    Joined {
+        count: std.sync.Atomic.new(0),
+        half_count: std.sync.Atomic.new(1),
+        plan: std.Vec.zeroed_atomic_u64(MOST_LAUNCHES * STAGE_WORDS),
+        launch_sides: std.Vec.zeroed_atomic_u64(MOST_LAUNCHES),
+        order: std.Vec.zeroed_atomic_u64(MOST_LAUNCHES),
+        halves_are_sides: std.sync.Atomic.new(false),
+        first_stages: std.Vec.zeroed_atomic_u64(HALVES),
+        stage_counts: std.Vec.zeroed_atomic_u64(HALVES),
+        turns: std.Vec.zeroed_atomic_u64(HALVES * CACHE_LINE_WORDS),
+        tiles_done: std.Vec.zeroed_atomic_u64(HALVES * CACHE_LINE_WORDS),
+        heads_done: std.Vec.zeroed_atomic_u64(MOST_TILES),
+        tiles_given: std.Vec.zeroed_atomic_u64(HALVES * MOST_HEADS * CACHE_LINE_WORDS),
+        resume_at: std.Vec.zeroed_atomic_u64(MOST_TILES),
+        left_tiles: std.Vec.zeroed_atomic_u64(HALVES * LEFT_WORDS),
+        left_count: std.sync.Atomic.new(0),
+    }
+}
+
+priv fn load(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Relaxed) }
+
+priv fn load_acquire(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Acquire) }
+
+priv fn store_release(a: std.sync.Atomic<u64>, v: u64) -> () {
+    a.store(v, std.sync.Ordering.Release)
+}
+
+priv fn add_one(a: std.sync.Atomic<u64>) -> u64 { a.fetch_add(1, std.sync.Ordering.AcqRel) + 1 }
+
+priv fn exchange(a: std.sync.Atomic<u64>, from: u64, to: u64) -> bool {
+    let (_, done) = a.compare_exchange(
+        from, to, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed
+    )
+    done
+}
+
+priv fn subtract_one(a: std.sync.Atomic<u64>) -> () {
+    let _ = a.fetch_sub(1, std.sync.Ordering.AcqRel)
+}
+
+priv fn set_bit(a: std.sync.Atomic<u64>, bit: u64) -> () {
+    let _ = a.fetch_or(1u64 << bit, std.sync.Ordering.AcqRel)
+}
+
+priv fn clear_bit(a: std.sync.Atomic<u64>, bit: u64) -> bool {
+    a.fetch_and(~(1u64 << bit), std.sync.Ordering.AcqRel) >> bit & 1 == 1
+}
+
+priv fn store(a: std.sync.Atomic<u64>, v: u64) -> () { a.store(v, std.sync.Ordering.Relaxed) }
+
+pub fn Joined.set_side(l: Joined, i: u64, side: u64) -> () { store(l.launch_sides[i], side) }
+
+pub fn Joined.arrange(l: Joined, at: u64) -> ()
+    needs { witness.cpu.kernels.Kernels, witness.cpu.Memory }
+{
+    let n = load(l.count)
+    let own: Vec<Touches> = Vec.with_capacity(n)
+    let (half, tiles, most) = (0u64, 0u64, 0u64)
+    let sides: [Vec<u64>; 2] = [[], []]
+    for i in 0..n {
+        let t = witness.cpu.flow.touches(witness.cpu.job_at(at + i * LAUNCH_BYTES))
+        own.push(t)
+        if t.half > 0 {
+            half = t.half
+            if !t.spans_halves { tiles = t.tiles }
+        }
+        assert t.tiles <= MOST_TILES
+        most = std.num.max(most, t.tiles)
+        if t.tiles == 0 { continue }
+        sides[load(l.launch_sides[i])].push(i)
+    }
+    let apart = !sides[0].is_empty()
+        && !sides[1].is_empty()
+        && most <= TILES_OF_A_HALF
+        && are_independent(own, sides[0], sides[1])
+    l.halves_are_sides.store(apart, std.sync.Ordering.Relaxed)
+    for h in 0..HALVES {
+        store(l.turns[h * CACHE_LINE_WORDS], 0)
+        store(l.tiles_done[h * CACHE_LINE_WORDS], 0)
+    }
+    if apart {
+        let stages = l.cut(own, sides[0], 0, 0, 1, 0)
+        store(l.first_stages[0], 0)
+        store(l.stage_counts[0], stages)
+        store(l.first_stages[1], stages)
+        let more = l.cut(own, sides[1], sides[0].len(), stages, 1, 0)
+        store(l.stage_counts[1], more)
+        store(l.half_count, HALVES)
+        return
+    }
+    let all: Vec<u64> = [i for i in 0..n if own[i].tiles > 0]
+    let halves = if half > 0 && tiles == HALVES * half && have_equal_halves(own, half) {
+        HALVES
+    } else {
+        1
+    }
+    let stages = l.cut(own, all, 0, 0, halves, half)
+    for h in 0..HALVES {
+        store(l.first_stages[h], 0)
+        store(l.stage_counts[h], stages)
+    }
+    store(l.half_count, halves)
+}
+
+priv fn Joined.cut(
+    l: Joined,
+    own: Vec<Touches>,
+    which: Vec<u64>,
+    to: u64,
+    stage: u64,
+    halves: u64,
+    half: u64,
+) -> u64 {
+    let stages = 0u64
+    let first = 0u64
+    let meets = false
+    for i in 0..which.len() {
+        store(l.order[to + i], which[i])
+        let t = own[which[i]]
+        let alone = halves > 1 && (t.spans_halves || t.tiles != halves * half)
+        let ends = i == 0 || alone || meets || t.tiles != own[which[first]].tiles || t.heads > 1
+        if !ends {
+            for j in first..i {
+                if depend(own[which[j]], t) {
+                    ends = true
+                    break
+                }
+            }
+        }
+        if ends {
+            let f = (stage + stages) * STAGE_WORDS
+            store(l.plan[f + FIRST_LAUNCH], to + i)
+            store(l.plan[f + LAUNCH_COUNT], 0)
+            store(l.plan[f + TILES_OF_HALF], if alone || halves == 1 { t.tiles } else { half })
+            store(l.plan[f + HEADS_AND_MEETING], t.heads * 2 + if alone { 1 } else { 0 })
+            stages = stages + 1
+            first = i
+            meets = alone
+        }
+        let f = (stage + stages - 1) * STAGE_WORDS
+        store(l.plan[f + LAUNCH_COUNT], load(l.plan[f + LAUNCH_COUNT]) + 1)
+    }
+    stages
+}
+
+priv fn are_independent(own: Vec<Touches>, one: Vec<u64>, two: Vec<u64>) -> bool {
+    let (a, b) = (places(own, one), places(own, two))
+    for (x, m) in a {
+        for (y, n) in b {
+            if (x.writes || y.writes) && meet(x, m, y, n) { return false }
+        }
+    }
+    true
+}
+
+priv fn places(own: Vec<Touches>, which: Vec<u64>) -> Vec<(Touch, u64)> {
+    let seen: Vec<(Touch, u64)> = []
+    for i in which {
+        for j in 0..own[i].n {
+            let (t, tiles) = (own[i].t[j], own[i].tiles)
+            let known = for (x, n) in seen {
+                if x.at == t.at && end_of(x, n) >= end_of(t, tiles) && (x.writes || !t.writes) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !known { seen.push((t, tiles)) }
+        }
+    }
+    seen
+}
+
+priv fn have_equal_halves(own: Vec<Touches>, half: u64) -> bool {
+    let seen: Vec<Touch> = []
+    for i in 0..own.len() {
+        let t = own[i]
+        if t.spans_halves || t.tiles != HALVES * half { continue }
+        if t.half > 0 && t.half != half { return false }
+        for j in 0..t.n {
+            let known = for k in 0..seen.len() {
+                if seen[k].at == t.t[j].at
+                    && seen[k].pitch == t.t[j].pitch
+                    && seen[k].bytes >= t.t[j].bytes
+                    && seen[k].bytes_behind >= t.t[j].bytes_behind
+                {
+                    break true
+                }
+                if meet(seen[k], t.tiles, t.t[j], t.tiles) && !aligned(seen[k], t.t[j]) {
+                    return false
+                }
+            } else {
+                false
+            }
+            if !known { seen.push(t.t[j]) }
+        }
+    }
+    true
+}
+
+pub fn Joined.work(l: Joined, c: witness.cpu.Cpu, at: u64, mine: u64, room: u64, slow: u64) -> ()
+    needs { witness.device.Processor }
+{
+    let halves = load(l.half_count)
+    let w = witness.cpu.waiting()
+    let me = Me { at: at, room: room, mine: mine, slow: slow }
+    while true {
+        let aside = me.is_on_a_slow_core()
+        if !aside
+            && load_acquire(l.left_count) > 0
+            && (l.finish_a_left_tile(c, me, 0) || (halves > 1 && l.finish_a_left_tile(c, me, 1)))
+        {
+            w.looks = 0
+            continue
+        }
+        let h = if halves > 1 && l.progress(0) > l.progress(1) + PARTS_OF_A_STAGE / 2 {
+            1
+        } else {
+            0
+        }
+        if l.take(c, me, h, load_acquire(l.turns[h * CACHE_LINE_WORDS]), aside) {
+            w.looks = 0
+            continue
+        }
+        if halves > 1 {
+            h = 1 - h
+            if l.take(c, me, h, load_acquire(l.turns[h * CACHE_LINE_WORDS]), aside) {
+                w.looks = 0
+                continue
+            }
+        }
+        if load_acquire(l.turns[0]) / ONE_STAGE >= load(l.stage_counts[0])
+            && load_acquire(l.turns[(halves - 1) * CACHE_LINE_WORDS]) / ONE_STAGE
+                >= load(l.stage_counts[halves - 1])
+        {
+            c.record_working(mine, false)
+            return
+        }
+        if w.looks % 256 == 255 { let _ = c.is_stopped(mine) }
+        c.wait_in_list(mine, mut w)
+    }
+}
+
+@derive(Copy)
+priv struct Me { at: u64, room: u64, mine: u64, slow: u64 }
+
+priv fn Me.is_on_a_slow_core(me: Me) -> bool needs { witness.cpu.Memory } {
+    me.mine > 0 && witness.cpu.on_slow(me.slow)
+}
+
+priv fn Joined.stage_word(l: Joined, h: u64, s: u64, i: u64) -> u64 {
+    load(l.plan[(load(l.first_stages[h]) + s) * STAGE_WORDS + i])
+}
+
+priv fn Joined.launch(l: Joined, me: Me, first: u64, i: u64) -> witness.cpu.kernels.Job
+    needs { witness.cpu.Memory }
+{
+    witness.cpu.job_at(me.at + load(l.order[first + i]) * LAUNCH_BYTES)
+}
+
+priv fn Joined.tile(l: Joined, h: u64, tiles: u64, t: u64) -> u64 {
+    if l.halves_are_sides.load(std.sync.Ordering.Relaxed) { t } else { h * tiles + t }
+}
+
+priv fn Joined.counter_of(l: Joined, h: u64, tiles: u64, t: u64) -> u64 {
+    if l.halves_are_sides.load(std.sync.Ordering.Relaxed) {
+        h * TILES_OF_A_HALF + t
+    } else {
+        h * tiles + t
+    }
+}
+
+priv const PARTS_OF_A_STAGE: u64 = 1024
+
+priv fn Joined.progress(l: Joined, h: u64) -> u64 {
+    let t = load_acquire(l.turns[h * CACHE_LINE_WORDS])
+    let s = t / ONE_STAGE
+    if s >= load(l.stage_counts[h]) { return s * PARTS_OF_A_STAGE }
+    s * PARTS_OF_A_STAGE
+        + t
+            % ONE_STAGE
+            * PARTS_OF_A_STAGE
+            / (l.stage_word(h, s, TILES_OF_HALF) * (l.stage_word(h, s, HEADS_AND_MEETING) / 2))
+}
+
+priv fn Joined.has_unit(l: Joined, t: u64, h: u64) -> bool {
+    let s = t / ONE_STAGE
+    if s >= load(l.stage_counts[h]) { return false }
+    let kind = l.stage_word(h, s, HEADS_AND_MEETING)
+    if t % ONE_STAGE >= l.stage_word(h, s, TILES_OF_HALF) * (kind / 2) { return false }
+    if kind % 2 == 0 { return true }
+    if h > 0 { return false }
+    let last = (load(l.half_count) - 1) * CACHE_LINE_WORDS
+    load_acquire(l.turns[last]) / ONE_STAGE == s
+}
+
+priv fn Joined.take(l: Joined, c: witness.cpu.Cpu, me: Me, h: u64, t: u64, aside: bool) -> bool
+    needs { witness.device.Processor }
+{
+    if !l.has_unit(t, h) { return false }
+    let s = t / ONE_STAGE
+    let tiles = l.stage_word(h, s, TILES_OF_HALF)
+    let kind = l.stage_word(h, s, HEADS_AND_MEETING)
+    let heads = kind / 2
+    if aside && (heads == 1 || t % ONE_STAGE + HEADS_LEFT_FOR_SLOW_CORES > tiles * heads) {
+        return false
+    }
+    c.record_working(me.mine, true)
+    if !exchange(l.turns[h * CACHE_LINE_WORDS], t, t + 1) { return true }
+    let keeps = heads > 1 && !witness.cpu.native.is_arm()
+    let unit = if keeps { l.next_tile_of_a_head(h, me.mine, tiles, heads) } else { t % ONE_STAGE }
+    let tile = unit / heads
+    let from = 0u64
+    if heads > 1 {
+        let count = l.counter_of(h, tiles, tile)
+        if !c.is_stopped(me.mine) {
+            witness.cpu.flow.head(
+                l.launch(me, l.stage_word(h, s, FIRST_LAUNCH), 0),
+                l.tile(h, tiles, tile),
+                unit % heads,
+                me.room,
+            )
+        }
+        if add_one(l.heads_done[count]) < heads { return true }
+        store(l.heads_done[count], 0)
+        from = 1
+    }
+    l.run_tile(c, me, h, s, tile, from)
+    true
+}
+
+priv fn Joined.run_tile(
+    l: Joined,
+    c: witness.cpu.Cpu,
+    me: Me,
+    h: u64,
+    s: u64,
+    tile: u64,
+    from: u64,
+) -> ()
+    needs { witness.device.Processor }
+{
+    let first = l.stage_word(h, s, FIRST_LAUNCH)
+    let count = l.stage_word(h, s, LAUNCH_COUNT)
+    let tiles = l.stage_word(h, s, TILES_OF_HALF)
+    let meets = l.stage_word(h, s, HEADS_AND_MEETING) % 2 == 1
+    let place = if meets { tile } else { l.tile(h, tiles, tile) }
+    for i in from..count {
+        if me.is_on_a_slow_core() {
+            store(l.resume_at[if meets { tile } else { l.counter_of(h, tiles, tile) }], i)
+            let _ = add_one(l.left_count)
+            set_bit(l.left_tiles[h * LEFT_WORDS + tile / 64], tile % 64)
+            c.notify_waiters()
+            return
+        }
+        if !c.is_stopped(me.mine) { witness.cpu.flow.tile(l.launch(me, first, i), place, me.room) }
+    }
+    if add_one(l.tiles_done[h * CACHE_LINE_WORDS]) == tiles {
+        store(l.tiles_done[h * CACHE_LINE_WORDS], 0)
+        for i in 0..MOST_HEADS { store(l.tiles_given[(h * MOST_HEADS + i) * CACHE_LINE_WORDS], 0) }
+        if meets && load(l.half_count) > 1 {
+            store_release(l.turns[CACHE_LINE_WORDS], (s + 1) * ONE_STAGE)
+        }
+        store_release(l.turns[h * CACHE_LINE_WORDS], (s + 1) * ONE_STAGE)
+        c.notify_waiters()
+    }
+}
+
+priv fn Joined.finish_a_left_tile(l: Joined, c: witness.cpu.Cpu, me: Me, h: u64) -> bool
+    needs { witness.device.Processor }
+{
+    for w in 0..LEFT_WORDS {
+        let bits = load_acquire(l.left_tiles[h * LEFT_WORDS + w])
+        if bits == 0 { continue }
+        let bit = bits.trailing_zeros()
+        c.record_working(me.mine, true)
+        if !clear_bit(l.left_tiles[h * LEFT_WORDS + w], bit) { return true }
+        subtract_one(l.left_count)
+        let s = load_acquire(l.turns[h * CACHE_LINE_WORDS]) / ONE_STAGE
+        let tile = w * 64 + bit
+        l.run_tile(
+            c,
+            me,
+            h,
+            s,
+            tile,
+            load(l.resume_at[l.counter_of(h, l.stage_word(h, s, TILES_OF_HALF), tile)]),
+        )
+        return true
+    }
+    false
+}
+
+priv fn Joined.next_tile_of_a_head(l: Joined, h: u64, own: u64, tiles: u64, heads: u64) -> u64 {
+    let i = own % heads
+    let tile = tiles
+    while true {
+        let a = (h * MOST_HEADS + i) * CACHE_LINE_WORDS
+        if load(l.tiles_given[a]) < tiles { tile = add_one(l.tiles_given[a]) - 1 }
+        if tile < tiles { break }
+        i = (i + 1) % heads
+    }
+    tile * heads + i
+}

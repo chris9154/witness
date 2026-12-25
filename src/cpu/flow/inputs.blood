@@ -1,0 +1,355 @@
+namespace witness.cpu.flow
+
+fn part_input(a: witness.cpu.raw.Words, tile: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let inputs = a.ptr(0)
+    let bare_inputs = a.ptr(2)
+    let noise_store = a.ptr(4)
+    let mu = a.ptr(6)
+    let speaker = a.ptr(8)
+    let condition = a.ptr(10)
+    let seed = a.ptr(12)
+    let noise_offset = a.ptr(14)
+    let first_frame = a.int(16)
+    let frames = a.int(17)
+    let given = a.int(18)
+    let noise_row = a.int(19)
+    let (x, bare) = (inputs + tile * 40960, bare_inputs + tile * 40960)
+    write(x, 10240)
+        .read(mu + (first_frame / 32 + tile) * 10240, 2560)
+        .read(speaker, 80)
+        .read(condition, given * 80)
+        .run(witness.cpu.raw.Raw.entry(part_body, b"\0", NOTHING), [
+            seed,
+            noise_offset,
+            first_frame + tile * 32,
+            first_frame + frames,
+            given,
+            noise_row,
+        ])
+    witness.cpu.raw.copy(noise_store + tile * 10240, x, 2560)
+    witness.cpu.raw.copy(bare, x, 2560)
+    witness.cpu.raw.clear(bare + 10240, 7680)
+}
+
+@overflow(wrap)
+fn part_body(mut x: [f32], mu: [f32], speaker: [f32], cond: [f32], d: [f32], p: [u64]) -> () {
+    let seed = p[0]
+    let noise_offset = p[1]
+    let first_frame = p[2]
+    let end_frame = p[3]
+    let given_frames = p[4]
+    let noise_row = p[5]
+    for i in 0..80 {
+        let noise = witness.cpu.math.noise.normals(seed, noise_offset, i * noise_row + first_frame)
+        for l in 0..32 {
+            let f = first_frame + l
+            x[i * 32 + l] = if f < end_frame { noise[l] } else { 0.0 }
+            x[(80 + i) * 32 + l] = mu[i * 32 + l]
+            x[(160 + i) * 32 + l] = speaker[i]
+            x[(240 + i) * 32 + l] = if f < end_frame && f < given_frames {
+                cond[f * 80 + i]
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+fn blend(a: witness.cpu.raw.Words, tile: u64, weights: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let inputs = a.ptr(0)
+    let bare_inputs = a.ptr(2)
+    let answers = a.ptr(4)
+    let frame_end = a.int(31)
+    let switch_frame = a.int(32)
+    let (x, tiles, count) = (inputs + tile * 40960, a.int(33), a.int(30))
+    write(x, 2560)
+        .read(answers + tile * 10240, (count * tiles + 1) * 2560)
+        .read(x + 30720, 2560)
+        .read(weights, 24)
+        .run(witness.cpu.raw.Raw.entry(blend_body, b"\0", NOTHING), [
+            count,
+            tiles * 2560,
+            tile * 32,
+            frame_end,
+            switch_frame,
+        ])
+    witness.cpu.raw.copy(bare_inputs + tile * 40960, x, 2560)
+}
+
+@overflow(wrap)
+fn blend_body(mut x: [f32], parts: [f32], cond: [f32], weights: [f32], d: [f32], p: [u64]) -> () {
+    let (count, part_values, first_frame, end_frame, switch_frame) = (p[0], p[1], p[2], p[3], p[4])
+    let w: [f32; 384] = [0.0; 384]
+    for j in 0..12 {
+        for l in 0..32 {
+            w[j * 32 + l] = weights[j + if first_frame + l < switch_frame { 0 } else { 12 }]
+        }
+    }
+    for i in 0..80 {
+        for l in [0u64, 8, 16, 24] {
+            let n = i * 32 + l
+            let y = fma(at(w, 32 + l), at(cond, n), fma(at(w, l), at(parts, n), at(w, 64 + l)))
+            for j in 0..count {
+                y = fma(at(w, (3 + j) * 32 + l), at(parts, (1 + j) * part_values + n), y)
+            }
+            y.store_slice(mut x, n)
+        }
+    }
+    for l in 0..32 {
+        if first_frame + l >= end_frame {
+            for i in 0..80 { x[i * 32 + l] = 0.0 }
+        }
+    }
+}
+
+fn embed(a: witness.cpu.raw.Words, tile: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let embedded = a.ptr(0)
+    let vectors = a.ptr(2)
+    let prompt = a.ptr(4)
+    let tokens = a.ptr(6)
+    let first = a.int(8)
+    let token_count = a.int(9)
+    for l in 0..32 {
+        let i = tile * 32 + l
+        let id: [u32; 1] = [0]
+        if i < first {
+            let _ = witness.cpu.raw.Raw.words(mut id, prompt + i * 4, std.ffi.CSize.from_u64(4))
+        } else if i < token_count {
+            let _ = witness.cpu.raw.Raw.words(
+                mut id, tokens + (i - first) * 4, std.ffi.CSize.from_u64(4)
+            )
+        }
+        write(embedded + tile * 65536, 16384)
+            .read(vectors + id[0].to_u64() * 2048, 512)
+            .run(witness.cpu.raw.Raw.entry(spread_body, b"\0", NOTHING), [l])
+    }
+}
+
+fn spread_body(mut out: [f32], x: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let lane = p[0]
+    for i in 0..x.len() { out[i * 32 + lane] = x[i] }
+}
+
+fn noise_input(a: witness.cpu.raw.Words, tile: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let frames = a.int(12)
+    let given = a.int(13)
+    let tiles = a.int(14)
+    for half in 0..2 { input_tile(a, half * tiles + tile, tile, half, frames, given, 0, 0) }
+}
+
+fn stretched_input(a: witness.cpu.raw.Words, tile: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let inputs = a.ptr(0)
+    let mu = a.ptr(2)
+    let speaker = a.ptr(4)
+    let condition = a.ptr(6)
+    let seed = a.ptr(8)
+    let noise_offset = a.ptr(10)
+    let first_frame = a.int(12)
+    let frames = a.int(13)
+    let given = a.int(14)
+    let old_count = a.int(15)
+    let new_count = a.int(16)
+    write(inputs + tile * 40960, 10240)
+        .read(mu, (given + old_count + 31) / 32 * 2560)
+        .read(speaker, 80)
+        .read(condition, given * 80)
+        .run(witness.cpu.raw.Raw.entry(start_body, b"\0", NOTHING), [
+            seed,
+            noise_offset,
+            first_frame + tile * 32,
+            first_frame + frames,
+            given,
+            old_count,
+            new_count,
+        ])
+}
+
+@overflow(wrap)
+fn start_body(mut x: [f32], mu: [f32], speaker: [f32], cond: [f32], d: [f32], p: [u64]) -> () {
+    let (from, end, given, old, own) = (p[2], p[3], p[4], p[5], p[6])
+    for l in 0..32 {
+        let f = from + l
+        let (a, b, w) = (f, f, 0.0f32)
+        if f >= given {
+            let place = std.num.max(
+                ((f - given).to_f32() + 0.5) * old.to_f32() / own.to_f32() - 0.5, 0.0
+            )
+            a = std.f32.floor(place).to_u64()
+            w = place - a.to_f32()
+            if a + 1 >= old {
+                a = old - 1
+                w = 0.0
+            }
+            a = a + given
+            b = if w > 0.0 { a + 1 } else { a }
+        }
+        for i in 0..80 {
+            let (m, n) = if f < end {
+                (mu[(a / 32 * 80 + i) * 32 + a % 32], mu[(b / 32 * 80 + i) * 32 + b % 32])
+            } else {
+                (0.0f32, 0.0f32)
+            }
+            x[(80 + i) * 32 + l] = std.f32.fma(w, n - m, m)
+            x[(160 + i) * 32 + l] = speaker[i]
+            x[(240 + i) * 32 + l] = if f < end && f < given { cond[f * 80 + i] } else { 0.0 }
+            x[i * 32 + l] = 0.0
+        }
+    }
+    for i in 0..80 {
+        if from < given {
+            let noise = witness.cpu.math.noise.normals(0, 0, i * given + from)
+            for l in 0..32 {
+                if from + l < given && from + l < end { x[i * 32 + l] = noise[l] }
+            }
+        }
+        if from + 32 > given {
+            let noise = witness.cpu.math.noise.normals(p[0], p[1], i * own + from - given)
+            for l in 0..32 {
+                if from + l >= given && from + l < end { x[i * 32 + l] = noise[l] }
+            }
+        }
+    }
+}
+
+fn input_tile(
+    a: witness.cpu.raw.Words,
+    to: u64,
+    tile: u64,
+    half: u64,
+    frames: u64,
+    given: u64,
+    own: u64,
+    said: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let inputs = a.ptr(0)
+    let mu = a.ptr(2)
+    let speaker = a.ptr(4)
+    let condition = a.ptr(6)
+    let seed = a.ptr(8)
+    let noise_offset = a.ptr(10)
+    write(inputs + to * 40960, 10240)
+        .read(mu + tile * 10240, 2560)
+        .read(speaker, 80)
+        .read(condition, given * 80)
+        .run(witness.cpu.raw.Raw.entry(input_body, b"\0", NOTHING), [
+            seed, noise_offset, frames, given, tile, half, own, said,
+        ])
+}
+
+@overflow(wrap)
+fn input_body(mut x: [f32], mu: [f32], speaker: [f32], cond: [f32], d: [f32], p: [u64]) -> () {
+    let seed = p[0]
+    let noise_offset = p[1]
+    let frames = p[2]
+    let given_frames = p[3]
+    let tile = p[4]
+    let half = p[5]
+    let own_offset = p[6]
+    let own_frames = p[7]
+    for i in 0..80 {
+        let noise = witness.cpu.math.noise.normals(seed, noise_offset, i * frames + tile * 32)
+        for l in 0..32 { x[i * 32 + l] = noise[l] }
+        let first = frames - own_frames
+        if tile * 32 + 32 > first {
+            let own = witness.cpu.math.noise.normals(
+                seed, own_offset, i * own_frames + tile * 32 - first
+            )
+            for l in 0..32 {
+                if tile * 32 + l >= first { x[i * 32 + l] = own[l] }
+            }
+        }
+        for l in 0..32 {
+            let f = tile * 32 + l
+            if f >= frames { x[i * 32 + l] = 0.0 }
+            let given = half == 0
+            x[(80 + i) * 32 + l] = if given { mu[i * 32 + l] } else { 0.0 }
+            x[(160 + i) * 32 + l] = if given { speaker[i] } else { 0.0 }
+            x[(240 + i) * 32 + l] = if given && f < given_frames { cond[f * 80 + i] } else { 0.0 }
+        }
+    }
+}
+
+fn mel_out(a: witness.cpu.raw.Words, channel: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let mel = a.ptr(0)
+    let states = a.ptr(2)
+    let first = a.int(4)
+    let frames = a.int(5)
+    write(mel + channel * (frames - first) * 4, frames - first)
+        .read(states, (frames + 31) / 32 * 10240)
+        .run(witness.cpu.raw.Raw.entry(mel_body, b"\0", NOTHING), [first, channel])
+}
+
+fn mel_body(mut out: [f32], x: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (first_frame, channel) = (p[0], p[1])
+    for i in 0..out.len() {
+        let f = first_frame + i
+        out[i] = x[(f / 32 * 320 + channel) * 32 + f % 32]
+    }
+}
+
+fn normalize_body(mut y: [f32], x: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let s: [f32; 32] = [0.0; 32]
+    for l in 0..32 {
+        let a: [f32; 4] = [0.0; 4]
+        for i in 0..4 {
+            let v = x[l * 4 + i]
+            a[i] = v * v
+            if l < 16 {
+                let w = x[128 + l * 4 + i]
+                a[i] = std.f32.fma(w, w, a[i])
+            }
+        }
+        s[l] = ((a[0] + a[1]) + a[2]) + a[3]
+    }
+    let apart = 1u64
+    while apart < 32 {
+        for l in 0..32 {
+            if l / apart % 2 == 0 {
+                let v = s[l] + s[l + apart]
+                s[l] = v
+                s[l + apart] = v
+            }
+        }
+        apart = apart * 2
+    }
+    let n = std.f32.sqrt(s[0])
+    if n <= 0.000000000001 { n = 0.000000000001 }
+    for l in 0..32 {
+        for i in 0..6 { y[(l * 6 + i) * 32] = x[l * 6 + i] / n }
+    }
+}
+
+fn solver_time(i: u64) -> f32 {
+    let t = if i < 5 { 0.1 * i.to_f32() } else { std.f32.fma(-0.1, 10.0 - i.to_f32(), 1.0) }
+    let a = t * 0.5 * 3.1415927
+    1.0 - witness.cpu.math.cos(c(a)).lane(0)
+}
+
+fn steps_body(mut dt: [f32], a: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..10 { dt[i] = solver_time(i + 1) - solver_time(i) }
+}
+
+fn times_body(mut y: [f32], a: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let is_original_table = p.len() == 0
+    let (first_step, step_count) = if is_original_table { (0u64, 0u64) } else { (p[0], p[1]) }
+    for l in 0..32 {
+        let x = 1000.0 * if is_original_table {
+            solver_time(l)
+        } else if l < step_count {
+            a[l + first_step]
+        } else {
+            0.0
+        }
+        for i in 0..160 {
+            let v = c(x) * witness.cpu.math.exp(c(i.to_f32() * -0.05792666900613952))
+            y[i * 32 + l] = witness.cpu.math.sin(v).lane(0)
+            y[(160 + i) * 32 + l] = witness.cpu.math.cos(v).lane(0)
+        }
+    }
+}

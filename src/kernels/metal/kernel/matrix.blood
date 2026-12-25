@@ -1,0 +1,382 @@
+namespace witness.kernels
+
+pub fn mac_kernel(module: str, name: str, can: Can) -> Option<Program> {
+    match module {
+        "vocoder" => mac_vocoder(name, can),
+        "flow" => mac_flow(name, can),
+        "turbo" => mac_turbo(name, can, TurboSize { dim: 1024 }),
+        "t3" => mac_t3(name, can, .Halves),
+        "t3f32" => mac_t3(name, can, .Floats),
+        "draft" => mac_draft(name, can),
+        "proof" => mac_proof(name, can),
+        "smoke" => mac_smoke(name, can),
+        "t3_batch" | "t3_batchf32" => match t3m_form(module) {
+            .Some(form) => mac_many(name, can, form),
+            .None => .None,
+        },
+        "nano" => mac_turbo(name, can, TurboSize { dim: 768 }),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+struct MacAt { row: V, column: V }
+
+fn mac_at(mut k: Kernel) -> MacAt {
+    let lane = k.lane()
+    let one = k.i(1)
+    let row = k.add(k.and(k.shr(lane, one), k.i(3)), k.times(k.shr(lane, k.i(4)), 4))
+    MacAt { row: row, column: k.add(k.times(k.and(lane, one), 2), k.and(k.shr(lane, one), k.i(4))) }
+}
+
+fn mac_two(mut k: Kernel, m: Square) -> V {
+    let (a, b) = (k.square_get(m, 0), k.square_get(m, 1))
+    k.vec([a, b])
+}
+
+fn mac_fill(mut k: Kernel, m: Square, v: V) -> () {
+    for n in 0u32..2 { k.square_put(m, n, k.part(v, n)) }
+}
+
+@derive(Copy)
+struct MacOrder { start: V, main: V }
+
+fn mac_order(mut k: Kernel, inputs: V, column: V, unroll: i32) -> MacOrder {
+    let stagger = if unroll == 8 { 64 } else { 96 }
+    let main = k.times(k.div(inputs, k.i(unroll)), unroll)
+    let count = k.i(1)
+    for n in [2i32, 4, 8, 16, 32] { count = k.pick(k.le(k.i(n * stagger), main), k.i(n), count) }
+    MacOrder {
+        start: k.times(k.and(k.shr(column, k.i(7)), k.plus(count, -1)), stagger),
+        main: main,
+    }
+}
+
+struct MacSums { m: Vec<Square> }
+struct MacEight { x: Vec<Square>, w: Vec<Square> }
+
+fn mac_sums(mut k: Kernel) -> MacSums { MacSums { m: [k.square_zeros() for _ in 0u32..8] } }
+
+fn mac_weights(mut k: Kernel, w: Ptr, input: V) -> Vec<Square> {
+    let (none, c16) = (k.i(0), k.i(16))
+    let from = k.skip(w, k.times(input, 16))
+    [k.square_at(k.skip_bytes(from, c * 32), none, c16, true) for c in 0..2]
+}
+
+fn mac_add(mut k: Kernel, a: MacSums, e: MacEight) -> () {
+    for c in 0..2 {
+        for t in 0..4 { k.square_add(a.m[c * 4 + t], e.w[c], e.x[t]) }
+    }
+}
+
+fn mac_chain(mut k: Kernel, a: MacSums, from: V, to: V, load: (mut Kernel, V) -> MacEight) -> () {
+    let whole = k.add(from, k.and(k.sub(to, from), k.i(-16)))
+    k.loop_to(from, whole, 16) { k, i =>
+        let first = load(mut k, i)
+        let second = load(mut k, k.plus(i, 8))
+        mac_add(mut k, a, first)
+        mac_add(mut k, a, second)
+    }
+    k.when(k.lt(whole, to)) { k =>
+        let e = load(mut k, whole)
+        mac_add(mut k, a, e)
+    }
+}
+
+fn mac_frames(mut k: Kernel, x: Ptr, input: V, apart: V) -> Vec<Square> {
+    let none = k.i(0)
+    let from = k.skip(x, k.mul(input, apart))
+    [k.square_at(k.skip_bytes(from, t * 32), none, apart) for t in 0..4]
+}
+
+fn mac_eight(mut k: Kernel, x: Ptr, w: Ptr, i: V, apart: V) -> MacEight {
+    MacEight { x: mac_frames(mut k, x, i, apart), w: mac_weights(mut k, w, i) }
+}
+
+priv fn mac_four(mut k: Kernel, a: MacSums, x: Ptr, w: Ptr, i: V, apart: V, part: i32) -> () {
+    let e = mac_eight(mut k, x, w, i, apart)
+    let mine = k.pick(k.eq(k.shr(mac_at(mut k).row, k.i(2)), k.i(part)), k.f(1.0), k.f(0.0))
+    for m in e.x {
+        for n in 0u32..2 { k.square_put(m, n, k.mul(k.square_get(m, n), mine)) }
+    }
+    mac_add(mut k, a, e)
+}
+
+fn mac_linear(mut k: Kernel, x: Ptr, w: Ptr, inputs: V, column: V) -> MacSums {
+    let o = mac_order(mut k, inputs, column, 12)
+    let a = mac_sums(mut k)
+    let ww = k.skip(w, k.mul(column, inputs))
+    let (none, c32) = (k.i(0), k.i(32))
+    k.when_else(k.eq(o.start, none), { k =>
+        mac_chain(mut k, a, none, inputs) { k, i => mac_eight(mut k, x, ww, i, c32) }
+    }) { k =>
+        let half = k.and(o.main, k.i(7))
+        let odd = k.ne(half, none)
+        let last = k.plus(o.main, -4)
+        mac_chain(mut k, a, o.start, k.sub(o.main, half)) { k, i =>
+            mac_eight(mut k, x, ww, i, c32)
+        }
+        k.when(odd) { k => mac_four(mut k, a, x, ww, last, c32, 0) }
+        mac_chain(mut k, a, none, o.start) { k, i => mac_eight(mut k, x, ww, i, c32) }
+        k.when_else(odd, { k => mac_four(mut k, a, x, ww, last, c32, 1) }) { k =>
+            mac_chain(mut k, a, o.main, inputs) { k, i => mac_eight(mut k, x, ww, i, c32) }
+        }
+    }
+    a
+}
+
+@derive(Copy)
+struct MacTap { channel: V, tap: V }
+
+fn mac_tap_of(mut k: Kernel, i: V, width: i32) -> MacTap {
+    let w = k.i(width)
+    MacTap { channel: k.div(i, w), tap: k.rem(i, w) }
+}
+
+fn mac_tap_next(mut k: Kernel, t: MacTap, width: i32) -> MacTap {
+    let (channel, tap) = (k.plus(t.channel, 8 / width), k.plus(t.tap, 8 % width))
+    let over = k.ge(tap, k.i(width))
+    MacTap {
+        channel: k.pick(over, k.plus(channel, 1), channel),
+        tap: k.pick(over, k.plus(tap, 0 - width), tap),
+    }
+}
+
+fn mac_walk(
+    mut k: Kernel,
+    a: MacSums,
+    w: Ptr,
+    width: i32,
+    start: V,
+    all: V,
+    load: (mut Kernel, MacTap) -> Vec<Square>,
+) -> () {
+    let row = mac_at(mut k).row
+    for (from, to) in [(start, all), (k.i(0), start)] {
+        let first = mac_tap_of(mut k, k.add(from, row), width)
+        let (channel, tap) = (k.var(first.channel), k.var(first.tap))
+        mac_chain(mut k, a, from, to) { k, i =>
+            let now = MacTap { channel: k.get(channel), tap: k.get(tap) }
+            let x = load(mut k, now)
+            let next = mac_tap_next(mut k, now, width)
+            k.set(channel, next.channel)
+            k.set(tap, next.tap)
+            MacEight { x: x, w: mac_weights(mut k, w, i) }
+        }
+    }
+}
+
+fn mac_each(mut k: Kernel, a: MacSums, then: (mut Kernel, i32, i32, V) -> ()) -> () {
+    for c in 0i32..2 {
+        for t in 0i32..4 {
+            let v = mac_two(mut k, a.m[(c * 4 + t).to_u64()])
+            then(mut k, c * 8, t * 8, v)
+        }
+    }
+}
+
+priv fn mac_causal(
+    mut k: Kernel,
+    a: MacSums,
+    x: Ptr,
+    channels: V,
+    w: Ptr,
+    width: i32,
+    from: V,
+    to: V,
+) -> () {
+    let at = mac_at(mut k)
+    let before = k.times(k.plus(channels, -1), 32)
+    let whole = k.times(channels, 32)
+    let back = k.skip(x, k.neg(whole))
+    let place: Vec<V> = []
+    let first: Vec<V> = []
+    for i in 0..width {
+        let t = mac_tap_of(mut k, k.add(k.plus(from, i * 8), at.row), width)
+        let f = k.plus(k.add(at.column, t.tap), 1 - width)
+        let p = k.add(k.add(k.times(t.channel, 32), f), whole)
+        place.push(p)
+        for e in 0i32..2 {
+            first.push(k.sub(k.plus(p, e), k.pick(k.lt(k.plus(f, e), k.i(0)), before, k.i(0))))
+        }
+    }
+    let on = k.walk(back)
+    k.loop_to(from, to, 16 * width) { k, j =>
+        let here = k.walked(back, on)
+        for i in 0..width {
+            let now = k.plus(j, i * 16)
+            if i > 0 { k.quit_if(k.ge(now, to)) }
+            let e: Vec<MacEight> = []
+            for n in 0i32..2 {
+                let round = 2 * i + n
+                let tap = (round % width).to_u64()
+                let more = k.skip_bytes(here, (round / width).to_u64() * 1024)
+                let m = [k.square_empty() for _ in 0u32..4]
+                k.square_put(m[0], 0, k.at(more, first[2 * tap]))
+                k.square_put(m[0], 1, k.at(more, first[2 * tap + 1]))
+                for t in 1..4 {
+                    let v = k.at_many(k.skip_bytes(more, t * 32), place[tap], 2)
+                    mac_fill(mut k, m[t], v)
+                }
+                e.push(MacEight { x: m, w: mac_weights(mut k, w, k.plus(now, n * 8)) })
+            }
+            for one in e { mac_add(mut k, a, one) }
+        }
+        k.set(on, k.plus(k.get(on), 2048))
+    }
+}
+
+fn mac_conv(
+    mut k: Kernel,
+    x: Ptr,
+    channels: V,
+    w: Ptr,
+    width: i32,
+    inputs: V,
+    column: V,
+    tile: V,
+    frames: V,
+    pad: i32,
+    twice: bool = false,
+    before: Option<Ptr> = .None,
+) -> MacSums {
+    let all = k.times(inputs, width)
+    let frame = k.times(tile, 32)
+    let start = mac_order(mut k, all, frame, 8).start
+    let a = mac_sums(mut k)
+    let ww = k.skip(w, k.mul(column, all))
+    let xx = k.skip(x, k.times(k.mul(if twice { k.shr(tile, k.i(1)) } else { tile }, channels), 32))
+    let whole = k.both(k.le(k.plus(frame, 31 + width), frames), k.ge(frame, k.i(pad)))
+    if !twice && width == 1 {
+        k.when_else(whole, { k =>
+            let c32 = k.i(32)
+            mac_chain(mut k, a, start, all) { k, i => mac_eight(mut k, xx, ww, i, c32) }
+            mac_chain(mut k, a, k.i(0), start) { k, i => mac_eight(mut k, xx, ww, i, c32) }
+        }) { k =>
+            mac_conv_any(
+                mut k, a, xx, channels, ww, width, start, all, frame, frames, pad, twice, before,
+                whole,
+            )
+        }
+    } else if !twice && pad == width - 1 {
+        k.when_else(whole, { k =>
+            mac_causal(mut k, a, xx, channels, ww, width, start, all)
+            mac_causal(mut k, a, xx, channels, ww, width, k.i(0), start)
+        }) { k =>
+            mac_conv_any(
+                mut k, a, xx, channels, ww, width, start, all, frame, frames, pad, twice, before,
+                whole,
+            )
+        }
+    } else {
+        mac_conv_any(
+            mut k, a, xx, channels, ww, width, start, all, frame, frames, pad, twice, before, whole
+        )
+    }
+    a
+}
+
+priv fn mac_conv_any(
+    mut k: Kernel,
+    a: MacSums,
+    x: Ptr,
+    channels: V,
+    w: Ptr,
+    width: i32,
+    start: V,
+    all: V,
+    frame: V,
+    frames: V,
+    pad: i32,
+    twice: bool,
+    before: Option<Ptr>,
+    whole: V,
+) -> () {
+    let .Some(b) = before else {
+        mac_conv_edge(
+            mut k, a, x, channels, w, width, start, all, frame, frames, pad, twice, .None, whole
+        )
+        return ()
+    }
+    k.when_else(k.both(k.is_there(b), k.lt(frame, k.i(pad))), { k =>
+        mac_conv_edge(
+            mut k, a, x, channels, w, width, start, all, frame, frames, pad, twice, before, whole
+        )
+    }) { k =>
+        mac_conv_edge(
+            mut k, a, x, channels, w, width, start, all, frame, frames, pad, twice, .None, whole
+        )
+    }
+}
+
+priv fn mac_conv_edge(
+    mut k: Kernel,
+    a: MacSums,
+    x: Ptr,
+    channels: V,
+    w: Ptr,
+    width: i32,
+    start: V,
+    all: V,
+    frame: V,
+    frames: V,
+    pad: i32,
+    twice: bool,
+    before: Option<Ptr>,
+    whole: V,
+) -> () {
+    let column = mac_at(mut k).column
+    let (none, silent) = (k.i(0), k.f(0.0))
+    let beyond = k.times(k.plus(channels, -1), 32)
+    let tile = k.times(channels, 32)
+    let back = k.skip(x, k.neg(tile))
+    let inside = if twice { k.and(frame, k.i(63)) } else { none }
+    mac_walk(mut k, a, w, width, start, all) { k, tap =>
+        let row = k.times(tap.channel, 32)
+        let m = [k.square_empty() for _ in 0u32..4]
+        for t in 0..4 {
+            for i in 0u32..2 {
+                let f = k.plus(k.add(column, tap.tap), (t * 8).to_i32() + i.to_i32() - pad)
+                let g = if twice { k.shr(k.add(inside, f), k.i(1)) } else { f }
+                let on = k.add(frame, f)
+                let early = k.lt(on, none)
+                let there = k.either(whole, k.both(k.isnt(early), k.lt(on, frames)))
+                let place = k.add(
+                    k.add(
+                        row,
+                        k.pick(
+                            k.lt(g, none),
+                            k.sub(g, beyond),
+                            k.pick(k.ge(g, k.i(32)), k.add(g, beyond), g),
+                        ),
+                    ),
+                    tile,
+                )
+                let from = back
+                if before is .Some(b) {
+                    there = k.either(there, early)
+                    from = k.pick_at(early, b, back)
+                    place = k.pick(early, k.plus(k.add(row, on), 32), place)
+                }
+                k.square_put(m[t], i, k.pick(there, k.at(from, k.pick(there, place, tile)), silent))
+            }
+        }
+        m
+    }
+}
+
+fn mac_written(mut k: Kernel, values: Ptr, first: V, length: V) -> Square {
+    let (at, none, zero, apart) = (mac_at(mut k), k.i(0), k.f(0.0), k.i(64))
+    let now = k.square_empty()
+    k.when_else(k.le(k.plus(first, 8), length), { k =>
+        k.square_copy(now, k.square_at(values, none, apart))
+    }) { k =>
+        let there = k.lt(k.add(first, at.row), length)
+        for j in 0u32..2 {
+            let own = k.add(k.times(at.row, 64), k.plus(at.column, j.to_i32()))
+            let x = k.at(values, k.pick(there, own, none))
+            k.square_put(now, j, k.pick(there, x, zero))
+        }
+    }
+    now
+}

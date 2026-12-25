@@ -1,0 +1,143 @@
+namespace witness.cli
+
+priv const NEXT: str = "            "
+
+priv fn run_check(r: Request, move reading: Reading) -> ()
+    needs {
+        witness.device.Drivers,
+        witness.os.Io,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Stdio,
+        std.os.Libc,
+        Report,
+    }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    require_possible_device(r)?
+    let choice = able_to_do(r, witness.device.choice.choose(r.device, r.card)?)?
+    let kind = choice.on.kind
+    say_device(choice, r.threads)
+    say_models(r.models, kind)
+    require_named_model(r)?
+    require_files(r)?
+    let language = if r.language.is_empty() { "" } else { ", language ${r.language}" }
+    std.sys.Stdio.eprintln("speaks      ${r.model}${language}")
+    let job = Job { request: r.clone(), reading: move reading, goal: .LoadOnly }
+    let lines = job.reading.script.lines.clone()
+    let p = plan_of(job, Progress { on: choice.on.clone() }, lines, .None)?
+    if lines.is_empty() { lines.push("Hello.") }
+    let f = open_files(job, p, lines)?
+    defer f.close()
+    let voice = voice_of(r)?
+    require_sums(r.models, witness.get.list.short(r.model), opened_packs(r, f, voice))?
+    for name in kernels_needed(r, f, kind)? { kind.has_kernels(name)? }
+    if !r.voice.is_empty() {
+        let maker = if kind == .Metal { witness.device.Kind.Cpu } else { kind }
+        maker.has_kernels("voice")?
+    }
+    std.sys.Stdio.eprintln("packs       whole: ${r.models.folder}")
+    let state = if r.voice.is_empty() { "whole" } else { "readable" }
+    std.sys.Stdio.eprintln("voice       ${state}: ${voice.named()}")
+    if kind != .Vulkan { return () }
+    if witness.device.choice.memory(choice.on) is .Some(v) {
+        std.sys.Stdio.eprintln(
+            "memory      ${f.least_arena(kind) / MIB} MiB on the card and ${witness.device.guard.HEADROOM / MIB} MiB to spare; free are ${v.free / MIB} of ${v.total / MIB} MiB",
+        )
+    }
+}
+
+priv fn say_device(choice: witness.device.choice.Choice, threads: u64) -> ()
+    needs { witness.device.Drivers, std.sys.Stdio }
+{
+    let kind = choice.on.kind
+    std.sys.Stdio.eprintln("device      ${kind.name()}")
+    if kind == .Vulkan { std.sys.Stdio.eprintln("${NEXT}${choice.on.name}") }
+    if !choice.why.is_empty() { std.sys.Stdio.eprintln("${NEXT}${choice.why}") }
+    let said = kind.threads(threads)
+    if !said.is_empty() { std.sys.Stdio.eprintln("threads     ${said}") }
+}
+
+priv fn say_models(models: Models, kind: witness.device.Kind) -> ()
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    let title = "models      "
+    for m in witness.get.list.MODELS.split(", ") {
+        let needed = witness.get.list.of(m, kind) ?? []
+        let missing = missing_files(models, needed)
+        let speaks_fast_at_least = kind == .Cpu
+            && witness.get.list.light(m)
+            && missing_files(models, witness.get.list.of(m, kind, true) ?? []).is_empty()
+        let state = if missing.is_empty() || speaks_fast_at_least {
+            ""
+        } else if missing[0] == needed[0] {
+            " is not there: witness get ${m}"
+        } else {
+            " lacks ${std.text.join(missing, " ")}: witness get ${m}"
+        }
+        std.sys.Stdio.eprintln("${title}${m}${state}")
+        title = NEXT.clone()
+    }
+}
+
+priv fn opened_packs(r: Request, f: Files, voice: VoiceSource) -> Vec<str> needs { std.sys.Fs } {
+    let paths = [
+        f.flow.path.clone(),
+        f.vocoder.path.clone(),
+        f.watermark.path.clone(),
+        f.kept_voice.clone(),
+    ]
+    if exists(f.voice_pack) { paths.push(f.voice_pack.clone()) }
+    for i in 0..f.token_packs.len() { paths.push(f.token_packs[i].path.clone()) }
+    for i in 0..f.voice_encoder.len() { paths.push(f.voice_encoder[i].path.clone()) }
+    for i in 0..f.positions.len() { paths.push(f.positions[i].path.clone()) }
+    if voice.is_new() { paths.push(r.models.pack("voice")) }
+    if r.is_small() {
+        paths.push(r.models.pack("${r.model}_words"))
+        if voice.is_new() { paths.push(r.models.pack("voice_turbo")) }
+    }
+    if r.language == "zh" || r.language == "ja" { paths.push(r.models.pack(r.language)) }
+    paths
+}
+
+priv fn require_sums(models: Models, model: str, opened: Vec<str>) -> ()
+    needs { std.sys.Fs }
+    fails { Stop }
+{
+    let folder = "${models.folder}/"
+    let seen: Set<str> = Set.new()
+    let changed: Vec<str> = []
+    for path in opened {
+        if !path.starts_with(folder) || !seen.insert(path.clone()) { continue }
+        let place = path[folder.len()..path.len()].clone()
+        if witness.get.state_of(models.folder, place) is .Changed { changed.push(path.clone()) }
+    }
+    if changed.is_empty() { return () }
+    fail Stop {
+        msg: "${std.text.join(changed, " and ")} ${if changed.len() == 1 { "is" } else { "are" }} not as `witness get` makes them. This makes them again: ${models.command_for(model)}",
+    }
+}
+
+priv fn missing_files(models: Models, names: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    [n.clone() for n in names if !exists("${models.folder}/${n.replace("metal/", "")}")]
+}
+
+priv fn kernels_needed(r: Request, f: Files, kind: witness.device.Kind) -> Vec<str>
+    needs { witness.device.Drivers }
+    fails { witness.pack.PackError }
+{
+    if r.is_small() { return [r.model.clone(), "flow", "vocoder"] }
+    let unit = witness.speech.t3.unit(f.exact_t3())?
+    let is_whole = !f.drafts() && !f.is_joined() && f.last_word == .Exact
+    let names: Vec<str> = [
+        if is_whole { witness.speech.t3.kernels(unit) } else { "draft" },
+        "flow",
+        "vocoder",
+    ]
+    if kind == .Cpu { return names }
+    let half = f.last_word == .TwelveBits
+        || f.last_word == .SixteenBits && witness.speech.t3.looks_at_many(kind)
+    if half { names.push("t3") }
+    names.push(witness.speech.t3.shape(kind, if half { 2 } else { unit }, half).file())
+    names
+}

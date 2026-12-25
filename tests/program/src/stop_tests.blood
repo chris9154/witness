@@ -1,0 +1,194 @@
+namespace program_tests.stop
+
+priv const STOPS: u64 = 12
+
+priv fn no_file(name: str) -> bool needs { program_tests.stage.Machine } {
+    for f in program_tests.stage.names_in(program_tests.stage.dir()) {
+        if f.starts_with("${name}.wav") { return false }
+    }
+    true
+}
+
+test "stop: every signal while weights arrive" {
+    provide { program_tests.stage.Host } {
+        for sig in [
+            program_tests.proc.TERM, program_tests.proc.INT, program_tests.proc.HUP,
+            program_tests.proc.QUIT,
+        ] {
+            let r = program_tests.program.start_loading("stop-${sig}", [(
+                "STANDIN_DEVICE_MS",
+                "300",
+            )])?
+            assert r.wait_for_call("AllocateMemory", 1)
+            r.child.signal(sig)
+            let r = program_tests.program.Run.end(move r)?
+            assert r.code == 128 + sig
+            assert r.err.contains("stopped by ${program_tests.proc.signal_name(sig)}")
+            assert r.fault() == ""
+        }
+    }
+}
+
+test "stop: an ignored signal stays ignored" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.start("nohup", program_tests.program.Options {
+            args: ["--load-only"],
+            env: [("STANDIN_DEVICE_MS", "300")],
+            nohup: true,
+        })?
+        assert r.wait_for_call("AllocateMemory", 1)
+        r.child.signal(program_tests.proc.HUP)
+        let r = program_tests.program.Run.end(move r)?
+        assert r.code == 0
+        assert r.fault() == ""
+    }
+}
+
+priv fn stop_at(points: Vec<(str, u64)>) -> str
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    let runs: Vec<(str, program_tests.program.Run)> = []
+    for (call, times) in points {
+        let early = match call {
+            "CreateDevice" | "AllocateMemory" | "CreateSemaphore" => true,
+            _ => false,
+        }
+        let name = "at-${call}-${times}"
+        runs.push((
+            name.clone(),
+            program_tests.program.start_speaking(
+                name,
+                "Hello.",
+                program_tests.stage.with(
+                    program_tests.program.slow_card(),
+                    "STANDIN_DEVICE_MS",
+                    if early { "20" } else { "0" },
+                ),
+            )?,
+        ))
+    }
+    for i in 0..points.len() {
+        if !runs[i].1.wait_for_call(points[i].0, points[i].1) {
+            return "never came to ${points[i].0} number ${points[i].1}"
+        }
+        runs[i].1.child.signal(program_tests.proc.TERM)
+    }
+    for (name, r) in move runs {
+        let r = program_tests.program.Run.end(move r)?
+        if r.code != 143 || !r.err.contains("stopped by SIGTERM") || !r.out.is_empty() {
+            return "${name}: exit code ${r.code}, ${r.err}"
+        }
+        let fault = r.fault()
+        if !fault.is_empty() { return "${name}: ${fault}" }
+        if !no_file(name) { return "${name}: it left a file" }
+        if r.sum("to-card") >= program_tests.program.bytes_of_weights()? {
+            return "${name}: the disk was not being read any more, so this says nothing"
+        }
+    }
+    ""
+}
+
+test "stop: while the card starts" {
+    provide { program_tests.stage.Host } {
+        assert stop_at([("CreateDevice", 1), ("AllocateMemory", 1), ("CreateSemaphore", 1)])? == ""
+    }
+}
+
+test "stop: at the first kernels and copies" {
+    provide { program_tests.stage.Host } {
+        assert stop_at([
+            ("CreateComputePipelines", 1), ("to-card", 1), ("launch", 1), ("from-card", 1),
+        ])?
+            == ""
+    }
+}
+
+test "stop: while the card is given back" {
+    provide { program_tests.stage.Host } {
+        for call in ["DestroyBuffer", "FreeMemory"] {
+            for load in [false, true] {
+                let name = "last-${call}-${load}"
+                let env = program_tests.stage.with(
+                    program_tests.program.short_speech(), "STANDIN_SIGTERM_IN", "vk${call}"
+                )
+                let r = if load {
+                    program_tests.program.load(name, env)?
+                } else {
+                    program_tests.program.speak(name, "Hello.", env)?
+                }
+                assert r.code == 143 && r.last_line() == "stopped by SIGTERM" && r.out.is_empty()
+                assert r.fault() == ""
+                assert no_file(name)
+            }
+        }
+    }
+}
+
+test "stop: --events ends with one error, and no file is left" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.start("stop-events", program_tests.program.Options {
+            args: [
+                "Hello.",
+                "--events",
+                "--seed",
+                "1",
+                "-o",
+                program_tests.stage.out("stop-events"),
+            ],
+            env: program_tests.program.slow_card(),
+        })?
+        assert r.wait_for_call("launch", 1)
+        r.child.signal(program_tests.proc.TERM)
+        let r = program_tests.program.Run.end(move r)?
+        assert r.code == 143 && r.fault() == "" && r.out.is_empty() && no_file("stop-events")
+        let last = ""
+        for line in r.err.lines() {
+            last = std.json.Value.parse(line)?.get("event")?.as_str() ?? ""
+            assert !last.is_empty()
+        }
+        assert last == "error" && r.last_line().contains("stopped by SIGTERM")
+    }
+}
+
+test "stop: at any launch" {
+    provide { program_tests.stage.Host } {
+        let whole = program_tests.program.speak(
+            "any", "Hello.", program_tests.program.short_speech()
+        )?
+        assert whole.code == 0 && whole.fault() == ""
+        let launches = whole.count("launch")
+        assert launches > STOPS
+        for i in 0..STOPS {
+            let name = "any-${i}"
+            let at = 1 + i * launches / STOPS
+            let env = program_tests.stage.with(
+                program_tests.program.short_speech(), "STANDIN_SIGTERM_AT_LAUNCH", "${at}"
+            )
+            let r = program_tests.program.speak(name, "Hello.", env)?
+            assert r.code == 143 && r.fault() == "" && no_file(name)
+        }
+    }
+}
+
+test "stop: signals that cannot be held back" {
+    provide { program_tests.stage.Host } {
+        for call in ["sigmask", "sigaction", "sigpending"] {
+            let r = program_tests.program.load("signals-${call}", [(
+                "STANDIN_SIGNAL_CALL_FAILS",
+                call.clone(),
+            )])?
+            assert r.code == 1 && r.started_no_device()
+            assert r.err.contains("Cannot hold back signals") && r.err.contains(call)
+            assert !program_tests.stage.exists(
+                "${program_tests.stage.dir()}/run-signals-${call}/witness.lock"
+            )
+        }
+        let r = program_tests.program.load("signals-later", [(
+            "STANDIN_SIGNAL_CALL_FAILS",
+            "sigpending-later",
+        )])?
+        assert r.code == 1 && r.err.contains("Cannot tell whether a signal has come")
+        assert r.fault() == ""
+    }
+}

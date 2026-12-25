@@ -1,0 +1,46 @@
+namespace witness.kernels
+
+fn Msl.line(mut m: Msl, text: str, makes: u32 = 0) -> () {
+    let l = ""
+    for _ in 0..=m.blocks.len() { l.push("    ") }
+    l.push(text)
+    m.lines.push(move l)
+    m.makes.push(makes)
+}
+
+fn Msl.let_be(mut m: Msl, at: u32, value: str) -> () {
+    let t = m.declared(m.word(at, 1))
+    m.line("const ${t} v${m.word(at, 2)} = ${value};", m.word(at, 2))
+}
+
+fn Msl.needed(m: Msl) -> str {
+    let live: Vec<bool> = std.Vec.filled(m.def.len(), false)
+    let keep: Vec<bool> = std.Vec.filled(m.lines.len(), false)
+    for back in 1..=m.lines.len() {
+        let i = m.lines.len() - back
+        if m.makes[i] != 0 && !live[m.makes[i].to_u64()] { continue }
+        keep[i] = true
+        let b = std.bytes.of_str(m.lines[i])
+        for j in 1..b.len() {
+            if b[j] != 118 || msl_in_name(b[j - 1]) { continue }
+            let (n, e) = (0u64, j + 1)
+            while e < b.len() && b[e] >= 48 && b[e] <= 57 {
+                n = n * 10 + (b[e] - 48).to_u64()
+                e = e + 1
+            }
+            if e > j + 1 && n < live.len() { live[n] = true }
+        }
+    }
+    let out = ""
+    for i in 0..m.lines.len() {
+        if keep[i] {
+            out.push(m.lines[i])
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn msl_in_name(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}

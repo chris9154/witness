@@ -1,0 +1,3 @@
+- What changes, and why:
+- Checked with these commands, and their result:
+- Other bytes with `--exact`, more work in `work.txt`, or other model files (yes or no, and which):

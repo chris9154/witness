@@ -1,0 +1,135 @@
+namespace witness.cpu.vocoder.conv_blocks
+
+priv const ROUNDING: f64 = 0.0000001
+
+test "convolutions in blocks are as accurate as tap by tap" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Processor, witness.os.Io } {
+            let c = witness.cpu.open(witness.device.hold()?, 67108864, 0)?
+            defer { let _ = c.end() }
+            let k = witness.cpu.load_kernels("vocoder")?
+            let (m, inputs) = (48u64, 64u64)
+            let w = [v * 0.02 for v in witness.cpu.numbers(m * inputs * 11, 8)]
+            let bias = [v * 0.1 for v in witness.cpu.numbers(m, 9)]
+            for (width, apart, t) in [
+                (3u64, 1u64, 1000u64), (3, 5, 900), (7, 3, 797), (11, 1, 700), (11, 5, 1341),
+                (7, 1, 5),
+            ] {
+                let mark = c.arena.mark()
+                let s = (t + 95) / 32 * 32 + 32
+                let input = witness.cpu.numbers(inputs * s, 7)
+                for i in 0..input.len() {
+                    if i % s >= t { input[i] = 0.0 }
+                }
+                let (x, out, act, res, taps, b, alpha, inverse) = (
+                    c.arena.alloc(inputs * s * 4 + 256)?,
+                    c.arena.alloc(m * s * 4 + 256)?,
+                    c.arena.alloc(m * s * 4 + 256)?,
+                    c.arena.alloc(m * s * 4 + 256)?,
+                    c.arena.alloc(w.len() * 4)?,
+                    c.arena.alloc(m * 4)?,
+                    c.arena.alloc(m * 4)?,
+                    c.arena.alloc(m * 4)?,
+                )
+                c.zero(x, inputs * s * 4 + 256)
+                c.upload_f32(x.add(128), input.view_of())
+                c.upload_f32(taps, w.view_of())
+                c.upload_f32(b, bias.view_of())
+                let slopes = [0.5 + (o % 7).to_f32() * 0.3 for o in 0..m]
+                let inverses = [1.0 / v for v in slopes]
+                c.upload_f32(alpha, slopes.view_of())
+                c.upload_f32(inverse, inverses.view_of())
+                let row = inputs * width
+                let half = (width - 1) / 2 * apart
+                let want: Vec<f64> = Vec.filled(m * t, 0.0)
+                let size = 0.0
+                for o in 0..m {
+                    for j in 0..t {
+                        let y = bias[o].to_f64()
+                        for i in 0..inputs {
+                            for q in 0..width {
+                                if j + q * apart >= half && j + q * apart - half < t {
+                                    y = y
+                                        + w[
+                                            o / 16 * 16 * row + (i * width + q) * 16 + o % 16
+                                        ].to_f64()
+                                            * input[i * s + j + q * apart - half].to_f64()
+                                }
+                            }
+                        }
+                        want[o * t + j] = y
+                        size = size + y * y
+                    }
+                }
+                size = std.f64.sqrt(size / (m * t).to_f64())
+                let errors: [f64; 2] = [0.0; 2]
+                let bent: [f64; 2] = [0.0; 2]
+                for fast in [0u64, 1] {
+                    c.zero(out, m * s * 4 + 256)
+                    c.zero(res, m * s * 4 + 256)
+                    let a = witness.device.Args.new()
+                    for p in [
+                        out.add(128),
+                        x.add(128),
+                        taps,
+                        b,
+                        alpha,
+                        inverse,
+                        res.add(128),
+                        act.add(128),
+                    ] {
+                        a.ptr(p)
+                    }
+                    for v in [m, inputs, t, s, s] { a.i32(v.to_i32()) }
+                    a.f32(0.0)
+                    a.i32(5)
+                    let f = c.function(k, "voc_conv_${width}_${apart}")?
+                    c.launch(
+                        if fast == 1 {
+                            witness.device.Function {
+                                raw: witness.cpu.vocoder.kernel_in_blocks(f.raw),
+                            }
+                        } else {
+                            f
+                        },
+                        witness.device.Dim3.d1(1),
+                        witness.device.Dim3.d1(256),
+                        a.bytes(),
+                    )?
+                    c.finish()
+                    let got: Vec<f32> = Vec.filled(m * s, 0.0)
+                    c.download_f32(mut got.items.slice_mut(0, m * s), out.add(128))
+                    for o in 0..m {
+                        for j in 0..s {
+                            if j < t {
+                                let e = got[o * s + j].to_f64() - want[o * t + j]
+                                errors[fast] = errors[fast] + e * e
+                            } else if got[o * s + j] != 0.0 {
+                                errors[fast] = 1.0e30
+                            }
+                        }
+                    }
+                    errors[fast] = std.f64.sqrt(errors[fast] / (m * t).to_f64()) / size
+                    c.download_f32(mut got.items.slice_mut(0, m * s), act.add(128))
+                    for o in 0..m {
+                        for j in 0..t {
+                            let (y, a) = (want[o * t + j], slopes[o].to_f64())
+                            let v = std.f64.sin(a * y)
+                            let e = got[o * s + j].to_f64() - (y + v * v / a)
+                            bent[fast] = bent[fast] + e * e
+                        }
+                    }
+                    bent[fast] = std.f64.sqrt(bent[fast] / (m * t).to_f64()) / size
+                }
+                let by_taps = "tap by tap ${errors[0]} and ${bent[0]} after the activation"
+                let by_blocks = "in blocks ${errors[1]} and ${bent[1]}"
+                std.sys.Stdio.eprintln(
+                    "width ${width}, ${apart} apart, ${t} steps: ${by_taps}, ${by_blocks}"
+                )
+                assert errors[0] < 0.00001 && errors[1] <= errors[0] * 1.2 + ROUNDING
+                assert bent[0] < 0.00001 && bent[1] <= bent[0] * 1.2 + ROUNDING
+                c.arena.reset(mark)
+            }
+        }
+    }
+}

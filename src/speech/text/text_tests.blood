@@ -1,0 +1,62 @@
+namespace witness.speech.text
+
+test "normalized text and tokens as the original has them" {
+    provide { std.sys.Host } {
+        let tok = parse(std.sys.Fs.read("tests/data/tokenizer.json")?)?
+        let cases = std.json.Value.parse(std.sys.Fs.read_text("tests/data/tokens.json")?)?
+        assert cases.len() > 1000
+        let bad: u64 = 0
+        for i in 0..cases.len() {
+            let .Some(c) = cases.at_view(i) else { continue }
+            let (raw, want) = (
+                match c.at_view(0) {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                },
+                match c.at_view(1) {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                },
+            )
+            let norm = punc_norm(raw)
+            let ids = std.text.join(["${t}" for t in tokens(tok, raw)], ",")
+            let all = std.bytes.of_str(norm).view_of().to_vec()
+            all.push(0)
+            for b in std.bytes.of_str(ids) { all.push(b) }
+            if want.is_empty() || !witness.device.guard.sha256_hex(all).starts_with(want) {
+                bad = bad + 1
+                if bad <= 3 {
+                    std.sys.Stdio.eprintln(
+                        "text ${i}: ${std.json.encode(raw)}\n  normalized ${std.json.encode(norm)}\n  tokens ${ids}",
+                    )
+                }
+            }
+        }
+        assert bad == 0
+    }
+}
+
+fn is_refused(vocab: str, merges: str, added: str) -> bool {
+    let json = "{\"model\":{\"vocab\":${vocab},\"merges\":${merges}},\"added_tokens\":${added}}"
+    try {
+        let _ = parse(std.bytes.of_str(json))?
+        false
+    } catch { std.json.Bad { .. } => true }
+}
+
+test "a tokenizer with unusable rules or ids is refused" {
+    let vocab = "{\"a\":3,\"b\":4,\"ab\":5}"
+    assert !is_refused(vocab, "[\"a b\"]", "[{\"id\":0,\"content\":\"[STOP]\"}]")
+    for merges in ["[\"ab\"]", "[\"a c\"]", "[\"b a\"]", "[\"a  b\"]"] {
+        assert is_refused(vocab, merges, "[]")
+    }
+    assert is_refused("{\"a\":4096}", "[]", "[]")
+    assert is_refused("{\"a\":-1}", "[]", "[]")
+    assert is_refused(vocab, "[]", "[{\"id\":70000,\"content\":\"[X]\"}]")
+}
+
+test "the first letter becomes a capital only at the very beginning" {
+    assert punc_norm("straße") == "Straße." && punc_norm("ßa  b") == "SSa b."
+    assert punc_norm(" a…b;c") == "a, b, c."
+    assert punc_norm("") == NOTHING_TO_SAY
+}

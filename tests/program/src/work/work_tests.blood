@@ -1,0 +1,56 @@
+namespace program_tests.work_cases
+
+priv fn written_down() -> Vec<Row>
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed }
+{
+    parse(program_tests.proc.text("${program_tests.stage.repo()}/tests/program/work.txt"))?
+}
+
+@timeout(secs: 300)
+test "work: the launches and their arithmetic are those of work.txt" {
+    provide { program_tests.stage.Host } {
+        let now = try { count(program_tests.stage.dir())? } catch {
+            program_tests.proc.Failed { why } => {
+                std.sys.Stdio.eprintln(why)
+                fail program_tests.proc.Failed { why }
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        let difference = compare(now, here(written_down()?))
+        for line in difference.more { std.sys.Stdio.eprintln("more  ${line}") }
+        for line in difference.less { std.sys.Stdio.eprintln("less  ${line}") }
+        if !difference.is_none() {
+            let place = "${program_tests.stage.dir()}/work.txt"
+            program_tests.stage.write(place, written(now))?
+            std.sys.Stdio.eprintln(
+                "If this is meant, put these numbers into tests/program/work.txt: ${place}"
+            )
+        }
+        assert difference.is_none()
+    }
+}
+
+test "work: --exact multiplies and moves the same for the sound with Vulkan and Metal" {
+    provide { program_tests.stage.Host } {
+        let all = written_down()?
+        for id in ["v3-exact", "english-six", "v3-long"] {
+            for part in ["sound", "vocoder"] {
+                let these = [
+                    r.work
+                    for r in all
+                    if r.part == part && (r.id == id || r.id == "metal-${id}")
+                ]
+                assert these.len() == 2 && these[0].adds > 0
+                assert these[0].exps == these[1].exps
+                if id == "english-six" && part == "sound" {
+                    assert these[0].adds < these[1].adds && these[0].read < these[1].read
+                    continue
+                }
+                assert these[0].adds == these[1].adds
+                    && these[0].read == these[1].read
+                    && these[0].written == these[1].written
+            }
+        }
+    }
+}

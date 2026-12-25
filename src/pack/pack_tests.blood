@@ -1,0 +1,127 @@
+namespace witness.pack
+
+test "packs refuse what is not a pack" {
+    provide { witness.os.Io, std.tasks.PoolTasks } {
+        assert try {
+            let p = open("package.blood")?
+            Pack.close(move p)
+            false
+        } catch { PackError { .. } => true }
+        assert try {
+            let p = open("/nonexistent.cbw")?
+            Pack.close(move p)
+            false
+        } catch { PackError { .. } => true }
+    }
+}
+
+pub struct Item { pub name: str, pub dtype: str, pub shape: Vec<u64>, pub bytes: u64 }
+
+pub fn head_of(tensors: Vec<Item>) -> (std.bytes.Bytes, u64) {
+    let room: u64 = 32
+    for t in tensors { room = room + 200 + t.name.len() }
+    let first = (room + 4095) / 4096 * 4096
+    let index = "{\"tensors\":["
+    let at = first
+    for t in tensors {
+        if at > first { index.push(",") }
+        let dims = std.text.join(["${d}" for d in t.shape], ",")
+        index.push(
+            "{\"name\":\"${t.name}\",\"dtype\":\"${t.dtype}\",\"shape\":[${dims}],\"offset\":${at},\"bytes\":${t.bytes}}",
+        )
+        at = (at + t.bytes + 4095) / 4096 * 4096
+    }
+    index.push("]}")
+    let out = std.bytes.Bytes.new()
+    out.push_str("CBPACK01")
+    out.push_u64_le(index.len())
+    out.push_u64_le(first)
+    out.push_u64_le(at)
+    out.push_str(index)
+    out.resize(first, 0)
+    (out, at)
+}
+
+pub fn file_of(tensors: [(str, str, Vec<u64>, Vec<u8>)]) -> std.bytes.Bytes {
+    let list: Vec<Item> = [
+        Item { name: name.clone(), dtype: dtype.clone(), shape: shape.clone(), bytes: data.len() }
+        for (name, dtype, shape, data) in tensors
+    ]
+    let (out, size) = head_of(list)
+    for (_, _, _, data) in tensors {
+        out.push_bytes(data.view_of())
+        out.resize((out.len() + 4095) / 4096 * 4096, 0)
+    }
+    out
+}
+
+priv fn refusal(path: str, file: std.bytes.Bytes) -> str
+    needs { witness.os.Io, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    std.sys.Fs.write(path, file.view_of().to_vec())?
+    try {
+        let p = open(path)?
+        Pack.close(move p)
+        ""
+    } catch { PackError { msg, .. } => msg }
+}
+
+priv fn with_index(good: std.bytes.Bytes, from: str, to: str) -> std.bytes.Bytes {
+    let r = std.bytes.Reader.new(good.view_range(8, 16))
+    let len = r.u64_le() ?? 0
+    let text = std.text.from_utf8_lossy(good.view_range(32, 32 + len)).replace(from, to)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(good.view_of())
+    for i in 0..4064 { out.set(32 + i, 0) }
+    out.put_u64_le(8, text.len())
+    out.copy_from_str(32, text, 0, text.len())
+    out
+}
+
+test "damaged packs are refused, each for its own reason" {
+    provide { std.sys.Host, witness.os.Io } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/x.cbw"
+        let zeros: Vec<u8> = std.Vec.filled(4096, 0)
+        let good = file_of([
+            ("a", "f32", [2, 512], zeros.clone()),
+            ("b", "i32", [3], zeros.slice(0, 12)),
+        ])
+        assert refusal(path, good)? == ""
+        assert refusal(path, std.bytes.Bytes.from_vec(good.view_range(0, 4095).to_vec()))?
+            == "not a pack"
+        assert refusal(path, std.bytes.Bytes.from_vec(good.view_range(0, 8192).to_vec()))?
+            == "damaged header"
+        for (at, value) in [
+            (8u64, 4065u64), (8, 18446744073709551615), (16, 0), (16, 4097), (16, 409600),
+            (24, 8192), (24, 12289),
+        ] {
+            let f = std.bytes.Bytes.from_vec(good.view_of().to_vec())
+            f.put_u64_le(at, value)
+            assert refusal(path, f)? == "damaged header"
+        }
+        assert refusal(path, with_index(good, "]}", "]"))? == "damaged index"
+        assert refusal(path, with_index(good, "tensors", "tensor"))? == "damaged index"
+        assert refusal(path, with_index(good, "f32", "f64"))? == "unknown dtype f64"
+        for (from, to) in [
+            ("\"offset\":8192", "\"offset\":8193"),
+            ("\"offset\":8192", "\"offset\":4096"),
+            ("\"offset\":8192", "\"offset\":12288"),
+            ("\"offset\":8192", "\"offset\":18446744073709547520"),
+            ("\"bytes\":12", "\"bytes\":4100"),
+            ("\"bytes\":12", "\"bytes\":18446744073709551615"),
+            ("[3]", "[4]"),
+            ("[3]", "[3,4294967296,4294967296]"),
+            ("\"b\"", "\"a\""),
+            ("\"i32\"", "\"f16\""),
+        ] {
+            let e = refusal(path, with_index(good, from, to))?
+            assert e == "damaged entry b" || e == "damaged entry a"
+        }
+        assert refusal(path, with_index(good, "\"offset\":4096", "\"offset\":0"))?
+            == "damaged index"
+        assert refusal(path, with_index(good, "]}", "],\"tensors\":[]}"))? != ""
+    }
+}

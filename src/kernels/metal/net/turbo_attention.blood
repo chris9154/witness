@@ -1,0 +1,320 @@
+namespace witness.kernels
+
+priv const TURBO_USUAL_SOFTMAX: i32 = 2048
+
+fn mac_turbo_attend_block(can: Can, name: str, s: TurboSize, tokens: i32, most: i32) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (out, q) = (k.arg(F32), k.table(F32))
+    let (voice, kv) = (k.table(F32), k.table(F32))
+    let (place, list) = (k.table(I32), k.table(I32))
+    let c = TurboCache {
+        size: s,
+        voice: voice,
+        kv: kv,
+        voice_cap: k.arg_i32(),
+        cap: k.arg_i32(),
+        shared: k.arg_i32(),
+    }
+    let p = k.shared(F32, (tokens * most).to_u32())
+    let (lane, team, h, at, none) = (k.lane(), k.team(), k.group_y(), mac_at(mut k), k.i(0))
+    let b = k.at(list, k.div(k.group_x(), k.i(8 / tokens)))
+    let first8 = k.add(k.times(b, 16), k.times(k.rem(k.group_x(), k.i(8 / tokens)), 8))
+    k.loop_to(none, k.i(2), 1) { k, pass =>
+        let from = if tokens == 8 { k.add(first8, k.times(pass, 8)) } else { first8 }
+        let skip = if tokens == 8 { none } else { k.times(pass, tokens) }
+        let token0 = k.add(from, skip)
+        let row = k.at(place, k.times(token0, 2))
+        let first = k.at(place, k.plus(k.times(token0, 2), 1))
+        k.leave_if(k.eq(row, k.i(TURBO_NONE)))
+        let count = none
+        for t in 0..tokens {
+            let who = k.at(place, k.times(k.plus(token0, t), 2))
+            count = k.pick(k.ne(who, k.i(TURBO_NONE)), k.i(t + 1), count)
+        }
+        let length = k.add(first, count)
+        let pad = k.and(k.plus(length, 31), k.i(-32))
+        k.leave_if(k.gt(length, k.i(most)))
+        k.wait()
+        let mine = k.sub(at.row, skip)
+        let counts = k.both(k.ge(mine, none), k.lt(mine, k.i(tokens)))
+        let line = k.mul(k.pick(counts, mine, none), pad)
+        let query = k.skip(q, k.add(k.times(from, s.dim), k.times(h, 64)))
+        let x = [k.square_at(k.skip_bytes(query, d * 32), none, k.i(s.dim)) for d in 0..8]
+        mac_turbo_block_scores(mut k, c, row, x, p, line, mine, first, length, pad, counts)
+        k.wait()
+        k.when(k.lt(team, count)) { k =>
+            let e = k.skip(p, k.add(k.mul(team, pad), lane))
+            mac_turbo_softmax(mut k, e, pad)
+        }
+        k.wait()
+        let there = k.both(k.ge(mine, none), k.lt(mine, count))
+        let a = mac_turbo_block_values(mut k, c, row, p, line, length, there)
+        k.when(there) { k =>
+            let to = k.skip(
+                out, k.times(k.add(k.times(b, s.dim), k.add(k.times(h, 64), k.times(team, 8))), 16)
+            )
+            let token = k.add(k.and(token0, k.i(15)), mine)
+            for j in 0u32..2 {
+                k.put(
+                    to,
+                    k.add(k.times(k.plus(at.column, j.to_i32()), 16), token),
+                    k.square_get(a, j),
+                )
+            }
+        }
+    }
+    k.done()
+}
+
+fn mac_turbo_softmax(mut k: Kernel, e: Ptr, pad: V) -> () {
+    let none = k.i(0)
+    let top = k.var(k.turbo_none())
+    k.loop_to(none, pad, 32) { k, i => k.set(top, k.max(k.get(top), k.at(e, i))) }
+    let most = k.max32(k.get(top))
+    let sum = k.var(k.f(0.0))
+    k.loop_to(none, pad, 32) { k, i =>
+        let v = mac_exps(mut k, [k.sub(k.at(e, i), most)])
+        k.put(e, i, v[0])
+        k.set(sum, k.add(k.get(sum), v[0]))
+    }
+    let all = k.sum32(k.get(sum))
+    k.loop_to(none, pad, 32) { k, i => k.put(e, i, k.own_div(k.at(e, i), all)) }
+}
+
+priv fn mac_turbo_block_scores(
+    mut k: Kernel,
+    c: TurboCache,
+    row: V,
+    x: Vec<Square>,
+    p: Ptr,
+    line: V,
+    mine: V,
+    first: V,
+    length: V,
+    pad: V,
+    counts: V,
+) -> () {
+    let (team, h, at, none, never) = (k.team(), k.group_y(), mac_at(mut k), k.i(0), k.turbo_none())
+    k.loop_to(k.times(team, 8), pad, 64) { k, pos =>
+        let a = k.square_zeros()
+        k.when(k.lt(pos, length)) { k =>
+            let key = k.skip(
+                k.turbo_block(c, row, h, k.shr(pos, k.i(5)), false),
+                k.times(k.and(pos, k.i(31)), 64),
+            )
+            let c64 = k.i(64)
+            for d in 0..8 {
+                let y = k.square_at(k.skip_bytes(key, d * 32), none, c64, true)
+                k.square_add(a, x[d], y)
+            }
+        }
+        k.when(counts) { k =>
+            for e in 0u32..2 {
+                let i = k.add(pos, k.plus(at.column, e.to_i32()))
+                k.put(
+                    p,
+                    k.add(line, i),
+                    k.pick(
+                        k.either(k.gt(i, k.add(first, mine)), k.ge(i, length)),
+                        never,
+                        k.square_get(a, e),
+                    ),
+                )
+            }
+        }
+    }
+}
+
+priv fn mac_turbo_block_values(
+    mut k: Kernel,
+    c: TurboCache,
+    row: V,
+    p: Ptr,
+    line: V,
+    length: V,
+    there: V,
+) -> Square {
+    let (team, h, at, none, zero) = (k.team(), k.group_y(), mac_at(mut k), k.i(0), k.f(0.0))
+    let a = k.square_zeros()
+    k.loop_to(none, length, 8) { k, i =>
+        let v = k.skip(
+            k.turbo_block(c, row, h, k.shr(i, k.i(5)), true),
+            k.add(k.times(k.and(i, k.i(31)), 64), k.times(team, 8)),
+        )
+        let now = mac_written(mut k, v, i, length)
+        let e = k.square_empty()
+        for j in 0u32..2 {
+            k.square_put(
+                e,
+                j,
+                k.pick(there, k.at(p, k.add(line, k.add(i, k.plus(at.column, j.to_i32())))), zero),
+            )
+        }
+        k.square_add(a, e, now)
+    }
+    a
+}
+
+fn mac_turbo_attend_step(can: Can, name: str, s: TurboSize, most: i32) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (out, q) = (k.arg(F32), k.table(F32))
+    let (voice, kv) = (k.table(F32), k.table(F32))
+    let (place, live) = (k.table(I32), k.table(I32))
+    let c = TurboCache {
+        size: s,
+        voice: voice,
+        kv: kv,
+        voice_cap: k.arg_i32(),
+        cap: k.arg_i32(),
+        shared: k.arg_i32(),
+    }
+    let (p, r) = (k.shared(F32, most.to_u32()), k.shared(F32, 16))
+    k.turbo_leave_unless(live)
+    let (lane, team, h, none) = (k.lane(), k.team(), k.group_y(), k.i(0))
+    let few = mac_few(mut k, k.at(live, k.i(1)))
+    let t0 = k.times(k.group_x(), 4)
+    k.loop_to(t0, k.plus(t0, 4), 1) { k, t =>
+        let row = k.at(place, k.times(t, 2))
+        let pos = k.at(place, k.plus(k.times(t, 2), 1))
+        let n = k.plus(pos, 1)
+        k.when(k.both(k.ne(row, k.i(TURBO_NONE)), k.le(n, k.i(most)))) { k =>
+            k.wait()
+            let query = k.skip(q, k.add(k.times(t, s.dim), k.times(h, 64)))
+            let asked = [k.at_many(k.skip_bytes(query, d * 16), none, 4) for d in 0..16]
+            let blocks = k.shr(k.plus(n, 31), k.i(5))
+            let top = mac_turbo_step_scores(mut k, c, row, asked, pos, blocks, p, r)
+            mac_turbo_step_softmax(mut k, p, r, n, blocks, top, most)
+            k.when(k.lt(team, k.i(2))) { k =>
+                let d = k.add(k.times(team, 32), lane)
+                let a = mac_turbo_step_values(mut k, c, row, d, n, blocks, p)
+                let to = k.skip(out, k.times(k.shr(t, k.i(4)), s.dim * 16))
+                k.put(
+                    to,
+                    mac_turbo_spot(mut k, few, s.dim, k.add(k.times(h, 64), d), k.and(t, k.i(15))),
+                    a,
+                )
+            }
+        }
+    }
+    k.done()
+}
+
+priv fn mac_turbo_total(mut k: Kernel, p: Ptr, r: Ptr, blocks: V, by: Var) -> () {
+    let (lane, none) = (k.lane(), k.i(0))
+    k.when(k.eq(k.team(), none)) { k =>
+        let sum = k.var(k.f(0.0))
+        k.loop_to(none, blocks, 1) { k, kb =>
+            k.set(sum, k.add(k.get(sum), k.at(p, k.add(k.times(kb, 32), lane))))
+        }
+        let all = k.sum32(k.get(sum))
+        k.when(k.eq(lane, none)) { k => k.put(r, none, all) }
+    }
+    k.wait()
+    k.set(by, k.at(r, none))
+}
+
+priv fn mac_turbo_step_scores(
+    mut k: Kernel,
+    c: TurboCache,
+    row: V,
+    asked: Vec<V>,
+    pos: V,
+    blocks: V,
+    p: Ptr,
+    r: Ptr,
+) -> V {
+    let (lane, team, h, none) = (k.lane(), k.team(), k.group_y(), k.i(0))
+    let high = k.var(k.turbo_none())
+    k.loop_to(team, blocks, 8) { k, kb =>
+        let key = k.turbo_block(c, row, h, kb, false)
+        let l64 = k.times(lane, 64)
+        let y = [k.at_many(k.skip_bytes(key, d * 16), l64, 4) for d in 0..16]
+        let a = k.f(0.0)
+        for d in 0..16 {
+            for j in 0u32..4 { a = k.fma(k.part(y[d], j), k.part(asked[d], j), a) }
+        }
+        let i = k.add(k.times(kb, 32), lane)
+        let score = k.pick(k.gt(i, pos), k.turbo_none(), a)
+        k.put(p, i, score)
+        k.set(high, k.max(k.get(high), score))
+    }
+    let mine = k.max32(k.get(high))
+    k.when(k.eq(lane, none)) { k => k.put(r, team, mine) }
+    k.wait()
+    let top = mine
+    for i in 0i32..8 { top = k.max(top, k.at(r, k.i(i))) }
+    top
+}
+
+priv fn mac_turbo_step_softmax(
+    mut k: Kernel,
+    p: Ptr,
+    r: Ptr,
+    n: V,
+    blocks: V,
+    top: V,
+    most: i32,
+) -> () {
+    let (lane, team, h, none) = (k.lane(), k.team(), k.group_y(), k.i(0))
+    let far = if most > TURBO_USUAL_SOFTMAX { k.gt(n, k.i(TURBO_USUAL_SOFTMAX)) } else { k.no() }
+    k.loop_to(team, blocks, 8) { k, kb =>
+        let i = k.add(k.times(kb, 32), lane)
+        let x = k.sub(k.at(p, i), top)
+        if most > TURBO_USUAL_SOFTMAX {
+            k.when_else(far, { k => k.put(p, i, k.exp_native(x)) }) { k =>
+                let v = mac_exps(mut k, [x])
+                k.put(p, i, v[0])
+            }
+        } else {
+            let v = mac_exps(mut k, [x])
+            k.put(p, i, v[0])
+        }
+    }
+    k.wait()
+    let by = k.var(k.f(0.0))
+    if most > TURBO_USUAL_SOFTMAX {
+        k.when_else(far, { k =>
+            k.set(
+                by,
+                k.own_div(k.f(1.0), k.turbo_long_sum(p, none, n, k.and(k.mul(h, n), k.i(3)), r)),
+            )
+        }) { k => mac_turbo_total(mut k, p, r, blocks, by) }
+    } else {
+        mac_turbo_total(mut k, p, r, blocks, by)
+    }
+    let total = k.get(by)
+    k.loop_to(team, blocks, 8) { k, kb =>
+        let i = k.add(k.times(kb, 32), lane)
+        let v = k.at(p, i)
+        k.put(
+            p,
+            i,
+            if most > TURBO_USUAL_SOFTMAX {
+                k.pick(far, k.mul(v, total), k.own_div(v, total))
+            } else {
+                k.own_div(v, total)
+            },
+        )
+    }
+    k.wait()
+}
+
+priv fn mac_turbo_step_values(
+    mut k: Kernel,
+    c: TurboCache,
+    row: V,
+    d: V,
+    n: V,
+    blocks: V,
+    p: Ptr,
+) -> V {
+    let (h, none) = (k.group_y(), k.i(0))
+    let a = k.var(k.f(0.0))
+    k.loop_to(none, blocks, 1) { k, vb =>
+        let v = k.skip(k.turbo_block(c, row, h, vb, true), d)
+        let from = k.times(vb, 32)
+        let lines = k.min(k.i(32), k.sub(n, from))
+        mac_add_values(mut k, a, k.skip(p, from), v, lines)
+    }
+    k.get(a)
+}

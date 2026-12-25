@@ -1,0 +1,80 @@
+namespace witness.speech.voice.make
+
+test "a voice that cannot be made ends the wait" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            std.tasks.PoolTasks,
+            witness.device.Drivers,
+            witness.os.Io,
+        } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let path = "${dir.path()}/voice.cbw"
+            std.sys.Fs.write(
+                path,
+                witness.pack.file_of([("else", "f32", [4], Vec.filled(16, 0))]).view_of().to_vec(),
+            )?
+            let hum: Vec<f32> = [((i * 37 % 200).to_f32() - 100.0) * 0.004 for i in 0..24000]
+            let r = Recording {
+                heard: witness.speech.voice.hear(witness.sound.recording.Recording {
+                    samples: move hum,
+                    rate: 24000,
+                })?,
+                weights: witness.pack.open(path)?,
+                window: [],
+            }
+            let both = halves()
+            defer std.sync.Channel.release(move both)
+            let held = witness.device.hold()?
+            let cpu = witness.device.open_processor(held, 1048576)?
+            defer cpu.deinit()
+            scope {
+                let maker = fork { make_halves(both, cpu, r) }
+                let why = try {
+                    let _ = for_t3(both, held)?
+                    ""
+                } catch {
+                    witness.pack.PackError { msg, .. } => msg,
+                    witness.device.Error { msg, .. } => msg,
+                }
+                std.tasks.Task.join_ok(move maker)
+                assert why.starts_with("no tensor")
+            }
+        }
+    }
+}
+
+test "a signal ends the wait for a voice" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, witness.os.Libc, witness.device.fake.Desk.Fake } {
+            witness.device.fake.Desk.stop_with(15, 200)
+            let both = halves()
+            defer std.sync.Channel.release(move both)
+            let why = try {
+                let _ = for_t3(both, witness.device.hold()?)?
+                ""
+            } catch {
+                witness.pack.PackError { msg, .. } => msg,
+                witness.device.Error { msg, .. } => msg,
+            }
+            assert why == "stopped by SIGTERM" && witness.device.fake.Desk.now() < 1000
+        }
+    }
+}
+
+test "a voice pack replaces the old one and leaves strangers alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let out = "${dir.path()}/voices/a.cbv"
+        std.sys.Fs.make_dir_all("${dir.path()}/voices")?
+        std.sys.Fs.write(out, [1])?
+        std.sys.Fs.write("${out}.1.part", [2])?
+        replace_durably(out, b"new")?
+        assert std.sys.Fs.read_text(out)? == "new"
+        assert std.sys.Fs.read("${out}.1.part")? == [2]
+        assert std.sys.Fs.list("${dir.path()}/voices")?.len() == 2
+    }
+}

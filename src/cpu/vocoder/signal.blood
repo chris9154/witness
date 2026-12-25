@@ -1,0 +1,270 @@
+namespace witness.cpu.vocoder
+
+fn mel_body(mut out: [f32], mel: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (frames, row_samples) = (p[0], p[1])
+    for m in 0..mel.len() / frames {
+        for i in 0..frames { out[m * row_samples + i] = mel[m * frames + i] }
+    }
+}
+
+fn f0_body(mut f0: [f32], x: [f32], w: [f32], bias: [f32], d: [f32], p: [u64]) -> () {
+    let row_samples = p[0]
+    for i in 0..f0.len() {
+        let s = 0.0f32
+        for k in 0..w.len() { s = std.f32.fma(x[k * row_samples + i], w[k], s) }
+        f0[i] = std.f32.abs(s + bias[0])
+    }
+}
+
+fn cumsum_body(mut out: [f32], f0: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let unit = p[0]
+    let length = out.len()
+    let log = 0u32
+    while (1u64 << log) < length { log = log + 1 }
+    let n = 1u64 << std.num.clamp((log.to_u64() + 5) / 2, 4, 9).to_u32()
+    let h = (unit + 1).to_f32()
+    let buf: [f32; 1024] = [0.0; 1024]
+    let total = 0.0f32
+    let base = 0u64
+    while base < length {
+        for i in 0..2 * n {
+            buf[i] = if base + i < length { f0[(base + i) / 480] * h * 0.000041666666 } else { 0.0 }
+        }
+        buf[0] = buf[0] + total
+        let s = 1u64
+        while s <= n {
+            let a = s
+            while a < 2 * n {
+                let v = buf[a - 1]
+                for i in a..a + s { buf[i] = buf[i] + v }
+                a = a + 2 * s
+            }
+            s = s * 2
+        }
+        for i in 0..std.num.min(2 * n, length - base) { out[base + i] = buf[i] }
+        total = buf[2 * n - 1]
+        base = base + 2 * n
+    }
+}
+
+@overflow(wrap)
+fn source_body(mut out: [f32], cum: [f32], f0: [f32], w: [f32], phase: [f32], p: [u64]) -> () {
+    let (from, n, seed, noise_offset, bias_bits) = (p[0], p[1], p[2], p[3], p[4])
+    let first = 0u64
+    while first < out.len() {
+        let i = from + first
+        let (uv, loud, s) = ([c(0.0); 4], [c(0.0); 4], [c(0.0); 4])
+        let voiced: [f32; 32] = [0.0; 32]
+        for l in 0..32 {
+            if i + l < n && f0[(i + l) / 480] > 10.0 { voiced[l] = 1.0 }
+        }
+        for l in 0..4 {
+            uv[l] = at(voiced, l * 8)
+            loud[l] = uv[l] * c(0.003) + (c(1.0) - uv[l]) * c(0.1) * c(0.33333334)
+        }
+        for h in 0..9 {
+            let noise = witness.cpu.math.noise.normals(seed, noise_offset, h * n + i)
+            let x: [f32; 32] = [0.0; 32]
+            for l in 0..std.num.min(32u64, n - i) { x[l] = cum[h * n + i + l] }
+            for l in 0..4 {
+                let v = at(x, l * 8)
+                let theta = (v - witness.cpu.math.real(witness.cpu.math.whole(v))) * c(6.2831855)
+                let wave = witness.cpu.math.sin(theta + c(phase[h])) * c(0.1)
+                s[l] = fma(wave * uv[l] + loud[l] * at(noise, l * 8), c(w[h]), s[l])
+            }
+        }
+        let y: [f32; 32] = [0.0; 32]
+        for l in 0..4 {
+            witness.cpu.math.tanh(s[l] + c(float(bias_bits))).store_slice(mut y, l * 8)
+        }
+        for l in 0..std.num.min(32u64, out.len() - first) { out[first + l] = y[l] }
+        first = first + 32
+    }
+}
+
+fn overlap_body(
+    mut wav: [f32],
+    pieces: [f32],
+    window: [f32],
+    fade: [f32],
+    d: [f32],
+    p: [u64],
+) -> () {
+    let (from, frames) = (p[0], p[1])
+    for l in 0..wav.len() {
+        let n = from + l
+        let i = n + 8
+        let y = 0.0f32
+        let e = 0.0f32
+        for f in (if i < 16 { 0 } else { (i - 12) / 4 })..std.num.min(i / 4, frames - 1) + 1 {
+            let j = i - f * 4
+            y = y + pieces[f * 16 + j]
+            e = e + window[j] * window[j]
+        }
+        y = y / e
+        y = if y < -0.99 { -0.99 } else { y }
+        y = if y > 0.99 { 0.99 } else { y }
+        wav[l] = if n < 960 { y * fade[n] } else { y }
+    }
+}
+
+@derive(Copy)
+struct Cf { x: simd<f32, 8>, y: simd<f32, 8> }
+
+priv const HALF_ROOT_2: f32 = 0.70710677
+priv const COS_QUARTER_TURN: f32 = 0.000000000000000061232339957367660359
+priv const COS_PI_8: f32 = 0.9238795
+priv const SIN_PI_8: f32 = 0.38268343
+
+@inline(always)
+fn neg(x: simd<f32, 8>) -> simd<f32, 8> { x.neg() }
+
+@inline(always)
+fn cf(x: simd<f32, 8>, y: simd<f32, 8>) -> Cf { Cf { x: x, y: y } }
+
+@inline(always)
+fn sum(a: Cf, b: Cf) -> Cf { cf(a.x + b.x, a.y + b.y) }
+
+@inline(always)
+fn less(a: Cf, b: Cf) -> Cf { cf(a.x - b.x, a.y - b.y) }
+
+@inline(always)
+fn twice_less(a: Cf, b: Cf) -> Cf { cf(c(2.0) * a.x - b.x, c(2.0) * a.y - b.y) }
+
+@inline(always)
+fn radix4(forward: bool, a0: Cf, c0: Cf, b0: Cf, d0: Cf) -> [Cf; 4] {
+    let b = less(a0, b0)
+    let a = twice_less(a0, b)
+    let d = less(c0, d0)
+    let e = twice_less(c0, d)
+    let e2 = less(a, e)
+    let a2 = twice_less(a, e2)
+    let d2 = sum(b, if forward { cf(neg(d.y), d.x) } else { cf(d.y, neg(d.x)) })
+    let b2 = twice_less(b, d2)
+    [a2, b2, e2, d2]
+}
+
+@inline(always)
+fn pass8(forward: bool, v: [Cf; 9]) -> [Cf; 9] {
+    let a = radix4(forward, v[0], v[2], v[4], v[6])
+    let b = radix4(forward, v[1], v[3], v[5], v[7])
+    let out = v
+    let wx = [1.0f32, HALF_ROOT_2, COS_QUARTER_TURN, -HALF_ROOT_2]
+    let wy = [0.0f32, -HALF_ROOT_2, -1.0, -HALF_ROOT_2]
+    for k in 0..4 {
+        let (x, y, r) = (c(wx[k]), c(wy[k]), b[k])
+        let t = if forward {
+            cf(fma(x, r.x, neg(y * r.y)), fma(y, r.x, x * r.y))
+        } else {
+            cf(fma(x, r.x, y * r.y), fma(x, r.y, neg(y * r.x)))
+        }
+        let u = less(a[k], t)
+        out[k + 4] = u
+        out[k] = twice_less(a[k], u)
+    }
+    out
+}
+
+@inline(always)
+fn real_post(v: [Cf; 9]) -> [Cf; 9] {
+    let o = v
+    o[0] = cf(v[0].x + v[0].y, c(0.0))
+    o[8] = cf(v[0].x - v[0].y, c(0.0))
+    o[4] = cf(v[4].x, neg(v[4].y))
+    let wx = [1.0f32, COS_PI_8, HALF_ROOT_2, SIN_PI_8]
+    let wy = [0.0f32, -SIN_PI_8, -HALF_ROOT_2, -COS_PI_8]
+    for k in 1..4 {
+        let (x, y) = (c(wx[k]), c(wy[k]))
+        let u = sum(v[k], v[8 - k])
+        let d = less(v[k], v[8 - k])
+        let half = c(0.5)
+        let uy = half * u.y
+        let dx = half * d.x
+        let dy = half * d.y
+        let r = dx * y
+        o[k] = cf(fma(uy, x, fma(half, u.x, r)), fma(neg(dx), x, fma(uy, y, dy)))
+        o[8 - k] = cf(fma(neg(uy), x, fma(half, u.x, neg(r))), fma(neg(dx), x, fma(uy, y, neg(dy))))
+    }
+    o
+}
+
+@inline(always)
+fn real_pre(v: [Cf; 9]) -> [Cf; 9] {
+    let o = v
+    o[0] = cf(v[0].x + v[8].x, v[0].x - v[8].x)
+    o[4] = cf(c(2.0) * v[4].x, c(-2.0) * v[4].y)
+    let wx = [1.0f32, COS_PI_8, HALF_ROOT_2, SIN_PI_8]
+    let wy = [0.0f32, -SIN_PI_8, -HALF_ROOT_2, -COS_PI_8]
+    for k in 1..4 {
+        let (x, y) = (c(wx[k]), c(wy[k]))
+        let u = sum(v[k], v[8 - k])
+        let d = less(v[k], v[8 - k])
+        o[k] = cf(fma(neg(u.y), x, fma(d.x, y, u.x)), fma(d.x, x, fma(u.y, y, d.y)))
+        o[8 - k] = cf(fma(u.y, x, fma(neg(d.x), y, u.x)), fma(d.x, x, fma(u.y, y, neg(d.y))))
+    }
+    o
+}
+
+fn stft_body(mut out: [f32], s: [f32], window: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (first_frame, frames, row_samples) = (p[0], p[1], p[2])
+    let n = s.len()
+    let i = 0u64
+    while i < frames {
+        let r: [simd<f32, 8>; 16] = [c(0.0); 16]
+        for j in 0..16 {
+            let b: [f32; 8] = [0.0; 8]
+            for l in 0..std.num.min(8u64, frames - i) {
+                let k = (first_frame + i + l) * 4 + j
+                b[l] = s[
+                    if k < 8 {
+                        8 - k
+                    } else if k - 8 >= n {
+                        2 * (n - 1) + 8 - k
+                    } else {
+                        k - 8
+                    }
+                ]
+            }
+            r[j] = std.simd.f32x8.from_array(b) * c(window[j])
+        }
+        let v: [Cf; 9] = [cf(c(0.0), c(0.0)); 9]
+        for j in 0..8 { v[j] = cf(r[2 * j], r[2 * j + 1]) }
+        v = real_post(pass8(true, v))
+        for f in 0..9 {
+            let x = v[f].x.to_array()
+            let y = v[f].y.to_array()
+            for l in 0..std.num.min(8u64, frames - i) {
+                out[f * row_samples + i + l] = x[l]
+                out[(9 + f) * row_samples + i + l] = y[l]
+            }
+        }
+        i = i + 8
+    }
+}
+
+fn frames_body(mut out: [f32], y: [f32], window: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (frames, row_samples) = (p[0], p[1])
+    let i = 0u64
+    while i < frames {
+        let v: [Cf; 9] = [cf(c(0.0), c(0.0)); 9]
+        for f in 0..9 {
+            let e = witness.cpu.math.exp(part(y[f * row_samples..f * row_samples + frames], i))
+            let mag = witness.cpu.math.pick(e < c(100.0), e, c(100.0))
+            let ph = witness.cpu.math.sin(part(
+                y[(9 + f) * row_samples..(9 + f) * row_samples + frames],
+                i,
+            ))
+            v[f] = cf(mag * witness.cpu.math.cos(ph), mag * witness.cpu.math.sin(ph))
+        }
+        v = pass8(false, real_pre(v))
+        for j in 0..8 {
+            let a = (v[j].x * c(0.0625) * c(window[2 * j])).to_array()
+            let b = (v[j].y * c(0.0625) * c(window[2 * j + 1])).to_array()
+            for l in 0..std.num.min(8u64, frames - i) {
+                out[(i + l) * 16 + 2 * j] = a[l]
+                out[(i + l) * 16 + 2 * j + 1] = b[l]
+            }
+        }
+        i = i + 8
+    }
+}

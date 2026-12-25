@@ -1,0 +1,285 @@
+namespace witness.speech.voice.conds
+
+const MARK: u8 = '('
+const EMPTY_TUPLE: u8 = ')'
+const EMPTY_DICT: u8 = '}'
+const STOP: u8 = '.'
+const BININT: u8 = 'J'
+const BININT1: u8 = 'K'
+const BININT2: u8 = 'M'
+const NONE: u8 = 'N'
+const BINFLOAT: u8 = 'G'
+const BINUNICODE: u8 = 'X'
+const GLOBAL: u8 = 'c'
+const BINPUT: u8 = 'q'
+const LONG_BINPUT: u8 = 'r'
+const BINGET: u8 = 'h'
+const LONG_BINGET: u8 = 'j'
+const TUPLE: u8 = 't'
+const BINPERSID: u8 = 'Q'
+const REDUCE: u8 = 'R'
+const BUILD: u8 = 'b'
+const SETITEM: u8 = 's'
+const SETITEMS: u8 = 'u'
+const PROTO: u8 = 128
+const TUPLE1: u8 = 133
+const TUPLE2: u8 = 134
+const TUPLE3: u8 = 135
+const NEWTRUE: u8 = 136
+const NEWFALSE: u8 = 137
+
+const LONGEST_TEXT: u64 = 255
+const MOST_DIMENSIONS: u64 = 8
+const LARGEST_DIMENSION: i64 = 1000000
+
+@derive(Copy)
+enum Kind { Float, Long, Int }
+
+fn Kind.width(k: Kind) -> u64 {
+    match k {
+        .Long => 8,
+        .Float | .Int => 4,
+    }
+}
+
+struct Tensor { kind: Kind, part: str, offset: u64, size: Vec<u64>, stride: Vec<u64> }
+
+enum Value {
+    None,
+    Bool { v: bool },
+    Int { v: i64 },
+    Text { v: str },
+    Name { module_and_name: str },
+    Dict { index: u64 },
+    Tuple { index: u64 },
+    Storage { kind: Kind, part: str },
+    Tensor { v: Tensor },
+    Mark,
+}
+
+struct Pickle { dicts: Vec<Vec<(str, Value)>>, top: u64 }
+
+struct Machine {
+    code: Vec<u8>,
+    at: u64 = 0,
+    stack: Vec<Value> = [],
+    memo: Map<u64, Value>,
+    dicts: Vec<Vec<(str, Value)>> = [],
+    tuples: Vec<Vec<Value>> = [],
+}
+
+fn Machine.next(mut m: Machine, bytes: u64) -> u64 fails { CondsError } {
+    let v = number(m.code, m.at, bytes)?
+    m.at = m.at + bytes
+    v
+}
+
+fn Machine.next_text(mut m: Machine, bytes: u64) -> str fails { CondsError } {
+    if bytes > LONGEST_TEXT { fail damaged() }
+    let s = text(m.code, m.at, bytes)?
+    m.at = m.at + bytes
+    s
+}
+
+fn Machine.next_line(mut m: Machine) -> str fails { CondsError } {
+    let end = m.at
+    while end < m.code.len() && m.code[end] != '\n' { end = end + 1 }
+    let s = m.next_text(end - m.at)?
+    m.at = m.at + 1
+    s
+}
+
+fn Machine.pop(mut m: Machine) -> Value fails { CondsError } { m.stack.pop() ?? fail damaged() }
+
+fn Machine.pop_to_mark(mut m: Machine) -> Vec<Value> fails { CondsError } {
+    let out: Vec<Value> = []
+    loop {
+        let v = m.pop()?
+        if v is .Mark { break }
+        out.push(move v)
+    }
+    out.reverse()
+    out
+}
+
+fn Machine.pop_many(mut m: Machine, count: u64) -> Vec<Value> fails { CondsError } {
+    let out: Vec<Value> = []
+    for _ in 0..count { out.push(m.pop()?) }
+    out.reverse()
+    out
+}
+
+fn Machine.push_tuple(mut m: Machine, move items: Vec<Value>) -> () {
+    m.tuples.push(move items)
+    m.stack.push(.Tuple(m.tuples.len() - 1))
+}
+
+fn Machine.push_dict(mut m: Machine) -> () {
+    m.dicts.push([])
+    m.stack.push(.Dict(m.dicts.len() - 1))
+}
+
+fn Machine.items(m: Machine, v: Value) -> [Value] fails { CondsError } {
+    match v {
+        .Tuple(index) => m.tuples[index].view_of(),
+        _ => fail damaged(),
+    }
+}
+
+fn Machine.set(mut m: Machine, items: Vec<Value>) -> () fails { CondsError } {
+    let top = m.stack.len()
+    if top == 0 || items.len() % 2 != 0 { fail damaged() }
+    let index = match m.stack[top - 1] {
+        .Dict(index) => index,
+        _ => fail damaged(),
+    }
+    for i in 0..items.len() / 2 {
+        let key = match items[2 * i] {
+            .Text(v) => v.clone(),
+            _ => fail damaged(),
+        }
+        m.dicts[index].push((move key, items[2 * i + 1].clone()))
+    }
+}
+
+fn whole_number(v: Value) -> i64 fails { CondsError } {
+    match v {
+        .Int(n) => n,
+        _ => fail damaged(),
+    }
+}
+
+fn Machine.dimensions(m: Machine, v: Value) -> Vec<u64> fails { CondsError } {
+    let items = m.items(v)?
+    if items.len() > MOST_DIMENSIONS { fail damaged() }
+    let out: Vec<u64> = []
+    for x in items {
+        let n = whole_number(x)?
+        if n < 0 || n > LARGEST_DIMENSION { fail damaged() }
+        out.push(n.to_u64())
+    }
+    out
+}
+
+fn Machine.storage(m: Machine, v: Value) -> Value fails { CondsError } {
+    let items = m.items(v)?
+    if items.len() != 5 { fail damaged() }
+    let kind = match items[1] {
+        .Name(n) => match n {
+            "torch FloatStorage" => Kind.Float,
+            "torch LongStorage" => Kind.Long,
+            "torch IntStorage" => Kind.Int,
+            _ => fail bad("not a voice of Chatterbox: it has numbers of the type ${n}"),
+        },
+        _ => fail damaged(),
+    }
+    match items[2] {
+        .Text(p) => Value.Storage { kind: kind, part: "data/${p}" },
+        _ => fail damaged(),
+    }
+}
+
+fn Machine.rebuilt_tensor(m: Machine, arguments: Value) -> Value fails { CondsError } {
+    let items = m.items(arguments)?
+    if items.len() < 4 { fail damaged() }
+    let offset = whole_number(items[1])?
+    if offset < 0 { fail damaged() }
+    match items[0] {
+        .Storage { kind, part } => .Tensor(Tensor {
+            kind: kind,
+            part: part.clone(),
+            offset: offset.to_u64(),
+            size: m.dimensions(items[2])?,
+            stride: m.dimensions(items[3])?,
+        }),
+        _ => fail damaged(),
+    }
+}
+
+fn Machine.call(mut m: Machine) -> () fails { CondsError } {
+    let arguments = m.pop()?
+    let name = match m.pop()? {
+        .Name(n) => n,
+        _ => fail damaged(),
+    }
+    match name {
+        "collections OrderedDict" => m.push_dict(),
+        "torch._utils _rebuild_tensor_v2" => {
+            let tensor = m.rebuilt_tensor(arguments)?
+            m.stack.push(move tensor)
+        },
+        _ => fail bad("not a voice of Chatterbox: it wants to call ${name}"),
+    }
+}
+
+fn Machine.remember(mut m: Machine, index_bytes: u64) -> () fails { CondsError } {
+    let index = m.next(index_bytes)?
+    if m.stack.is_empty() { fail damaged() }
+    m.memo.insert(index, m.stack[m.stack.len() - 1].clone())
+}
+
+fn Machine.recall(mut m: Machine, index_bytes: u64) -> () fails { CondsError } {
+    let index = m.next(index_bytes)?
+    m.stack.push(m.memo.get_cloned(index) ?? fail damaged())
+}
+
+fn signed_32(v: u64) -> i64 { v.to_u32().cast_signed().to_i64() }
+
+fn Machine.step(mut m: Machine, op: u8) -> () fails { CondsError } {
+    match op {
+        PROTO => { let _ = m.next(1)? },
+        MARK => m.stack.push(.Mark),
+        NONE => m.stack.push(.None),
+        NEWTRUE => m.stack.push(.Bool(true)),
+        NEWFALSE => m.stack.push(.Bool(false)),
+        BININT1 => m.stack.push(.Int(m.next(1)?.to_i64())),
+        BININT2 => m.stack.push(.Int(m.next(2)?.to_i64())),
+        BININT => m.stack.push(.Int(signed_32(m.next(4)?))),
+        BINFLOAT => {
+            let _ = m.next(8)?
+            m.stack.push(.None)
+        },
+        BINUNICODE => {
+            let bytes = m.next(4)?
+            m.stack.push(.Text(m.next_text(bytes)?))
+        },
+        GLOBAL => {
+            let module = m.next_line()?
+            let name = m.next_line()?
+            m.stack.push(.Name("${module} ${name}"))
+        },
+        BINPUT => m.remember(1)?,
+        LONG_BINPUT => m.remember(4)?,
+        BINGET => m.recall(1)?,
+        LONG_BINGET => m.recall(4)?,
+        EMPTY_TUPLE => m.push_tuple([]),
+        TUPLE1 => m.push_tuple(m.pop_many(1)?),
+        TUPLE2 => m.push_tuple(m.pop_many(2)?),
+        TUPLE3 => m.push_tuple(m.pop_many(3)?),
+        TUPLE => m.push_tuple(m.pop_to_mark()?),
+        EMPTY_DICT => m.push_dict(),
+        SETITEM => m.set(m.pop_many(2)?)?,
+        SETITEMS => m.set(m.pop_to_mark()?)?,
+        BINPERSID => {
+            let reference = m.pop()?
+            m.stack.push(m.storage(reference)?)
+        },
+        REDUCE => m.call()?,
+        BUILD => { let _ = m.pop()? },
+        _ => fail bad("not a voice of Chatterbox: its pickle has the instruction ${op}"),
+    }
+}
+
+fn unpickle(code: [u8]) -> Pickle fails { CondsError } {
+    let m = Machine { code: code.to_vec(), memo: Map.new() }
+    loop {
+        let op = m.next(1)?.to_u8()
+        if op == STOP { break }
+        m.step(op)?
+    }
+    let top = match m.pop()? {
+        .Dict(index) => index,
+        _ => fail bad("not a voice of Chatterbox"),
+    }
+    Pickle { dicts: move m.dicts, top: top }
+}

@@ -1,0 +1,253 @@
+namespace witness.cli
+
+priv const V3: u64 = 2117160960
+
+priv fn asked(folder: str, options: str) -> Request
+    needs { witness.os.Machine, std.sys.Fs, std.sys.Stdio, Report }
+    fails { Stop }
+{
+    let args = [a.clone() for a in "Hello. -o x.wav ${options}".split(" ") if !a.is_empty()]
+    resolved(request_of(args, Models { folder: folder.clone() })?)
+}
+
+priv fn planned(r: Request, on: witness.device.Kind, lines: u64) -> Plan
+    needs { witness.device.Drivers, witness.os.Io, std.sys.Fs, std.sys.Env }
+    fails { Stop, witness.device.Error }
+{
+    let texts: Vec<str> = ["Hello." for _ in 0..lines]
+    let job = Job {
+        request: r.clone(),
+        reading: Reading { script: witness.speech.text.sentences.whole("Hello.") },
+    }
+    plan_of(job, Progress { on: witness.device.choice.Seen { kind: on } }, texts, .None)?
+}
+
+priv fn sized(path: str, bytes: u64) -> () needs { std.os.Libc } fails { std.os.Errno } {
+    let file = witness.os.files.open(path, .ReadWriteCreate)?
+    defer witness.os.files.close(move file)
+    std.os.ftruncate(mut file, bytes)?
+}
+
+priv fn model_folder(dir: str) -> () needs { std.os.Libc } fails { std.os.Errno } {
+    for (name, size) in [
+        ("t3-v3", V3), ("t3-v3-small", 360382464), ("t3", 1055006720), ("t3-small", 420413440),
+        ("flow", 460689408), ("flow_turbo", 469078016), ("vocoder", 83304448), ("voice", 530989056),
+        ("turbo", 1274470400), ("turbo-small", 250011648),
+    ] {
+        sized("${dir}/${name}.cbw", size)?
+    }
+}
+
+test "the last seed has to be a seed too" {
+    let largest = Seed { value: std.u64.MAX }
+    for (seed, lines, fits) in [(largest, 1u64, true), (largest, 2, false), (
+        Seed { value: std.u64.MAX, was_negative: true },
+        2,
+        true,
+    )] {
+        let has_room = try {
+            seeds_fit(seed, lines)?
+            true
+        } catch { Stop { .. } => false }
+        assert has_room == fits
+    }
+}
+
+test "English is spoken the fast way, and an option counts more than the environment" {
+    provide { std.sys.Host } {
+        provide {
+            witness.device.fake.Desk.Fake,
+            witness.os.Libc,
+            std.sys.Env.Test,
+            Report.ForPeople,
+        } {
+            for (options, is_english) in [
+                ("", true), ("--language en", true), ("--model v2", true),
+                ("--model english", true), ("--model turbo", true), ("--model nano", true),
+                ("--language de", false), ("--language none", false), ("--model zh-cmn", false),
+            ] {
+                for (environment, way, is_fast, was_asked) in [
+                    ("", "", is_english, false),
+                    ("0", "", true, true),
+                    ("1", "", false, true),
+                    ("", "--fast", is_english, is_english),
+                    ("1", "--fast", is_english, is_english),
+                    ("0", "--exact", false, true),
+                ] {
+                    witness.device.fake.Desk.put_env("WITNESS_EXACT", environment)
+                    let r = provide { std.sys.Host } { asked("none", "${options} ${way}")? }
+                    let pace = if was_asked && !is_fast {
+                        1.0
+                    } else {
+                        witness.speech.text.pace.NORMAL
+                    }
+                    let sound = if r.is_small() {
+                        "turbo"
+                    } else if is_fast {
+                        "fast"
+                    } else {
+                        "original"
+                    }
+                    assert r.mode.is_exact() != is_fast && r.mode.was_asked_for == was_asked
+                    assert r.speaking_pace() == pace && r.flow_way().name == sound
+                    assert r.chooses_way_itself() == !was_asked
+                }
+            }
+        }
+    }
+}
+
+test "a conversion keeps the original's sound and pace" {
+    provide { std.sys.Host } {
+        provide { witness.device.fake.Desk.Fake, witness.os.Libc, Report.ForPeople } {
+            let args: Vec<str> = ["convert", "a.wav", "-o", "x.wav"]
+            let r = resolved(request_of(args, Models { folder: "none" })?)
+            assert r.flow_way().name == "original" && r.speaking_pace() == 1.0
+            assert !r.chooses_way_itself() && r.mode.is_exact()
+        }
+    }
+}
+
+test "a processor drafts with the small weights where there is memory for both" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            witness.os.Io,
+            witness.device.Plain,
+            Report.ForPeople,
+        } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let d = dir.path()
+            model_folder(d)?
+            for (free, options, lines, t3, start) in [
+                (2800000u64, "--exact", 1u64, "t3-v3-small t3-v3", ""),
+                (2500000, "--exact", 1, "t3-v3", "Only 2.5 GB of memory are free. With a draft"),
+                (3000000, "--exact", 2, "t3-v3", "Only 3.0 GB of memory are free. With a draft"),
+                (1800000, "--model english --exact", 1, "t3-small t3", ""),
+                (2000000, "--model turbo --exact", 1, "turbo turbo-small", ""),
+                (1700000, "--model turbo --exact", 1, "turbo", "Only 1.7 GB of memory are free"),
+                (1450000, "--model turbo --fast", 1, "turbo turbo-small", "Only 1.4 GB"),
+            ] {
+                provide { witness.device.fake.Desk.Fake, std.sys.Env.Test } {
+                    witness.device.fake.Desk.put_text(
+                        "/proc/meminfo", "MemAvailable:   ${free} kB\n"
+                    )
+                    let p = planned(asked(d, options)?, .Cpu, lines)?
+                    assert p.t3 == ["${d}/${name}.cbw" for name in t3.split(" ")]
+                    let said = std.text.join(witness.device.fake.Desk.said(), "\n")
+                    assert said.is_empty() == start.is_empty() && said.starts_with(start)
+                }
+            }
+        }
+    }
+}
+
+test "a processor refuses what would read the weights again and again" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            witness.os.Io,
+            witness.device.Plain,
+            Report.ForPeople,
+        } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            model_folder(dir.path())?
+            for (free, options, need, offers) in [
+                (2300000u64, "--exact", "v3 needs 2.5 GB", true),
+                (2300000, "--language de", "v3 needs 2.5 GB", false),
+                (800000, "--exact", "v3 needs 2.5 GB", false),
+                (700000, "--model turbo --fast", "turbo needs 0.9 GB", false),
+            ] {
+                provide { witness.device.fake.Desk.Fake, std.sys.Env.Test } {
+                    witness.device.fake.Desk.put_text(
+                        "/proc/meminfo", "MemAvailable:   ${free} kB\n"
+                    )
+                    let said = try {
+                        let _ = planned(asked(dir.path(), options)?, .Cpu, 1)?
+                        ""
+                    } catch {
+                        Stop { msg, .. } => msg,
+                        _ => ?,
+                    }
+                    assert said.starts_with(need) && said.contains(", or take ") == offers
+                }
+            }
+        }
+    }
+}
+
+test "sixteen bits speak several lines without a draft" {
+    let cost = COST_IN_16_BITS
+    assert !cost.is_lower_without_draft(0) && !cost.is_lower_without_draft(2)
+    assert cost.is_lower_without_draft(3)
+    assert !COST_IN_FLOAT32.is_lower_without_draft(3)
+    assert COST_IN_FLOAT32.is_lower_without_draft(4)
+}
+
+test "small weights speak only if get can bring them" {
+    for name in witness.get.list.SMALL.split(" ") {
+        let packs = [p.name.clone() for p in witness.get.list.packs() if p.name == "${name}.cbw"]
+        assert packs.len() == 1 && witness.get.list.small_speaks(name)
+    }
+    assert !witness.get.list.small_speaks("") && !witness.get.list.small_speaks("t3-v2-small")
+}
+
+test "the message about missing weights names the command that made the folder" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let own = "${dir.path()}/own/0123456789abcdef"
+        std.sys.Fs.make_dir_all(own)?
+        std.sys.Fs.write(
+            "${own}/${witness.get.OWN}", std.bytes.of_str("witness get v3 --from /models/mine\n")
+        )?
+        let fine_tuned = Models { folder: own.clone() }
+        let published = Models { folder: dir.path().clone() }
+        assert (advice_for_missing(fine_tuned, "t3-v3-small") ?? "").ends_with(
+            ": witness get v3 --from /models/mine --device cpu"
+        )
+        assert (advice_for_missing(published, "t3-v3-small") ?? "").ends_with(
+            ": witness get v3 --device cpu"
+        )
+        assert advice_for_missing(published, "no-such-file") is .None
+        assert fine_tuned.published() == "${own}/../.." && published.published() == dir.path()
+    }
+}
+
+test "what Turbo keeps of a voice is for the built-in one, on a processor" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let d = dir.path()
+        std.sys.Fs.make_dir_all("${d}/voices/turbo")?
+        let r = Request { model: "turbo", models: Models { folder: d.clone() } }
+        let voice = built_in_voice(r)
+        assert kept_voice_of(r, .Cpu, voice).is_empty()
+        let kept = "${d}/voices/turbo/default.turbo.past"
+        std.sys.Fs.write(kept, std.bytes.of_str("x"))?
+        assert kept_voice_of(r, .Cpu, voice) == kept
+        assert kept_voice_of(r, .Metal, voice).is_empty()
+        assert kept_voice_of(r, .Cpu, "${d}/voices/turbo/other.cbv").is_empty()
+        std.sys.Fs.write("${d}/${witness.get.OWN}", std.bytes.of_str("x"))?
+        assert kept_voice_of(r, .Cpu, voice).is_empty()
+    }
+}
+
+test "a voice is computed by turns where there is little memory" {
+    let gib = 1073741824
+    let need = 6 * gib
+    let enough = need + witness.device.guard.HEADROOM
+    for (is_card, there, tight) in [
+        (true, enough, false),
+        (true, enough - 1, true),
+        (false, 8 * gib, true),
+        (false, 12 * gib, false),
+        (false, 0, true),
+    ] {
+        assert is_tight(is_card, there, need) == tight
+    }
+}

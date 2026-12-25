@@ -1,0 +1,219 @@
+namespace witness.speech.turbo
+
+pub const MODELS: str = "turbo, nano"
+
+pub struct Session {
+    pub size: witness.speech.turbo.t3.Size,
+    pub settings: witness.speech.turbo.t3.Settings,
+    pub rows: u64,
+    pub window: Vec<f32> = [],
+    pub few: bool = false,
+    pub checked: bool = false,
+    pub cut: bool = false,
+    pub leaves_out_text: bool = false,
+    priv words: witness.pack.Pack,
+    priv ids: Vec<Vec<i32>>,
+}
+
+pub fn way(loudness: bool) -> witness.speech.voice.Mode {
+    witness.speech.voice.Mode { prompt: 240000, longer: 120000, loudness: loudness }
+}
+
+pub fn window(dir: str) -> Vec<f32> needs { witness.os.Io } fails { witness.pack.PackError } {
+    let p = witness.pack.open("${dir}/voice_turbo.cbw")?
+    defer p.close()
+    witness.device.expect.turbo_voice(p)?
+    p.read_f32("window.400")?
+}
+
+pub fn embeds(model: str, dir: str, tokens: [i32], x: [f32]) -> bool
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let size = witness.speech.turbo.t3.size(model) ?? witness.speech.turbo.t3.TURBO
+    if x.len() != tokens.len() * size.dim { return false }
+    let p = witness.pack.open("${dir}/${model}.cbw")?
+    defer p.close()
+    witness.device.expect.turbo_t3(p, size)?
+    let row: Vec<f32> = std.Vec.filled(size.dim, 0.0)
+    for i in 0..tokens.len() {
+        if tokens[i] < 0 || tokens[i].to_u64() >= witness.speech.turbo.t3.VOCAB { return false }
+        p.read_row_f32(mut row.items.slice_mut(0, size.dim), "t3.speech_emb", tokens[i].to_u64())?
+        for j in 0..size.dim {
+            if std.f32.to_bits(row[j]) != std.f32.to_bits(x[i * size.dim + j]) { return false }
+        }
+    }
+    true
+}
+
+priv fn longest(ids: Vec<Vec<i32>>) -> u64 {
+    let n: u64 = 1
+    for l in ids { n = std.num.max(n, l.len()) }
+    n
+}
+
+pub fn open(
+    model: str,
+    dir: str,
+    t3: witness.pack.Pack,
+    lines: Vec<str>,
+    settings: witness.speech.turbo.t3.Settings,
+) -> Session
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let size = witness.speech.turbo.t3.size(model) ?? witness.speech.turbo.t3.TURBO
+    witness.device.expect.turbo_t3(t3, size)?
+    let words = witness.pack.open("${dir}/${model}_words.cbw")?
+    errdefer words.close()
+    witness.device.expect.turbo_words(words, size)?
+    let tokenizer = witness.speech.turbo.text.load(words)?
+    let ids: Vec<Vec<i32>> = [witness.speech.turbo.text.tokens(tokenizer, l) for l in lines]
+    Session {
+        size: size,
+        settings: settings,
+        rows: std.num.max(1, std.num.min(ids.len(), witness.speech.turbo.t3.ROWS)),
+        leaves_out_text: lines.any(|l| witness.speech.turbo.text.is_cut(tokenizer, l)),
+        words: move words,
+        ids: move ids,
+    }
+}
+
+pub fn Session.close(move t: Session) -> () needs { witness.os.Io } {
+    let Session { words, .. } = move t
+    words.close()
+}
+
+pub fn Session.workspace(t: Session, has_voice: bool = false) -> u64 {
+    witness.speech.turbo.t3.workspace(
+        t.size, longest(t.ids), t.rows, t.few, t.checked || t.cut, t.cut, has_voice
+    )
+}
+
+pub fn Session.past(
+    t: Session,
+    gpu: witness.device.Device,
+    voice: witness.speech.voice.Conditioning,
+    weights: witness.pack.Pack,
+    path: str,
+    model: str,
+) -> Option<witness.speech.turbo.voice_cache.VoiceCache>
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    if path.is_empty() { return .None }
+    let bytes = witness.speech.turbo.t3.past_bytes(t.size, voice.speech_tokens.len())
+    let mark = gpu.mark()
+    let at = gpu.alloc(bytes)?
+    let v = witness.speech.turbo.t3.Voice {
+        speaker: voice.speaker.clone(),
+        prompt: voice.speech_tokens.clone(),
+    }
+    if witness.speech.turbo.voice_cache.known(path, model, v, weights, at, bytes)? {
+        .Some(witness.speech.turbo.voice_cache.VoiceCache { at: at, bytes: bytes })
+    } else {
+        gpu.reset(mark)
+        .None
+    }
+}
+
+pub fn Session.past_room(t: Session) -> u64 {
+    witness.speech.turbo.t3.past_bytes(t.size, witness.speech.turbo.t3.MAX_PROMPT)
+}
+
+pub fn Session.fit(mut t: Session, bytes: u64) -> () {
+    while t.rows > 1 && t.workspace() > bytes { t.rows = t.rows - 1 }
+}
+
+pub fn Session.drafts(mut t: Session, bytes: u64) -> () {
+    t.cut = t.rows <= witness.speech.turbo.t3.FEW_ROWS
+    t.cut = t.cut && t.workspace() <= bytes
+}
+
+pub fn Session.fit_beside(mut t: Session, taken: u64, free: u64) -> () {
+    t.rows = beside(t.size, [l.len() for l in t.ids], t.rows, t.few, taken, free, t.checked)
+}
+
+fn beside(
+    size: witness.speech.turbo.t3.Size,
+    texts: Vec<u64>,
+    most: u64,
+    few: bool,
+    taken: u64,
+    free: u64,
+    checked: bool = false,
+) -> u64 {
+    if most <= 1 { return most }
+    let sizes = texts.clone()
+    sizes.sort()
+    let longest = sizes[sizes.len() - 1]
+    let rows = most
+    while rows > 1 {
+        let places = 0u64
+        for i in 0..rows {
+            let n = sizes[sizes.len() - 1 - i]
+            places = places + 32 + n + std.num.min(8 * n, witness.speech.turbo.t3.MAX_TOKENS)
+        }
+        if witness.speech.turbo.t3.workspace(size, longest, rows, few, checked) <= free
+            && taken + places * size.layers * size.dim * 8 <= free
+        {
+            break
+        }
+        rows = rows - 1
+    }
+    rows
+}
+
+priv fn before(n: u64, a: u64, m: u64, b: u64) -> std.Ordering {
+    if n > m || n == m && a < b {
+        std.Ordering.Less
+    } else if n == m && a == b {
+        std.Ordering.Equal
+    } else {
+        std.Ordering.Greater
+    }
+}
+
+pub fn Session.say(
+    t: Session,
+    gpu: witness.device.Device,
+    model: witness.speech.turbo.t3.T3,
+    weights: witness.pack.Pack,
+    voice: witness.speech.voice.Conditioning,
+    seed: u64,
+    past: Option<witness.speech.turbo.voice_cache.VoiceCache>,
+    from: u64,
+    to: u64,
+    mut tally: witness.speech.turbo.t3.Tally,
+) -> Vec<witness.speech.t3.Speech>
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let order: Vec<u64> = [i for i in from..to]
+    let rows = std.num.min(t.rows, to - from)
+    if order.len() > rows {
+        order.sort_by(|a: u64, b: u64| { before(t.ids[a].len(), a, t.ids[b].len(), b) })
+    }
+    let lines: Vec<witness.speech.turbo.t3.Line> = [
+        witness.speech.turbo.t3.Line { ids: t.ids[i].clone(), seed: seed.wrapping_add(i) }
+        for i in order
+    ]
+    let v = witness.speech.turbo.t3.Voice {
+        speaker: voice.speaker.clone(),
+        prompt: voice.speech_tokens.clone(),
+    }
+    let said = witness.speech.turbo.t3.speak_and_count(
+        gpu, model, weights, t.words, v, lines, t.settings, rows, past, mut tally
+    )?
+    let out: Vec<Option<witness.speech.t3.Speech>> = [.None for _ in order]
+    let k: u64 = 0
+    for s in move said {
+        out[order[k] - from] = .Some(move s)
+        k = k + 1
+    }
+    let all: Vec<witness.speech.t3.Speech> = Vec.with_capacity(out.len())
+    for s in move out {
+        if s is .Some(x) { all.push(move x) }
+    }
+    all
+}

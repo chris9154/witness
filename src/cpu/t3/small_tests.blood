@@ -1,0 +1,500 @@
+namespace witness.cpu.t3
+
+test "a small strip is the product that its bytes describe" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            assert witness.cpu.x86.ready()
+            let wrong = 0u64
+            for (bits, k) in [(4u64, 96u64), (5, 96), (8, 96), (4, 1024), (5, 1024), (8, 1024)] {
+                let apart = 256 + k / 32 * (64 + bits * 256)
+                let w = noise(apart, bits + k)
+                defer witness.cpu.raw.keep_bytes(w.view_of())
+                for o in 0..64 {
+                    for i in 0..4 {
+                        w[o * 4 + i] = if i < 3 {
+                            0
+                        } else if o % 3 == 0 {
+                            64
+                        } else {
+                            63
+                        }
+                    }
+                }
+                let xs: Vec<i32> = []
+                for b in noise(2 * k, 5) {
+                    xs.push(if xs.len() % 32 == 7 { -127 } else { std.num.max(signed_of(b), -127) })
+                }
+                let x: Vec<f32> = [v.to_f32() for v in xs]
+                defer witness.cpu.raw.keep(x.view_of())
+                let room: Vec<f32> = Vec.filled(40000, 0.0)
+                defer witness.cpu.raw.keep(room.view_of())
+                let (at, px, pw) = (
+                    witness.cpu.raw.address_of(room.view_of()),
+                    witness.cpu.raw.address_of(x.view_of()),
+                    witness.cpu.raw.address_of_bytes(w.view_of()),
+                )
+                small_fours(px, k, at + PLACE_FOURS)
+                small_strips(
+                    Strips { at: pw, n: 1, k: k, bits: [bits; 4] },
+                    plain_inputs(at + PLACE_FOURS),
+                    at,
+                )
+                for r in 0..2 {
+                    for o in 0..64 {
+                        let want = told(w.view_of(), xs.view_of()[r * k..(r + 1) * k], o, bits)
+                            * if o % 3 == 0 { 2.0 } else { 0.5 }
+                        if room[(PLACE_OUT / 4) + r * 64 + o] != want { wrong = wrong + 1 }
+                    }
+                }
+                assert x.len() == 2 * k
+            }
+            assert wrong == 0
+        }
+    }
+}
+
+test "pairs that share a strip get the bits of each alone" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            assert witness.cpu.x86.ready()
+            let (k, most) = (256u64, 9u64)
+            let wrong = 0u64
+            for bits in [4u64, 5, 8] {
+                let w = noise(256 + k / 32 * (64 + bits * 256), bits)
+                defer witness.cpu.raw.keep_bytes(w.view_of())
+                for i in 0..64 { w[4 * i + 3] = 63 }
+                let some = noise(2 * k * most, 11)
+                let x: Vec<f32> = [
+                    if i < 2 * k {
+                        if some[i] > 127 { 127.0 } else { -127.0 }
+                    } else {
+                        signed_of(some[i]).to_f32() * (1 + i / 32 % 7).to_f32()
+                    }
+                    for i in 0..some.len()
+                ]
+                defer witness.cpu.raw.keep(x.view_of())
+                let room: Vec<f32> = Vec.filled(100000, 0.0)
+                defer witness.cpu.raw.keep(room.view_of())
+                let (at, px, pw) = (
+                    witness.cpu.raw.address_of(room.view_of()),
+                    witness.cpu.raw.address_of(x.view_of()),
+                    witness.cpu.raw.address_of_bytes(w.view_of()),
+                )
+                let inputs = [
+                    Normed {
+                        x: at + 200000 + i * 16384,
+                        one: std.f32.to_bits(1.0 + i.to_f32()),
+                        two: std.f32.to_bits(0.3),
+                    }
+                    for i in 0..most
+                ]
+                let alone: Vec<u32> = []
+                for i in 0..most {
+                    small_fours(px + i * 8 * k, k, inputs[i].x)
+                    row(at, 0, inputs[i])
+                    rows(at, 512, pw, k, bits, at, 1)
+                    for o in 0..128 { alone.push(std.f32.to_bits(room[o])) }
+                }
+                for i in 0..most { row(at, i, inputs[i]) }
+                for n in 1..most + 1 {
+                    for o in 0..most * 160 { room[o] = -1.0 }
+                    rows(at, 640, pw, k, bits, at, n)
+                    for i in 0..most {
+                        for o in 0..160 {
+                            if std.f32.to_bits(room[i * 160 + o])
+                                != if i < n && o < 128 {
+                                    alone[i * 128 + o]
+                                } else {
+                                    std.f32.to_bits(-1.0)
+                                }
+                            {
+                                wrong = wrong + 1
+                            }
+                        }
+                    }
+                }
+            }
+            assert wrong == 0
+        }
+    }
+}
+
+test "a missing second row is left alone" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            assert witness.cpu.x86.ready()
+            let k = 256u64
+            let wrong = ""
+            for bits in [4u64, 5, 8] {
+                for n in 1..6 {
+                    let w = noise(256 + k / 32 * (64 + bits * 256), bits)
+                    defer witness.cpu.raw.keep_bytes(w.view_of())
+                    for i in 0..64 { w[4 * i + 3] = 63 }
+                    let x: Vec<f32> = [signed_of(b).to_f32() for b in noise(2 * k * n, 13)]
+                    defer witness.cpu.raw.keep(x.view_of())
+                    let room: Vec<f32> = Vec.filled(100000, 0.0)
+                    defer witness.cpu.raw.keep(room.view_of())
+                    let (at, px, pw) = (
+                        witness.cpu.raw.address_of(room.view_of()),
+                        witness.cpu.raw.address_of(x.view_of()),
+                        witness.cpu.raw.address_of_bytes(w.view_of()),
+                    )
+                    let want: Vec<u32> = []
+                    for half in [false, true] {
+                        for i in 0..n {
+                            let to = at + 200000 + i * 16384
+                            small_fours(px + i * 8 * k, k, to)
+                            let v = plain_inputs(to)
+                            row(at, i, if half && i + 1 == n { v.alone() } else { v })
+                        }
+                        for o in 0..n * 128 { room[o] = -1.0 }
+                        rows(at, 512, pw, k, bits, at, n)
+                        if !half {
+                            want = [std.f32.to_bits(room[o]) for o in 0..n * 128]
+                            continue
+                        }
+                        for o in 0..n * 128 - 64 {
+                            if std.f32.to_bits(room[o]) != want[o] {
+                                wrong = "${bits} bits, ${n} pairs, number ${o}: another one"
+                            }
+                        }
+                        for o in n * 128 - 64..n * 128 {
+                            if room[o] != -1.0 {
+                                wrong = "${bits} bits, ${n} pairs: the missing row was calculated"
+                            }
+                        }
+                    }
+                }
+            }
+            assert wrong == ""
+        }
+    }
+}
+
+priv fn float_at(at: u64) -> f32 needs { std.Unsafe, witness.cpu.raw.Raw } {
+    std.f32.from_bits(witness.cpu.raw.read_u32(at))
+}
+
+test "a norm in sixteen parts is the norm" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            assert witness.cpu.x86.ready()
+            let x: Vec<f32> = [signed_of(b).to_f32() * 0.37 for b in noise(2048, 3)]
+            defer witness.cpu.raw.keep(x.view_of())
+            let w: Vec<f32> = [signed_of(b).to_f32() * 0.01 for b in noise(1024, 4)]
+            defer witness.cpu.raw.keep(w.view_of())
+            let room: Vec<f32> = Vec.filled(8192, 0.0)
+            defer witness.cpu.raw.keep(room.view_of())
+            let (px, pw, whole) = (
+                witness.cpu.raw.address_of(x.view_of()),
+                witness.cpu.raw.address_of(w.view_of()),
+                witness.cpu.raw.address_of(room.view_of()),
+            )
+            let (normed, parts, squares, factors) =
+                (whole + 8192, whole + 16384, whole + 24576, whole + 28672)
+            witness.cpu.raw.go(
+                witness.cpu.raw.Raw.entry(small_norm_body, b"\0", NOTHING),
+                span(whole, 2048),
+                span(px, 2048),
+                span(pw, 1024),
+                none(),
+                none(),
+                [],
+            )
+            small_fours(whole, 1024, normed)
+            for unit in 0..16 { small_weighed(px + unit * 256, 4096, pw, unit, parts, squares) }
+            witness.cpu.raw.go(
+                witness.cpu.raw.Raw.entry(factors_body, b"\0", NOTHING),
+                span(factors, 2),
+                span(squares, 512),
+                none(),
+                none(),
+                none(),
+                [],
+            )
+            let (wrong, other) = (0u64, 0u64)
+            for g in 0..32 {
+                for i in 0..32 {
+                    if witness.cpu.raw.read_u32(normed + (g * WORDS_OF_A_GROUP + i) * 4)
+                        != witness.cpu.raw.read_u32(parts + (g * WORDS_OF_A_GROUP + i) * 4)
+                    {
+                        other = other + 1
+                    }
+                }
+                for row in 0..2 {
+                    let at = (g * WORDS_OF_A_GROUP + 32 + row) * 4
+                    let ratio =
+                        float_at(parts + at) * float_at(factors + row * 4) / float_at(normed + at)
+                    if !(ratio > 0.99999 && ratio < 1.00001) { wrong = wrong + 1 }
+                }
+            }
+            assert wrong == 0
+            assert other < 20
+        }
+    }
+}
+
+priv fn plain_numbers(n: u64, seed: u64, by: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for b in noise(n, seed) {
+        out.push(
+            by
+                * (if out.len() % 32 == 7 {
+                    -127
+                } else {
+                    std.num.max(signed_of(b), -127)
+                }).to_f32(),
+        )
+    }
+    out
+}
+
+test "the small draft's attention is what its keys and values say" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            assert witness.cpu.x86.ready()
+            let (cap, seen) = (24u64, 19u64)
+            let (keys, values) = (
+                plain_numbers(cap * 64, 11, 0.00006103515625),
+                plain_numbers(cap * 64, 12, 0.0078125),
+            )
+            defer witness.cpu.raw.keep(values.view_of())
+            defer witness.cpu.raw.keep(keys.view_of())
+            let asked = plain_numbers(128, 13, 1.0)
+            defer witness.cpu.raw.keep(asked.view_of())
+            for r in 0..2 {
+                for i in 32..64 { asked[r * 64 + i] = asked[r * 64 + i] * 0.5 }
+            }
+            let (past, room): (Vec<f32>, Vec<f32>) = (Vec.filled(1000, 0.0), Vec.filled(1000, 0.0))
+            defer witness.cpu.raw.keep(room.view_of())
+            defer witness.cpu.raw.keep(past.view_of())
+            let (pk, pv, pq) = (
+                witness.cpu.raw.address_of(keys.view_of()),
+                witness.cpu.raw.address_of(values.view_of()),
+                witness.cpu.raw.address_of(asked.view_of()),
+            )
+            let (kept, fours) = (
+                witness.cpu.raw.address_of(past.view_of()),
+                witness.cpu.raw.address_of(room.view_of()),
+            )
+            let (e, out) = (fours + 2048, fours + 3072)
+            for pos in 0..seen { keep(kept, cap, pos, pk + pos * 256, 1, pv + pos * 256) }
+            small_fours(pq, 64, fours)
+            let wrong = 0u64
+            for r in 0..2 {
+                witness.cpu.raw.go(
+                    witness.cpu.raw.Raw.entry_draft(near_body, b"\0", NOTHING),
+                    span(e, cap),
+                    span(kept, cap / 8 * EIGHT_POSITIONS_BYTES),
+                    span(fours, 2 * WORDS_OF_A_GROUP),
+                    none(),
+                    none(),
+                    [r, seen],
+                )
+                witness.cpu.raw.go(
+                    witness.cpu.raw.Raw.entry_draft(heard_body, b"\0", NOTHING),
+                    span(out, 64),
+                    span(kept + cap / 8 * EIGHT_POSITIONS_BYTES, cap / 8 * EIGHT_POSITIONS_BYTES),
+                    span(e, seen),
+                    none(),
+                    none(),
+                    [],
+                )
+                let shares: Vec<f64> = []
+                let sum = 0.0f64
+                for pos in 0..seen {
+                    let score = 0.0f32
+                    for i in 0..64 { score = score + asked[r * 64 + i] * keys[pos * 64 + i] }
+                    let share = std.f64.exp(score.to_f64())
+                    shares.push(share)
+                    sum = sum + share
+                }
+                for i in 0..64 {
+                    let off = 0.0 - float_at(out + i * 4).to_f64()
+                    for pos in 0..seen {
+                        off = off + shares[pos] / sum * values[pos * 64 + i].to_f64()
+                    }
+                    if !(off < 0.0005 && off > -0.0005) { wrong = wrong + 1 }
+                }
+            }
+            assert wrong == 0
+        }
+    }
+}
+
+test "a layer's strips lie one behind the other" {
+    let whole = map_of([if i / MATRICES == 5 { 8 } else { 4 } for i in 0..30 * MATRICES].view_of())
+    assert whole.len() == 248
+        && whole[8] == 8974336
+        && whole[40] == 44871680
+        && whole[48] == 62234624
+        && whole[240] == 277618688
+    assert strip_bytes(DIM, 4) == 35072
+        && strip_bytes(DIM, 8) == HEAD_STRIP
+        && strip_bytes(4096, 4) == 139520
+        && strip_bytes(4096, 8) == 270592
+    provide { std.Unsafe } {
+        provide { witness.cpu.raw.Raw } {
+            for plan in PLANS {
+                let bits = [plan[i % 14] for i in 0..30 * MATRICES]
+                let map = [std.f32.from_bits(v) for v in map_of(bits.view_of())]
+                defer witness.cpu.raw.keep(map.view_of())
+                let at = 0u64
+                for layer in 0..30 {
+                    at = at + SMALL_PLAIN
+                    for u in 0..UNITS_OF_A_SMALL_LAYER {
+                        let s = strips_of(0, witness.cpu.raw.address_of(map.view_of()), layer, u)
+                        assert s.at == at && s.k == if u < 64 { DIM } else { 4096 }
+                        let which: Vec<u64> = if u < 16 {
+                            [0, 1, 2]
+                        } else if u < 32 {
+                            [3]
+                        } else if u < 64 {
+                            [4, 5, 4, 5]
+                        } else {
+                            [6]
+                        }
+                        assert s.n == which.len()
+                        for i in 0..s.n {
+                            assert s.bits[i] == bits[layer * MATRICES + which[i]]
+                            at = at + strip_bytes(s.k, s.bits[i])
+                        }
+                    }
+                }
+                assert on_map(witness.cpu.raw.address_of(map.view_of()), 30, 0) == at
+                    && map.len() == 248
+            }
+        }
+    }
+}
+
+test "read_ahead touches every weight of a unit once" {
+    provide { std.Unsafe } {
+        provide { witness.cpu.raw.Raw } {
+            let base = 1048576u64
+            let words: Vec<f32> = Vec.filled(ARG_MAP + 24, 0.0)
+            defer witness.cpu.raw.keep(words.view_of())
+            words[0] = std.f32.from_bits(base.to_u32())
+            let args = witness.cpu.raw.address_of(words.view_of())
+            let x = 2u64
+            for plan in PLANS {
+                let map = map_of(plan[0..14])
+                for i in 0..map.len() { words[ARG_MAP + i] = std.f32.from_bits(map[i]) }
+                let (second, head) = (map[8].to_u64(), map[16].to_u64())
+                let small = read_by_all(
+                    witness.cpu.kernels.Job {
+                        kernel: number_of(FIRST_DRAFT_KERNEL, "small_step"),
+                        x: x,
+                        y: 1,
+                        z: 1,
+                        threads: 1,
+                        args: args,
+                    },
+                    x * UNITS_OF_A_SMALL_LAYER + 34,
+                    base,
+                    head + SMALL_PLAIN_HEAD + 128 * HEAD_STRIP,
+                )
+                for i in 0..small.len() {
+                    let at = i * 64
+                    let plain = at < SMALL_PLAIN
+                        || at >= second && at < second + SMALL_PLAIN
+                        || at >= head && at < head + SMALL_PLAIN_HEAD
+                    assert small[i] == if plain { 0 } else { 1 }
+                }
+            }
+            for kernel in [
+                number_of(FIRST_DRAFT_KERNEL, "small_check"),
+                number_of(FIRST_DRAFT_KERNEL, "several"),
+            ] {
+                let j = witness.cpu.kernels.Job {
+                    kernel: kernel,
+                    x: x,
+                    y: SCALED_INTEGERS,
+                    z: 1,
+                    threads: 1,
+                    args: args,
+                }
+                let all = read_by_all(
+                    j,
+                    16 + x * UNITS_OF_A_CHECKED_LAYER + 34,
+                    base,
+                    x * SCALED_LAYER_BYTES + 8192 + 16777216,
+                )
+                for i in 0..all.len() {
+                    let at = i * 64 % SCALED_LAYER_BYTES
+                    assert all[i] == if at < 8192 || at >= 8192 + 33554432 { 0 } else { 1 }
+                }
+            }
+            for (kernel, y, size, head) in [
+                (number_of(FIRST_DRAFT_KERNEL, "several"), 4u64, 4u64, true),
+                (number_of(FIRST_DRAFT_KERNEL, "small_check"), 4, 4, true),
+                (number_of(FIRST_DRAFT_KERNEL, "small_check"), 2, 2, true),
+                (number_of(FIRST_HALF_KERNEL, "first_pass"), 1, 2, false),
+                (number_of(FIRST_FULL_KERNEL, "first_pass"), 1, 4, false),
+                (number_of(FIRST_DRAFT_KERNEL, "first_pass"), 1, 4, false),
+            ] {
+                let j = witness.cpu.kernels.Job {
+                    kernel: kernel,
+                    x: x,
+                    y: y,
+                    z: 1,
+                    threads: 1,
+                    args: args,
+                }
+                let end = if head { x * LAYER_VALUES + 2048 + 8388608 } else { x * LAYER_VALUES }
+                let all = read_by_all(
+                    j,
+                    16 + x * UNITS_OF_A_CHECKED_LAYER + if head { 34 } else { 0 },
+                    base,
+                    end * size,
+                )
+                for i in 0..all.len() {
+                    let at = i * 64 / size
+                    assert all[i]
+                        == if (if at < x * LAYER_VALUES {
+                            at % LAYER_VALUES
+                        } else {
+                            at - x * LAYER_VALUES
+                        })
+                            < 2048
+                        {
+                            0
+                        } else {
+                            1
+                        }
+                }
+            }
+            assert words.len() == ARG_MAP + 24
+        }
+    }
+}

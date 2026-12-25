@@ -1,0 +1,28 @@
+namespace witness.cli
+
+pub bundle Computer = {
+    std.sys.Process,
+    witness.device.Drivers,
+    witness.os.Io,
+    witness.pack.ahead.Disk,
+    std.tasks.Tasks,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.os.Libc,
+}
+
+pub bundle Getting = {
+    witness.device.Drivers,
+    witness.os.Io,
+    std.tasks.Tasks,
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Clock,
+}
+
+pub bundle SpeakingOnDevice = { Computer, Report }
+
+pub bundle Commands = { SpeakingOnDevice, std.sys.Clock }

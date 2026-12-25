@@ -1,0 +1,369 @@
+namespace witness.speech.flow
+
+priv const PIECES: u64 = 71
+
+priv const GROUP: u64 = 5
+
+priv fn parts(mut a: witness.device.Args, s: Estimator) -> () {
+    for i in 0..PARTS {
+        a.int(if i < s.batch * s.parts.many { s.parts.at[i % s.parts.many].frames } else { 0 })
+    }
+}
+
+priv fn conv3(
+    gpu: witness.device.Device,
+    m: Flow,
+    s: Estimator,
+    step: u64,
+    n: u64,
+    y: witness.device.DevPtr,
+    x: witness.device.DevPtr,
+    l: Layer,
+    inputs: u64,
+    x_stride: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if s.parts.many > 0 && m.k.parts is .Some(kernels) {
+        let a = witness.device.Args.with_capacity(80)
+        a.ptr(y)
+        a.ptr(x)
+        both(mut a, l)
+        a.int(inputs)
+        a.int(x_stride)
+        a.int(256)
+        parts(mut a, s)
+        return products(gpu, kernels.conv3, 16, s.batch * s.tiles, a)?
+    }
+    if s.keeping { keep_edges(gpu, m, s, step, n, x, inputs, x_stride)? }
+    let a = witness.device.Args.with_capacity(64)
+    a.ptr(y)
+    a.ptr(x)
+    both(mut a, l)
+    a.int(inputs)
+    a.int(x_stride)
+    a.int(256)
+    a.int(s.frames)
+    a.int(s.tiles)
+    a.ptr(
+        if s.kept_tiles > 0 {
+            s.kept.near(step + s.earlier_asks, n)
+        } else {
+            witness.device.DevPtr.null()
+        },
+    )
+    let two = s.kept_tiles > 0 && s.asked() == 2
+    if two { a.ptr(s.kept.near(step + s.earlier_asks + 1, n)) }
+    products(gpu, if two { m.k.conv3_pair } else { m.k.conv3 }, 16, s.batch * s.tiles, a)?
+}
+
+priv fn keep_edges(
+    gpu: witness.device.Device,
+    m: Flow,
+    s: Estimator,
+    step: u64,
+    n: u64,
+    x: witness.device.DevPtr,
+    inputs: u64,
+    x_stride: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(24)
+    for i in 0..s.asked() {
+        a.clear()
+        a.ptr(s.kept.near(step + s.earlier_asks + i, n))
+        a.ptr(x.add(((i + 1) * s.tiles - 1) * x_stride * 128))
+        if gpu.kind.joins() { a.int(x_stride) }
+        waves(gpu, m.k.copy_tile, inputs / 16, if gpu.kind.joins() { s.tiles } else { 1 }, a)?
+    }
+}
+
+priv fn resnet(
+    gpu: witness.device.Device,
+    m: Flow,
+    s: Estimator,
+    i: u64,
+    step: u64,
+    y: witness.device.DevPtr,
+    x: witness.device.DevPtr,
+    channels: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let r = m.w.resnets[i]
+    let tiles = s.batch * s.tiles
+    conv3(gpu, m, s, step, 2 * i, s.hidden, x, r.conv1, channels, channels)?
+    let a = witness.device.Args.with_capacity(64)
+    a.ptr(s.normed)
+    a.ptr(s.hidden)
+    both(mut a, r.norm1)
+    a.ptr(s.times.add(i * TIMES + step * 1024))
+    a.f32(EPSILON)
+    norm_waves(gpu, m.k.norm256_mish_add, tiles, 256, a)?
+    conv3(gpu, m, s, step, 2 * i + 1, s.hidden, s.normed, r.conv2, 256, 256)?
+    norm(gpu, m.k.norm256_mish, s.normed, s.hidden, r.norm2, EPSILON, tiles, 256)?
+    a.clear()
+    a.ptr(y)
+    a.ptr(x)
+    both(mut a, r.res)
+    a.ptr(s.normed)
+    a.int(channels)
+    if s.parts.many > 0 && m.k.parts is .Some(kernels) {
+        parts(mut a, s)
+        return products(gpu, kernels.conv1_res, 16, tiles, a)?
+    }
+    a.int(s.frames)
+    a.int(s.tiles)
+    products(gpu, m.k.conv1_res, 16, tiles, a)?
+}
+
+priv fn recall(
+    gpu: witness.device.Device,
+    m: Flow,
+    s: Estimator,
+    k: witness.device.DevPtr,
+    v: witness.device.DevPtr,
+    kept: witness.device.DevPtr,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if m.way.half {
+        return halves(gpu, m, kept, k, v, s.kept_tiles, s.kept_tiles + s.tiles, false)?
+    }
+    let a = witness.device.Args.with_capacity(32)
+    a.ptr(k)
+    a.ptr(v)
+    a.ptr(kept)
+    a.int(s.kept_tiles)
+    a.int(s.kept_tiles + s.tiles)
+    waves(gpu, m.k.recall, 16, s.kept_tiles, a)?
+}
+
+priv fn halves(
+    gpu: witness.device.Device,
+    m: Flow,
+    kept: witness.device.DevPtr,
+    k: witness.device.DevPtr,
+    v: witness.device.DevPtr,
+    had: u64,
+    tiles: u64,
+    store: bool,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(40)
+    a.ptr(kept)
+    a.ptr(k)
+    a.ptr(v)
+    a.int(had)
+    a.int(tiles)
+    a.int(if store { 1 } else { 0 })
+    waves(gpu, m.k.halves, 16, had, a)?
+}
+
+priv fn keep_halves(
+    gpu: witness.device.Device,
+    m: Flow,
+    s: Estimator,
+    step: u64,
+    n: u64,
+    k: witness.device.DevPtr,
+    v: witness.device.DevPtr,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    for i in 0..s.asked() {
+        let on = i * s.tiles * TILE512
+        halves(
+            gpu,
+            m,
+            s.kept.heads(step + s.earlier_asks + i, n),
+            k.add(on),
+            v.add(on),
+            s.tiles,
+            s.tiles,
+            true,
+        )?
+    }
+}
+
+priv fn attend(
+    gpu: witness.device.Device,
+    m: Flow,
+    s: Estimator,
+    step: u64,
+    n: u64,
+    q: witness.device.DevPtr,
+    k: witness.device.DevPtr,
+    v: witness.device.DevPtr,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(64)
+    a.ptr(s.attended)
+    a.ptr(q)
+    a.ptr(k)
+    a.ptr(v)
+    if s.parts.many > 0 && m.k.parts is .Some(kernels) {
+        return attend_in_parts(gpu, kernels, s, mut a)?
+    }
+    a.int(32 * s.kept_tiles + s.frames)
+    a.int(s.kept_tiles + s.tiles)
+    a.int(s.kept_tiles)
+    let kernels = m.k.attention
+    if s.kept_tiles > 0 && m.k.attention_half is .Some(half) {
+        kernels = half
+        for i in 0..2 {
+            a.ptr(s.kept.heads(step + s.earlier_asks + std.num.min(i, s.asked() - 1), n))
+        }
+    }
+    attention(gpu, kernels, 32 * s.kept_tiles, 32 * s.kept_tiles + s.frames, s.batch, a)?
+}
+
+priv fn attend_in_parts(
+    gpu: witness.device.Device,
+    kernels: PartKernels,
+    s: Estimator,
+    mut a: witness.device.Args,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    parts(mut a, s)
+    let which = if s.frames <= ROWS16 { 0 } else { 1 }
+    let r = 16u64 >> which
+    let rows: u64 = 0
+    for i in 0..s.parts.many { rows = rows + (s.parts.at[i].frames + r - 1) / r }
+    gpu.launch(
+        kernels.attention[which],
+        witness.device.Dim3.d2((s.batch * rows).to_u32(), 8),
+        witness.device.Dim3.d1(128),
+        a.bytes(),
+    )?
+}
+
+priv fn transformer(
+    gpu: witness.device.Device,
+    m: Flow,
+    s: Estimator,
+    step: u64,
+    n: u64,
+    y: witness.device.DevPtr,
+    x: witness.device.DevPtr,
+    y_stride: u64,
+    odd: bool,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let tiles = s.batch * s.tiles
+    let l = m.w.blocks[n]
+    let (q, k, v) = if odd { (s.others[0], s.others[1], s.others[2]) } else { (s.q, s.k, s.v) }
+    if s.keeping && !m.way.half {
+        k = s.kept.heads(step + s.earlier_asks, n)
+        v = k.add(s.tiles * TILE512)
+    } else if s.kept_tiles > 0 && m.k.attention_half is .None {
+        recall(gpu, m, s, k, v, s.kept.heads(step + s.earlier_asks, n))?
+    }
+    norm(gpu, m.k.norm256, s.normed, x, l.norm1, EPSILON, tiles, 256)?
+    let a = witness.device.Args.with_capacity(64)
+    a.ptr(q)
+    a.ptr(k)
+    a.ptr(v)
+    a.ptr(s.normed)
+    a.ptr(l.qkv)
+    if s.parts.many > 0 && m.k.parts is .Some(kernels) {
+        parts(mut a, s)
+        products(gpu, kernels.qkv, 96, tiles, a)?
+    } else {
+        a.int(s.kept_tiles + s.tiles)
+        a.int(s.kept_tiles)
+        products(gpu, m.k.qkv, 96, tiles, a)?
+    }
+    if s.keeping && m.way.half { keep_halves(gpu, m, s, step, n, k, v)? }
+    attend(gpu, m, s, step, n, q, k, v)?
+    linear_res(gpu, m, s.hidden, s.attended, l.out, x, 512, 256, 256, tiles)?
+    norm(gpu, m.k.norm256, s.normed, s.hidden, l.norm2, EPSILON, tiles, 256)?
+    a.clear()
+    a.ptr(s.wide)
+    a.ptr(s.normed)
+    both(mut a, l.up)
+    a.int(256)
+    products(gpu, m.k.linear_gelu, 64, tiles, a)?
+    linear_res(gpu, m, y, s.wide, l.down, s.hidden, 1024, 256, y_stride, tiles)?
+}
+
+priv fn piece(
+    gpu: witness.device.Device,
+    m: Flow,
+    s: Estimator,
+    step: u64,
+    n: u64,
+    from: witness.device.DevPtr,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if n == PIECES - 1 {
+        conv3(gpu, m, s, step, 29, s.b, from, m.w.up_block_conv, 256, 256)?
+        conv3(gpu, m, s, step, 30, s.hidden, s.b, m.w.final_conv, 256, 256)?
+        return norm(
+            gpu,
+            m.k.norm256_mish,
+            s.normed,
+            s.hidden,
+            m.w.final_norm,
+            EPSILON,
+            s.batch * s.tiles,
+            256,
+        )?
+    }
+    let i = n / 5
+    let block = if n % 5 > 0 { 4 * i + n % 5 - 1 } else { 0 }
+    match n % 5 {
+        0 => {
+            let x = from
+            if i == 1 {
+                conv3(gpu, m, s, step, 28, s.b, from, m.w.down_conv, 256, 512)?
+                x = s.b
+            }
+            resnet(
+                gpu,
+                m,
+                s,
+                i,
+                step,
+                s.a,
+                x,
+                if i == 0 {
+                    320
+                } else if i == 13 {
+                    512
+                } else {
+                    256
+                },
+            )?
+        },
+        1 | 3 => transformer(gpu, m, s, step, block, s.b, from, 256, false)?,
+        2 => transformer(gpu, m, s, step, block, s.a, from, 256, true)?,
+        _ => transformer(
+            gpu,
+            m,
+            s,
+            step,
+            block,
+            s.before(n + 1),
+            from,
+            if i == 0 || i == 12 { 512 } else { 256 },
+            true,
+        )?,
+    }
+}

@@ -1,0 +1,194 @@
+namespace witness.device.proof
+
+pub const INPUTS: u32 = 16777216
+priv const LAUNCHES: u32 = 4
+priv const A_GROUP: u32 = 4096
+
+priv const SUMS: [(str, u32); 35] = [
+    ("add", 1057747732), ("subtract", 4025368422), ("multiply", 2248327535), ("divide", 677013263),
+    ("reciprocal", 3277123579), ("fused", 165352441), ("root", 489955168), ("nearest", 346729755),
+    ("below", 976226079), ("above", 2799337327), ("whole", 2077165810), ("half_way", 2124760206),
+    ("product_of_two", 829549868), ("sum_of_three", 3863025760), ("two_products", 2734417753),
+    ("chip_rcp", 218378072), ("chip_rsq", 1371351677), ("chip_sqrt", 4187896725),
+    ("chip_log2", 2917417483), ("chip_sin", 1778913719), ("chip_cos", 3226703311),
+    ("chip_exp", 393272433), ("expf", 1270843684), ("expf_bare", 989956613), ("logf", 4267489463),
+    ("log10f", 431654247), ("log1pf", 1486829664), ("tanhf", 2454987875), ("erff", 2744423626),
+    ("expm1f", 1156401039), ("sinf", 2137029901), ("cosf", 531631939), ("rsqrtf", 1371351677),
+    ("rsqrt_near", 3278998087), ("softmax", 1221893759),
+]
+
+pub const LONG: [u32; 5] = [1557566260, 223760638, 3909610597, 1831622007, 1918901669]
+pub const FAST: u32 = 4198599255
+pub const TOP: [u32; 2] = [2301719017, 2301719017]
+pub const ROOM: u64 = witness.speech.flow.FAST_BYTES
+
+pub fn fast_differs(d: witness.device.Device, weights: witness.pack.Pack) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let mark = d.mark()
+    weights.place(d)?
+    weights.wait(d)?
+    let got = witness.speech.flow.fast_sum(d, weights.tensor(witness.speech.flow.TENSOR)?)?
+    d.reset(mark)
+    got != FAST
+}
+
+pub struct Known { pub wrong: str, pub slow: u64 = 1 }
+priv const REFERENCE_ROUND_MS: u64 = 23
+priv const MOST_TIMES_SLOWER: u64 = 16
+priv const ROUNDS: u64 = 8
+priv const MORE_ROUNDS: u64 = 12
+priv const PAUSE_US: u64 = 250000
+
+pub fn times_slower(ms: u64) -> u64 {
+    let tenths = ms.saturating_mul(10) / REFERENCE_ROUND_MS
+    std.num.clamp(tenths.saturating_add(6) / 10, 1, MOST_TIMES_SLOWER)
+}
+
+priv fn fastest(rounds_ms: Vec<u64>) -> u64 {
+    let least = std.u64.MAX
+    for ms in rounds_ms { least = std.num.min(least, ms) }
+    least
+}
+
+pub fn are_steady(rounds_ms: Vec<u64>) -> bool {
+    let sorted = rounds_ms.clone()
+    sorted.sort()
+    if sorted.len() < 2 { return false }
+    sorted[1] - sorted[0] <= sorted[0] / 10 + 1
+}
+
+priv fn one_round(
+    gpu: witness.device.Device,
+    all: Vec<witness.device.Function>,
+    out: witness.device.DevPtr,
+    mut got: Vec<i32>,
+) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    gpu.zero(out, 4 * SUMS.len())?
+    gpu.sync()?
+    let since = witness.os.Machine.now_ms()
+    for i in 0..SUMS.len() {
+        for k in 0..LAUNCHES {
+            let a = witness.device.Args.new()
+            a.ptr(out.add(4 * i))
+            a.u32(k * (INPUTS / LAUNCHES))
+            gpu.launch(
+                all[i],
+                witness.device.Dim3.d1(INPUTS / LAUNCHES / A_GROUP),
+                witness.device.Dim3.d1(256),
+                a.bytes(),
+            )?
+        }
+    }
+    gpu.download_i32(mut got.items.slice_mut(0, SUMS.len()), out)?
+    witness.os.Machine.now_ms() - since
+}
+
+pub fn arithmetic(gpu: witness.device.Device) -> Known
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let m = gpu.load_kernels("proof")?
+    let mark = gpu.mark()
+    let out = gpu.alloc(4 * SUMS.len())?
+    let all = [gpu.function(m, "proof_${s.0}")? for s in SUMS]
+    let got: Vec<i32> = std.Vec.filled(SUMS.len(), 0)
+    let rounds_ms: Vec<u64> = []
+    while rounds_ms.len() < ROUNDS || !are_steady(rounds_ms) {
+        if rounds_ms.len() == ROUNDS + MORE_ROUNDS { break }
+        if rounds_ms.len() >= ROUNDS { witness.os.Machine.sleep_us(PAUSE_US) }
+        rounds_ms.push(one_round(gpu, all, out, mut got)?)
+        for i in 0..SUMS.len() {
+            if got[i].cast_unsigned() != SUMS[i].1 {
+                gpu.reset(mark)
+                return Known { wrong: SUMS[i].0.clone() }
+            }
+        }
+    }
+    gpu.reset(mark)
+    let slow = times_slower(fastest(rounds_ms))
+    gpu.slower(slow)
+    gpu.pace(1)
+    defer { gpu.pace(0) }
+    let long = witness.speech.flow.long_sums(gpu)?
+    let same = true
+    for i in 0..LONG.len() { same = same && long[i] == LONG[i] }
+    let top = witness.speech.t3.top_sums(gpu)?
+    Known {
+        wrong: if !gpu.adds_in_order()? {
+            "the matrix instruction"
+        } else if !same {
+            "the attention of long sound"
+        } else if top[0] != TOP[0] || top[1] != TOP[1] {
+            "what --top-p leaves"
+        } else {
+            ""
+        },
+        slow: slow,
+    }
+}
+
+pub fn chip() -> str needs { witness.cpu.Memory } { told(b"machdep.cpu.brand_string\0") }
+
+priv fn told(name: [u8]) -> str needs { witness.cpu.Memory } {
+    let v: [i32; 32] = [0; 32]
+    let size: [u64; 1] = [124]
+    if std.os.target() is .MacOs {
+        if witness.cpu.Memory.sysctl(name, mut v, mut size, 0, std.ffi.CSize.from_u64(0)) != 0 {
+            return ""
+        }
+    }
+    let b = std.bytes.Bytes.new()
+    for word in v {
+        for k in 0u32..4 {
+            let c = (word.cast_unsigned() >> (8 * k) & 255).to_u8()
+            if c == 0 { return b.into_str_lossy() }
+            b.push_byte(c)
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn place(models: str, weights: Vec<str>) -> str needs { witness.device.Plain } {
+    place_on(models, witness.metal.gpu_cores(), weights)
+}
+
+fn place_on(models: str, cores: u64, weights: Vec<str>) -> str needs { witness.cpu.Memory } {
+    let names = std.text.join(
+        [std.text.replace(std.path.file_name(w) ?? "", ".cbw", "") for w in weights], "+"
+    )
+    "${models}/.known/${std.text.replace("${chip()}_${cores}-cores_${told(b"kern.osversion\0")}_${witness.kernels.stamp.KERNELS[0..12]}_${names}", " ", "-")}"
+}
+
+pub const MAY_DIFFER: str = "The sound may differ a little from the original's"
+
+pub fn is_stamped() -> bool { !witness.kernels.stamp.KERNELS.replace("0", "").is_empty() }
+
+pub fn known(place: str) -> Option<Known> needs { witness.os.Machine } {
+    if is_stamped() { read_note(place) } else { .None }
+}
+
+pub fn read_note(place: str) -> Option<Known> needs { witness.os.Machine } {
+    let note = (witness.os.Machine.read(place, 256) ?? return .None).into_str_lossy()
+    let lines = note.split("\n")
+    if lines.len() != 3 || !lines[2].is_empty() { return .None }
+    let slow = std.num.parse_u64(lines[1]) ?? return .None
+    if slow < 1 || slow > MOST_TIMES_SLOWER { return .None }
+    .Some(Known { wrong: lines[0].clone(), slow })
+}
+
+pub fn remember(place: str, k: Known) -> bool needs { std.sys.Fs } {
+    !is_stamped() || write_note(place, k)
+}
+
+fn write_note(place: str, k: Known) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(place) ?? ".")?
+        std.sys.Fs.write_atomic(place, std.bytes.of_str("${k.wrong}\n${k.slow}\n"))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

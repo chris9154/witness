@@ -1,0 +1,119 @@
+namespace vulkan_standin
+
+fn asks(threads: u64, side: u64, flags: u64) -> () needs { Host } {
+    let (code, text) = (r64(module_of(threads)), made(16))
+    put_text(text, "norm256", 16)
+    let more = if side == 0 {
+        0
+    } else {
+        info(24, [(0, REQUIRED_SUBGROUP_SIZE.to_u64()), (16, side)])
+    }
+    assert pipelines(1, info(96, [(32, more), (40, flags), (48, code), (56, text)]), made(16)) == 0
+}
+
+test "subgroup sizes are checked against the card and its features" {
+    provide { std.Unsafe } {
+        provide { Sys, Own, std.sys.Host, std.mem.Arena } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let log = start(dir, "side")?
+            let two = info(24, [(0, SUBGROUP_SIZE_FEATURES.to_u64())])
+            features(info(240, [(0, FEATURES_2.to_u64()), (8, two)]))
+            assert r32(two + 16) == 1 && r32(two + 20) == 1
+            let p = info(32, [(0, SUBGROUP_SIZE_PROPERTIES.to_u64())])
+            properties(get(CARDS), info(840, [(8, p)]))
+            assert r32(p + 16) == 32 && r32(p + 20) == 64 && r32(p + 28) == 32
+            asks(256, 0, 0)
+            assert lines(log, "wrong")?.is_empty()
+            asks(256, 32, 0)
+            asks(256, 0, 2)
+            assert lines(log, "wrong")? == [NOT_ENABLED, NOT_ENABLED]
+            assert device(info(72, [(8, two)]), made(16)) == 0
+            for (threads, side, flags) in [
+                (256u64, 32u64, 2u64), (96, 32, 2), (256, 64, 2), (48, 32, 0), (128, 0, 3)
+            ] {
+                asks(threads, side, flags)
+            }
+            assert lines(log, "wrong")? == [NOT_ENABLED, NOT_ENABLED]
+            for (threads, side, flags) in [
+                (256u64, 16u64, 0u64), (256, 128, 0), (256, 48, 0), (48, 32, 2), (96, 0, 2),
+                (96, 0, 3), (256, 32, 1),
+            ] {
+                let before = lines(log, "wrong")?.len()
+                asks(threads, side, flags)
+                let after = lines(log, "wrong")?
+                assert after.len() == before + 1 && after[before] == SUBGROUP_SIZE
+            }
+            assert lines(log, "subgroup-size")?.len() == 15
+                && lines(log, "full-subgroups")?.len() == 8
+                && lines(log, "unknown-structure")?.is_empty()
+        }
+    }
+}
+
+test "a card without subgroup sizes refuses them" {
+    provide { std.Unsafe } {
+        provide { Sys, Own, std.sys.Host, std.mem.Arena } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            told("STANDIN_WITHOUT", "subgroupSizeControl,computeFullSubgroups")?
+            let log = start(dir, "no-side")?
+            let two = info(24, [(0, SUBGROUP_SIZE_FEATURES.to_u64())])
+            features(info(240, [(0, FEATURES_2.to_u64()), (8, two)]))
+            assert r64(two + 16) == 0
+            for (at, name) in [(16u64, "subgroupSizeControl"), (20, "computeFullSubgroups")] {
+                w64(two + 16, 0)
+                w32(two + at, 1)
+                assert device(info(72, [(8, two)]), made(16)) == FEATURE_NOT_PRESENT
+                    && lines(log, "lacks-${name}")?.len() == 1
+            }
+        }
+    }
+}
+
+test "cards, missing features and free memory are the test's choice" {
+    provide { std.Unsafe } {
+        provide { Sys, Own, std.sys.Host, std.mem.Arena } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            for (k, v) in [
+                ("STANDIN_CARDS", "cpu:llvmpipe:100,integrated:Small One:2048"),
+                ("STANDIN_WITHOUT", "shaderFloat16,VK_KHR_shader_fma"),
+                ("STANDIN_FREE_MIB", "700,80,300"),
+            ] {
+                told(k, v)?
+            }
+            let log = start(dir, "cards")?
+            let (n, list) = (info(8, [(0, 2)]), made(16))
+            assert cards(n, list) == 0 && r32(n) == 2
+            let second = r64(list + 8)
+            let more = [info(120, [(0, VULKAN_1_1_PROPERTIES.to_u64())]) for _ in 0..2]
+            for i in 0..2 { properties(r64(list + 8 * i), info(840, [(8, more[i])])) }
+            assert r32(more[0] + 16) == 1 && r32(more[1] + 16) == 2
+            let p = made(840)
+            properties(second, p)
+            assert r32(p + 32) == 1 && text_at(p + 36) == "Small One"
+            let twelve = info(208, [(0, VULKAN_1_2_FEATURES.to_u64())])
+            features(info(240, [(0, FEATURES_2.to_u64()), (8, twelve)]))
+            assert r32(twelve + 44) == 0 && r32(twelve + 48) == 1 && r32(twelve + 168) == 1
+            let names = made(780)
+            w32(n, 3)
+            assert extensions(n, names) == 0
+                && r32(n) == 2
+                && text_at(names) == "VK_EXT_memory_budget"
+            assert device(
+                info(72, [(8, info(208, [(0, VULKAN_1_2_FEATURES.to_u64()), (40, 1u64 << 32)]))]),
+                list,
+            )
+                == FEATURE_NOT_PRESENT
+                && lines(log, "lacks-shaderFloat16")?.len() == 1
+            let budget = info(272, [(0, MEMORY_BUDGET.to_u64())])
+            let heap = info(536, [(8, budget)])
+            heaps(second, heap)
+            assert r64(heap + 16 + 264) == 2147483648 && r64(budget + 16) == 734003200
+            let _ = Sys.usleep(100000)
+            heaps(second, heap)
+            assert r64(budget + 16) == 314572800
+        }
+    }
+}

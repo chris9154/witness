@@ -1,0 +1,299 @@
+namespace witness.cli
+
+priv const SIGNAL_POLL_US: u64 = 200
+
+priv fn queue_weights(gpu: witness.device.Device, f: Files) -> Vec<witness.device.feed.Piece>
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let first: view witness.pack.Pack = f.token_packs[0]
+    let is_joined = f.has_joined_layers_only(gpu.kind)
+    let has_two = f.token_packs.len() == 2
+    let spans_before = if is_joined && !f.in_half_precision {
+        witness.speech.t3.joined_count(first) - 1
+    } else {
+        0
+    }
+    let pieces: Vec<witness.device.feed.Piece> = []
+    for i in 0..f.voice_encoder.len() {
+        f.voice_encoder[i].place_in_feed(gpu, [])?
+        f.voice_encoder[i].queue(mut pieces, spans_before + 5)
+    }
+    gpu.allocate_from(witness.device.OF_T3)
+    if is_joined {
+        witness.speech.t3.place_joined(gpu, first, f.in_half_precision)?
+    } else {
+        for i in 0..f.token_packs.len() { f.token_packs[i].place_in_feed(gpu, f.feed_cuts[i])? }
+    }
+    gpu.allocate_from(witness.device.OF_FLOW)
+    f.flow.place_in_feed(gpu, [])?
+    gpu.allocate_from(0)
+    f.vocoder.place_in_feed(gpu, [])?
+    for i in 0..f.positions.len() { f.positions[i].place_in_feed(gpu, [])? }
+    if is_joined {
+        witness.speech.t3.queue_joined(first, mut pieces, f.in_half_precision)?
+    } else if has_two {
+        first.queue(mut pieces, 0)
+    } else {
+        first.queue_until(mut pieces, 0, f.first_part_end)
+    }
+    f.flow.queue(mut pieces, spans_before + 1)
+    f.vocoder.queue(mut pieces, spans_before + 2)
+    if has_two {
+        f.exact_t3().queue(mut pieces, 4)
+    } else if !is_joined {
+        first.queue_rest(mut pieces, 4)
+    }
+    for i in 0..f.positions.len() { f.positions[i].queue(mut pieces, 4) }
+    pieces
+}
+
+priv fn work_with_helpers(
+    mut gpu: witness.device.Device,
+    held: witness.os.Held,
+    job: Job,
+    p: Plan,
+    s: Speaking,
+    f: Files,
+    halves: std.sync.Channel<witness.speech.voice.make.Half>,
+    sounds: std.sync.Channel<Vec<f32>>,
+    ahead: witness.pack.ahead.Ahead,
+    tl: witness.base.timeline.Timeline,
+) -> Result<witness.speech.voice.Conditioning, Stop>
+    needs { witness.device.Drivers, witness.os.Io, std.tasks.Tasks, Report }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    gpu.feed_start(queue_weights(gpu, f)?)?
+    let lines = s.lines.len()
+    let has_side = makes_sound_beside(gpu, job, p, f, lines)
+    if has_side { gpu.add_beside(held, f.least_arena(.Cpu), job.request.threads)? }
+    let orders = witness.device.both.orders(lines)
+    defer std.sync.Channel.release(move orders)
+    let channels = Channels { halves: halves, orders: orders, sounds: sounds }
+    let sound_ended = std.sync.Atomic.new(false)
+    scope {
+        let sound = fork {
+            let r: Result<(), Stop> = if has_side {
+                sound_beside(gpu, f, s, channels, tl)
+            } else {
+                .Ok(())
+            }
+            sound_ended.store(true, std.sync.Ordering.SeqCst)
+            r
+        }
+        let helpers = fork {
+            let others = if has_side && lines > 1 { 1 } else { 0 }
+            std.tasks.parallel_for(gpu.helpers() - others, { i => gpu.worker_loop(i, ahead) })
+        }
+        let r: Result<witness.speech.voice.Conditioning, Stop> = try {
+            .Ok(
+                if job.request.converts() {
+                    convert_recording(gpu, job.request, f, sounds, tl)?
+                } else {
+                    speak_lines(gpu, held, job, s, f, channels, tl)?
+                },
+            )
+        } catch {
+            Stop { msg, code, reason, option } => .Err(Stop { msg, code, reason, option }),
+            witness.device.Error { op, code, msg, kind } => .Err(device_stop(op, code, msg, kind)),
+            witness.pack.PackError { path, msg } => .Err(pack_stop(path, msg)),
+        }
+        if has_side {
+            if r is .Err(_) { gpu.beside[0].cancel() }
+            witness.device.both.finish(gpu, channels.orders)
+            if wait_for_sound(gpu, held, sound_ended) is .Some(e) { r = .Err(e) }
+        }
+        let made = std.tasks.Task.join_ok(move sound)
+        gpu.stop_workers()
+        let _ = std.tasks.Task.join(move helpers)
+        with_reason_of_sound(move r, made)
+    }
+}
+
+priv fn with_reason_of_sound(
+    move r: Result<witness.speech.voice.Conditioning, Stop>,
+    made: Result<(), Stop>,
+) -> Result<witness.speech.voice.Conditioning, Stop> {
+    let .Err(m) = made else { return r }
+    if r is .Err(e) && !(e.reason is .ReceiverClosed) { return r }
+    .Err(m.clone())
+}
+
+priv fn makes_sound_beside(
+    gpu: witness.device.Device,
+    job: Job,
+    p: Plan,
+    f: Files,
+    lines: u64,
+) -> bool
+    needs { witness.device.Drivers }
+{
+    let has_voice_once = f.way.keeps && !f.way.by_turns
+    !job.request.converts()
+        && !job.loads_only()
+        && witness.device.both.pays(
+            gpu.kind, gpu.crew(), p.lines_beside_sound(lines), lines, has_voice_once
+        )
+}
+
+priv fn wait_for_sound(
+    gpu: witness.device.Device,
+    held: witness.os.Held,
+    has_ended: std.sync.Atomic<bool>,
+) -> Option<Stop>
+    needs { witness.device.Drivers }
+{
+    while !has_ended.load(std.sync.Ordering.SeqCst) {
+        try { witness.device.go_on(held)? } catch {
+            witness.device.Error { op, code, msg, kind } => {
+                gpu.beside[0].cancel()
+                return .Some(device_stop(op, code, msg, kind))
+            },
+        }
+        witness.os.Machine.sleep_us(SIGNAL_POLL_US)
+    }
+    .None
+}
+
+priv fn sound_beside(
+    gpu: witness.device.Device,
+    f: Files,
+    s: Speaking,
+    channels: Channels,
+    tl: witness.base.timeline.Timeline,
+) -> Result<(), Stop>
+    needs { witness.device.Drivers, witness.os.Io }
+{
+    defer std.sync.Channel.close(channels.orders)
+    try {
+        witness.device.both.sound(
+            gpu,
+            channels.orders,
+            f.exact_t3(),
+            f.flow,
+            f.vocoder,
+            f.way,
+            s.lines.len(),
+            s.seed,
+            s.trims_end,
+            channels.sounds,
+            tl,
+        )?
+        .Ok(())
+    } catch {
+        witness.device.both.Closed {} => .Err(receiver_closed()),
+        witness.device.Error { op, code, msg, kind } => .Err(device_stop(op, code, msg, kind)),
+        witness.pack.PackError { path, msg } => .Err(pack_stop(path, msg)),
+    }
+}
+
+priv fn speak_on_device(
+    held: witness.os.Held,
+    job: Job,
+    p: Plan,
+    s: Speaking,
+    f: Files,
+    halves: std.sync.Channel<witness.speech.voice.make.Half>,
+    sounds: std.sync.Channel<Vec<f32>>,
+    ahead: witness.pack.ahead.Ahead,
+    tl: witness.base.timeline.Timeline,
+) -> witness.speech.voice.Conditioning
+    needs { witness.device.Drivers, witness.os.Io, std.tasks.Tasks, std.os.Libc, Report }
+    fails { Stop, witness.device.Error }
+{
+    let kind = p.kind()
+    let at = tl.now()
+    let gpu = witness.device.open_between(
+        kind,
+        held,
+        f.least_arena(kind),
+        f.most_arena(kind),
+        f.weight_bytes(kind),
+        f.separate_blocks(job, kind),
+        f.returns_memory_early(job, kind),
+        p.on.uuid,
+        job.request.threads,
+    )?
+    gpu.slower(p.slowdown)
+    tl.add(witness.base.timeline.DEVICE, at)
+    let r: Result<witness.speech.voice.Conditioning, Stop> = try {
+        work_with_helpers(mut gpu, held, job, p, s, f, halves, sounds, ahead, tl)?
+    } catch {
+        witness.device.Error { op, code, msg, kind } => .Err(device_stop(op, code, msg, kind)),
+        witness.pack.PackError { path, msg } => .Err(pack_stop(path, msg)),
+    }
+    at = tl.now()
+    let end = gpu.end()
+    tl.add(witness.base.timeline.CLOSE, at)
+    let late: Option<Stop> = match end {
+        .Clean => .None,
+        .Kept { first } => .Some(device_stop(first.op, first.code, first.msg, first.kind)),
+        .Lost { first } => .Some(device_stop(first.op, first.code, first.msg, first.kind)),
+    }
+    if late is .Some(l) {
+        if kind == .Metal {
+            if r is .Ok(_) && job.loads_only() { fail l.clone() }
+        } else {
+            fail_after_bad_end(r, l, end, kind, job.parts)?
+        }
+    }
+    match move r {
+        .Ok(who) => who,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn fail_after_bad_end(
+    r: Result<witness.speech.voice.Conditioning, Stop>,
+    late: Stop,
+    end: witness.device.End,
+    kind: witness.device.Kind,
+    parts: Parts,
+) -> ()
+    needs { witness.os.Machine, std.os.Libc, Report }
+    fails { Stop }
+{
+    let first = if r is .Err(e) { e.clone() } else { late.clone() }
+    if kind == .Vulkan && r is .Err(_) && first.reason is .DeviceLost { fail first }
+    let stop = Stop { msg: "${first.msg}\n${end.advice()}", code: first.code }
+    if end is .Lost { .. } {
+        Report.stopped(stop)
+        parts.remove()
+        witness.os.Machine.leave(1, true)
+    }
+    fail stop
+}
+
+priv fn speak_with_voice(
+    held: witness.os.Held,
+    job: Job,
+    p: Plan,
+    s: Speaking,
+    f: Files,
+    sounds: std.sync.Channel<Vec<f32>>,
+    ahead: witness.pack.ahead.Ahead,
+    tl: witness.base.timeline.Timeline,
+) -> witness.speech.voice.Conditioning
+    needs { witness.device.Drivers, witness.os.Io, std.tasks.Tasks, std.os.Libc, Report }
+    fails { Stop, witness.device.Error }
+{
+    let halves = witness.speech.voice.make.halves()
+    defer std.sync.Channel.release(move halves)
+    if f.recordings.is_empty() {
+        return speak_on_device(held, job, p, s, f, halves, sounds, ahead, tl)?
+    }
+    let cpu = witness.device.open(.Cpu, held, witness.speech.voice.ROOM, "", job.request.threads)?
+    defer witness.device.Device.deinit(move cpu)
+    scope {
+        let voice = fork {
+            let at = tl.now()
+            witness.speech.voice.make.make_halves(halves, cpu, f.recordings[0])
+            tl.add(witness.base.timeline.VOICE, at)
+        }
+        defer {
+            cpu.cancel()
+            std.tasks.Task.join_ok(move voice)
+        }
+        speak_on_device(held, job, p, s, f, halves, sounds, ahead, tl)?
+    }
+}

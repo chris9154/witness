@@ -1,0 +1,68 @@
+namespace witness.sound.opus.celt
+
+const LEAST_PERIOD: u64 = 15
+const TAP_GAINS: [[f32; 3]; 3] = [
+    [0.306640625, 0.21704101562, 0.12963867188],
+    [0.46386718750, 0.26806640625, 0.0],
+    [0.79980468750, 0.10009765625, 0.0],
+]
+
+@derive(Copy)
+struct PitchFilter { period: u64, gain: f32, shape: u64 }
+
+fn read_pitch_filter(mut r: witness.sound.opus.range.Range, bits: i64) -> PitchFilter {
+    let octave = r.read_uniform(6)
+    let period = (16u64 << octave.to_u64()) + r.read_plain(4 + octave).to_u64() - 1
+    let gain = r.read_plain(3)
+    let shape = if r.used() + 2 <= bits { r.read_symbol([2u8, 1, 0][0..], 2) } else { 0 }
+    PitchFilter { period: period, gain: 0.09375 * (gain + 1).to_f32(), shape: shape }
+}
+
+fn PitchFilter.taps(f: PitchFilter) -> [f32; 3] {
+    [f.gain * TAP_GAINS[f.shape][0], f.gain * TAP_GAINS[f.shape][1], f.gain * TAP_GAINS[f.shape][2]]
+}
+
+fn PitchFilter.is_same(f: PitchFilter, other: PitchFilter) -> bool {
+    f.gain == other.gain
+        && f.shape == other.shape
+        && std.num.max(f.period, LEAST_PERIOD) == std.num.max(other.period, LEAST_PERIOD)
+}
+
+fn Celt.apply_pitch_filters(mut c: Celt, n: u64, next: PitchFilter) {
+    let current = c.pitch
+    let last_of_block = if n > 120 { next } else { current }
+    for channel in 0..c.channels {
+        let at = ROW * channel + PAST - n
+        c.add_past_periods(at, 120, c.pitch_before, current)
+        if n > 120 { c.add_past_periods(at + 120, n - 120, current, next) }
+    }
+    c.pitch_before = last_of_block
+    c.pitch = next
+}
+
+fn Celt.add_past_periods(mut c: Celt, at: u64, n: u64, old: PitchFilter, new: PitchFilter) {
+    if old.gain == 0.0 && new.gain == 0.0 { return }
+    let p0 = std.num.max(old.period, LEAST_PERIOD)
+    let p1 = std.num.max(new.period, LEAST_PERIOD)
+    let a = old.taps()
+    let b = new.taps()
+    let fade = if old.is_same(new) { 0 } else { std.num.min(OVERLAP, n) }
+    for i in at..at + fade {
+        let f = c.window[i - at] * c.window[i - at]
+        let g = 1.0 - f
+        c.past[i] = c.past[i]
+            + g * a[0] * c.past[i - p0]
+            + g * a[1] * (c.past[i - p0 + 1] + c.past[i - p0 - 1])
+            + g * a[2] * (c.past[i - p0 + 2] + c.past[i - p0 - 2])
+            + f * b[0] * c.past[i - p1]
+            + f * b[1] * (c.past[i - p1 + 1] + c.past[i - p1 - 1])
+            + f * b[2] * (c.past[i - p1 + 2] + c.past[i - p1 - 2])
+    }
+    if new.gain == 0.0 { return }
+    for i in at + fade..at + n {
+        c.past[i] = c.past[i]
+            + b[0] * c.past[i - p1]
+            + b[1] * (c.past[i - p1 + 1] + c.past[i - p1 - 1])
+            + b[2] * (c.past[i - p1 + 2] + c.past[i - p1 - 2])
+    }
+}

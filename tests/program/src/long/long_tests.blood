@@ -1,0 +1,294 @@
+namespace program_tests.long
+
+test "long text: the same file with much, little or no room for many lines" {
+    provide { program_tests.stage.Host } {
+        let runs: Vec<program_tests.program.Run> = []
+        for (name, free) in [("many-all", 7000u64), ("many-few", 3450), ("many-one", 2800)] {
+            runs.push(program_tests.program.start_speaking(
+                name,
+                book(),
+                lines(name, free, "60", []),
+            )?)
+        }
+        let launches: Vec<u64> = []
+        for r in move runs {
+            let r = program_tests.program.Run.end(move r)?
+            assert r.code == 0 && r.err.contains("Speaking 23/23\n")
+            assert r.fault() == ""
+            launches.push(r.count("launch"))
+        }
+        assert launches[0] < launches[1] && launches[1] < launches[2]
+        let one = std.sys.Fs.read(program_tests.stage.out("many-one"))?
+        assert one.len() > 4000000
+        for name in ["many-all", "many-few"] {
+            assert std.sys.Fs.read(program_tests.stage.out(name))? == one
+        }
+        for name in ["many-all", "many-few", "many-one"] {
+            assert program_tests.stage.names_in(program_tests.stage.dir())
+                .filter({ f => f.starts_with("${name}.wav") })
+                .len()
+                == 1
+        }
+    }
+}
+
+test "long text: sounds that are ready early wait for the first line" {
+    provide { program_tests.stage.Host } {
+        let text = std.text.join(["This is sentence number ${i} of them." for i in 0..55], " ")
+        let said = std.text.join(
+            ["${if i == 0 { 200 } else if i > 51 { 190 } else { 6 + i % 5 }}" for i in 0..55], ","
+        )
+        let runs: Vec<program_tests.program.Run> = []
+        for (name, free) in [("late-first", 7000u64), ("late-first-one", 2800)] {
+            runs.push(program_tests.program.start_speaking(
+                name,
+                text,
+                lines(name, free, "8", [("STANDIN_TOKENS_BY_SEED", said.clone()), tape(name)]),
+            )?)
+        }
+        for r in move runs {
+            let r = program_tests.program.Run.end(move r)?
+            assert r.code == 0 && r.err.contains("Speaking 55/55\n")
+        }
+        let (order, its, together): (u64, bool, u64) = (0, false, 0)
+        for l in launched("late-first") {
+            if l.kernel == "estimator_input" {
+                if l.at(32) == 1 {
+                    its = true
+                    assert order >= 48
+                }
+                order = order + 1
+            }
+            if l.kernel == "mel_out" { its = false }
+            if l.kernel == "conv3_parts" {
+                assert !its
+                together = together + 1
+            }
+        }
+        assert order == 55 && together > 0
+        assert std.sys.Fs.read(program_tests.stage.out("late-first"))?
+            == std.sys.Fs.read(program_tests.stage.out("late-first-one"))?
+    }
+}
+
+test "long text: sentences that share the flow sound as alone" {
+    provide { program_tests.stage.Host } {
+        for (mode, pause) in [("1", program_tests.wav.SENTENCE_PAUSE), ("0.9", 5280)] {
+            let (whole, one) = ("together${mode}", "alone${mode}")
+            let text = [
+                "The first one is short.",
+                "Then comes another one of them.",
+                "This is the third.",
+                "And here is a fourth one, too.",
+                "The last one.",
+            ]
+            let all = program_tests.program.run(
+                whole,
+                [
+                    "--pace",
+                    mode.clone(),
+                    "--seed",
+                    "1",
+                    "-o",
+                    program_tests.stage.out(whole),
+                    std.text.join(text.to_vec(), " "),
+                ],
+                lines(whole, 7000, "40", [tape(whole), ("WITNESS_EXACT", "1")]),
+            )?
+            assert all.code == 0
+                && all.fault() == ""
+                && all.err.contains(
+                    "Speaking 1/5\nSpeaking 2/5\nSpeaking 3/5\nSpeaking 4/5\nSpeaking 5/5\n"
+                )
+            let alone = each_alone(one, mode, text.to_vec(), pause)?
+            let got = std.sys.Fs.read(program_tests.stage.out(whole))?
+            assert got.len() == program_tests.wav.HEADER + alone.sound.len()
+            assert got.view_of()[program_tests.wav.HEADER..got.len()].to_vec() == alone.sound
+            assert all.count("sound") == 5 && all.count("launch") + 12000 < alone.launches
+            let kernels = launched(whole)
+            assert alone.noises.len() == 5 && noise(kernels) == alone.noises
+            assert before_the_first_sound(kernels) == before_the_first_sound(launched("${one}-0"))
+            assert program_tests.tape.groups(kernels) == [1, 4]
+            let stretched = [l.x for l in kernels if l.kernel == "stretch"].len()
+            assert stretched == if mode == "1" { 0 } else { 5 }
+        }
+    }
+}
+
+test "long text: a long and a short sentence with much and little memory" {
+    provide { program_tests.stage.Host } {
+        let text = "This sentence goes on and on, past the harbour and the lighthouse, over the hills and far away, until nobody knows any more how it began. It is."
+        for (name, free) in [("uneven-room", 7000u64), ("uneven-little", 2800)] {
+            let r = program_tests.program.speak(name, text, lines(name, free, "40", []))?
+            assert r.code == 0 && r.fault() == ""
+        }
+        assert std.sys.Fs.read(program_tests.stage.out("uneven-room"))?
+            == std.sys.Fs.read(program_tests.stage.out("uneven-little"))?
+    }
+}
+
+test "long text: settings reach every line" {
+    provide { program_tests.stage.Host } {
+        let text = "The first sentence of two, as long as the other. The second sentence of two, as long as the first."
+        for four in 0..4 {
+            let runs: Vec<(program_tests.program.Run, bool, Vec<u64>)> = []
+            for i in 4 * four..4 * four + 4 {
+                let (cfg, warm, penalty, least, loud, top) =
+                    (odd(i & 1), odd(i & 2), odd(i & 4), odd(i & 3), odd(i & 5), i >= 8)
+                let args: Vec<str> = [
+                    text.clone(),
+                    "--seed",
+                    "1",
+                    "-o",
+                    program_tests.stage.out("many-set-${i}"),
+                ]
+                for (given, option, value) in [
+                    (cfg, "--cfg-weight", "0.3"),
+                    (warm, "--temperature", "1.1"),
+                    (penalty, "--repetition-penalty", "1"),
+                    (least, "--min-p", "0"),
+                    (loud, "--exaggeration", "0.7"),
+                    (top, "--top-p", "0.9"),
+                ] {
+                    if given {
+                        args.push(option.clone())
+                        args.push(value.clone())
+                    }
+                }
+                let want = knobs(
+                    if cfg { 0.3 } else { 0.5 },
+                    if warm { 1.1 } else { 0.8 },
+                    if penalty { 1.0 } else { 1.2 },
+                    if least { 0.0 } else { 0.05 },
+                    if top { 0.9 } else { 1.0 },
+                )
+                runs.push((
+                    program_tests.program.start("many-set-${i}", program_tests.program.Options {
+                        args: args,
+                        env: lines("many-set-${i}", 7000, "20", []),
+                    })?,
+                    top,
+                    want,
+                ))
+            }
+            for (run, top, want) in move runs {
+                let r = program_tests.program.Run.end(move run)?
+                assert r.code == 0 && r.err.split("Speaking ").len() == 3
+                assert [l.n for l in r.lines if l.what == "sampler-setting"] == want
+                assert r.fault() == ""
+            }
+        }
+    }
+}
+
+test "long text: a new voice is made first" {
+    provide { program_tests.stage.Host } {
+        let d = program_tests.stage.dir()
+        let wav = program_tests.stage.recording(24000, 7411)
+        std.sys.Fs.write("${d}/many-voice-recording.wav", wav.view_of().to_vec())?
+        let r = program_tests.program.run(
+            "many-voice",
+            [
+                book(),
+                "--seed",
+                "1",
+                "--voice",
+                "${d}/many-voice-recording.wav",
+                "-o",
+                program_tests.stage.out("many-voice"),
+            ],
+            lines("many-voice", 7000, "40", []),
+        )?
+        assert r.code == 0 && r.fault() == ""
+        assert program_tests.stage.exists(program_tests.stage.out("many-voice"))
+            && program_tests.stage.exists(
+                "${d}/models/voices/${program_tests.stage.sha256(wav.view_of())}.cbv"
+            )
+    }
+}
+
+test "long text: one line goes on after a hundred others" {
+    provide { program_tests.stage.Host } {
+        let text = std.text.join(["This is number ${i}." for i in 0..130], " ")
+        let r = program_tests.program.speak(
+            "many-wait",
+            text,
+            lines("many-wait", 7000, "20", [
+                ("STANDIN_TOKENS_BY_SEED", "1000"),
+                ("STANDIN_LOG", "/dev/null"),
+            ]),
+        )?
+        assert r.code == 0 && r.err.split("Speaking ").len() == 131
+    }
+}
+
+test "long text: a line up to the last possible token" {
+    provide { program_tests.stage.Host } {
+        let runs: Vec<program_tests.program.Run> = []
+        for n in 26..32 {
+            let text = "${std.text.repeat("a", n - 1)}. ${std.text.repeat("b", n)}."
+            runs.push(program_tests.program.start_speaking(
+                "many-on-${n}",
+                text,
+                lines("many-on-${n}", 7000, "20", [
+                    ("STANDIN_TOKENS_BY_SEED", "1000"),
+                    ("STANDIN_LOG", "/dev/null"),
+                ]),
+            )?)
+        }
+        for r in move runs {
+            let r = program_tests.program.Run.end(move r)?
+            if r.code != 0 { std.sys.Stdio.eprintln(r.err) }
+            assert r.code == 0 && r.err.contains("Speaking 2/2\n")
+        }
+    }
+}
+
+test "long text: SIGINT leaves no file" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.start_speaking(
+            "many-stop", book(), lines("many-stop", 7000, "60", [("STANDIN_LAUNCH_US", "100")])
+        )?
+        assert r.wait_for_message("Speaking 5/23")
+        assert !no_file("many-stop")
+        r.child.signal(program_tests.proc.INT)
+        let r = program_tests.program.Run.end(move r)?
+        assert r.code == 130
+            && r.err.contains("stopped by SIGINT")
+            && no_file("many-stop")
+            && r.fault() == ""
+    }
+}
+
+test "long text: a full disk leaves no file" {
+    provide { program_tests.stage.Host } {
+        let how = program_tests.program.Options {
+            args: [book(), "--seed", "1", "-o", program_tests.stage.out("many-full")],
+            env: lines("many-full", 7000, "60", [("STANDIN_LOG", "/dev/null")]),
+            shell: "ulimit -f 2000",
+        }
+        let r = program_tests.program.Run.end(program_tests.program.start("many-full", how)?)?
+        assert r.code == 1
+            && r.out.is_empty()
+            && r.last_line()
+                == "Cannot write ${program_tests.stage.out("many-full")}. Is there room on the disk?"
+            && no_file("many-full")
+    }
+}
+
+test "long text: a failing card leaves no file" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.speak(
+            "many-lost",
+            book(),
+            lines("many-lost", 7000, "60", [
+                ("STANDIN_FAIL", "vkGetSemaphoreCounterValue:1:-4"),
+                ("STANDIN_FAIL_AFTER_LAUNCHES", "60000"),
+            ]),
+        )?
+        assert r.code == 1
+            && r.err.contains("the driver has lost the graphics card")
+            && r.err.contains("Speaking 2/")
+            && no_file("many-lost")
+    }
+}

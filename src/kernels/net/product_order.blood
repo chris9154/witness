@@ -1,0 +1,17 @@
+namespace witness.kernels
+
+@derive(Copy)
+struct ProductOrder { start: V, main: V }
+
+fn product_order(mut k: Kernel, inputs: V, column: V, unroll: V) -> ProductOrder {
+    let stagger = k.pick(k.eq(unroll, k.i(8)), k.i(64), k.i(96))
+    let main = k.mul(k.div(inputs, unroll), unroll)
+    let tile = k.shr(column, k.i(7))
+    ProductOrder { start: product_start(mut k, tile, main, stagger), main: main }
+}
+
+fn product_start(mut k: Kernel, tile: V, main: V, stagger: V) -> V {
+    let turns = k.i(1)
+    for n in [2i32, 4, 8, 16, 32] { turns = k.pick(k.ge(main, k.times(stagger, n)), k.i(n), turns) }
+    k.mul(k.and(tile, k.plus(turns, -1)), stagger)
+}

@@ -1,0 +1,299 @@
+namespace witness.sound.aac
+
+fn unsupported(msg: str) -> witness.sound.Refused { witness.sound.unsupported(msg) }
+
+fn damaged() -> witness.sound.Refused { witness.sound.damaged("a damaged AAC file") }
+
+@derive(Copy)
+struct Broken {}
+
+const RATES: [u64; 13] = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350
+]
+const LAST_RATE_ROW: u64 = 11
+const LOW_COMPLEXITY: u64 = 2
+const SPECTRAL_BAND_REPLICATION: u64 = 5
+const PARAMETRIC_STEREO: u64 = 29
+
+@derive(Copy)
+struct Header { rate_row: u64, rate: u64, is_core_of_he_aac: bool }
+
+fn object_type(mut r: witness.sound.Bits, b: [u8]) -> u64 {
+    let v = r.read(b, 5)
+    let is_extended = v == 31
+    if is_extended { 32 + r.read(b, 6) } else { v }
+}
+
+fn sample_rate(mut r: witness.sound.Bits, b: [u8]) -> u64 {
+    let index = r.read(b, 4)
+    let is_explicit = index == 15
+    if is_explicit {
+        r.read(b, 24)
+    } else if index < RATES.len() {
+        RATES[index]
+    } else {
+        0
+    }
+}
+
+fn row_of_nearest_rate(rate: u64) -> u64 {
+    let least = [92017u64, 75132, 55426, 46009, 37566, 27713, 23004, 18783, 13856, 11502, 9391]
+    for i in 0..least.len() {
+        if rate >= least[i] { return i }
+    }
+    LAST_RATE_ROW
+}
+
+fn header_of_config(config: [u8]) -> Header fails { witness.sound.Refused } {
+    let r = witness.sound.Bits { at: 0, end: config.len() * 8 }
+    let kind = object_type(mut r, config)
+    let rate = sample_rate(mut r, config)
+    let _ = r.read(config, 4)
+    let is_core_of_he_aac = kind == SPECTRAL_BAND_REPLICATION || kind == PARAMETRIC_STEREO
+    if is_core_of_he_aac {
+        let _ = sample_rate(mut r, config)
+        kind = object_type(mut r, config)
+    }
+    if rate == 0 || r.at > r.end { fail witness.sound.damaged("an AAC file with a damaged header") }
+    if kind != LOW_COMPLEXITY { fail unsupported("an AAC file of the kind ${kind}, not AAC-LC") }
+    let has_960_samples = r.flag(config)
+    if has_960_samples { fail unsupported("an AAC file with blocks of 960 samples") }
+    Header { rate_row: row_of_nearest_rate(rate), rate: rate, is_core_of_he_aac: is_core_of_he_aac }
+}
+
+const SINGLE_CHANNEL: u64 = 0
+const CHANNEL_PAIR: u64 = 1
+const LOW_FREQUENCY_CHANNEL: u64 = 3
+const DATA: u64 = 4
+const PROGRAM_CONFIG: u64 = 5
+const FILL: u64 = 6
+const END: u64 = 7
+const MOST_CHANNELS: u64 = 8
+
+fn skip_fill(mut r: witness.sound.Bits, b: [u8]) -> bool {
+    let n = r.read(b, 4)
+    if n == 15 { n = 14 + r.read(b, 8) }
+    let end = r.at + 8 * n
+    let kind = if n > 0 { r.read(b, 4) } else { 0 }
+    r.at = end
+    let is_band_replication = kind == 13 || kind == 14
+    is_band_replication
+}
+
+fn skip_data(mut r: witness.sound.Bits, b: [u8]) {
+    let _ = r.read(b, 4)
+    let is_aligned = r.flag(b)
+    let n = r.read(b, 8)
+    if n == 255 { n += r.read(b, 8) }
+    if is_aligned { r.align() }
+    r.at += 8 * n
+}
+
+fn skip_program_config(mut r: witness.sound.Bits, b: [u8]) {
+    let _ = r.read(b, 10)
+    let elements = r.read(b, 4) + r.read(b, 4) + r.read(b, 4)
+    let low_frequency_elements = r.read(b, 2)
+    let data_elements = r.read(b, 3)
+    let coupling_elements = r.read(b, 4)
+    for mixdown_bits in [4u64, 4, 3] {
+        let has_mixdown = r.flag(b)
+        if has_mixdown { let _ = r.read(b, mixdown_bits) }
+    }
+    r.at += 5 * elements + 4 * low_frequency_elements + 4 * data_elements + 5 * coupling_elements
+    r.align()
+    let comment_bytes = r.read(b, 8)
+    r.at += 8 * comment_bytes
+}
+
+fn channel_pair(
+    t: Tables,
+    h: Header,
+    mut r: witness.sound.Bits,
+    b: [u8],
+    mut seed: u64,
+) -> (Channel, Channel)
+    fails { Broken }
+{
+    let has_common_layout = r.flag(b)
+    let pair: Option<Pair> = if has_common_layout { .Some(pair(h, mut r, b)?) } else { .None }
+    let common: Option<Layout> = match pair {
+        .Some(p) => .Some(p.layout.clone()),
+        .None => .None,
+    }
+    let left = channel(t, h, common, mut r, b)?
+    let right = channel(t, h, common, mut r, b)?
+    left.add_noise(mut seed)
+    right.add_noise(mut seed)
+    if pair is .Some(p) { p.to_left_and_right(mut left, mut right) }
+    left.shape_noise()
+    right.shape_noise()
+    (move left, move right)
+}
+
+struct Frame { channels: Vec<Channel>, has_band_replication: bool }
+
+fn frame(t: Tables, h: Header, mut r: witness.sound.Bits, b: [u8], mut seed: u64) -> Frame
+    fails { Broken }
+{
+    let f = Frame { channels: [], has_band_replication: false }
+    loop {
+        let element = r.read(b, 3)
+        if r.at > r.end { fail Broken {} }
+        match element {
+            END => break,
+            FILL => {
+                if skip_fill(mut r, b) { f.has_band_replication = true }
+            },
+            DATA => skip_data(mut r, b),
+            PROGRAM_CONFIG => skip_program_config(mut r, b),
+            SINGLE_CHANNEL | LOW_FREQUENCY_CHANNEL => {
+                let name = 32 * element + 2 * r.read(b, 4)
+                let c = channel(t, h, .None, mut r, b)?
+                c.add_noise(mut seed)
+                c.shape_noise()
+                c.name = name
+                f.channels.push(move c)
+            },
+            CHANNEL_PAIR => {
+                let name = 32 * element + 2 * r.read(b, 4)
+                let (left, right) = channel_pair(t, h, mut r, b, mut seed)?
+                left.name = name
+                right.name = name + 1
+                f.channels.push(move left)
+                f.channels.push(move right)
+            },
+            _ => fail Broken {},
+        }
+        if f.channels.len() > MOST_CHANNELS { fail Broken {} }
+    }
+    if r.at > r.end || f.channels.is_empty() { fail Broken {} }
+    f
+}
+
+const LOST_FRAMES_ALWAYS_FORGIVEN: u64 = 20
+
+struct Stream {
+    header: Header,
+    limit: witness.sound.Limit,
+    tables: Tables,
+    overlaps: Vec<Overlap>,
+    channel_names: Vec<u64>,
+    seed: u64,
+    has_band_replication: bool,
+    scratch: Scratch,
+    samples: Vec<f32>,
+    good_frames: u64,
+    lost_frames: u64,
+}
+
+fn Stream.new(h: Header, limit: witness.sound.Limit) -> Stream {
+    Stream {
+        header: h,
+        limit: limit,
+        tables: tables(),
+        overlaps: [],
+        channel_names: [],
+        seed: 1,
+        has_band_replication: false,
+        scratch: Scratch {
+            re: Vec.filled(LONG_BLOCK / 2, 0.0),
+            im: Vec.filled(LONG_BLOCK / 2, 0.0),
+        },
+        samples: [],
+        good_frames: 0,
+        lost_frames: 0,
+    }
+}
+
+fn Stream.channels(s: Stream) -> u64 { s.channel_names.len() }
+
+fn Stream.add_silence(mut s: Stream, blocks: u64) {
+    for _ in 0..LONG_BLOCK * blocks * s.channels() { s.samples.push(0.0) }
+}
+
+fn Stream.decode_frame(mut s: Stream, mut r: witness.sound.Bits, b: [u8]) -> ()
+    fails { witness.sound.Refused }
+{
+    let found: Option<Frame> = try {
+        .Some(frame(s.tables, s.header, mut r, b, mut s.seed)?)
+    } catch {
+        Broken { .. } => .None,
+    }
+    s.limit.check_decoded(s.samples.len())?
+    let .Some(f) = move found else { return s.lose_frame()? }
+    if f.has_band_replication { s.has_band_replication = true }
+    if s.channels() == 0 {
+        for c in f.channels {
+            s.channel_names.push(c.name)
+            s.overlaps.push(Overlap { second_half: Vec.filled(LONG_BLOCK, 0.0), shape: 0 })
+        }
+        s.add_silence(s.lost_frames)
+    }
+    if f.channels.len() != s.channels() { return s.lose_frame()? }
+    s.good_frames += 1
+    s.add_sound(move f.channels)
+}
+
+fn Stream.lose_frame(mut s: Stream) -> () fails { witness.sound.Refused } {
+    s.lost_frames += 1
+    if s.lost_frames > LOST_FRAMES_ALWAYS_FORGIVEN && s.lost_frames > s.good_frames {
+        fail damaged()
+    }
+    for o in mut s.overlaps { o.second_half = Vec.filled(LONG_BLOCK, 0.0) }
+    s.add_silence(1)
+}
+
+fn Stream.order_of(s: Stream, channels: [Channel]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for name in s.channel_names {
+        for k in 0..channels.len() {
+            if channels[k].name == name {
+                order.push(k)
+                break
+            }
+        }
+    }
+    if order.len() == channels.len() { order } else { [k for k in 0..channels.len()] }
+}
+
+fn Stream.add_sound(mut s: Stream, move channels: Vec<Channel>) {
+    let order = s.order_of(channels)
+    for c in 0..order.len() {
+        let k = order[c]
+        let windows = channels[k].layout.windows
+        let shape = channels[k].layout.shape
+        synthesize(
+            s.tables, windows, shape, mut channels[k].x[0..], mut s.overlaps[c], mut s.scratch
+        )
+    }
+    for i in 0..LONG_BLOCK {
+        for k in order { s.samples.push((channels[k].x[i] / 32768.0).to_f32()) }
+    }
+}
+
+fn Stream.finish(move s: Stream) -> witness.sound.Interleaved fails { witness.sound.Refused } {
+    if s.good_frames == 0 || s.lost_frames > s.good_frames { fail damaged() }
+    witness.sound.Interleaved {
+        rate: s.header.rate,
+        channels: s.channels(),
+        half_bandwidth: s.header.is_core_of_he_aac || s.has_band_replication,
+        samples: s.samples,
+    }
+}
+
+pub fn decode(
+    b: [u8],
+    config: [u8],
+    packets: [witness.sound.Packet],
+    limit: witness.sound.Limit,
+) -> witness.sound.Interleaved
+    fails { witness.sound.Refused }
+{
+    let s = Stream.new(header_of_config(config)?, limit)
+    for p in packets {
+        if !p.is_inside(b) { break }
+        let r = witness.sound.Bits.of(p)
+        s.decode_frame(mut r, b)?
+    }
+    s.finish()?
+}

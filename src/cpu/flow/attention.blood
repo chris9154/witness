@@ -1,0 +1,332 @@
+namespace witness.cpu.flow
+
+priv fn attention(
+    a: witness.cpu.raw.Words,
+    unit: u64,
+    room: u64,
+    is_relative: bool,
+    is_approximate: bool,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let heard = a.ptr(0)
+    let queries_of_all = a.ptr(2)
+    let keys_of_all = a.ptr(4)
+    let values_of_all = a.ptr(6)
+    let relative_table = a.ptr(10)
+    let frames = a.int(8)
+    let tiles = a.int(9)
+    let first = if is_relative { 0 } else { a.int(10) }
+    let used = (frames + 31) / 32 - first
+    let tile = first + unit % used
+    let head = unit / used
+    let q = queries_of_all + (head * tiles + tile) * 8192
+    let k = keys_of_all + head * tiles * 8192
+    let keys = tiles * 32
+    let second = room + keys * 128
+    let table = second + keys * 128
+    let queries = table + (keys + 32) * 256
+    let x = q
+    if is_relative {
+        for i in 0..2 {
+            write(queries + i * 8192, 2048)
+                .read(q, 2048)
+                .read(a.ptr(12 + 2 * i) + head * 256, 64)
+                .run(witness.cpu.raw.Raw.entry(shifted_body, b"\0", NOTHING), [])
+        }
+        x = queries
+        add_relative_positions(
+            second,
+            table,
+            queries + 8192,
+            relative_table + (tile * 65536) - tiles * 65536 + head * 8192,
+            tiles,
+        )
+    }
+    witness.cpu.product.products(
+        room, x, k, 32, 16, 2, tiles, 2048, witness.cpu.product.order(64, 0, 8)
+    )
+    softmax(room, if is_relative { second } else { 0 }, keys, frames, head, is_approximate)
+    let n = (frames + 15) / 16 * 16
+    witness.cpu.product.product(
+        heard + ((head / 8 * tiles + tile - first) * 512 + head % 8 * 64) * 128,
+        room,
+        values_of_all + head * tiles * 8192,
+        64,
+        16,
+        4,
+        witness.cpu.product.order(n, 0, 8),
+    )
+}
+
+fn shifted_body(mut out: [f32], q: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..64 {
+        for l in 0..32 { out[i * 32 + l] = q[i * 32 + l] + b[i] }
+    }
+}
+
+fn add_relative_positions(out: u64, sums: u64, q: u64, table: u64, tiles: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    witness.cpu.product.products(
+        sums,
+        q,
+        table,
+        32,
+        16,
+        2,
+        tiles + 1,
+        16384,
+        witness.cpu.product.Order { k: 64, start: 0, main: 64 },
+    )
+    write(out, tiles * 1024)
+        .read(sums, (tiles + 1) * 1024)
+        .run(witness.cpu.raw.Raw.entry(by_key_body, b"\0", NOTHING), [tiles * 32])
+}
+
+@overflow(wrap)
+fn by_key_body(mut out: [f32], s: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let lanes = p[0]
+    for key in 0..lanes {
+        by_key_row(
+            mut out[key * 32..key * 32 + 32], s[(lanes - key) * 32..(lanes - key) * 32 + 1024]
+        )
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn by_key_row(mut out: [f32], s: [f32]) -> () requires out.len() == 32 && s.len() == 1024 {
+    for l in [0u64, 8, 16, 24] {
+        std.simd.f32x8.from_array([
+            s[l * 33],
+            s[(l + 1) * 33],
+            s[(l + 2) * 33],
+            s[(l + 3) * 33],
+            s[(l + 4) * 33],
+            s[(l + 5) * 33],
+            s[(l + 6) * 33],
+            s[(l + 7) * 33],
+        ])
+            .store_slice(mut out, l)
+    }
+}
+
+priv const SHORT_ROW: u64 = 2048
+
+pub fn softmax(e: u64, second: u64, keys: u64, frames: u64, head: u64, quick: bool) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let all = span(e, keys * 32)
+    let other = if second > 0 { span(second, keys * 32) } else { none() }
+    if quick {
+        write_span(all)
+            .read_span(other)
+            .run(witness.cpu.raw.Raw.entry(quick_body, b"\0", NOTHING), [frames])
+        return
+    }
+    if witness.cpu.native.is_arm() {
+        if frames <= SHORT_ROW {
+            let from = keys * (if second > 0 { 64 } else { 32 })
+            write(e, from + 1056).run(witness.cpu.raw.Raw.entry(ready_body, b"\0", NOTHING), [
+                frames,
+                keys,
+                from,
+            ])
+            witness.cpu.native.greatest(e, frames, e + from * 4)
+            witness.cpu.native.exps_less(e, frames * 32, e + from * 4, e + from * 4 + 128)
+            write_span(all)
+                .read(e + from * 4 + 128, 1024)
+                .run(witness.cpu.raw.Raw.entry(shares_body, b"\0", NOTHING), [frames])
+            return
+        }
+    }
+    if !witness.cpu.native.is_arm() {
+        if frames <= SHORT_ROW {
+            write_span(all)
+                .read_span(other)
+                .run(witness.cpu.raw.Raw.entry(joined_body, b"\0", NOTHING), [frames])
+            witness.cpu.native.softmax(e, frames)
+            return
+        }
+    }
+    write_span(all)
+        .read_span(other)
+        .run(witness.cpu.raw.Raw.entry(softmax_body, b"\0", NOTHING), [frames, head])
+}
+
+@overflow(wrap)
+fn ready_body(mut e: [f32], a: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (frames, keys, kept_frames) = (p[0], p[1], p[2])
+    if kept_frames > keys * 32 {
+        for i in 0..frames * 4 {
+            ((at(e, i * 8) + at(e, keys * 32 + i * 8)) / c(8.0)).store_slice(mut e, i * 8)
+        }
+    }
+    for i in frames * 32..keys * 32 { e[i] = 0.0 }
+    for i in kept_frames + 32..e.len() { e[i] = 0.0 }
+}
+
+@overflow(wrap)
+fn joined_body(mut e: [f32], second: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let frames = p[0]
+    if second.len() > 0 {
+        for i in 0..frames * 4 {
+            ((at(e, i * 8) + at(second, i * 8)) / c(8.0)).store_slice(mut e, i * 8)
+        }
+    }
+    for i in frames * 32..e.len() { e[i] = 0.0 }
+}
+
+@overflow(wrap)
+fn shares_body(mut e: [f32], sums: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let frames = p[0]
+    let s: [simd<f32, 8>; 128] = [c(0.0); 128]
+    for i in 0..128 { s[i] = at(sums, i * 8) }
+    shared(mut e, mut s, frames)
+}
+
+@inline(always) @overflow(wrap)
+fn shared(mut e: [f32], mut s: [simd<f32, 8>; 128], frames: u64) -> () {
+    let half = 64u64
+    while half >= 4 {
+        for i in 0..half { s[i] = s[i] + s[i + half] }
+        half = half / 2
+    }
+    let by = [s[0], s[1], s[2], s[3]]
+    for k in 0..frames { share_row(mut e[k * 32..k * 32 + 32], by) }
+}
+
+@inline(always)
+fn share_row(mut e: [f32], by: [simd<f32, 8>; 4]) -> () requires e.len() == 32 {
+    for l in 0..4 { (at(e, l * 8) / by[l]).store_slice(mut e, l * 8) }
+}
+
+@inline(always) @overflow(wrap)
+fn greatest(mut e: [f32], second: [f32], frames: u64) -> [simd<f32, 8>; 4] {
+    let never = c(std.f32.NEG_INFINITY)
+    let most: [simd<f32, 8>; 4] = [never; 4]
+    if second.len() > 0 {
+        for i in 0..frames * 4 {
+            ((at(e, i * 8) + at(second, i * 8)) / c(8.0)).store_slice(mut e, i * 8)
+        }
+    }
+    for k in 0..frames {
+        let row = e[k * 32..k * 32 + 32]
+        for l in 0..4 { most[l] = std.simd.f32x8.max(most[l], at(row, l * 8)) }
+    }
+    for i in frames * 32..e.len() { e[i] = 0.0 }
+    most
+}
+
+@overflow(wrap)
+fn quick_body(mut e: [f32], second: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let frames = p[0]
+    let most = greatest(mut e, second, frames)
+    let s = [c(0.0); 4]
+    for k in 0..frames {
+        let v = powers(mut e[k * 32..k * 32 + 32], most)
+        for l in 0..4 { s[l] = s[l] + v[l] }
+    }
+    for l in 0..4 { s[l] = c(1.0) / s[l] }
+    for k in 0..frames { scale_row(mut e[k * 32..k * 32 + 32], s) }
+}
+
+@inline(always)
+fn scale_row(mut e: [f32], by: [simd<f32, 8>; 4]) -> () requires e.len() == 32 {
+    for l in 0..4 { (at(e, l * 8) * by[l]).store_slice(mut e, l * 8) }
+}
+
+@inline(always)
+fn powers(mut e: [f32], most: [simd<f32, 8>; 4]) -> [simd<f32, 8>; 4] requires e.len() == 32 {
+    let v = [
+        witness.cpu.math.approximate.exp(at(e, 0) - most[0]),
+        witness.cpu.math.approximate.exp(at(e, 8) - most[1]),
+        witness.cpu.math.approximate.exp(at(e, 16) - most[2]),
+        witness.cpu.math.approximate.exp(at(e, 24) - most[3]),
+    ]
+    for l in 0..4 { v[l].store_slice(mut e, l * 8) }
+    v
+}
+
+@overflow(wrap)
+fn softmax_body(mut e: [f32], second: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (frames, head) = (p[0], p[1])
+    let most = greatest(mut e, second, frames)
+    for l in 0..4 { long_columns(mut e, most[l], l * 8, frames, head * frames) }
+}
+
+fn short_softmax_body(mut e: [f32], a: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let frames = p[0]
+    assert frames <= SHORT_ROW
+    let most = greatest(mut e, [], frames)
+    short_shares(mut e, most, frames)
+}
+
+@inline(always) @overflow(wrap)
+fn short_shares(mut e: [f32], most: [simd<f32, 8>; 4], frames: u64) -> () {
+    let less: [f32; 32] = [0.0; 32]
+    for l in 0..4 { most[l].store_slice(mut less, l * 8) }
+    let sums: [f32; 1024] = [0.0; 1024]
+    witness.cpu.math.exps_less(mut e[0..frames * 32], less, mut sums)
+    let s: [simd<f32, 8>; 128] = [c(0.0); 128]
+    for i in 0..128 { s[i] = at(sums, i * 8) }
+    shared(mut e, mut s, frames)
+}
+
+@overflow(wrap)
+fn long_columns(mut e: [f32], most: simd<f32, 8>, l: u64, frames: u64, before: u64) -> () {
+    for k in 0..frames {
+        witness.cpu.math.exp_native(at(e, k * 32 + l) - most).store_slice(mut e, k * 32 + l)
+    }
+    let inverse: [f32; 8] = [0.0; 8]
+    let done = [false; 4]
+    for row in 0..4 {
+        let shift = (before + row) * frames % 4
+        if done[shift] { continue }
+        done[shift] = true
+        let sum = long_sum(e, l, frames, shift)
+        for r in 0..8 {
+            if (before + r) * frames % 4 == shift { inverse[r] = 1.0 / sum[r] }
+        }
+    }
+    let by = std.simd.f32x8.from_array(inverse)
+    for k in 0..frames { (at(e, k * 32 + l) * by).store_slice(mut e, k * 32 + l) }
+}
+
+@overflow(wrap)
+fn long_sum(e: [f32], l: u64, frames: u64, shift: u64) -> [f32; 8] {
+    let first = if shift > 0 { 512 - shift } else { 0 }
+    let main = if frames % 4 == 0 { frames } else { first + (frames - first) / 2048 * 2048 }
+    let groups: [simd<f32, 8>; 16] = [c(0.0); 16]
+    for w in 0..16 {
+        let s: [simd<f32, 8>; 32] = [c(0.0); 32]
+        for i in 0..32 {
+            let t = w * 32 + i
+            let v = c(0.0)
+            if shift > 0 && t >= shift { v = v + at(e, (t - shift) * 32 + l) }
+            let from = first + 4 * t
+            while from < main {
+                for o in 0..4 { v = v + at(e, (from + o) * 32 + l) }
+                from = from + 2048
+            }
+            from = main + t
+            while from < frames {
+                v = v + at(e, from * 32 + l)
+                from = from + 512
+            }
+            s[i] = v
+        }
+        let half = 16u64
+        while half > 0 {
+            for i in 0..half { s[i] = s[i] + s[i + half] }
+            half = half / 2
+        }
+        groups[w] = s[0]
+    }
+    let half = 8u64
+    while half > 0 {
+        for i in 0..half { groups[i] = groups[i] + groups[i + half] }
+        half = half / 2
+    }
+    groups[0].to_array()
+}

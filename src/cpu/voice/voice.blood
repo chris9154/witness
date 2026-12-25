@@ -1,0 +1,453 @@
+namespace witness.cpu.voice
+
+pub const FIRST_KERNEL: u64 = 192
+
+@derive(Copy)
+enum Kernel {
+    Frames,
+    KaldiFrames,
+    Fft1920,
+    Fft512,
+    Fft400,
+    FftTables,
+    Spectrum,
+    Product,
+    Conv,
+    Fsmn,
+    MeanRows,
+    NormRows,
+    StdRows,
+    CenterColumns,
+    Maximum,
+    Map,
+    Add,
+    BatchNorm,
+    Context,
+    Gate,
+    DivideRows,
+    LayerNorm,
+    Rotary,
+    Scale,
+    Softmax,
+    Quantize,
+    Lstm,
+    Transpose,
+}
+
+priv const KERNELS: [(str, Kernel); 28] = [
+    ("frames", .Frames),
+    ("kaldi_frames", .KaldiFrames),
+    ("fft1920", .Fft1920),
+    ("fft512", .Fft512),
+    ("fft400", .Fft400),
+    ("fft_tables", .FftTables),
+    ("spectrum", .Spectrum),
+    ("product", .Product),
+    ("conv", .Conv),
+    ("fsmn", .Fsmn),
+    ("mean_rows", .MeanRows),
+    ("norm_rows", .NormRows),
+    ("std_rows", .StdRows),
+    ("center_columns", .CenterColumns),
+    ("maximum", .Maximum),
+    ("map", .Map),
+    ("add", .Add),
+    ("batch_norm", .BatchNorm),
+    ("context", .Context),
+    ("gate", .Gate),
+    ("divide_rows", .DivideRows),
+    ("layer_norm", .LayerNorm),
+    ("rotary", .Rotary),
+    ("scale", .Scale),
+    ("softmax", .Softmax),
+    ("quantize", .Quantize),
+    ("lstm", .Lstm),
+    ("transpose", .Transpose),
+]
+
+pub fn find(name: str) -> Option<u64> {
+    for i in 0..KERNELS.len() {
+        if KERNELS[i].0 == name { return .Some(FIRST_KERNEL + i) }
+    }
+    .None
+}
+
+priv const NOTHING: std.ffi.CSize = witness.cpu.raw.NOTHING
+
+@inline(always)
+fn write(at: u64, n: u64) -> witness.cpu.raw.Loop { witness.cpu.raw.write(at, n) }
+
+@inline(always)
+fn write_span(s: witness.cpu.raw.Span) -> witness.cpu.raw.Loop { witness.cpu.raw.write_span(s) }
+
+@inline(always)
+fn span(at: u64, n: u64) -> witness.cpu.raw.Span { witness.cpu.raw.span(at, n) }
+
+@inline(always)
+fn none() -> witness.cpu.raw.Span { witness.cpu.raw.none() }
+
+@inline(always)
+fn at(v: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, i) }
+
+@inline(always)
+fn c(x: f32) -> simd<f32, 8> { witness.cpu.math.c(x) }
+
+@inline(always)
+fn fma(a: simd<f32, 8>, b: simd<f32, 8>, d: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.fma(a, b, d)
+}
+
+@inline(always)
+fn float(x: u64) -> f32 { std.f32.from_bits(x.to_u32()) }
+
+@inline(always)
+fn parts(n: u64, by: u64) -> u64 { (n + by - 1) / by }
+
+priv const VALUES_IN_A_UNIT: u64 = 4096
+priv const COLUMNS_IN_A_UNIT: u64 = 128
+priv const MOST_ROWS_IN_A_UNIT: u64 = 64
+priv const STEPS_IN_A_UNIT: u64 = 16
+
+pub fn units(j: witness.cpu.kernels.Job) -> u64 needs { witness.cpu.raw.Raw } {
+    let a = witness.cpu.raw.words(j.args)
+    match KERNELS[j.kernel - FIRST_KERNEL].1 {
+        .Fft1920 | .Fft512 | .Fft400 => parts(j.x, 8),
+        .FftTables | .CenterColumns | .Maximum => 1,
+        .Spectrum | .Map | .Gate | .Scale => parts(a.int(4), VALUES_IN_A_UNIT),
+        .Product => {
+            let rows = a.int(8)
+            let columns = a.int(9)
+            j.z * parts(columns, columns_of(a)) * parts(rows, rows_of(a))
+        },
+        .Conv => {
+            let outputs = a.int(18)
+            let out_high = a.int(19)
+            let out_wide = a.int(20)
+            parts(out_high * out_wide, COLUMNS_IN_A_UNIT) * parts(outputs, MOST_ROWS_IN_A_UNIT)
+        },
+        .Fsmn => parts(j.y, STEPS_IN_A_UNIT),
+        .BatchNorm | .Context => j.y,
+        .Add => {
+            let count = a.int(6)
+            parts(count, VALUES_IN_A_UNIT)
+        },
+        .Quantize => {
+            let count = a.int(4)
+            parts(count, 256)
+        },
+        .Transpose => {
+            let columns = a.int(5)
+            parts(columns, 256)
+        },
+        _ => j.x,
+    }
+}
+
+pub fn run(j: witness.cpu.kernels.Job, u: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let a = witness.cpu.raw.words(j.args)
+    let out = a.ptr(0)
+    let x = a.ptr(2)
+    let from = u * VALUES_IN_A_UNIT * 4
+    match KERNELS[j.kernel - FIRST_KERNEL].1 {
+        .Frames => frames_launch(a, out, x, u),
+        .KaldiFrames => kaldi_frames_launch(a, out, x, u),
+        .Fft1920 => spectra(a, [16, 10, 6, 1], 960, u, j.x, room),
+        .Fft512 => spectra(a, [4, 4, 4, 4], 256, u, j.x, room),
+        .Fft400 => spectra(a, [10, 10, 2, 1], 200, u, j.x, room),
+        .FftTables => fft_tables_launch(a, out, x),
+        .Spectrum => spectrum_launch(a, out, x, from, u),
+        .Product => product(a, u, room),
+        .Conv => conv(a, u, room),
+        .Fsmn => fsmn_launch(j, a, out, x, u),
+        .MeanRows => reduce_rows_launch(j, a, out, x, u, REDUCE_MEAN),
+        .NormRows => reduce_rows_launch(j, a, out, x, u, REDUCE_NORM),
+        .StdRows => reduce_rows_launch(j, a, out, x, u, REDUCE_DEVIATION),
+        .CenterColumns => center_columns_launch(a, out),
+        .Maximum => maximum_launch(a, out, x),
+        .Map => map_launch(a, out, x, from, u),
+        .Add => add_launch(a, out, x, from, u),
+        .BatchNorm => batch_norm_launch(a, out, x, u),
+        .Context => context_launch(a, out, x, u),
+        .Gate => gate_launch(a, out, x, from, u),
+        .DivideRows => divide_rows_launch(a, out, x, u),
+        .LayerNorm => layer_norm_launch(a, out, x, u),
+        .Rotary => write(out + u * 5120, 1280)
+            .read(x + u * 512, 128)
+            .run(witness.cpu.raw.Raw.entry(rotary_body, b"\0", NOTHING), []),
+        .Scale => scale_launch(a, out, x, from, u),
+        .Softmax => softmax_launch(a, out, u),
+        .Quantize => quantize_launch(a, out, x, u),
+        .Lstm => lstm(a, u, room),
+        .Transpose => transpose_launch(a, out, x, u),
+    }
+}
+
+fn frames_launch(a: witness.cpu.raw.Words, out: u64, x: u64, u: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let window = a.ptr(4)
+    let samples = a.int(6)
+    let n = a.int(7)
+    let hop = a.int(8)
+    let reflected = a.int(9)
+    write(out + u * n * 4, n)
+        .read(x, samples)
+        .read(window, n)
+        .run(witness.cpu.raw.Raw.entry(frames_body, b"\0", NOTHING), [u * hop, reflected])
+}
+
+fn kaldi_frames_launch(a: witness.cpu.raw.Words, out: u64, x: u64, u: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let means = a.ptr(4)
+    let window = a.ptr(6)
+    write(out + u * 2048, 512)
+        .read(x + u * 640, 400)
+        .read(means + u * 4, 1)
+        .read(window, 400)
+        .run(witness.cpu.raw.Raw.entry(kaldi_body, b"\0", NOTHING), [])
+}
+
+fn fft_tables_launch(a: witness.cpu.raw.Words, out: u64, x: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let third_table = a.ptr(4)
+    write(out, 2848).run(witness.cpu.raw.Raw.entry(angles_body, b"\0", NOTHING), [
+        960, 16, 10, 6, 1,
+    ])
+    write(x, 760).run(witness.cpu.raw.Raw.entry(angles_body, b"\0", NOTHING), [256, 4, 4, 4, 4])
+    write(third_table, 580).run(witness.cpu.raw.Raw.entry(angles_body, b"\0", NOTHING), [
+        200, 10, 10, 2, 1,
+    ])
+}
+
+fn spectrum_launch(a: witness.cpu.raw.Words, out: u64, x: u64, from: u64, u: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let count = a.int(4)
+    let squared_magnitude = a.int(5)
+    let n = std.num.min(count - u * VALUES_IN_A_UNIT, VALUES_IN_A_UNIT)
+    write(out + from, n)
+        .read(x + 2 * from, 2 * n)
+        .run(witness.cpu.raw.Raw.entry(spectrum_body, b"\0", NOTHING), [squared_magnitude])
+}
+
+fn fsmn_launch(j: witness.cpu.kernels.Job, a: witness.cpu.raw.Words, out: u64, x: u64, u: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let taps = a.ptr(4)
+    let steps = a.int(6)
+    let n = a.int(7)
+    let t = u * STEPS_IN_A_UNIT
+    write(out + t * n * 4, std.num.min(j.y - t, STEPS_IN_A_UNIT) * n)
+        .read(x, steps * n)
+        .read(taps, n * 31)
+        .run(witness.cpu.raw.Raw.entry(fsmn_body, b"\0", NOTHING), [t, steps, n])
+}
+
+fn reduce_rows_launch(
+    j: witness.cpu.kernels.Job,
+    a: witness.cpu.raw.Words,
+    out: u64,
+    x: u64,
+    u: u64,
+    reduction: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    write(out + u * 4, 1)
+        .read(x, u * a.int(5) + a.int(4))
+        .run(witness.cpu.raw.Raw.entry(reduce_body, b"\0", NOTHING), [
+            u * a.int(5),
+            a.int(4),
+            j.threads,
+            reduction,
+        ])
+}
+
+fn center_columns_launch(a: witness.cpu.raw.Words, out: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let rows = a.int(2)
+    let columns = a.int(3)
+    write(out, rows * columns).run(witness.cpu.raw.Raw.entry(center_body, b"\0", NOTHING), [
+        columns,
+    ])
+}
+
+fn maximum_launch(a: witness.cpu.raw.Words, out: u64, x: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let count = a.int(4)
+    write(out, 1).read(x, count).run(witness.cpu.raw.Raw.entry(maximum_body, b"\0", NOTHING), [])
+}
+
+fn map_launch(a: witness.cpu.raw.Words, out: u64, x: u64, from: u64, u: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let count = a.int(4)
+    let operation = a.int(5)
+    let lowest = a.int(6)
+    let top = a.ptr(8)
+    let n = std.num.min(count - u * VALUES_IN_A_UNIT, VALUES_IN_A_UNIT)
+    write(out + from, n)
+        .read(x + from, n)
+        .read(top, if top == 0 { 0 } else { 1 })
+        .run(witness.cpu.raw.Raw.entry(map_body, b"\0", NOTHING), [operation, lowest])
+}
+
+fn add_launch(a: witness.cpu.raw.Words, out: u64, x: u64, from: u64, u: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let other = a.ptr(4)
+    let count = a.int(6)
+    let rectified = a.int(7)
+    let n = std.num.min(count - u * VALUES_IN_A_UNIT, VALUES_IN_A_UNIT)
+    let (y, one, two) = (span(out + from, n), span(x + from, n), span(other + from, n))
+    if out == x {
+        write_span(y)
+            .read_span(two)
+            .run(witness.cpu.raw.Raw.entry(add_body, b"\0", NOTHING), [rectified])
+    } else if out == other {
+        write_span(y)
+            .read_span(one)
+            .run(witness.cpu.raw.Raw.entry(add_body, b"\0", NOTHING), [rectified])
+    } else {
+        write_span(y)
+            .read_span(one)
+            .read_span(two)
+            .run(witness.cpu.raw.Raw.entry(add_body, b"\0", NOTHING), [rectified])
+    }
+}
+
+fn batch_norm_launch(a: witness.cpu.raw.Words, out: u64, x: u64, u: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let means = a.ptr(4)
+    let variances = a.ptr(6)
+    let gains = a.ptr(8)
+    let shifts = a.ptr(10)
+    let n = a.int(13)
+    let rectified = a.int(14)
+    let some = if gains == 0 { 0 } else { 1 }
+    write(out + u * n * 4, n)
+        .read(x + u * n * 4, n)
+        .read(means + u * 4, 1)
+        .read(gains + u * 4 * some, some)
+        .read(shifts + u * 4 * some, some)
+        .run(witness.cpu.raw.Raw.entry(batch_norm_body, b"\0", NOTHING), [
+            rectified,
+            witness.cpu.raw.read_u32(variances + u * 4).to_u64(),
+        ])
+}
+
+fn context_launch(a: witness.cpu.raw.Words, out: u64, x: u64, u: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let means = a.ptr(4)
+    let n = a.int(6)
+    write(out + u * n * 4, n)
+        .read(x + u * n * 4, n)
+        .read(means + u * 4, 1)
+        .run(witness.cpu.raw.Raw.entry(context_body, b"\0", NOTHING), [])
+}
+
+fn gate_launch(a: witness.cpu.raw.Words, out: u64, x: u64, from: u64, u: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let count = a.int(4)
+    let n = std.num.min(count - u * VALUES_IN_A_UNIT, VALUES_IN_A_UNIT)
+    write(out + from, n)
+        .read(x + from, n)
+        .run(witness.cpu.raw.Raw.entry(gate_body, b"\0", NOTHING), [])
+}
+
+fn divide_rows_launch(a: witness.cpu.raw.Words, out: u64, x: u64, u: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let divisors = a.ptr(4)
+    let n = a.int(6)
+    write(out + u * n * 4, n)
+        .read(x + u * n * 4, n)
+        .read(divisors + u * 4, 1)
+        .run(witness.cpu.raw.Raw.entry(divide_body, b"\0", NOTHING), [])
+}
+
+fn layer_norm_launch(a: witness.cpu.raw.Words, out: u64, x: u64, u: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let weight = a.ptr(4)
+    let bias = a.ptr(6)
+    let n = a.int(8)
+    let epsilon = a.int(9)
+    write(out + u * n * 4, n)
+        .read(x + u * n * 4, n)
+        .read(weight, n)
+        .read(bias, n)
+        .run(witness.cpu.raw.Raw.entry(layer_norm_body, b"\0", NOTHING), [epsilon])
+}
+
+fn scale_launch(a: witness.cpu.raw.Words, out: u64, x: u64, from: u64, u: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let count = a.int(4)
+    let factor = a.int(5)
+    let n = std.num.min(count - u * VALUES_IN_A_UNIT, VALUES_IN_A_UNIT)
+    write(out + from, n)
+        .read(x + from, n)
+        .run(witness.cpu.raw.Raw.entry(scale_body, b"\0", NOTHING), [factor])
+}
+
+fn softmax_launch(a: witness.cpu.raw.Words, out: u64, u: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let n = a.int(2)
+    let valid = a.int(3)
+    write(out + u * n * 4, n).run(witness.cpu.raw.Raw.entry(softmax_body, b"\0", NOTHING), [valid])
+}
+
+fn quantize_launch(a: witness.cpu.raw.Words, out: u64, x: u64, u: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let count = a.int(4)
+    let t = u * 256
+    let n = std.num.min(count - t, 256)
+    write(out + t * 4, n)
+        .read(x + t * 32, n * 8)
+        .run(witness.cpu.raw.Raw.entry(quantize_body, b"\0", NOTHING), [])
+}
+
+fn transpose_launch(a: witness.cpu.raw.Words, out: u64, x: u64, u: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let (rows, cols) = (a.int(4), a.int(5))
+    let first = u * 256
+    write(out + first * rows * 4, std.num.min(cols - first, 256) * rows)
+        .read(x, rows * cols)
+        .run(witness.cpu.raw.Raw.entry(transpose_body, b"\0", NOTHING), [rows, cols, first])
+}
+
+@inline(always)
+fn each(mut out: [f32], f: |u64| -> simd<f32, 8>) -> () {
+    let i = 0u64
+    while i < out.len() {
+        let v = f(i)
+        if i + 8 <= out.len() {
+            v.store_slice(mut out, i)
+        } else {
+            let r = v.to_array()
+            for l in 0..out.len() - i { out[i + l] = r[l] }
+        }
+        i = i + 8
+    }
+}
+
+@inline(always)
+fn part(v: [f32], i: u64) -> simd<f32, 8> {
+    if i + 8 <= v.len() { return at(v, i) }
+    let b: [f32; 8] = [0.0; 8]
+    for l in 0..v.len() - i { b[l] = v[i + l] }
+    std.simd.f32x8.from_array(b)
+}

@@ -1,0 +1,428 @@
+namespace witness.cpu.t3
+
+priv const ARG_WEIGHTS: u64 = 0
+priv const ARG_TOKEN_VECTORS: u64 = 2
+priv const ARG_PLACE_VECTORS: u64 = 4
+priv const ARG_CACHE: u64 = 6
+priv const ARG_INPUT: u64 = 8
+priv const ARG_HEARD: u64 = 10
+priv const ARG_WIDENED: u64 = 12
+priv const ARG_ROPE: u64 = 14
+priv const ARG_LOGITS: u64 = 16
+priv const ARG_SAID: u64 = 18
+priv const ARG_TOKENS: u64 = 20
+priv const ARG_STATE: u64 = 22
+priv const ARG_TRACE: u64 = 24
+priv const ARG_SEED: u64 = 26
+priv const ARG_CAP: u64 = 28
+priv const ARG_PROMPT: u64 = 29
+priv const ARG_GUIDANCE: u64 = 30
+priv const ARG_PENALTY: u64 = 31
+priv const ARG_INVERSE_PENALTY: u64 = 32
+priv const ARG_INVERSE_TEMPERATURE: u64 = 33
+priv const ARG_MIN_P: u64 = 34
+priv const ARG_TAIL: u64 = 35
+priv const ARG_RANKED: u64 = 36
+priv const ARG_STEP: u64 = 38
+priv const ARG_LAYER: u64 = 39
+priv const ARG_ROPE_TO_FILL: u64 = 38
+priv const ARG_FREQUENCIES: u64 = 40
+priv const ARG_HEAD_INPUT: u64 = 38
+priv const ARG_STEP_LOGITS: u64 = 40
+
+priv const STOPPED_AT: u64 = 128
+priv const NEXT_STEP_AT: u64 = 256
+priv const DIM: u64 = 1024
+priv const VOCAB: u64 = 8194
+priv const START: u64 = 6561
+priv const STOP: u64 = 6562
+priv const COND: u64 = 34
+
+priv const QKV_AT: u64 = 2048
+priv const OUT_AT: u64 = 3147776
+priv const GATE_UP_AT: u64 = 4196352
+priv const DOWN_AT: u64 = 12584960
+priv const LAYER_VALUES: u64 = 16779264
+priv const HEAD_AT: u64 = 503377920
+
+priv const SCRATCH_AT: u64 = 65536
+priv const WIDE_AT: u64 = 262144
+priv const UNPACKED_AT: u64 = 786432
+priv const TEXT_SUMS_AT: u64 = 1835008
+
+fn half_up(n: u64) -> u64 { (n + 1) / 2 }
+
+fn run_plain(
+    j: witness.cpu.kernels.Job,
+    kernel: Kernel,
+    a: witness.cpu.raw.Words,
+    unit: u64,
+    room: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let size = if j.kernel < FIRST_FULL_KERNEL {
+        2
+    } else if j.y == SCALED_INTEGERS && (kernel is .PreHead || kernel is .FirstPass) {
+        SCALED_INTEGERS
+    } else {
+        4
+    }
+    let a_step = match kernel {
+        .Attend | .Project | .Expand | .Contract | .Head | .Sample | .Rank => true,
+        _ => false,
+    }
+    if a_step && has_stopped(a) { return }
+    match kernel {
+        .Attend => attend(a, unit, room, size),
+        .Project => add_to_x(a, unit, room, size, a.ptr(ARG_HEARD), DIM, 64, OUT_AT),
+        .Expand => expand(a, unit, room, size),
+        .Contract => add_to_x(a, unit, room, size, a.ptr(ARG_WIDENED), 4096, 128, DOWN_AT),
+        .Head => head(a, unit, room, size),
+        .Sample => sample(a, room, size),
+        .Begin => begin(a),
+        .PreEmbed => pre_embed(a, unit, room, size),
+        .PreNorm => pre_norm(a, j.x / 2, unit, room, size),
+        .PreQkv => pre_qkv(a, j.x, unit, room, size),
+        .PreAttention => pre_attention(a, j.x, unit, room),
+        .PreOut => pre_add(a, j.x, unit, room, size, DIM, 64, OUT_AT),
+        .PreGateUp => pre_gate_up(a, j.x, unit, room, size),
+        .PreDown => pre_add(a, j.x, unit, room, size, 4096, 128, DOWN_AT),
+        .PreHead => pre_head(a, unit, room, size),
+        .CondSmall => cond_small(a, unit, room, size),
+        .CondEmbed => cond_embed(a, unit, room, size),
+        .CondNorm => cond_norm(a, j.x, unit, room, size),
+        .CondLinear => cond_linear(a, j.x, unit, room, size),
+        .CondAttention => cond_attention(a, j.x, unit, room),
+        .FirstPass => first_pass_run(j, a, unit, room, size),
+        .KeepPast => keep_past(a, unit),
+        .Rank => rank(a, room),
+        _ => { assert false },
+    }
+}
+
+fn has_stopped(a: witness.cpu.raw.Words) -> bool needs { witness.cpu.raw.Raw } {
+    witness.cpu.raw.read_u32(a.ptr(ARG_STATE) + STOPPED_AT) != 0
+}
+
+priv const NOTHING: std.ffi.CSize = witness.cpu.raw.NOTHING
+
+@inline(always)
+fn write(at: u64, n: u64) -> witness.cpu.raw.Loop { witness.cpu.raw.write(at, n) }
+
+@inline(always)
+fn write_span(s: witness.cpu.raw.Span) -> witness.cpu.raw.Loop { witness.cpu.raw.write_span(s) }
+
+@inline(always)
+fn span(at: u64, n: u64) -> witness.cpu.raw.Span { witness.cpu.raw.span(at, n) }
+
+@inline(always)
+fn none() -> witness.cpu.raw.Span { witness.cpu.raw.none() }
+
+@inline(always)
+fn at(v: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, i) }
+
+@inline(always)
+fn c(x: f32) -> simd<f32, 8> { witness.cpu.math.c(x) }
+
+@inline(always)
+fn fma(a: simd<f32, 8>, b: simd<f32, 8>, d: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.fma(a, b, d)
+}
+
+@inline(always)
+fn half(w: [f16], i: u64) -> simd<f32, 8> {
+    let v = std.simd.f16x8.load_slice(w, i).to_array()
+    std.simd.f32x8.from_array([
+        v[0].to_f32(),
+        v[1].to_f32(),
+        v[2].to_f32(),
+        v[3].to_f32(),
+        v[4].to_f32(),
+        v[5].to_f32(),
+        v[6].to_f32(),
+        v[7].to_f32(),
+    ])
+}
+
+@inline(always)
+fn float(x: u64) -> f32 { std.f32.from_bits(x.to_u32()) }
+
+fn rms_scale(sum: f32) -> f32 {
+    let x = (sum * 0.0009765625 + 0.00001).to_f64()
+    std.f64.to_f32(1.0 / std.f64.sqrt(x))
+}
+
+fn sum_lanes_from_near(s: [f32; 32]) -> f32 {
+    let v = s
+    let n = 16u64
+    while n > 0 {
+        for i in 0..n { v[i] = v[2 * i] + v[2 * i + 1] }
+        n = n / 2
+    }
+    v[0]
+}
+
+@inline(always)
+fn squared(v: [f32], i: u64) -> f32 {
+    ((v[i] * v[i] + v[i + 1] * v[i + 1]) + v[i + 2] * v[i + 2]) + v[i + 3] * v[i + 3]
+}
+
+fn norm_two(to: u64, x: u64, weight: u64, room: u64, size: u64) -> ()
+    needs { witness.cpu.raw.Raw }
+{
+    write(to, 2048)
+        .read(x, 2048)
+        .read(floats(weight, DIM, room, size), DIM)
+        .run(witness.cpu.raw.Raw.entry(norm_two_body, b"\0", NOTHING), [])
+}
+
+@inline(always)
+fn scale_of(v: [f32]) -> f32 {
+    let s: [f32; 32] = [0.0; 32]
+    for l in 0..32 {
+        let q: [f32; 8] = [0.0; 8]
+        for i in 0..8 { q[i] = squared(v, (i * 32 + l) * 4) }
+        s[l] = ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]))
+    }
+    rms_scale(sum_lanes_from_near(s))
+}
+
+fn norm_two_body(mut out: [f32], x: [f32], w: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for r in 0..2 {
+        let v = x[r * 1024..r * 1024 + 1024]
+        let scale = scale_of(v)
+        for i in 0..1024 { out[2 * i + r] = w[i] * (v[i] * scale) }
+    }
+}
+
+priv const ROOT_OF_ATTENTION_SCALE: f32 = 0.35355338
+
+@inline(always)
+fn rotated(x: f32, y: f32, cos: f32, sin: f32) -> (f32, f32) {
+    ((x * cos - y * sin) * ROOT_OF_ATTENTION_SCALE, (y * cos + x * sin) * ROOT_OF_ATTENTION_SCALE)
+}
+
+fn cache_k(kv: u64, cap: u64, head: u64, row: u64) -> u64 { kv + (head * 2 + row) * cap * 512 }
+
+fn cache_v(kv: u64, cap: u64, head: u64, row: u64) -> u64 {
+    cache_k(kv, cap, head, row) + cap * 256
+}
+
+fn attend(a: witness.cpu.raw.Words, h: u64, room: u64, size: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let w = a.ptr(ARG_WEIGHTS) + a.int(ARG_LAYER) * LAYER_VALUES * size
+    let x = room + SCRATCH_AT
+    let qkv = x + 8192
+    norm_two(x, a.ptr(ARG_INPUT), w, room, size)
+    vectors(
+        qkv,
+        x,
+        Lines { at: w + (QKV_AT + h * 196608) * size, pitch: 192, run: DIM, gap: 0 },
+        DIM,
+        192,
+        room,
+        size,
+    )
+    heads(a, h, room, qkv, 6, 2)
+}
+
+fn heads(a: witness.cpu.raw.Words, h: u64, room: u64, qkv: u64, lane: u64, kind: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let cap = a.int(ARG_CAP)
+    let kv = a.ptr(ARG_CACHE) + a.int(ARG_LAYER) * cap * 16384
+    let pos = a.int(ARG_PROMPT) + a.int(ARG_STEP) - 1
+    for r in 0..2 {
+        let q = qkv + 1536
+        let k = cache_k(kv, cap, h, r)
+        let v = cache_v(kv, cap, h, r)
+        write(q, 64)
+            .read(qkv + r * 768, 192)
+            .read(a.ptr(ARG_ROPE) + pos * 256, 64)
+            .run(witness.cpu.raw.Raw.entry(turn_body, b"\0", NOTHING), [0, 1, lane])
+        write(k + (pos / 32 * 2048 + pos % 32) * 4, 2017)
+            .read(qkv + r * 768, 192)
+            .read(a.ptr(ARG_ROPE) + pos * 256, 64)
+            .run(witness.cpu.raw.Raw.entry(turn_body, b"\0", NOTHING), [kind, 32, lane])
+        write(v + pos * 256, 64)
+            .read(qkv + r * 768, 192)
+            .run(witness.cpu.raw.Raw.entry(value_body, b"\0", NOTHING), [2 * kind, lane])
+        let blocks = pos / 32 + 1
+        write(room + WIDE_AT, blocks * 32)
+            .read(k, blocks * 2048)
+            .read(q, 64)
+            .run(witness.cpu.raw.Raw.entry(weights_body, b"\0", NOTHING), [pos])
+        write(a.ptr(ARG_HEARD) + h * 512 + r * 4, 127)
+            .read(room + WIDE_AT, pos + 1)
+            .read(v, (pos + 1) * 64)
+            .run(witness.cpu.raw.Raw.entry(read_body, b"\0", NOTHING), [])
+    }
+}
+
+fn turn_body(mut out: [f32], v: [f32], rope: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (source, out_width, lane_values) = (p[0], p[1], p[2])
+    for i in 0..32 {
+        let (x, y) = rotated(
+            v[i * lane_values + source],
+            v[i * lane_values + source + 1],
+            rope[2 * i],
+            rope[2 * i + 1],
+        )
+        out[i * out_width] = x
+        out[(i + 32) * out_width] = y
+    }
+}
+
+fn value_body(mut out: [f32], v: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (source, lane_values) = (p[0], p[1])
+    for i in 0..32 {
+        out[i] = v[i * lane_values + source]
+        out[i + 32] = v[i * lane_values + source + 1]
+    }
+}
+
+@overflow(wrap)
+fn weights_body(mut e: [f32], k: [f32], q: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let last = p[0]
+    witness.cpu.math.attention.scores(mut e, k, q)
+    witness.cpu.math.attention.shares(mut e, last)
+}
+
+@overflow(wrap)
+fn read_body(mut out: [f32], e: [f32], v: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let s: [simd<f32, 8>; 8] = [c(0.0); 8]
+    for k in 0..e.len() {
+        let x = c(e[k])
+        for l in 0..8 { s[l] = fma(x, at(v, k * 64 + l * 8), s[l]) }
+    }
+    for l in 0..8 {
+        let a = s[l].to_array()
+        for i in 0..8 { out[(l * 8 + i) * 2] = a[i] }
+    }
+}
+
+fn add_to_x(
+    a: witness.cpu.raw.Words,
+    unit: u64,
+    room: u64,
+    size: u64,
+    input: u64,
+    k: u64,
+    run: u64,
+    from: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let w = a.ptr(ARG_WEIGHTS)
+        + (a.int(ARG_LAYER) * LAYER_VALUES + from + unit / 4 * run * 256 + unit % 4 * 64) * size
+    vectors(
+        room + SCRATCH_AT,
+        input,
+        Lines { at: w, pitch: 256, run: run, gap: 3 * run },
+        k,
+        64,
+        room,
+        size,
+    )
+    for r in 0..2 {
+        write(a.ptr(ARG_INPUT) + (r * DIM + unit * 64) * 4, 64)
+            .read(room + SCRATCH_AT + r * 256, 64)
+            .run(witness.cpu.raw.Raw.entry(add_body, b"\0", NOTHING), [])
+    }
+}
+
+fn add_body(mut out: [f32], x: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..x.len() { out[i] = out[i] + x[i] }
+}
+
+fn expand(a: witness.cpu.raw.Words, slice: u64, room: u64, size: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let w = a.ptr(ARG_WEIGHTS) + a.int(ARG_LAYER) * LAYER_VALUES * size
+    let x = room + SCRATCH_AT
+    norm_two(x, a.ptr(ARG_INPUT), w + DIM * size, room, size)
+    vectors(
+        x + 8192,
+        x,
+        Lines { at: w + (GATE_UP_AT + slice * 262144) * size, pitch: 256, run: DIM, gap: 0 },
+        DIM,
+        256,
+        room,
+        size,
+    )
+    write(a.ptr(ARG_WIDENED) + slice * 1024, 256)
+        .read(x + 8192, 512)
+        .run(witness.cpu.raw.Raw.entry(gate_body, b"\0", NOTHING), [])
+}
+
+fn gate_body(mut out: [f32], v: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for r in 0..2 {
+        for q in 0..4 {
+            let (gate, x) = ([0.0f32; 32], [0.0f32; 32])
+            for i in 0..32 { x[i] = v[r * 256 + q * 64 + i / 4 * 8 + i % 4] }
+            witness.cpu.math.silus(mut gate, x, [])
+            for i in 0..32 {
+                out[(q * 32 + i) * 2 + r] = gate[i] * v[r * 256 + q * 64 + i / 4 * 8 + 4 + i % 4]
+            }
+        }
+    }
+}
+
+fn head(a: witness.cpu.raw.Words, unit: u64, room: u64, size: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let w = a.ptr(ARG_WEIGHTS) + HEAD_AT * size
+    let x = room + SCRATCH_AT
+    let y = x + 8192
+    norm_two(x, a.ptr(ARG_INPUT), w, room, size)
+    if unit < 32 {
+        vectors(
+            y,
+            x,
+            Lines { at: w + (2048 + unit * 262144) * size, pitch: 256, run: DIM, gap: 0 },
+            DIM,
+            256,
+            room,
+            size,
+        )
+    } else {
+        write(y, 4)
+            .read(floats(w + 8390656 * size, 2048, room, size), 2048)
+            .read(x, 2048)
+            .run(witness.cpu.raw.Raw.entry(tail_chains, b"\0", NOTHING), [])
+    }
+    logits(a, unit, y, a.int(ARG_STEP))
+}
+
+fn tail_chains(mut out: [f32], w: [f32], x: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for o in 0..2 {
+        for r in 0..2 {
+            let sum = 0.0f32
+            for t in 0..16 {
+                let s = 0.0f32
+                for i in 0..64 {
+                    let k = i / 4 * 64 + t * 4 + i % 4
+                    s = std.f32.fma(w[k * 2 + o], x[k * 2 + r], s)
+                }
+                sum = if t == 0 { s } else { sum + s }
+            }
+            out[r * 2 + o] = sum
+        }
+    }
+}
+
+fn logits(a: witness.cpu.raw.Words, unit: u64, y: u64, step: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let n = if unit < 32 { 256 } else { 2 }
+    if a.ptr(ARG_TRACE) != 0 {
+        for r in 0..2 {
+            witness.cpu.raw.copy(
+                a.ptr(ARG_TRACE) + ((step * 2 + r) * VOCAB + unit * 256) * 4, y + r * n * 4, n
+            )
+        }
+    }
+    process_logits(a, unit * 256, n, y)
+}

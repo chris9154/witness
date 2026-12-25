@@ -1,0 +1,441 @@
+namespace witness.cpu.arm
+
+@derive(Copy, Eq)
+pub enum Op {
+    Here,
+    Set,
+    SetHigh,
+    Move,
+    Add,
+    AddN,
+    AddPages,
+    Subs,
+    SubsN,
+    Cmp,
+    CmpN,
+    Madd,
+    Mul,
+    Sdiv,
+    IfGt,
+    IfLt,
+    Bits,
+    Down,
+    Push,
+    Pop,
+    PushAll,
+    PopAll,
+    Frame,
+    Unframe,
+    AtSp,
+    SpAt,
+    Less,
+    LessPages,
+    TouchSp,
+    Keep,
+    Back,
+    KeepD,
+    BackD,
+    Ldr,
+    LdrS,
+    LdrD,
+    LdrQ,
+    StrQ,
+    LdrQOn,
+    StrQOn,
+    LdpQ,
+    StpQ,
+    Fetch,
+    Touch,
+    Pairs,
+    B,
+    Bne,
+    Beq,
+    Blt,
+    Ble,
+    Bge,
+    Bgt,
+    Cbz,
+    Cbnz,
+    Ret,
+    Ldaxr,
+    Ldar,
+    Clrex,
+    Wfe,
+    Ldadd,
+    Not,
+    Shl,
+    Sri,
+    And,
+    Low4,
+    Low3,
+    Zero,
+    Dup,
+    Rev,
+    Zip1,
+    Zip2,
+    Uzp1,
+    Uzp2,
+    Wide8,
+    Wide4,
+    Wide4High,
+    Real,
+    Mul2,
+    Mul4,
+    MulBy,
+    Fma,
+    Dot0,
+    Dot1,
+    Dot2,
+    Dot3,
+    Matrix,
+    Start,
+    Stop,
+    ZeroTiles,
+    Width,
+    All,
+    AllW,
+    AllH,
+    LdZ,
+    LdZAt,
+    StZ,
+    Ld2,
+    Ld2At,
+    Ld4,
+    Ld4At,
+    LdFour,
+    StFour,
+    StFourH,
+    Outer,
+    StRow,
+    Rows,
+    AddTo,
+    From,
+    Byte,
+    Row,
+    RowBytes,
+    Half,
+    ToX,
+    ToXHigh,
+    ToW,
+    SpreadOn,
+    StrDOn,
+    MoveV,
+    AndNot,
+    OrNot,
+    Pick,
+    AddF,
+    SubF,
+    LessMul,
+    MinF,
+    MaxF,
+    GeF,
+    GtF,
+    AddI,
+    SubI,
+    GtI,
+    MulHigh,
+    AddMulHigh,
+    MinU,
+    MaxU8,
+    GeU8,
+    AbsF,
+    RealU,
+    Cut29,
+    Left,
+    LeftIn,
+    Right1,
+    Right14,
+    Right23,
+    AddRight5,
+    AddRight11,
+    AddRight31,
+    AddRound2,
+    GreatestU,
+    LeastU,
+    Narrow,
+    Long,
+    LongHigh,
+    Short,
+    ShortHigh,
+    AddD,
+    FmaD,
+    DivD,
+}
+
+@derive(Copy)
+pub struct Ins { pub op: Op, pub n: [u32; 4] }
+
+@derive(Copy)
+struct Place { at: u32, bits: u32, unit: u32, first: u32 = 0 }
+
+struct Form { word: u32, places: [Place; 4] }
+
+fn p(at: u32, bits: u32, unit: u32) -> Place { Place { at: at, bits: bits, unit: unit } }
+
+const UNUSED: Place = Place { at: 0, bits: 0, unit: 1 }
+const RESULT: Place = Place { at: 0, bits: 5, unit: 1 }
+const FIRST_SOURCE: Place = Place { at: 5, bits: 5, unit: 1 }
+const SECOND_SOURCE: Place = Place { at: 16, bits: 5, unit: 1 }
+const THIRD_SOURCE: Place = Place { at: 10, bits: 5, unit: 1 }
+const SLICE: Place = Place { at: 13, bits: 2, unit: 1, first: 8 }
+const BRANCH_DISTANCE: Place = Place { at: 5, bits: 19, unit: 0 }
+
+fn f(word: u32, a: Place, b: Place, c: Place, d: Place) -> Form {
+    Form { word: word, places: [a, b, c, d] }
+}
+
+fn form(op: Op) -> Form {
+    match op {
+        Op.Here => f(0, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.Set => f(3531603968, RESULT, p(5, 16, 1), UNUSED, UNUSED),
+        Op.SetHigh => f(4070572032, RESULT, p(5, 16, 1), UNUSED, UNUSED),
+        Op.Move => f(2852127712, RESULT, SECOND_SOURCE, UNUSED, UNUSED),
+        Op.Add => f(2332033024, RESULT, FIRST_SOURCE, SECOND_SOURCE, p(10, 6, 1)),
+        Op.AddN => f(2432696320, RESULT, FIRST_SOURCE, p(10, 12, 1), UNUSED),
+        Op.AddPages => f(2436890624, RESULT, FIRST_SOURCE, p(10, 12, 1), UNUSED),
+        Op.Subs => f(3942645760, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.SubsN => f(4043309056, RESULT, FIRST_SOURCE, p(10, 12, 1), UNUSED),
+        Op.Cmp => f(3942645791, FIRST_SOURCE, SECOND_SOURCE, UNUSED, UNUSED),
+        Op.CmpN => f(4043309087, FIRST_SOURCE, p(10, 12, 1), UNUSED, UNUSED),
+        Op.Madd => f(2600468480, RESULT, FIRST_SOURCE, SECOND_SOURCE, THIRD_SOURCE),
+        Op.Mul => f(2600500224, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Sdiv => f(2596277248, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.IfGt => f(2592129024, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.IfLt => f(2592124928, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Bits => f(3544186880, RESULT, FIRST_SOURCE, p(16, 6, 1), p(10, 6, 1)),
+        Op.Down => f(2457460736, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Push => f(2847898621, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.Pop => f(2831252477, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.PushAll => f(2847308797, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.PopAll => f(2831842301, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.Frame => f(2432697341, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.Unframe => f(2432697279, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.AtSp => f(2432697312, RESULT, p(10, 12, 1), UNUSED, UNUSED),
+        Op.SpAt => f(2432696351, FIRST_SOURCE, UNUSED, UNUSED, UNUSED),
+        Op.Less => f(3506439167, p(10, 12, 1), UNUSED, UNUSED, UNUSED),
+        Op.LessPages => f(3510633471, p(10, 12, 1), UNUSED, UNUSED, UNUSED),
+        Op.TouchSp => f(3107980287, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.Keep => f(2835350496, RESULT, THIRD_SOURCE, p(15, 7, 8), UNUSED),
+        Op.Back => f(2839544800, RESULT, THIRD_SOURCE, p(15, 7, 8), UNUSED),
+        Op.KeepD => f(1828717536, RESULT, THIRD_SOURCE, p(15, 7, 8), UNUSED),
+        Op.BackD => f(1832911840, RESULT, THIRD_SOURCE, p(15, 7, 8), UNUSED),
+        Op.Ldr => f(4181721088, RESULT, FIRST_SOURCE, p(10, 12, 8), UNUSED),
+        Op.LdrS => f(3175088128, RESULT, FIRST_SOURCE, p(10, 12, 4), UNUSED),
+        Op.LdrD => f(4248829952, RESULT, FIRST_SOURCE, p(10, 12, 8), UNUSED),
+        Op.LdrQ => f(1035993088, RESULT, FIRST_SOURCE, p(10, 12, 16), UNUSED),
+        Op.StrQ => f(1031798784, RESULT, FIRST_SOURCE, p(10, 12, 16), UNUSED),
+        Op.LdrQOn => f(1019282432, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.StrQOn => f(1015088128, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.LdpQ => f(2906652672, RESULT, THIRD_SOURCE, FIRST_SOURCE, p(15, 7, 16)),
+        Op.StpQ => f(2902458368, RESULT, THIRD_SOURCE, FIRST_SOURCE, p(15, 7, 16)),
+        Op.Fetch => f(4185915394, FIRST_SOURCE, UNUSED, UNUSED, UNUSED),
+        Op.Touch => f(3107979295, FIRST_SOURCE, UNUSED, UNUSED, UNUSED),
+        Op.Pairs => f(1279297536, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.B => f(335544320, p(0, 26, 0), UNUSED, UNUSED, UNUSED),
+        Op.Bne => f(1409286145, BRANCH_DISTANCE, UNUSED, UNUSED, UNUSED),
+        Op.Beq => f(1409286144, BRANCH_DISTANCE, UNUSED, UNUSED, UNUSED),
+        Op.Blt => f(1409286155, BRANCH_DISTANCE, UNUSED, UNUSED, UNUSED),
+        Op.Ble => f(1409286157, BRANCH_DISTANCE, UNUSED, UNUSED, UNUSED),
+        Op.Bge => f(1409286154, BRANCH_DISTANCE, UNUSED, UNUSED, UNUSED),
+        Op.Bgt => f(1409286156, BRANCH_DISTANCE, UNUSED, UNUSED, UNUSED),
+        Op.Cbz => f(3019898880, RESULT, BRANCH_DISTANCE, UNUSED, UNUSED),
+        Op.Cbnz => f(3036676096, RESULT, BRANCH_DISTANCE, UNUSED, UNUSED),
+        Op.Ret => f(3596551104, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.Ldaxr => f(3361733632, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Ldar => f(3370122240, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Clrex => f(3573759839, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.Wfe => f(3573751903, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.Ldadd => f(4175429632, SECOND_SOURCE, RESULT, FIRST_SOURCE, UNUSED),
+        Op.Not => f(1847613440, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Shl => f(1325945856, RESULT, FIRST_SOURCE, p(16, 3, 1), UNUSED),
+        Op.Sri => f(1863271424, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.And => f(1310727168, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Low4 => f(1325917696, RESULT, UNUSED, UNUSED, UNUSED),
+        Op.Low3 => f(1325917952, RESULT, UNUSED, UNUSED, UNUSED),
+        Op.Zero => f(1862329344, RESULT, UNUSED, UNUSED, UNUSED),
+        Op.Dup => f(235146240, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Rev => f(1319110656, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Zip1 => f(1317025792, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Zip2 => f(1317042176, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Uzp1 => f(1317017600, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Uzp2 => f(1317033984, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Wide8 => f(252224512, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Wide4 => f(252748800, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Wide4High => f(1326490624, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Real => f(1310840832, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Mul2 => f(773905408, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Mul4 => f(1847647232, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.MulBy => f(1333825536, RESULT, FIRST_SOURCE, SECOND_SOURCE, p(21, 1, 1)),
+        Op.Fma => f(1310772224, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Dot0 => f(1333846016, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Dot1 => f(1335943168, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Dot2 => f(1333848064, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Dot3 => f(1335945216, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Matrix => f(1317053440, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Start => f(3573761919, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.Stop => f(3573761663, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.ZeroTiles => f(3221750015, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.Width => f(79648800, RESULT, UNUSED, UNUSED, UNUSED),
+        Op.All => f(630776800, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.AllW => f(631273489, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.AllH => f(627079184, UNUSED, UNUSED, UNUSED, UNUSED),
+        Op.LdZ => f(2772475904, RESULT, FIRST_SOURCE, p(16, 4, 1), UNUSED),
+        Op.LdZAt => f(2772451328, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.StZ => f(3846234112, RESULT, FIRST_SOURCE, p(16, 4, 1), UNUSED),
+        Op.Ld2 => f(2705343488, RESULT, FIRST_SOURCE, p(16, 4, 2), UNUSED),
+        Op.Ld2At => f(2701149184, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Ld4 => f(2705376256, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Ld4At => f(2701181952, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.LdFour => f(2688599040, FIRST_SOURCE, p(16, 4, 4), UNUSED, UNUSED),
+        Op.StFour => f(2690696192, FIRST_SOURCE, p(16, 4, 4), UNUSED, UNUSED),
+        Op.StFourH => f(2690686976, FIRST_SOURCE, p(16, 4, 4), UNUSED, UNUSED),
+        Op.Outer => f(2155872256, p(0, 2, 1), FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.StRow => f(3768582144, p(2, 2, 1), p(0, 2, 1), FIRST_SOURCE, SECOND_SOURCE),
+        Op.Rows => f(3225814016, p(6, 1, 1), p(5, 1, 4), UNUSED, UNUSED),
+        Op.AddTo => f(3248561152, SLICE, p(0, 3, 1), UNUSED, UNUSED),
+        Op.From => f(3221621760, SLICE, p(5, 3, 1), UNUSED, UNUSED),
+        Op.Byte => f(964689920, RESULT, FIRST_SOURCE, p(10, 12, 1), UNUSED),
+        Op.Row => f(1021343744, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.RowBytes => f(1021331456, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Half => f(3546348544, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.ToX => f(2657484800, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.ToXHigh => f(1310211072, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.ToW => f(505806848, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.SpreadOn => f(1306511360, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.StrDOn => f(4227892224, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.MoveV => f(1319115776, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.AndNot => f(1314921472, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.OrNot => f(1323310080, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.Pick => f(1851792384, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.AddF => f(1310774272, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.SubF => f(1319162880, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.LessMul => f(1319160832, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.MinF => f(1319171072, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.MaxF => f(1310782464, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.GeF => f(1847649280, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.GtF => f(1856037888, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.AddI => f(1319142400, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.SubI => f(1856013312, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.GtI => f(1319121920, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.MulHigh => f(1319154688, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.AddMulHigh => f(1853916160, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.MinU => f(1856007168, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.MaxU8 => f(1851810816, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.GeU8 => f(1851800576, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.AbsF => f(1319172096, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.RealU => f(1847711744, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Cut29 => f(1327758336, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Left => f(1327518720, RESULT, FIRST_SOURCE, p(16, 5, 1), UNUSED),
+        Op.LeftIn => f(1864389632, RESULT, FIRST_SOURCE, p(16, 5, 1), UNUSED),
+        Op.Right1 => f(1866400768, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Right14 => f(1865548800, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Right23 => f(1864958976, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.AddRight5 => f(1329271808, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.AddRight11 => f(1328878592, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.AddRight31 => f(1327567872, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.AddRound2 => f(1329476608, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.GreatestU => f(1857071104, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.LeastU => f(1857136640, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Narrow => f(241248256, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Long => f(241268736, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.LongHigh => f(1315010560, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.Short => f(241264640, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.ShortHigh => f(1315006464, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.AddD => f(1314968576, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.FmaD => f(1314966528, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.DivD => f(1851849728, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+    }
+}
+
+const NOT_PLACED: u64 = std.u64.MAX
+
+fn word(i: Ins, here: u64, aims: [u64; 512]) -> u32 {
+    let f = form(i.op)
+    let w = f.word
+    for k in 0..4 {
+        let p = f.places[k]
+        if p.bits == 0 { continue }
+        let mask = (1u32 << p.bits) - 1
+        let n = if p.unit == 0 {
+            let to = aims[i.n[k].to_u64()]
+            assert to != NOT_PLACED
+            let steps = if to >= here { to - here } else { here - to }
+            assert steps < 1u64 << (p.bits - 1)
+            if to >= here { (to - here).to_u32() } else { mask + 1 - (here - to).to_u32() }
+        } else {
+            assert i.n[k] >= p.first && (i.n[k] - p.first) % p.unit == 0
+            assert (i.n[k] - p.first) / p.unit <= mask
+            (i.n[k] - p.first) / p.unit
+        }
+        w = w | (n & mask) << p.at
+    }
+    w
+}
+
+pub struct Code {
+    pub n: u64,
+    pub ins: [Ins; 4352],
+    pub places: u32,
+    pub functions: u64,
+    pub entry: [u64; 24],
+}
+
+pub fn empty() -> Code {
+    Code {
+        n: 0,
+        ins: [Ins { op: Op.Ret, n: [0; 4] }; 4352],
+        places: 0,
+        functions: 0,
+        entry: [0; 24],
+    }
+}
+
+pub fn Code.put(mut c: Code, op: Op, a: u32 = 0, b: u32 = 0, d: u32 = 0, e: u32 = 0) -> () {
+    c.ins[c.n] = Ins { op: op, n: [a, b, d, e] }
+    c.n = c.n + 1
+}
+
+pub fn Code.begin(mut c: Code) -> () {
+    c.entry[c.functions] = c.n
+    c.functions = c.functions + 1
+}
+
+pub fn Code.place(mut c: Code) -> u32 {
+    c.places = c.places + 1
+    c.places - 1
+}
+
+pub fn Code.here(mut c: Code) -> u32 {
+    let l = c.place()
+    c.put(Op.Here, l)
+    l
+}
+
+pub struct Words { pub w: [u32; 4352], pub entry: [u64; 24], pub n: u64 }
+
+pub fn words(c: Code) -> Words {
+    let aims = [NOT_PLACED; 512]
+    let o = Words { w: [3558866944; 4352], entry: [0; 24], n: 0 }
+    let functions = 0u64
+    for i in 0..c.n {
+        if functions < c.functions && c.entry[functions] == i {
+            o.entry[functions] = o.n * 4
+            functions = functions + 1
+        }
+        if c.ins[i].op == Op.Here {
+            let place = c.ins[i].n[0].to_u64()
+            assert aims[place] == NOT_PLACED
+            aims[place] = o.n
+        } else {
+            o.n = o.n + 1
+        }
+    }
+    let at = 0u64
+    for i in 0..c.n {
+        if c.ins[i].op != Op.Here {
+            o.w[at] = word(c.ins[i], at, aims)
+            at = at + 1
+        }
+    }
+    o
+}

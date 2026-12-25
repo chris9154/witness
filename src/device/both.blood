@@ -1,0 +1,201 @@
+namespace witness.device.both
+
+pub enum Order {
+    Voice { it: witness.speech.voice.ForFlow },
+    Line { it: witness.speech.t3.Finished },
+    Begun,
+}
+
+pub fn orders(lines: u64) -> std.sync.Channel<Order> { std.sync.Channel.new(lines + 2) }
+
+priv const THREADS_FOR_SOUND: u64 = 3
+priv const LEAST_CREW_FOR_ONE_LINE: u64 = 4
+
+priv fn for_t3(gpu: witness.device.Device) -> u64 needs { witness.device.Drivers } {
+    let crew = gpu.crew()
+    let for_sound = if witness.cpu.has_matrix_unit() { THREADS_FOR_SOUND } else { crew / 2 }
+    std.num.max(crew.saturating_sub(for_sound), 1)
+}
+
+pub fn pays(kind: witness.device.Kind, crew: u64, at_once: u64, lines: u64, keeps: bool) -> bool
+    needs { witness.device.Drivers }
+{
+    if kind != .Cpu || at_once == 0 || lines == 0 { return false }
+    if lines == 1 {
+        return keeps && crew >= LEAST_CREW_FOR_ONE_LINE && !witness.cpu.has_matrix_unit()
+    }
+    crew > 1 && witness.cpu.has_matrix_unit()
+}
+
+pub struct Closed {}
+
+pub fn speak(
+    gpu: witness.device.Device,
+    t3: witness.speech.t3.Several,
+    exact: witness.pack.Pack,
+    voice: witness.speech.t3.Voice,
+    ids: Vec<Vec<i32>>,
+    seed: u64,
+    how: witness.speech.settings.Settings,
+    at_once: u64,
+    to: std.sync.Channel<Order>,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError, Closed }
+{
+    let at = tl.now()
+    let mark = gpu.mark()
+    let a = witness.speech.t3.alone(gpu, t3, voice, ids, seed, how, at_once)?
+    let begun = ids.len() > 1 || !t3.uses_small_weights()
+    while a.busy() {
+        let said = a.go_on(gpu, t3, exact)?
+        if !begun {
+            begun = true
+            let _ = to.send(.Begun)
+        }
+        while !said.is_empty() {
+            if to.send(.Line { it: said.pop() ?? break }) is .Err(_) { fail Closed {} }
+        }
+    }
+    gpu.reset(mark)
+    tl.add(witness.base.timeline.T3, at)
+}
+
+pub fn speak_checked(
+    gpu: witness.device.Device,
+    two: witness.speech.draft.DraftAndExact,
+    draft: witness.pack.Pack,
+    exact: witness.pack.Pack,
+    room: witness.device.DevPtr,
+    voice: witness.speech.t3.Voice,
+    ids: Vec<i32>,
+    seed: u64,
+    how: witness.speech.settings.Settings,
+    to: std.sync.Channel<Order>,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError, Closed }
+{
+    let at = tl.now()
+    let line = witness.speech.draft.begin_draft(
+        gpu, two, draft, exact, room, voice, ids, seed, how
+    )?
+    witness.speech.draft.speak(gpu, two, exact, mut line)?
+    if to.send(.Line {
+        it: witness.speech.t3.Finished { index: 0, speech: line.speech() },
+    }) is .Err(_) {
+        fail Closed {}
+    }
+    tl.add(witness.base.timeline.T3, at)
+}
+
+pub fn sound(
+    gpu: witness.device.Device,
+    from: std.sync.Channel<Order>,
+    exact: witness.pack.Pack,
+    flow_pack: witness.pack.Pack,
+    vocoder_pack: witness.pack.Pack,
+    way: witness.speech.flow.Solver,
+    lines: u64,
+    seed: u64,
+    cut: bool,
+    to: std.sync.Channel<Vec<f32>>,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError, Closed }
+{
+    let side: view witness.device.Device = gpu.beside[0]
+    let own = for_t3(gpu)
+    let flow = witness.speech.flow.prepare(
+        side, flow_pack.tensor(witness.speech.flow.TENSOR)?, way
+    )?
+    let vocoder = witness.speech.vocoder.prepare(
+        side, vocoder_pack.tensor(witness.speech.vocoder.TENSOR)?, way.quick
+    )?
+    let .Some(first) = next(from) else { return () }
+    let .Voice { it } = first else { return () }
+    gpu.share(own)
+    let voice = witness.speech.flow.keep(
+        side,
+        flow,
+        witness.speech.flow.load_voice(
+            side, flow, it.prompt_tokens.view_of(), it.mel.view_of(), it.embedding.view_of()
+        )?,
+    )?
+    if to.send([]) is .Err(_) { fail Closed {} }
+    let waiting: Vec<witness.speech.t3.Finished> = []
+    let got = 0u64
+    for i in 0..lines {
+        while place_of(waiting, i) is .None || from.len() > 0 {
+            if from.len() == 0 { gpu.share(gpu.crew()) }
+            let .Some(order) = next(from) else { return () }
+            match move order {
+                .Line { it } => {
+                    came(gpu, mut got, lines, own)
+                    waiting.push(move it)
+                },
+                .Begun => gpu.release_file_pages(exact.tensor("t3.rope_freq")?),
+                .Voice { .. } => {},
+            }
+        }
+        let line = waiting.swap_remove(place_of(waiting, i) ?? return ()) ?? return ()
+        if line.speech.tokens.is_empty() {
+            if to.send([]) is .Err(_) { fail Closed {} }
+            continue
+        }
+        let samples = samples_of(
+            side, flow, vocoder, voice, line.speech, seed.wrapping_add(i), cut, tl
+        )?
+        if to.send(move samples) is .Err(_) { fail Closed {} }
+    }
+}
+
+priv fn samples_of(
+    side: witness.device.Device,
+    flow: witness.speech.flow.Flow,
+    vocoder: witness.speech.vocoder.Vocoder,
+    voice: witness.speech.flow.Voice,
+    speech: witness.speech.t3.Speech,
+    seed: u64,
+    cut: bool,
+    tl: witness.base.timeline.Timeline,
+) -> Vec<f32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let at = tl.now()
+    let mark = side.mark()
+    let started = witness.speech.sound.start(side, flow, vocoder, voice, speech, seed, cut, tl)?
+    let samples = witness.speech.sound.fetch(side, started)?
+    side.reset(mark)
+    tl.add(witness.base.timeline.VOCODER, at)
+    samples
+}
+
+fn came(gpu: witness.device.Device, mut got: u64, lines: u64, own: u64) -> ()
+    needs { witness.device.Drivers }
+{
+    got = got + 1
+    gpu.share(if got >= lines { 1 } else { own })
+}
+
+priv fn next(from: std.sync.Channel<Order>) -> Option<Order> {
+    try { .Some(from.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+}
+
+priv fn place_of(waiting: Vec<witness.speech.t3.Finished>, line: u64) -> Option<u64> {
+    for i in 0..waiting.len() {
+        if waiting[i].index == line { return .Some(i) }
+    }
+    .None
+}
+
+pub fn finish(gpu: witness.device.Device, orders: std.sync.Channel<Order>) -> ()
+    needs { witness.device.Drivers }
+{
+    std.sync.Channel.close(orders)
+    gpu.share(1)
+}

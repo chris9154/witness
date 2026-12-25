@@ -1,0 +1,312 @@
+namespace program_tests.tape
+
+pub struct Launch {
+    pub kernel: str,
+    pub x: u64,
+    pub y: u64,
+    pub z: u64,
+    pub args: str,
+    pub module: str = "",
+    pub looks: Vec<(u64, u64)> = [],
+}
+
+pub fn Launch.at(l: Launch, byte: u64) -> u64 {
+    let b = std.bytes.of_str(l.args)
+    if b.len() < 2 * byte + 8 { return 0 }
+    let n = 0u64
+    for i in 0..4 {
+        n = n | (digit(b[2 * (byte + i)]) * 16 + digit(b[2 * (byte + i) + 1])) << (8 * i).to_u32()
+    }
+    n
+}
+
+pub fn Launch.address(l: Launch, byte: u64) -> u64 { l.at(byte) | l.at(byte + 4) << 32 }
+
+priv fn digit(c: u8) -> u64 {
+    if c >= 97 { (c - 87).to_u64() } else { (c - 48).to_u64() }
+}
+
+pub struct Kernel {
+    pub part: program_tests.work.Part,
+    pub name: str,
+    pub work: program_tests.work.Work,
+}
+
+pub struct Sum {
+    pub parts: Vec<(program_tests.work.Part, program_tests.work.Work)>,
+    pub unknown: Map<str, u64>,
+    pub kernels: Vec<Kernel> = [],
+}
+
+priv struct Tables { sent: Vec<(u64, Vec<u32>)>, ended: Vec<u64>, places: Vec<u64> }
+
+priv fn words(hex: str) -> Vec<u32> {
+    let b = std.bytes.of_str(hex)
+    let out: Vec<u32> = Vec.with_capacity(b.len() / 8)
+    for i in 0..b.len() / 8 {
+        let n = 0u64
+        for k in 0..4 {
+            n = n | (digit(b[8 * i + 2 * k]) * 16 + digit(b[8 * i + 2 * k + 1])) << (8 * k).to_u32()
+        }
+        out.push(n.to_u32())
+    }
+    out
+}
+
+priv fn Tables.send(mut t: Tables, at: u64, move what: Vec<u32>) -> () {
+    for i in 0..t.sent.len() {
+        if t.sent[i].0 == at {
+            t.sent[i] = (at, move what)
+            return ()
+        }
+    }
+    t.sent.push((at, move what))
+}
+
+priv fn Tables.words(t: Tables, at: u64, n: u64) -> Option<Vec<u32>> {
+    for (from, what) in t.sent {
+        if at < from || at + 4 * n > from + 4 * what.len() { continue }
+        let first = (at - from) / 4
+        return .Some(what[first..first + n].to_vec())
+    }
+    .None
+}
+
+priv const NOBODY: u32 = 4294967295
+priv const NONE: u32 = 4294967294
+
+priv fn Tables.looks(t: Tables, l: Launch) -> Option<Vec<(u64, u64)>> {
+    let out: Vec<(u64, u64)> = []
+    match l.kernel {
+        "batch_attention" | "batch_norm" => {
+            let tick = if l.kernel == "batch_norm" { 0 } else { l.at(168) }
+            let .Some(rows) = t.words(l.address(40), 2 * l.x) else { return .None }
+            let state = l.address(136)
+            for r in 0..l.x {
+                if rows[2 * r] != NOBODY
+                    && !t.ended.contains(state + 512 * rows[2 * r + 1].to_u64())
+                {
+                    out.push((1, rows[2 * r].to_u64() + tick + 1))
+                }
+            }
+        },
+        "batch_pre_attention" => {
+            let .Some(all) = t.words(l.address(168), 48 * l.x) else { return .None }
+            for i in 0..16 * l.x {
+                if all[3 * i] != NOBODY && (i % 16 == 15 || all[3 * i + 3] != all[3 * i]) {
+                    out.push((16, all[3 * i + 1].to_u64() + 1))
+                }
+            }
+        },
+        "attention16" | "attention8" => {
+            let (n, half) = if l.kernel == "attention16" { (16u64, 1u64) } else { (8u64, 2u64) }
+            let .Some(list) = t.words(l.address(40), (l.x + half - 1) / half) else { return .None }
+            for i in 0..l.x {
+                let .Some(all) = t.words(
+                    l.address(32) + 8 * (list[i / half].to_u64() * 16 + (i % half) * n), 2 * n
+                ) else { return .None }
+                let end = 0u64
+                for k in 0..n {
+                    if all[2 * k] != NONE { end = all[2 * k + 1].to_u64() + 1 }
+                }
+                if end > 0 { out.push((n, end)) }
+            }
+        },
+        "attention_step" | "attention_long" => {
+            for p in t.places {
+                if p > 0 { out.push((1, p)) }
+            }
+        },
+        _ => (),
+    }
+    .Some(out)
+}
+
+priv fn Tables.follow(mut t: Tables, l: Launch) -> () {
+    if l.kernel == "seat" && t.words(l.address(40), 6 * l.x) is .Some(all) {
+        for i in 0..l.x {
+            if all[6 * i] != NOBODY { t.places[i] = all[6 * i + 2].to_u64() }
+        }
+    }
+    if l.kernel == "sample" {
+        let mask = l.at(72)
+        for i in 0..l.x {
+            if mask >> i.to_u32() & 1 == 1 && t.places[i] > 0 { t.places[i] = t.places[i] + 1 }
+        }
+    }
+}
+
+pub fn launched(tape: str) -> Vec<Launch> {
+    let names: Map<str, str> = Map.new()
+    let out: Vec<Launch> = []
+    for l in tape.lines() {
+        let f = l.split(" ")
+        if f[0] == "function" { names.insert(f[1].clone(), f[2].clone()) }
+        if f[0] == "launch" {
+            out.push(Launch {
+                kernel: names.lookup(f[1]) ?? "",
+                x: program_tests.work.number(f[2]),
+                y: program_tests.work.number(f[3]),
+                z: program_tests.work.number(f[4]),
+                args: f[8].clone(),
+            })
+        }
+    }
+    out
+}
+
+pub fn groups(all: Vec<Launch>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let open = false
+    for l in all {
+        if l.kernel == "estimator_input" || l.kernel == "mean_input" {
+            if open {
+                out[out.len() - 1] = out[out.len() - 1] + 1
+            } else {
+                out.push(1)
+                open = true
+            }
+        }
+        if l.kernel == "mel_out" { open = false }
+    }
+    out
+}
+
+priv fn is_of_small_model(kernel: str, argument_bytes: u64) -> bool {
+    match kernel {
+        "speaker" | "norm" | "seat" => true,
+        "up" | "up_step" | "out" | "out_step" | "down" | "down_step" => true,
+        "attention_step" | "attention_long" => true,
+        "embed" => argument_bytes == 48,
+        "qkv" => argument_bytes == 80,
+        "attention16" | "attention8" => argument_bytes == 60,
+        "head" => argument_bytes == 40,
+        "sample" => argument_bytes == 112,
+        _ => false,
+    }
+}
+
+priv const BYTES_OF_T3_BATCH_NORM: u64 = 176
+
+priv fn module_of(kernel: str, argument_bytes: u64, model: str) -> str {
+    if (model == "turbo" || model == "nano") && is_of_small_model(kernel, argument_bytes) {
+        return model.clone()
+    }
+    let is_of_t3 = kernel == "batch_norm" && argument_bytes == BYTES_OF_T3_BATCH_NORM
+    if program_tests.work.is_of_voice(kernel) && !is_of_t3 { "voice" } else { "vulkan" }
+}
+
+priv const PRODUCTS_OF_SOUND: str = "linear_res linear_gelu qkv qkv_bias conv3 conv3_pair conv1_res lookahead conv3_res upsample qkv_parts conv3_parts conv1_res_parts"
+
+priv fn makes_32_outputs(kernel: str, module: str, threads: str) -> bool {
+    module == "vulkan" && threads == "64" && PRODUCTS_OF_SOUND.split(" ").contains(kernel)
+}
+
+priv fn launch_of(fields: Vec<str>, names: Map<str, (str, str)>, model: str) -> Launch {
+    let (kernel, named) = names.get(fields[1]) ?? ("?", "")
+    let module = if named == "vulkan" {
+        module_of(kernel, fields[8].len() / 2, model)
+    } else {
+        named.clone()
+    }
+    let groups_of_16_outputs = if makes_32_outputs(kernel, module, fields[5]) { 2 } else { 1 }
+    Launch {
+        kernel: kernel,
+        x: program_tests.work.number(fields[2]) * groups_of_16_outputs,
+        y: program_tests.work.number(fields[3]),
+        z: program_tests.work.number(fields[4]),
+        args: fields[8].clone(),
+        module: module,
+    }
+}
+
+priv fn Tables.find_looks(mut t: Tables, mut l: Launch) -> bool {
+    if l.kernel == "batch_begin" {
+        let state = l.address(8)
+        t.ended = [a for a in t.ended if a != state]
+    }
+    let is_turbo = l.module == "turbo" || l.module == "nano"
+    let is_batch = l.kernel.starts_with("batch_") && l.module != "voice"
+    if !is_turbo && !is_batch { return true }
+    let found = t.looks(l)
+    if is_turbo { t.follow(l) }
+    let .Some(looks) = found else { return false }
+    l.looks = looks
+    true
+}
+
+priv fn Sum.add(
+    mut s: Sum,
+    name: str,
+    part: program_tests.work.Part,
+    work: program_tests.work.Work,
+) -> () {
+    for i in 0..s.parts.len() {
+        if s.parts[i].0 == part { s.parts[i] = (part, s.parts[i].1.plus(work)) }
+    }
+    for i in 0..s.kernels.len() {
+        if s.kernels[i].name == name && s.kernels[i].part == part {
+            s.kernels[i].work = s.kernels[i].work.plus(work)
+            return ()
+        }
+    }
+    s.kernels.push(Kernel { part: part, name: name.clone(), work: work })
+}
+
+priv fn Sum.miss(mut s: Sum, name: str) -> () {
+    let _ = s.unknown.insert(name.clone(), (s.unknown.get(name) ?? 0) + 1)
+}
+
+pub fn read(tape: str, half_bytes: u64, model: str) -> Sum {
+    let names: Map<str, (str, str)> = Map.new()
+    let t = Tables { sent: [], ended: [], places: std.Vec.filled(16, 0) }
+    let sum = Sum {
+        parts: [(p, program_tests.work.Work {}) for p in program_tests.work.PARTS],
+        unknown: Map.new(),
+    }
+    let metal = false
+    for line in tape.lines() {
+        let f = line.split(" ")
+        match f[0] {
+            "function" if f.len() == 4 => {
+                let _ = names.insert(f[1].clone(), (f[2].clone(), f[3].clone()))
+            },
+            "data" if f.len() == 3 => { t.send(program_tests.work.number(f[1]), words(f[2])) },
+            "device" => { metal = f.len() == 2 && f[1] == "metal" },
+            "ended" if f.len() == 2 => { t.ended.push(program_tests.work.number(f[1])) },
+            "launch" if f.len() >= 9 => {
+                let l = launch_of(f, names, model)
+                let name = l.kernel.clone()
+                if metal { l = as_on_card(l) }
+                if !t.find_looks(mut l) {
+                    sum.miss("${name} without its table")
+                } else if program_tests.work.of_launch(l, half_bytes) is .Some(found) {
+                    let (part, work) = found
+                    sum.add(name, part, work)
+                } else {
+                    sum.miss(name)
+                }
+            },
+            _ => (),
+        }
+    }
+    sum.parts = [(p, w) for (p, w) in sum.parts if w.launches > 0]
+    sum
+}
+
+priv fn as_on_card(l: Launch) -> Launch {
+    let out = l.clone()
+    if l.kernel.starts_with("voc_cumsum_") { out.kernel = "voc_cumsum" }
+    if l.module == "flow" && l.kernel.starts_with("attention") && l.kernel.ends_with("4") {
+        out.kernel = l.kernel.replace("4", "8")
+    }
+    for p in ["batch_qkv", "batch_project", "batch_expand", "batch_contract", "batch_head"] {
+        for (rows, sets) in [("8", 1u64), ("16", 2), ("", 4)] {
+            if l.kernel == "${p}${rows}" {
+                out.kernel = p.clone()
+                out.x = l.x * sets
+            }
+        }
+    }
+    out
+}

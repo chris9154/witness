@@ -1,0 +1,10 @@
+namespace witness.speech.lang.japanese
+
+test "voicing marks" {
+    let t = [
+        12363u32, 12441, 12399, 12442, 12399, 12441, 12354, 12441, 12484, 12441, 12454, 12441,
+        12527, 12441,
+    ]
+    assert witness.speech.lang.unicode.text(composed(t).view_of())
+        == "がぱば\u{3042}\u{3099}ヅヴ\u{30f7}"
+}

@@ -1,0 +1,137 @@
+namespace witness.cpu
+
+pub fn all_memory() -> u64 needs { Memory, witness.os.Machine } {
+    if std.os.target() is .MacOs { return sysctl_number(b"hw.memsize\0") }
+    match witness.os.Machine.memory() {
+        .Some(m) => m.total,
+        .None => 0,
+    }
+}
+
+pub fn sysctl_number(name: [u8]) -> u64 needs { Memory } {
+    if std.os.target() is .MacOs {
+        let v: [i32; 2] = [0, 0]
+        let bytes: [u64; 1] = [8]
+        if Memory.sysctl(name, mut v, mut bytes, 0, size(0)) != 0 { return 0 }
+        if bytes[0] == 4 { return std.num.max(v[0], 0).to_u64() }
+        if bytes[0] != 8 || v[1] < 0 { return 0 }
+        return v[1].to_u64() << 32 | v[0].cast_unsigned().to_u64()
+    }
+    0
+}
+
+pub fn has_matrix_unit() -> bool needs { witness.cpu.arm.mac.Chip } { witness.cpu.product.unit() }
+
+pub const MOST_THREADS: u64 = 256
+priv const MOST_PROCESSORS: u64 = 65536
+
+pub fn asked_threads() -> u64 needs { witness.os.Machine } fails { witness.device.Error } {
+    let asked = witness.os.Machine.env("WITNESS_THREADS")
+    if asked.is_empty() { return 0 }
+    let n = std.num.parse_u64(asked) ?? 0
+    if n == 0 || n > MOST_THREADS {
+        fail witness.device.refused(
+            "WITNESS_THREADS is a number from 1 to ${MOST_THREADS}, not ${asked}",
+            witness.os.BAD_SETTING,
+        )
+    }
+    n
+}
+
+pub fn cores(asked: u64, spare: u64) -> (u64, u64) needs { witness.os.Machine, Memory } {
+    assert asked <= MOST_THREADS
+    if asked > 0 { return (asked, 0) }
+    if std.os.target() is .MacOs {
+        let fast = sysctl_number(b"hw.perflevel0.physicalcpu\0")
+        if fast == 0 { fast = sysctl_number(b"hw.physicalcpu\0") }
+        (
+            std.num.clamp(fast, spare + 1, MOST_THREADS + spare) - spare,
+            std.num.min(sysctl_number(b"hw.perflevel1.physicalcpu\0"), 16),
+        )
+    } else {
+        (
+            std.num.clamp(
+                if std.os.target() is .Windows { windows_cores() } else { linux_cores() },
+                1,
+                MOST_THREADS,
+            ),
+            0,
+        )
+    }
+}
+
+fn linux_cores() -> u64 needs { witness.os.Machine } {
+    let status = (
+        witness.os.Machine.read("/proc/self/status", 65536) ?? std.bytes.Bytes.new()
+    ).into_str_lossy()
+    let list = ""
+    for l in status.lines() {
+        if l.starts_with("Cpus_allowed_list:") { list = l[18..l.len()].trim() }
+    }
+    if list.is_empty() {
+        list = (
+            witness.os.Machine.read("/sys/devices/system/cpu/online", 4096) ?? std.bytes.Bytes.new()
+        ).into_str_lossy().trim()
+    }
+    let numbers = processors_in(list)
+    let seen: Set<str> = Set.new()
+    for i in numbers {
+        let twins = (
+            witness.os.Machine.read(
+                "/sys/devices/system/cpu/cpu${i}/topology/thread_siblings_list", 256
+            )
+                ?? std.bytes.Bytes.new()
+        ).into_str_lossy().trim()
+        let _ = seen.insert(if twins.is_empty() { "${i}" } else { twins })
+        if seen.len() == MOST_THREADS { break }
+    }
+    std.num.min(seen.len(), cgroup_cores())
+}
+
+priv fn processors_in(list: str) -> Vec<u64> {
+    let numbers: Vec<u64> = []
+    for part in list.split(",") {
+        let ends = part.split("-")
+        let from = std.num.parse_u64(ends[0].trim()) ?? continue
+        let to = std.num.parse_u64(ends[ends.len() - 1].trim()) ?? continue
+        for i in from..std.num.min(to.saturating_add(1), MOST_PROCESSORS) { numbers.push(i) }
+    }
+    numbers
+}
+
+priv fn cgroup_cores() -> u64 needs { witness.os.Machine } {
+    let own = ""
+    for l in (
+        witness.os.Machine.read("/proc/self/cgroup", 65536) ?? std.bytes.Bytes.new()
+    ).into_str_lossy().lines() {
+        if l.starts_with("0::") { own = l[3..l.len()].trim() }
+    }
+    let least = std.u64.MAX
+    loop {
+        if own == "/" { own = "" }
+        let words = (
+            witness.os.Machine.read("/sys/fs/cgroup${own}/cpu.max", 256) ?? std.bytes.Bytes.new()
+        ).into_str_lossy()
+            .trim()
+            .split(" ")
+        if words.len() == 2 {
+            let (time, of) = (std.num.parse_u64(words[0]) ?? 0, std.num.parse_u64(words[1]) ?? 0)
+            if time > 0 && of > 0 {
+                least = std.num.min(least, std.num.max((time + of - 1) / of, 1))
+            }
+        }
+        if own.is_empty() { return least }
+        own = std.path.parent(own) ?? ""
+    }
+}
+
+pub fn on_slow(slow: u64) -> bool needs { Memory } {
+    if slow == 0 { return false }
+    if std.os.target() is .MacOs {
+        let v: [u64; 1] = [slow]
+        let _ = Memory.core(mut v)
+        v[0] < slow
+    } else {
+        false
+    }
+}

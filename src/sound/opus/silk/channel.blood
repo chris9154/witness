@@ -1,0 +1,135 @@
+namespace witness.sound.opus.silk
+
+const SILENT: i32 = 0
+const VOICED: i32 = 2
+const MOST_BLOCK_SAMPLES: u64 = 320
+const MEMORY_SAMPLES: u64 = 480
+const UNIT_GAIN: i32 = 65536
+const FILTER_MEMORY: u64 = 16
+const TAPS: u64 = 5
+const LAG_AFTER_RESET: i32 = 100
+const LEVEL_AFTER_RESET: i32 = 10
+
+struct Channel {
+    khz: u64,
+    rate: u64,
+    quarters: u64,
+    quarter: u64,
+    frame: u64,
+    memory: u64,
+    order: u64,
+    excitation: Vec<i32>,
+    filter_state: [i32; 16],
+    past: Vec<i32>,
+    gain: i32,
+    lag: i32,
+    level: i32,
+    spectrum: [i32; 16],
+    is_first_block: bool,
+    blocks: u64,
+    blocks_done: u64,
+    has_speech: [bool; 3],
+    has_copy: bool,
+    is_block_copied: [bool; 3],
+    indices: Indices,
+    signal_before: i32,
+    lag_index_before: i32,
+    signal: i32,
+    lost: i32,
+    concealment: Concealment,
+    comfort_noise: ComfortNoise,
+    resampler: witness.sound.opus.resample.Resampler,
+}
+
+fn Channel.new() -> Channel {
+    Channel {
+        khz: 0,
+        rate: 0,
+        quarters: 0,
+        quarter: 0,
+        frame: 0,
+        memory: 0,
+        order: 0,
+        excitation: Vec.filled(MOST_BLOCK_SAMPLES, 0),
+        filter_state: [0; 16],
+        past: Vec.filled(MEMORY_SAMPLES, 0),
+        gain: UNIT_GAIN,
+        lag: 0,
+        level: 0,
+        spectrum: [0; 16],
+        is_first_block: true,
+        blocks: 0,
+        blocks_done: 0,
+        has_speech: [false; 3],
+        has_copy: false,
+        is_block_copied: [false; 3],
+        indices: Indices.new(),
+        signal_before: 0,
+        lag_index_before: 0,
+        signal: SILENT,
+        lost: 0,
+        concealment: Concealment.new(),
+        comfort_noise: ComfortNoise.new(),
+        resampler: witness.sound.opus.resample.Resampler.new(8, 8000),
+    }
+}
+
+fn Channel.is_wide(c: Channel) -> bool { c.order == 16 }
+
+fn Channel.set_rates(mut c: Channel, khz: u64, rate: u64) {
+    c.quarter = 5 * khz
+    c.frame = c.quarters * c.quarter
+    if c.khz != khz || c.rate != rate {
+        c.resampler = witness.sound.opus.resample.Resampler.new(khz, rate)
+        c.rate = rate
+    }
+    if c.khz == khz { return }
+    c.khz = khz
+    c.memory = 20 * khz
+    c.order = if khz == 16 { 16 } else { 10 }
+    c.forget_past()
+}
+
+fn Channel.forget_past(mut c: Channel) {
+    for v in mut c.past { v = 0 }
+    c.filter_state = [0; 16]
+    c.lag = LAG_AFTER_RESET
+    c.level = LEVEL_AFTER_RESET
+    c.signal = SILENT
+    c.is_first_block = true
+}
+
+fn Channel.read_block(
+    mut c: Channel,
+    mut r: witness.sound.opus.range.Range,
+    coding: Coding,
+) -> Vec<i32> {
+    c.prepare_concealment()
+    c.read_indices(mut r, c.has_speech[c.blocks_done], coding)
+    let pulses = read_pulses(mut r, c.indices, c.frame)
+    let p = c.parameters(coding)
+    let out = c.synthesize(mut p, pulses)
+    c.remember_for_concealment(p)
+    c.lost = 0
+    c.is_first_block = false
+    c.finish_block(p, mut out)
+    out
+}
+
+fn Channel.conceal_block(mut c: Channel) -> Vec<i32> {
+    c.prepare_concealment()
+    let p = Parameters.new()
+    let out = c.conceal(mut p)
+    c.lost += 1
+    c.finish_block(p, mut out)
+    out
+}
+
+fn Channel.finish_block(mut c: Channel, p: Parameters, mut out: Vec<i32>) {
+    let kept = c.memory - c.frame
+    for i in 0..kept { c.past[i] = c.past[c.frame + i] }
+    for i in 0..c.frame { c.past[kept + i] = out[i] }
+    c.add_comfort_noise(p, mut out)
+    c.smooth_after_loss(mut out)
+    c.lag = p.lags[c.quarters - 1]
+}

@@ -1,0 +1,519 @@
+namespace witness.kernels
+
+test "voice: every kernel builds" {
+    let all = [
+        ("frames", 128u32, 40u32), ("kaldi_frames", 128, 32), ("fft1920", 96, 24),
+        ("fft512", 64, 24), ("fft400", 32, 24), ("fft_tables", 1, 24), ("spectrum", 256, 24),
+        ("product", 32, 84), ("conv", 32, 96), ("fsmn", 32, 32), ("center_columns", 80, 16),
+        ("maximum", 256, 20), ("map", 256, 40), ("add", 256, 32), ("batch_norm", 256, 60),
+        ("context", 100, 28), ("gate", 256, 20), ("divide_rows", 256, 28), ("layer_norm", 256, 40),
+        ("rotary", 32, 16), ("scale", 256, 24), ("softmax", 32, 16), ("quantize", 256, 20),
+        ("lstm", 256, 56), ("transpose", 256, 24),
+    ]
+    provide { std.sys.Host } {
+        for can in [Can.least(), Can.most()] {
+            for (name, threads, args) in all { voice_builds(name, can, threads, args) }
+            for name in ["mean_rows", "norm_rows", "std_rows"] {
+                for threads in [1u32, 2, 4, 8, 16, 32, 64, 512] {
+                    voice_builds(name, can, threads, 24)
+                }
+            }
+        }
+    }
+}
+
+priv fn voice_builds(name: str, can: Can, threads: u32, args: u32) -> () {
+    let .Some(p) = kernel("voice", name, can, threads) else {
+        assert false
+        return ()
+    }
+    assert p.wrong.is_empty() && p.threads == threads && p.argument_bytes == args
+}
+
+test "voice: transform angles" {
+    let a = voice_angles()
+    assert a.len() == 2 * 2094
+    assert a[0] == std.f32.to_bits(1.0) && std.f32.from_bits(a[a.len() - 1]) < -0.99
+}
+
+priv fn voice_same(name: str, groups: [u32; 3], threads: u32, given: Vec<Given>) -> ()
+    needs { std.sys.Stdio, witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    assert against_cpu("voice", name, groups, threads, given)? == 0
+}
+
+priv fn voice_ints(mut given: Vec<Given>, n: [i32]) -> () {
+    for i in n { given.push(Given.I32(i)) }
+}
+
+priv fn voice_angles_of(n: u64) -> Given {
+    let at = 0u64
+    for i in 0..n { at = at + 2 * VOICE_LENGTHS[i].to_u64() }
+    let all = voice_angles()
+    Given.In(floats([std.f32.from_bits(all[at + i]) for i in 0..2 * VOICE_LENGTHS[n].to_u64()]))
+}
+
+@tag("gpu")
+test "voice: frames" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(2000), voc_given(700, 1), voc_given(400, 2)].to_vec()
+            voice_ints(mut given, [700, 400, 160, 200])
+            voice_same("frames", [5, 1, 1], 128, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: kaldi_frames" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given =
+                [voc_place(2048), voc_given(900, 1), voc_given(4, 2), voc_given(400, 3)].to_vec()
+            voice_same("kaldi_frames", [4, 1, 1], 128, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: fft1920" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(3844), voc_given(3840, 1), voice_angles_of(0)].to_vec()
+            voice_same("fft1920", [2, 1, 1], 96, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: fft512" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(1028), voc_given(1024, 1), voice_angles_of(1)].to_vec()
+            voice_same("fft512", [2, 1, 1], 64, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: fft400" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(804), voc_given(800, 1), voice_angles_of(2)].to_vec()
+            voice_same("fft400", [2, 1, 1], 32, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: fft_tables" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(2848), voc_place(760), voc_place(580)].to_vec()
+            voice_same("fft_tables", [1, 1, 1], 1, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: product" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [
+                voc_place(1650),
+                voc_given(2827, 1),
+                voc_given(38550, 2),
+                voc_given(150, 3),
+            ].to_vec()
+            voice_ints(mut given, [11, 150, 257, 257, 1, 150, 1, 150, 1, 0, 0, 0, 12])
+            voice_same("product", [5, 2, 1], 32, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: product with batches" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given =
+                [voc_place(3080), voc_given(4466, 1), voc_given(56840, 2), Given.Null].to_vec()
+            voice_ints(mut given, [11, 140, 203, 203, 1, 1, 203, 140, 1, 2233, 28420, 1540, 8])
+            voice_same("product", [5, 2, 2], 32, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: conv in two directions" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given =
+                [voc_place(2400), voc_given(3200, 1), voc_given(864, 2), Given.Null].to_vec()
+            voice_ints(mut given, [8, 10, 40, 3, 3, 2, 1, 1, 1, 1, 12, 5, 40, 200, 1, 40])
+            voice_same("conv", [7, 2, 1], 32, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: conv over time" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given =
+                [voc_place(750), voc_given(6000, 1), voc_given(1200, 2), voc_given(10, 3)].to_vec()
+            voice_ints(mut given, [40, 1, 150, 1, 3, 1, 2, 0, 1, 1, 10, 1, 75, 1, 10, 131])
+            voice_same("conv", [3, 2, 1], 32, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: fsmn" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(2560), voc_given(2560, 1), voc_given(1984, 2)].to_vec()
+            voice_ints(mut given, [33, 64])
+            voice_same("fsmn", [2, 40, 1], 32, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: mean_rows of 400" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(5), voc_given(2012, 1)].to_vec()
+            voice_ints(mut given, [400, 403])
+            voice_same("mean_rows", [5, 1, 1], 32, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: mean_rows of 100" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(5), voc_given(512, 1)].to_vec()
+            voice_ints(mut given, [100, 103])
+            voice_same("mean_rows", [5, 1, 1], 32, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: mean_rows of 300" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(5), voc_given(1512, 1)].to_vec()
+            voice_ints(mut given, [300, 303])
+            voice_same("mean_rows", [5, 1, 1], 64, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: mean_rows of 7" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(5), voc_given(47, 1)].to_vec()
+            voice_ints(mut given, [7, 10])
+            voice_same("mean_rows", [5, 1, 1], 4, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: mean_rows of 1" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(5), voc_given(17, 1)].to_vec()
+            voice_ints(mut given, [1, 4])
+            voice_same("mean_rows", [5, 1, 1], 1, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: center_columns of 200" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(16000)].to_vec()
+            voice_ints(mut given, [200, 80])
+            voice_same("center_columns", [1, 1, 1], 80, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: center_columns of 50" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(4000)].to_vec()
+            voice_ints(mut given, [50, 80])
+            voice_same("center_columns", [1, 1, 1], 80, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: maximum" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(1), voc_given(700, 1)].to_vec()
+            voice_ints(mut given, [700])
+            voice_same("maximum", [1, 1, 1], 256, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: elementwise kernels" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(700), voc_given(700, 1), voc_given(700, 2)].to_vec()
+            voice_ints(mut given, [700, 1])
+            voice_same("add", [3, 1, 1], 256, given)?
+            let given = [voc_place(1000), voc_given(1000, 1), voc_given(4, 2)].to_vec()
+            voice_ints(mut given, [250])
+            voice_same("context", [3, 4, 1], 100, given)?
+            let given = [
+                voc_place(768),
+                voc_given(768, 1),
+                Given.In(floats([3.7f32, 0.31, 11.0].to_vec())),
+            ].to_vec()
+            voice_ints(mut given, [256])
+            voice_same("divide_rows", [3, 1, 1], 256, given)?
+            let given = [voc_place(3840), voc_given(384, 1)].to_vec()
+            voice_same("rotary", [3, 20, 1], 32, given)?
+            let given = [voc_place(2100), voc_given(2100, 1)].to_vec()
+            voice_ints(mut given, [7, 300])
+            voice_same("transpose", [2, 7, 1], 256, given)?
+            let given = [voc_place(700), voc_given(700, 1)].to_vec()
+            voice_ints(mut given, [700])
+            given.push(Given.F32(0.3535533905932738))
+            voice_same("scale", [3, 1, 1], 256, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: with math, spectrum" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(300), voc_given(600, 1)].to_vec()
+            voice_ints(mut given, [300, 0])
+            voice_same("spectrum", [2, 1, 1], 256, given)?
+            let given = [voc_place(300), voc_given(600, 1)].to_vec()
+            voice_ints(mut given, [300, 1])
+            voice_same("spectrum", [2, 1, 1], 256, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: with math, norm_rows and std_rows" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(5), voc_given(1280, 1)].to_vec()
+            voice_ints(mut given, [256, 256])
+            voice_same("norm_rows", [5, 1, 1], 64, given)?
+            let given = [voc_place(5), voc_given(1505, 1)].to_vec()
+            voice_ints(mut given, [300, 301])
+            voice_same("std_rows", [5, 1, 1], 32, given)?
+            let given = [voc_place(3), voc_given(33, 1)].to_vec()
+            voice_ints(mut given, [11, 11])
+            voice_same("std_rows", [3, 1, 1], 8, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: with math, map" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            {
+                let given = [voc_place(700), Given.In(floats(voc_noise(700, 1, 4.0)))].to_vec()
+                voice_ints(mut given, [700, 0])
+                given.push(Given.F32(0.00001))
+                given.push(Given.In(floats([3.5f32].to_vec())))
+                voice_same("map", [3, 1, 1], 256, given)?
+            }
+            {
+                let given = [voc_place(700), Given.In(floats(voc_noise(700, 1, 4.0)))].to_vec()
+                voice_ints(mut given, [700, 1])
+                given.push(Given.F32(0.00001))
+                given.push(Given.In(floats([3.5f32].to_vec())))
+                voice_same("map", [3, 1, 1], 256, given)?
+            }
+            {
+                let given = [voc_place(700), Given.In(floats(voc_noise(700, 1, 4.0)))].to_vec()
+                voice_ints(mut given, [700, 2])
+                given.push(Given.F32(0.00001))
+                given.push(Given.In(floats([3.5f32].to_vec())))
+                voice_same("map", [3, 1, 1], 256, given)?
+            }
+            {
+                let given = [voc_place(700), Given.In(floats(voc_noise(700, 1, 4.0)))].to_vec()
+                voice_ints(mut given, [700, 3])
+                given.push(Given.F32(0.00001))
+                given.push(Given.In(floats([3.5f32].to_vec())))
+                voice_same("map", [3, 1, 1], 256, given)?
+            }
+            {
+                let given = [voc_place(700), Given.In(floats(voc_noise(700, 1, 4.0)))].to_vec()
+                voice_ints(mut given, [700, 4])
+                given.push(Given.F32(0.00001))
+                given.push(Given.In(floats([3.5f32].to_vec())))
+                voice_same("map", [3, 1, 1], 256, given)?
+            }
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: with math, batch_norm" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [
+                voc_place(1500),
+                voc_given(1500, 1),
+                voc_given(5, 2),
+                Given.In(floats([v.abs() + 0.01 for v in voc_noise(5, 9, 2.0)])),
+                voc_given(5, 4),
+                voc_given(5, 5),
+            ].to_vec()
+            voice_ints(mut given, [5, 300, 1])
+            voice_same("batch_norm", [2, 5, 1], 256, given)?
+            let given = [
+                voc_place(1500),
+                voc_given(1500, 1),
+                voc_given(5, 2),
+                Given.In(floats([v.abs() + 0.01 for v in voc_noise(5, 9, 2.0)])),
+                Given.Null,
+                Given.Null,
+            ].to_vec()
+            voice_ints(mut given, [5, 300, 0])
+            voice_same("batch_norm", [2, 5, 1], 256, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: with math, gate" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(700), voc_given(700, 1)].to_vec()
+            voice_ints(mut given, [700])
+            voice_same("gate", [3, 1, 1], 256, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: with math, layer_norm" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [
+                voc_place(5120),
+                voc_given(5120, 1),
+                voc_given(1280, 2),
+                voc_given(1280, 3),
+            ].to_vec()
+            voice_ints(mut given, [1280])
+            given.push(Given.F32(0.00001))
+            voice_same("layer_norm", [4, 1, 1], 256, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: with math, softmax" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(1500)].to_vec()
+            voice_ints(mut given, [250, 250])
+            voice_same("softmax", [6, 1, 1], 32, given)?
+            let given = [voc_place(1500)].to_vec()
+            voice_ints(mut given, [250, 131])
+            voice_same("softmax", [6, 1, 1], 32, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: with math, quantize" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [voc_place(300), Given.In(floats(voc_noise(2400, 1, 2.0)))].to_vec()
+            voice_ints(mut given, [300])
+            voice_same("quantize", [2, 1, 1], 256, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: with math, lstm of 40" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [
+                voc_place(3072),
+                voc_given(480, 1),
+                Given.In(floats(voc_noise(40960, 2, 0.1))),
+                Given.In(floats(voc_noise(262144, 3, 0.1))),
+                voc_given(1024, 4),
+                voc_given(1024, 5),
+            ].to_vec()
+            voice_ints(mut given, [6, 40])
+            voice_same("lstm", [2, 1, 1], 256, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "voice: with math, lstm of 256" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [
+                voc_place(3072),
+                voc_given(3072, 1),
+                Given.In(floats(voc_noise(262144, 2, 0.1))),
+                Given.In(floats(voc_noise(262144, 3, 0.1))),
+                voc_given(1024, 4),
+                voc_given(1024, 5),
+            ].to_vec()
+            voice_ints(mut given, [6, 256])
+            voice_same("lstm", [2, 1, 1], 256, given)?
+        }
+    }
+}

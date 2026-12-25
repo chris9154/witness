@@ -1,0 +1,184 @@
+namespace witness.speech.draft
+
+priv struct Reference { tokens: Vec<i32>, logits: Vec<f32> }
+
+priv fn step_by_step(
+    gpu: witness.device.Device,
+    t: witness.speech.t3.T3,
+    pack: witness.pack.Pack,
+    v: witness.speech.t3.Voice,
+    ids: Vec<i32>,
+    steps: u64,
+) -> Reference
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let mark = gpu.mark()
+    let j = witness.speech.t3.job_for(
+        gpu.alloc(witness.speech.t3.workspace(ids.len()))?, ids.len(), v
+    )
+    j.keep_logits(gpu.alloc(steps * LOGITS_BYTES)?)
+    let tokens = witness.speech.t3.speak_blindly(gpu, t, pack, j, v, ids, steps)?
+    let logits = witness.speech.t3.floats(gpu, j.logits, steps * 2 * witness.speech.t3.VOCAB)?
+    gpu.reset(mark)
+    Reference { tokens: tokens, logits: logits }
+}
+
+priv const LOGITS_BYTES: u64 = 2 * witness.speech.t3.VOCAB * 4
+
+priv fn Reference.piece(r: Reference, from: u64, count: u64) -> Vec<f32> {
+    r.logits.view_of()[
+        from * 2 * witness.speech.t3.VOCAB..(from + count) * 2 * witness.speech.t3.VOCAB
+    ].to_vec()
+}
+
+priv fn memory_for(gpu: witness.device.Device, text: u64, v: witness.speech.t3.Voice) -> Memory
+    fails { witness.device.Error }
+{
+    memory(
+        gpu.alloc(workspace_two(text, false))?,
+        witness.device.DevPtr.null(),
+        text,
+        v.prompt.len(),
+        7,
+        witness.speech.t3.usual_knobs(),
+        false,
+    )
+}
+
+priv fn room_for_checks(text: u64, steps: u64) -> u64 {
+    workspace_two(text, false)
+        + witness.speech.t3.workspace(text)
+        + (steps + PIECE) * LOGITS_BYTES
+        + 1048576
+}
+
+priv fn check_differs(steps: u64) -> u64
+    needs { std.Unsafe, std.tasks.Tasks, witness.device.Drivers, witness.os.Io, std.sys.Env }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let pack = witness.speech.t3.opened("t3-v3")?
+    defer pack.close()
+    let v = witness.speech.t3.default_voice()?
+    let ids = witness.speech.t3.sample_text(65)
+    let weights = if witness.device.choose()?.is_card() { pack.on_card() } else { 0 }
+    let gpu = witness.device.start(weights + room_for_checks(ids.len(), steps))?
+    defer gpu.deinit()
+    scope {
+        let crew = fork { witness.speech.t3.lend(gpu) }
+        defer {
+            gpu.stop_workers()
+            let _ = std.tasks.Task.join(move crew)
+        }
+        pack.place(gpu)?
+        let two = prepare_two(gpu, pack, pack)?
+        pack.upload(gpu)?
+        let want = step_by_step(gpu, two.exact, pack, v, ids, steps)?
+        let m = memory_for(gpu, ids.len(), v)?
+        witness.speech.t3.first_pass(
+            gpu, two.exact, pack, m.exact, v, ids, witness.speech.settings.Settings {}
+        )?
+        gpu.upload_i32(m.draft.tokens, want.tokens.view_of())?
+        let wrong = 0u64
+        for p in parts_of(1, steps, m.x) {
+            for i in 0..witness.speech.t3.LAYERS {
+                layer(gpu, two, m, m.exact, p, i, witness.speech.t3.weights_of(gpu, two.exact, i)?)?
+            }
+            decide(
+                gpu, two, m, m.exact, p, witness.speech.t3.weights_of(gpu, two.exact, HEAD)?, steps
+            )?
+            let got = witness.speech.t3.floats(
+                gpu, m.logits, p.count * 2 * witness.speech.t3.VOCAB
+            )?
+            wrong = wrong
+                + witness.speech.t3.differing(got.view_of(), want.piece(p.from, p.count).view_of())
+        }
+        wrong
+    }
+}
+
+@tag("models", "gpu")
+test "verify: logits of single steps" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, witness.device.Drivers, witness.os.Io } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["t3-v3.cbw", "voices/default.cbv"]) { return () }
+            assert check_differs(130)? == 0
+        }
+    }
+}
+
+priv fn at_once_differs(model: str, counts: Vec<u64>) -> u64
+    needs { std.Unsafe, std.tasks.Tasks, witness.device.Drivers, witness.os.Io, std.sys.Env }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let pack = witness.speech.t3.opened(model)?
+    defer pack.close()
+    let v = witness.speech.t3.default_voice()?
+    let ids = witness.speech.t3.sample_text(22)
+    let steps = 1u64
+    for n in counts { steps = steps + n }
+    let gpu = witness.device.open_processor(
+        witness.device.hold()?, room_for_checks(ids.len(), steps)
+    )?
+    defer gpu.deinit()
+    scope {
+        let crew = fork { witness.speech.t3.lend(gpu) }
+        defer {
+            gpu.stop_workers()
+            let _ = std.tasks.Task.join(move crew)
+        }
+        pack.place(gpu)?
+        let two = prepare_two(gpu, pack, pack)?
+        let all = CheckAtOnce {
+            kernel: gpu.function(gpu.load_kernels("draft")?, "small_check")?,
+            room: witness.device.DevPtr.null(),
+        }
+        pack.upload(gpu)?
+        let want = step_by_step(gpu, two.exact, pack, v, ids, steps)?
+        let m = memory_for(gpu, ids.len(), v)?
+        witness.speech.t3.first_pass(
+            gpu, two.exact, pack, m.exact, v, ids, witness.speech.settings.Settings {}
+        )?
+        draw_steps(gpu, two, m.exact, 0, 1, m.logits)?
+        gpu.upload_i32(m.draft.tokens, want.tokens.view_of())?
+        let wrong = 0u64
+        let from = 1u64
+        for n in counts {
+            check_at_once(gpu, two, all, m, from, n)?
+            let got = witness.speech.t3.floats(gpu, m.logits, n * 2 * witness.speech.t3.VOCAB)?
+            wrong =
+                wrong + witness.speech.t3.differing(got.view_of(), want.piece(from, n).view_of())
+            let drawn = witness.speech.t3.progress(state_of(gpu, m.exact)?, steps)?.drawn
+            let tokens = drawn_steps(gpu, m.exact, from, drawn)?
+            for i in 0..tokens.len() {
+                if tokens[i] != want.tokens[from + i] { wrong = wrong + 1 }
+            }
+            witness.speech.t3.clear_stop(gpu, m.exact)?
+            from = from + n
+        }
+        wrong
+    }
+}
+
+@tag("models") @timeout(secs: 3600)
+test "verify: one launch, V3" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, witness.device.Drivers, witness.os.Io } {
+            if !witness.device.has_weights(["t3-v3.cbw", "voices/default.cbv"]) { return () }
+            let counts: Vec<u64> = [1, 2, 3, 7, 8, 9, 16, 17, 48]
+            assert at_once_differs("t3-v3", counts)? == 0
+        }
+    }
+}
+
+@tag("models") @timeout(secs: 3600)
+test "verify: one launch, English" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, witness.device.Drivers, witness.os.Io } {
+            if !witness.device.has_weights(["t3.cbw", "voices/default.cbv"]) { return () }
+            let counts: Vec<u64> = [1, 3, 8, 9, 16, 17, 48]
+            assert at_once_differs("t3", counts)? == 0
+        }
+    }
+}

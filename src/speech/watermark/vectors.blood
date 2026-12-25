@@ -1,0 +1,65 @@
+namespace witness.speech.watermark
+
+fn spl(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@derive(Copy)
+struct Pair { hi: simd<f32, 8>, lo: simd<f32, 8> }
+
+@inline(always)
+fn fma(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.fma(a, b, c)
+}
+
+@inline(always)
+fn pick(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select(m, a, b)
+}
+
+@inline(always)
+fn one(x: simd<f32, 8>) -> Pair { Pair { hi: x, lo: spl(0.0) } }
+
+@inline(always)
+fn add(a: Pair, b: Pair) -> Pair {
+    let s = a.hi + b.hi
+    Pair { hi: s, lo: (((a.hi - s) + b.hi) + a.lo) + b.lo }
+}
+
+@inline(always)
+fn add_any(a: Pair, b: Pair) -> Pair {
+    let s = a.hi + b.hi
+    let v = s - a.hi
+    Pair { hi: s, lo: ((a.hi - (s - v)) + (b.hi - v)) + (a.lo + b.lo) }
+}
+
+@inline(always)
+fn mul(a: Pair, b: Pair) -> Pair {
+    let s = a.hi * b.hi
+    Pair { hi: s, lo: fma(a.hi, b.lo, fma(a.lo, b.hi, fma(a.hi, b.hi, -s))) }
+}
+
+@inline(always)
+fn square(a: Pair) -> Pair {
+    let s = a.hi * a.hi
+    Pair { hi: s, lo: fma(a.hi + a.hi, a.lo, fma(a.hi, a.hi, -s)) }
+}
+
+@inline(always)
+fn div(a: Pair, b: Pair) -> Pair {
+    let t = spl(1.0) / b.hi
+    let s = a.hi * t
+    let v = fma(-b.lo, t, fma(-b.hi, t, spl(1.0)))
+    Pair { hi: s, lo: fma(s, v, fma(a.lo, t, fma(t, a.hi, -s))) }
+}
+
+@inline(always)
+fn horner(x: simd<f32, 8>, c: [f32]) -> simd<f32, 8> {
+    let y = spl(c[0])
+    for i in 1..c.len() { y = fma(y, x, spl(c[i])) }
+    y
+}
+
+@inline(always)
+fn negative(x: simd<f32, 8>) -> simd<bool, 8> { spl(1.0) / x < spl(0.0) }
+
+@inline(always)
+fn flip(x: simd<f32, 8>, m: simd<bool, 8>) -> simd<f32, 8> { pick(m, -x, x) }

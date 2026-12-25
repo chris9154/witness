@@ -1,0 +1,206 @@
+namespace witness.speech.flow
+
+const ENCODER_EPSILON: f32 = 0.000000000001
+
+const EPSILON: f32 = 0.00001
+
+priv const SQRT_512: f32 = 22.627416997969522
+
+fn tiles_of(frames: u64) -> u64 { (frames + 31) / 32 }
+
+priv fn both(mut a: witness.device.Args, l: Layer) -> () {
+    a.ptr(l.w)
+    a.ptr(l.b)
+}
+
+priv fn buffer(gpu: witness.device.Device, tiles: u64, channels: u64) -> witness.device.DevPtr
+    fails { witness.device.Error }
+{
+    gpu.alloc(tile_bytes(tiles, channels))?
+}
+
+priv fn waves(
+    gpu: witness.device.Device,
+    f: witness.device.Function,
+    x: u64,
+    y: u64,
+    a: witness.device.Args,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    gpu.launch(
+        f, witness.device.Dim3.d2(x.to_u32(), y.to_u32()), witness.device.Dim3.d1(32), a.bytes()
+    )?
+}
+
+priv fn products(
+    gpu: witness.device.Device,
+    f: witness.device.Function,
+    x: u64,
+    y: u64,
+    a: witness.device.Args,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if gpu.kind != .Vulkan { return waves(gpu, f, x, y, a)? }
+    gpu.launch(
+        f,
+        witness.device.Dim3.d2((x / 2).to_u32(), y.to_u32()),
+        witness.device.Dim3.d1(64),
+        a.bytes(),
+    )?
+}
+
+priv fn norm_waves(
+    gpu: witness.device.Device,
+    f: witness.device.Function,
+    tiles: u64,
+    channels: u64,
+    a: witness.device.Args,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    gpu.launch(
+        f,
+        witness.device.Dim3.d1(tiles.to_u32()),
+        witness.device.Dim3.d1((channels / 2).to_u32()),
+        a.bytes(),
+    )?
+}
+
+priv fn norm(
+    gpu: witness.device.Device,
+    f: witness.device.Function,
+    y: witness.device.DevPtr,
+    x: witness.device.DevPtr,
+    l: Layer,
+    eps: f32,
+    tiles: u64,
+    channels: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(64)
+    a.ptr(y)
+    a.ptr(x)
+    both(mut a, l)
+    a.f32(eps)
+    norm_waves(gpu, f, tiles, channels, a)?
+}
+
+priv fn norm_scaled(
+    gpu: witness.device.Device,
+    m: Flow,
+    y: witness.device.DevPtr,
+    x: witness.device.DevPtr,
+    l: Layer,
+    tiles: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(64)
+    a.ptr(y)
+    a.ptr(x)
+    both(mut a, l)
+    a.f32(EPSILON)
+    a.f32(SQRT_512)
+    norm_waves(gpu, m.k.norm512_scale, tiles, 512, a)?
+}
+
+priv const PLAIN: i32 = 0
+
+priv const MISH: i32 = 1
+priv const SILU: i32 = 2
+
+priv fn linear(
+    gpu: witness.device.Device,
+    m: Flow,
+    y: witness.device.DevPtr,
+    x: witness.device.DevPtr,
+    l: Layer,
+    inputs: u64,
+    outputs: u64,
+    act: i32,
+    rows: u64,
+    tiles: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(64)
+    a.ptr(y)
+    a.ptr(x)
+    both(mut a, l)
+    a.int(inputs)
+    a.i32(act)
+    a.int(rows)
+    waves(gpu, m.k.linear_act, outputs / 16, tiles, a)?
+}
+
+priv fn linear_res(
+    gpu: witness.device.Device,
+    m: Flow,
+    y: witness.device.DevPtr,
+    x: witness.device.DevPtr,
+    l: Layer,
+    r: witness.device.DevPtr,
+    inputs: u64,
+    outputs: u64,
+    stride: u64,
+    tiles: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(64)
+    a.ptr(y)
+    a.ptr(x)
+    both(mut a, l)
+    a.ptr(r)
+    a.int(inputs)
+    a.int(stride)
+    products(gpu, m.k.linear_res, outputs / 16, tiles, a)?
+}
+
+priv const ROWS16: u64 = 992
+
+priv const ROWS8: u64 = 2016
+
+priv fn attention(
+    gpu: witness.device.Device,
+    kernels: [witness.device.Function; 4],
+    first: u64,
+    frames: u64,
+    batch: u64,
+    a: witness.device.Args,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let apple = gpu.kind == .Metal
+    let which: u64 = if frames <= if apple { 832 } else { ROWS16 } {
+        0
+    } else if frames <= if apple { 2048 } else { ROWS8 } {
+        1
+    } else if apple || frames <= 2560 {
+        2
+    } else {
+        3
+    }
+    let r = if apple && which == 2 { 8 } else { 16u64 >> which }
+    let groups = witness.device.Dim3.d3(((frames - first + r - 1) / r).to_u32(), 8, batch.to_u32())
+    if !apple {
+        gpu.launch(kernels[which], groups, witness.device.Dim3.d1(128), a.bytes())?
+    } else if which > 0 {
+        gpu.launch(kernels[which], groups, witness.device.Dim3.d1(32), a.bytes())?
+    } else {
+        gpu.launch_with(
+            kernels[which], groups, witness.device.Dim3.d1(256), tiles_of(frames) * 1024, a.bytes()
+        )?
+    }
+}

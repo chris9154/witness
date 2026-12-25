@@ -1,0 +1,374 @@
+namespace witness.get.lang
+
+const IPADIC: str = "IPADIC"
+const MECAB_MAGIC: u32 = 4017196919
+const MECAB_VERSION: u32 = 102
+const MECAB_HEADER_BYTES: u64 = 72
+const UNIT_BYTES: u64 = 8
+const ENTRY_BYTES: u64 = 16
+const READING_BYTES: u64 = 16
+const KIND_NAME_BYTES: u64 = 32
+const KINDS_OF_CHARACTERS: u64 = 65535
+
+struct Dictionary {
+    bytes: Vec<u8>,
+    entries_at: u64,
+    entries: u64,
+    features_at: u64,
+    words: Vec<Word>,
+}
+
+struct Word { text: Vec<u8>, first: u64, count: u64 }
+
+@derive(Copy)
+struct Entry { left: u64, right: u64, cost: u64, feature: u64 }
+
+@derive(Copy)
+struct Unit { base: i32, check: u64 }
+
+struct Trie { units: Vec<Unit> }
+
+struct Prefix { base: u64, text: Vec<u8> }
+
+fn word32(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+
+fn word16(b: [u8], at: u64) -> u64 { std.bytes.load_u16_le(b, at).to_u64() }
+
+fn dictionary(move b: Vec<u8>) -> Dictionary fails { witness.get.file.Failed } {
+    if b.len() < MECAB_HEADER_BYTES
+        || (word32(b, 0) ^ MECAB_MAGIC).to_u64() != b.len()
+        || word32(b, 4) != MECAB_VERSION
+    {
+        fail bad(IPADIC)
+    }
+    let unit_bytes = word32(b, 24).to_u64()
+    let entry_bytes = word32(b, 28).to_u64()
+    let _ = checked(b, MECAB_HEADER_BYTES, unit_bytes + entry_bytes, IPADIC)?
+    let trie = Trie {
+        units: [
+            Unit {
+                base: word32(b, MECAB_HEADER_BYTES + i * UNIT_BYTES).cast_signed(),
+                check: word32(b, MECAB_HEADER_BYTES + i * UNIT_BYTES + 4).to_u64(),
+            }
+            for i in 0..unit_bytes / UNIT_BYTES
+        ],
+    }
+    let words = trie.words()?
+    let entries = entry_bytes / ENTRY_BYTES
+    for w in words {
+        if w.first + w.count > entries { fail bad(IPADIC) }
+    }
+    Dictionary {
+        bytes: move b,
+        entries_at: MECAB_HEADER_BYTES + unit_bytes,
+        entries,
+        features_at: MECAB_HEADER_BYTES + unit_bytes + entry_bytes,
+        words,
+    }
+}
+
+fn Trie.words(t: Trie) -> Vec<Word> fails { witness.get.file.Failed } {
+    if t.units.is_empty() || t.units[0].base < 0 { fail bad(IPADIC) }
+    let words: Vec<Word> = []
+    let visited: Vec<bool> = std.Vec.filled(t.units.len(), false)
+    let prefixes: Vec<Prefix> = [Prefix { base: t.units[0].base.to_u64(), text: [] }]
+    while !prefixes.is_empty() {
+        let longer: Vec<Prefix> = []
+        for p in prefixes {
+            if t.word_at(p) is .Some(word) { words.push(word) }
+            for letter in 0..256 {
+                let next = p.base + letter + 1
+                if next >= t.units.len() { break }
+                let unit = t.units[next]
+                if unit.check != p.base || unit.base < 0 { continue }
+                if visited[next] { fail bad(IPADIC) }
+                visited[next] = true
+                let text = p.text.clone()
+                text.push(letter.to_u8())
+                longer.push(Prefix { base: unit.base.to_u64(), text })
+            }
+        }
+        prefixes = move longer
+    }
+    words
+}
+
+fn Trie.word_at(t: Trie, p: Prefix) -> Option<Word> {
+    if p.base >= t.units.len() { return .None }
+    let unit = t.units[p.base]
+    if unit.check != p.base || unit.base >= 0 { return .None }
+    let value = (-(unit.base + 1)).to_u64()
+    .Some(Word { text: p.text.clone(), first: value >> 8, count: value & 255 })
+}
+
+fn Dictionary.entry(d: Dictionary, i: u64) -> Entry {
+    let at = d.entries_at + i * ENTRY_BYTES
+    Entry {
+        left: word16(d.bytes, at),
+        right: word16(d.bytes, at + 2),
+        cost: word16(d.bytes, at + 6),
+        feature: word32(d.bytes, at + 8).to_u64(),
+    }
+}
+
+fn Dictionary.feature(d: Dictionary, e: Entry) -> str {
+    let from = std.num.min(d.features_at + e.feature, d.bytes.len())
+    let end = from
+    while end < d.bytes.len() && d.bytes[end] != 0 { end += 1 }
+    std.text.from_utf8_slice(d.bytes.view_of()[from..end]) ?? ""
+}
+
+fn is_kanji(c: u32) -> bool { c >= 19968 && c <= 40959 }
+
+fn is_katakana(c: u32) -> bool { c >= 12449 && c <= 12538 || c == 12540 }
+
+fn hiragana(s: [u32]) -> Vec<u32> {
+    [if c >= 12449 && c <= 12534 { c - 96 } else { c } for c in s]
+}
+
+fn starts(s: [u32], with: [u32]) -> bool {
+    s.len() >= with.len() && s[0..with.len()].to_vec() == with.to_vec()
+}
+
+fn ends(s: [u32], with: [u32]) -> bool {
+    s.len() >= with.len() && s[s.len() - with.len()..s.len()].to_vec() == with.to_vec()
+}
+
+fn joined(a: [u32], b: [u32]) -> Vec<u32> {
+    let all = a.to_vec()
+    for c in b { all.push(c) }
+    all
+}
+
+fn reading_of(word: [u32], feature: str) -> Vec<u32> {
+    let fields = feature.split(",")
+    if fields.len() < 8 || fields[7] == "*" || fields[7].is_empty() { return [] }
+    if [c for c in word if is_kanji(c)].is_empty() { return [] }
+    let reading = hiragana(witness.speech.lang.unicode.points(fields[7]))
+    let before = 0u64
+    while is_katakana(word[before]) { before += 1 }
+    let after = 0u64
+    while is_katakana(word[word.len() - 1 - after]) { after += 1 }
+    if before > 0 && starts(reading, hiragana(word[0..before])) {
+        reading = joined(word[0..before], reading.view_of()[before..reading.len()])
+    }
+    if after > 0 && ends(reading, hiragana(word[word.len() - after..word.len()])) {
+        reading = joined(
+            reading.view_of()[0..reading.len() - after], word[word.len() - after..word.len()]
+        )
+    }
+    reading
+}
+
+fn add_once(mut to: Vec<str>, s: str) -> () {
+    if !to.contains(s) { to.push(s.clone()) }
+}
+
+struct Pair { first: u32, second: u32, reading: str }
+
+struct Readings { known: Map<u32, Vec<str>>, pairs: Vec<Pair> }
+
+fn readings_of_short_words(d: Dictionary) -> Readings {
+    let found = Readings { known: Map.new(), pairs: [] }
+    for w in d.words {
+        let text = witness.speech.lang.unicode.points(std.text.from_utf8_slice(w.text) ?? "")
+        if text.is_empty() || text.len() > 2 { continue }
+        if !is_kanji(text[0]) || !is_kanji(text[text.len() - 1]) { continue }
+        let readings: Vec<str> = []
+        for i in w.first..w.first + w.count {
+            let reading = witness.speech.lang.unicode.text(reading_of(text, d.feature(d.entry(i))))
+            if !reading.is_empty() { add_once(mut readings, reading) }
+        }
+        if text.len() == 2 {
+            for r in readings {
+                found.pairs.push(Pair { first: text[0], second: text[1], reading: r.clone() })
+            }
+        } else if !readings.is_empty() {
+            let all = found.known.get_cloned(text[0]) ?? []
+            for r in readings { add_once(mut all, r) }
+            found.known.insert(text[0], move all)
+        }
+    }
+    found
+}
+
+fn without_known_part(reading: str, part: str, unknown_is_first: bool) -> Option<str> {
+    if reading.len() <= part.len() { return .None }
+    if unknown_is_first {
+        if !reading.ends_with(part) { return .None }
+        .Some(reading[0..reading.len() - part.len()].clone())
+    } else {
+        if !reading.starts_with(part) { return .None }
+        .Some(reading[part.len()..reading.len()].clone())
+    }
+}
+
+fn count_candidates(readings: Readings) -> Map<u32, Map<str, u64>> {
+    let counts: Map<u32, Map<str, u64>> = Map.new()
+    for pair in readings.pairs {
+        for (character, other, is_first) in [(pair.first, pair.second, true), (
+            pair.second,
+            pair.first,
+            false,
+        )] {
+            if readings.known.contains(character) || !readings.known.contains(other) { continue }
+            let rests: Vec<str> = []
+            for part in readings.known.get_cloned(other) ?? [] {
+                if without_known_part(pair.reading, part, is_first) is .Some(rest) {
+                    add_once(mut rests, rest)
+                }
+            }
+            let of_character = counts.get_cloned(character) ?? Map.new()
+            for r in rests { of_character.insert(r.clone(), (of_character.get_cloned(r) ?? 0) + 1) }
+            counts.insert(character, move of_character)
+        }
+    }
+    counts
+}
+
+fn can_be_a_reading(reading: str) -> bool {
+    let kana = witness.speech.lang.unicode.points(reading)
+    kana.len() <= 3
+        && !"ゃゅょっんー".contains(witness.speech.lang.unicode.text([kana[0]]))
+        && !"っー".contains(witness.speech.lang.unicode.text([kana[kana.len() - 1]]))
+}
+
+fn most_frequent(counts: Map<str, u64>) -> Option<str> {
+    let best = ""
+    let most = 0u64
+    for reading in counts.keys_view() {
+        if !can_be_a_reading(reading) { continue }
+        let count = counts.get_cloned(reading) ?? 0
+        let is_earlier =
+            std.bytes.cmp(std.bytes.of_str(reading), std.bytes.of_str(best)) == std.Ordering.Less
+        if count > most || count == most && is_earlier {
+            best = reading.clone()
+            most = count
+        }
+    }
+    if most == 0 { .None } else { .Some(best) }
+}
+
+fn readings_of_lone_characters(d: Dictionary) -> Vec<(u32, str)> {
+    let readings = readings_of_short_words(d)
+    let out: Vec<(u32, str)> = []
+    for _ in 0..3 {
+        let counts = count_candidates(readings)
+        for character in counts.keys_view() {
+            let of_character = counts.get_cloned(character) ?? Map.new()
+            if most_frequent(of_character) is .Some(best) {
+                out.push((character, best.clone()))
+                readings.known.insert(character, [best])
+            }
+        }
+    }
+    out.sort_by({ a, b => compare(a.0, b.0) })
+    out
+}
+
+pub fn japanese(mut o: witness.get.file.Out, package: [u8]) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let folder = "ipadic-1.0.0/ipadic/dicdir"
+    let words = dictionary(witness.get.archive.untar(package, "${folder}/sys.dic")?)?
+    put_lone_characters(mut o, words)?
+    let longest = put_words(mut o, words)?
+    let matrix = witness.get.archive.untar(package, "${folder}/matrix.bin")?
+    let _ = checked(matrix, 0, 4, "matrix.bin")?
+    let (left, right) = (word16(matrix, 0), word16(matrix, 2))
+    if matrix.len() != 4 + left * right * 2 { fail bad("matrix.bin") }
+    put_u8(mut o, "ja.matrix", [matrix.len() - 4], matrix.view_of()[4..matrix.len()])?
+    let kinds = witness.get.archive.untar(package, "${folder}/char.bin")?
+    let unknown = dictionary(witness.get.archive.untar(package, "${folder}/unk.dic")?)?
+    put_kinds(mut o, kinds, unknown)?
+    put_i32(mut o, "ja.size", [left.to_i32(), right.to_i32(), longest.to_i32()])?
+}
+
+fn put_lone_characters(mut o: witness.get.file.Out, words: Dictionary) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let lone = readings_of_lone_characters(words)
+    let readings = std.bytes.Bytes.new()
+    for (_, reading) in lone {
+        if reading.len() > READING_BYTES { fail bad(IPADIC) }
+        readings.push_str(reading)
+        for _ in reading.len()..READING_BYTES { readings.push_byte(0) }
+    }
+    let characters: Vec<i32> = [character.to_i32() for (character, _) in lone]
+    put_i32(mut o, "ja.lone.characters", characters)?
+    put_u8(mut o, "ja.lone.readings", [lone.len(), READING_BYTES], readings.view_of())?
+}
+
+fn put_words(mut o: witness.get.file.Out, d: Dictionary) -> u64
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let texts_of_words: Vec<Vec<u8>> = [w.text.clone() for w in d.words]
+    let order = put_key_table(mut o, "ja.word", texts_of_words)?
+    let first: Vec<i32> = [0]
+    let tokens = std.bytes.Bytes.new()
+    let texts = std.bytes.Bytes.new()
+    let place: Map<str, u64> = Map.new()
+    let rows = 0u64
+    let longest = 0u64
+    for i in order {
+        let word = d.words[i]
+        let text = witness.speech.lang.unicode.points(std.text.from_utf8_slice(word.text) ?? "")
+        longest = std.num.max(longest, text.len())
+        for k in word.first..word.first + word.count {
+            let e = d.entry(k)
+            let reading = witness.speech.lang.unicode.text(reading_of(text, d.feature(e)))
+            if !place.contains(reading) {
+                place.insert(reading.clone(), texts.len())
+                texts.push_str(reading)
+            }
+            tokens.push_u16_le(e.left.to_u16())
+            tokens.push_u16_le(e.right.to_u16())
+            tokens.push_u16_le(e.cost.to_u16())
+            tokens.push_u16_le(reading.len().to_u16())
+            tokens.push_u32_le((place.get_cloned(reading) ?? 0).to_u32())
+            rows += 1
+        }
+        first.push(rows.to_i32())
+    }
+    put_i32(mut o, "ja.word.first", first)?
+    put_u8(mut o, "ja.tokens", [tokens.len()], tokens.view_of())?
+    put_u8(mut o, "ja.readings", [texts.len()], texts.view_of())?
+    longest
+}
+
+fn put_kinds(mut o: witness.get.file.Out, file: [u8], unknown: Dictionary) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let count = word32(checked(file, 0, 4, "char.bin")?, 0).to_u64()
+    let names = checked(file, 4, count * KIND_NAME_BYTES, "char.bin")?
+    let bits = checked(file, 4 + names.len(), KINDS_OF_CHARACTERS * 4, "char.bin")?
+    let kinds: Vec<i32> = [word32(bits, 4 * i).cast_signed() for i in 0..KINDS_OF_CHARACTERS]
+    put_i32(mut o, "ja.kinds", kinds)?
+    let begins: Vec<i32> = [0]
+    let tokens: Vec<i32> = []
+    for k in 0..count {
+        let name = names[k * KIND_NAME_BYTES..(k + 1) * KIND_NAME_BYTES].to_vec()
+        while !name.is_empty() && name[name.len() - 1] == 0 { name.truncate(name.len() - 1) }
+        for w in unknown.words {
+            if w.text != name { continue }
+            for i in w.first..w.first + w.count {
+                let e = unknown.entry(i)
+                tokens.push(e.left.to_i32())
+                tokens.push(e.right.to_i32())
+                tokens.push(signed16(e.cost))
+            }
+        }
+        begins.push((tokens.len() / 3).to_i32())
+    }
+    put_i32(mut o, "ja.unknown.first", begins)?
+    o.begin("ja.unknown.tokens", "i32", [tokens.len() / 3, 3])
+    o.put_i32(tokens)?
+}
+
+fn signed16(n: u64) -> i32 {
+    if n > 32767 { n.to_i32() - 65536 } else { n.to_i32() }
+}

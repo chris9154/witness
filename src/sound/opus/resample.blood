@@ -1,0 +1,200 @@
+namespace witness.sound.opus.resample
+
+@derive(Copy)
+enum Way { Copy, Double, Up, Down }
+
+pub struct Resampler {
+    from: u64,
+    delay: u64,
+    way: Way,
+    step: i32,
+    taps: u64,
+    phases: i32,
+    weights: Vec<i32>,
+    filter_state: Vec<i32>,
+    line: Vec<i32>,
+    delayed: Vec<i32>,
+}
+
+const ALL_PASS_WEIGHTS: [[i32; 3]; 2] = [[1746, 14986, -26453], [6854, 25769, -9994]]
+const RATES: [u64; 5] = [8, 12, 16, 24, 48]
+const DELAYS_FROM_8_KHZ: [u64; 5] = [4, 0, 2, 0, 0]
+const DELAYS_FROM_12_KHZ: [u64; 5] = [0, 9, 4, 7, 4]
+const DELAYS_FROM_16_KHZ: [u64; 5] = [0, 3, 12, 7, 7]
+
+fn delay_between(from: u64, to: u64) -> u64 {
+    let delays = if from == 8 {
+        DELAYS_FROM_8_KHZ
+    } else if from == 12 {
+        DELAYS_FROM_12_KHZ
+    } else {
+        DELAYS_FROM_16_KHZ
+    }
+    for i in 0..RATES.len() {
+        if RATES[i] == to { return delays[i] }
+    }
+    0
+}
+
+pub fn Resampler.new(khz: u64, rate: u64) -> Resampler {
+    let to = rate / 1000
+    let s = Resampler {
+        from: khz,
+        delay: delay_between(khz, to),
+        way: .Copy,
+        step: 0,
+        taps: 8,
+        phases: 1,
+        weights: [],
+        filter_state: Vec.filled(6, 0),
+        line: Vec.filled(36, 0),
+        delayed: Vec.filled(48, 0),
+    }
+    if to == 2 * khz {
+        s.way = .Double
+    } else if to > khz {
+        s.way = .Up
+    } else if to < khz {
+        s.way = .Down
+        s.set_downsampling(to)
+    }
+    s.step = step_between(khz, rate, if s.way is .Up { 1 } else { 0 })
+    s
+}
+
+fn Resampler.set_downsampling(mut s: Resampler, to: u64) {
+    if 4 * to == 3 * s.from {
+        s.taps = 18
+        s.phases = 3
+        s.weights = witness.sound.opus.tables.DOWNSAMPLING_3_TO_4[0..].to_vec()
+    } else if 3 * to == 2 * s.from {
+        s.taps = 18
+        s.phases = 2
+        s.weights = witness.sound.opus.tables.DOWNSAMPLING_2_TO_3[0..].to_vec()
+    } else {
+        s.taps = 24
+        s.weights = witness.sound.opus.tables.DOWNSAMPLING_1_TO_2[0..].to_vec()
+    }
+}
+
+@overflow(wrap)
+fn step_between(khz: u64, rate: u64, doublings: i32) -> i32 {
+    let hz = (khz * 1000).to_i32()
+    let step = ((hz << (14 + doublings)) / rate.to_i32()) << 2
+    while witness.sound.opus.fixed.times_q16(step, rate.to_i32()) < hz << doublings { step += 1 }
+    step
+}
+
+pub fn Resampler.run(mut s: Resampler, x: [i32], mut out: Vec<i32>) {
+    let first = s.from - s.delay
+    for i in 0..first { s.delayed[s.delay + i] = x[i] }
+    let head = s.delayed.slice(0, s.from)
+    s.resample_part(head, mut out)
+    s.resample_part(x[first..x.len() - s.delay], mut out)
+    for i in 0..s.delay { s.delayed[i] = x[x.len() - s.delay + i] }
+}
+
+@overflow(wrap)
+fn Resampler.resample_part(mut s: Resampler, x: [i32], mut out: Vec<i32>) {
+    if s.way is .Copy {
+        for v in x { out.push(v) }
+        return
+    }
+    let at = 0u64
+    while at < x.len() {
+        let n = std.num.min(x.len() - at, 10 * s.from)
+        match s.way {
+            .Double => {
+                let both = s.double(x[at..at + n])
+                for v in both { out.push(v) }
+            },
+            .Up => s.upsample(x[at..at + n], mut out),
+            _ => s.downsample(x[at..at + n], mut out),
+        }
+        at += n
+    }
+}
+
+@overflow(wrap)
+fn Resampler.double(mut s: Resampler, x: [i32]) -> Vec<i32> {
+    let out = Vec.with_capacity<i32>(2 * x.len())
+    for v in x {
+        for k in 0..2 {
+            let w = ALL_PASS_WEIGHTS[k]
+            let y = v << 10
+            for i in 0..3 {
+                let was = s.filter_state[3 * k + i]
+                let d = y - was
+                let m = if i == 2 {
+                    d + witness.sound.opus.fixed.times_low_q16(d, w[i])
+                } else {
+                    witness.sound.opus.fixed.times_low_q16(d, w[i])
+                }
+                s.filter_state[3 * k + i] = y + m
+                y = was + m
+            }
+            out.push(witness.sound.opus.fixed.saturate_16(witness.sound.opus.fixed.round_shift(
+                y,
+                10,
+            )))
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+fn Resampler.upsample(mut s: Resampler, x: [i32], mut out: Vec<i32>) {
+    let line = s.line.slice(0, 8)
+    let more = s.double(x)
+    for v in more { line.push(v) }
+    let at = 0i32
+    while at < x.len().to_i32() << 17 {
+        let k = (((at & 0xffff) * 12) >> 16).to_u64()
+        let from = (at >> 16).to_u64()
+        let sum = 0i32
+        for i in 0..4 {
+            sum += line[from + i] * witness.sound.opus.tables.UPSAMPLING[4 * k + i]
+            sum += line[from + 7 - i] * witness.sound.opus.tables.UPSAMPLING[4 * (11 - k) + i]
+        }
+        out.push(witness.sound.opus.fixed.saturate_16(witness.sound.opus.fixed.round_shift(
+            sum,
+            15,
+        )))
+        at += s.step
+    }
+    for i in 0..8 { s.line[i] = line[2 * x.len() + i] }
+}
+
+@overflow(wrap)
+fn Resampler.downsample(mut s: Resampler, x: [i32], mut out: Vec<i32>) {
+    let line = s.line.slice(0, s.taps)
+    for v in x {
+        let y = s.filter_state[0] + (v << 8)
+        line.push(y)
+        let z = y << 2
+        s.filter_state[0] =
+            s.filter_state[1] + witness.sound.opus.fixed.times_low_q16(z, s.weights[0])
+        s.filter_state[1] = witness.sound.opus.fixed.times_low_q16(z, s.weights[1])
+    }
+    let half = s.taps / 2
+    let at = 0i32
+    while at < x.len().to_i32() << 16 {
+        let from = (at >> 16).to_u64()
+        let k = (((at & 0xffff) * s.phases) >> 16).to_u64()
+        let other = s.phases.to_u64() - 1 - k
+        let sum = 0i32
+        for i in 0..half {
+            let a = line[from + i]
+            let b = line[from + s.taps - 1 - i]
+            if s.phases == 1 {
+                sum += witness.sound.opus.fixed.times_low_q16(a + b, s.weights[2 + i])
+            } else {
+                sum += witness.sound.opus.fixed.times_low_q16(a, s.weights[2 + half * k + i])
+                    + witness.sound.opus.fixed.times_low_q16(b, s.weights[2 + half * other + i])
+            }
+        }
+        out.push(witness.sound.opus.fixed.saturate_16(witness.sound.opus.fixed.round_shift(sum, 6)))
+        at += s.step
+    }
+    for i in 0..s.taps { s.line[i] = line[x.len() + i] }
+}

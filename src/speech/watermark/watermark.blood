@@ -1,0 +1,40 @@
+namespace witness.speech.watermark
+
+priv const LOUD: f32 = 0.05
+priv const SAMPLES_AT_ONCE: u64 = 5120
+
+fn loud_frames(spec: [simd<f32, 8>], frames: u64) -> Vec<bool> {
+    let loudness = Vec.with_capacity<f32>(frames)
+    for t in 0..frames {
+        loudness.push(std.simd.f32x8.lane(spec[t / LANES * SPECTRA + LOUDNESS], t % LANES))
+    }
+    let peak = loudness[0]
+    for s in loudness {
+        if s > peak { peak = s }
+    }
+    loudness.map { s => s > peak * LOUD }
+}
+
+fn restore(spec: [simd<f32, 8>], h: [f32], tables: [f32], frames: u64) -> Vec<f32>
+    needs { std.tasks.Tasks }
+{
+    let loud = loud_frames(spec, frames)
+    let waves = Vec.filled(frames * WINDOW, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut waves, LANES * WINDOW) { b, mut out =>
+        synthesise(spec[b * SPECTRA..(b + 1) * SPECTRA], h, loud, tables, b, mut out)
+    }
+    let y = Vec.filled((frames - 1) * HOP, 0.0)
+    std.tasks.par_for_chunks_mut(mut y, SAMPLES_AT_ONCE) { i, mut out =>
+        overlap(waves, tables[WINDOW_AT..TABLES], WINDOW / 2 + i * SAMPLES_AT_ONCE, mut out)
+    }
+    y
+}
+
+pub fn run(samples: [f32], weights: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let tables = weights[0..TABLES]
+    let x = resample(samples, tables, true)
+    let frames = x.len() / HOP + 1
+    let spec = spectra(x, tables, frames)
+    let h = encode(spec, weights, frames)
+    resample(restore(spec, h, tables, frames), tables, false)
+}

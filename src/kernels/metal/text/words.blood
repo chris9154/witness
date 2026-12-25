@@ -1,0 +1,118 @@
+namespace witness.kernels
+
+@derive(Copy)
+struct MslBlock { round: bool, after: u32, other: u32 }
+
+struct Msl {
+    w: Vec<u32>,
+    def: Vec<u32>,
+    builtin: Vec<u32>,
+    fixed: Vec<bool>,
+    push: Vec<u32>,
+    skip: Vec<bool>,
+    blocks: Vec<MslBlock>,
+    lines: Vec<str>,
+    makes: Vec<u32>,
+    glsl: u32,
+    groups: bool,
+    wrong: str,
+}
+
+fn Msl.op(m: Msl, at: u32) -> u32 { m.w[at.to_u64()] & 65535 }
+
+fn Msl.size(m: Msl, at: u32) -> u32 { m.w[at.to_u64()] >> 16 }
+
+fn Msl.word(m: Msl, at: u32, n: u32) -> u32 { m.w[(at + n).to_u64()] }
+
+fn Msl.made_by(m: Msl, id: u32) -> u32 {
+    let at = m.def[id.to_u64()]
+    if at == 0 { 0 } else { m.op(at) }
+}
+
+fn Msl.of(m: Msl, id: u32, n: u32) -> u32 { m.word(m.def[id.to_u64()], n) }
+
+fn Msl.fail_with(mut m: Msl, why: str) -> () {
+    if m.wrong.is_empty() { m.wrong = why.clone() }
+}
+
+fn msl_result(op: u32) -> u32 {
+    if (op >= OP_TYPE_VOID && op <= OP_TYPE_FUNCTION)
+        || op == OP_TYPE_COOPERATIVE_MATRIX_KHR
+        || op == OP_LABEL
+        || op == OP_EXT_INST_IMPORT
+    {
+        1
+    } else if op is OP_EXTENSION
+        | OP_MEMORY_MODEL
+        | OP_ENTRY_POINT
+        | OP_EXECUTION_MODE
+        | OP_CAPABILITY
+        | OP_FUNCTION_END
+        | OP_STORE
+        | OP_DECORATE
+        | OP_MEMBER_DECORATE
+        | OP_BARRIER
+        | OP_COOPERATIVE_MATRIX_STORE_KHR
+        | OP_LOOP_MERGE
+        | OP_SELECTION_MERGE
+        | OP_BRANCH
+        | OP_BRANCH_IF
+        | OP_RETURN {
+        0
+    } else {
+        2
+    }
+}
+
+fn Msl.type_of(m: Msl, t: u32) -> Type {
+    match m.made_by(t) {
+        OP_TYPE_BOOL => BOOL,
+        OP_TYPE_FLOAT => if m.of(t, 2) == 16 { F16 } else { F32 },
+        OP_TYPE_INT => match (m.of(t, 2), m.of(t, 3)) {
+            (8, 1) => I8,
+            (8, _) => U8,
+            (16, 1) => I16,
+            (16, _) => U16,
+            (32, 1) => I32,
+            (32, _) => U32,
+            (_, 1) => I64,
+            _ => U64,
+        },
+        OP_TYPE_VECTOR => {
+            let of = m.type_of(m.of(t, 2))
+            of.by(m.of(t, 3))
+        },
+        OP_TYPE_STRUCT => m.type_of(m.of(t, 2)),
+        OP_TYPE_ARRAY => m.type_of(m.of(t, 2)),
+        _ => U32,
+    }
+}
+
+fn Msl.type_at(m: Msl, id: u32) -> Type { m.type_of(m.of(id, 1)) }
+
+fn Msl.declared(m: Msl, t: u32) -> str {
+    if m.made_by(t) == OP_TYPE_COOPERATIVE_MATRIX_KHR {
+        "simdgroup_${msl_type(m.type_of(m.of(t, 2)))}8x8"
+    } else {
+        msl_type(m.type_of(t))
+    }
+}
+
+fn Msl.known(m: Msl, id: u32) -> Option<u32> {
+    if m.made_by(id) == OP_CONSTANT && m.type_at(id).bytes() <= 4 {
+        .Some(m.of(id, 3))
+    } else {
+        .None
+    }
+}
+
+fn Msl.root(m: Msl, id: u32) -> (u32, u32) {
+    if m.known(id) is .Some(n) { return (0, n) }
+    if m.made_by(id) == OP_I_ADD {
+        if m.known(m.of(id, 4)) is .Some(n) {
+            let (r, k) = m.root(m.of(id, 3))
+            return (r, msl_sum(k, n))
+        }
+    }
+    (id, 0)
+}

@@ -1,0 +1,150 @@
+namespace witness.serve.http
+
+pub const MOST_HEAD_BYTES: u64 = 16384
+const MOST_TEXT_BYTES: u64 = 2097152
+const MOST_UPLOAD_BYTES: u64 = 67108864
+
+pub const SPEECH: str = "/v1/audio/speech"
+
+pub struct Request {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub headers: Vec<(str, str)>,
+    pub body_size: u64,
+    pub takes_chunks: bool,
+}
+
+pub struct Refusal { pub status: u64, pub why: str }
+
+fn malformed(why: str) -> Refusal { Refusal { status: 400, why: why.clone() } }
+
+pub const NEEDS_LENGTH: str = "Say how long the body is"
+const NOT_REPEATABLE: str = "host origin content-length"
+
+fn header(line: str) -> (str, str) fails { Refusal } {
+    let colon = line.find(":") ?? fail malformed("A header without a colon")
+    let name = std.text.lower(line[0..colon])
+    if name.is_empty() || name.contains(" ") || name.contains("\t") {
+        fail malformed("A header without a name")
+    }
+    (name, line[colon + 1..line.len()].trim())
+}
+
+pub fn parse(head: str) -> Request fails { Refusal } {
+    let lines = head.split("\r\n")
+    let first = lines[0].split(" ")
+    let version = first[first.len() - 1].clone()
+    let known_version = version == "HTTP/1.1" || version == "HTTP/1.0"
+    if first.len() != 3 || !known_version || !first[1].starts_with("/") {
+        fail malformed("This is not a request")
+    }
+    let target = first[1].clone()
+    let path_end = target.find("?") ?? target.len()
+    let r = Request {
+        method: first[0].clone(),
+        path: target[0..path_end].clone(),
+        query: target[std.num.min(path_end + 1, target.len())..target.len()].clone(),
+        headers: [],
+        body_size: 0,
+        takes_chunks: version != "HTTP/1.0",
+    }
+    for line in lines[1..] {
+        let (name, value) = header(line)?
+        if name == "transfer-encoding" { fail Refusal { status: 411, why: NEEDS_LENGTH } }
+        if NOT_REPEATABLE.split(" ").contains(name) && !r.header(name).is_empty() {
+            fail malformed("${name} comes twice")
+        }
+        if name == "content-length" {
+            if !witness.serve.is_digits(value) { fail malformed("Content-Length is not a number") }
+            r.body_size =
+                std.num.parse_u64(value) ?? fail malformed("Content-Length is not a number")
+        }
+        r.headers.push((name, value))
+    }
+    r
+}
+
+pub fn Request.header(r: Request, name: str) -> str {
+    for h in r.headers {
+        if h.0 == name { return h.1.clone() }
+    }
+    ""
+}
+
+pub fn Request.is_foreign(r: Request, port: u16) -> Option<str> {
+    let host = std.text.lower(r.header("host"))
+    if host != "127.0.0.1:${port}" && host != "localhost:${port}" {
+        return .Some("This server is for http://127.0.0.1:${port} only")
+    }
+    let origin = std.text.lower(r.header("origin"))
+    let other_page: Option<str> = .Some("Another page must not use this server")
+    if !origin.is_empty() && origin != "http://${host}" { return other_page }
+    if r.method == "GET" && r.path == "/" { return .None }
+    let site = r.header("sec-fetch-site")
+    if !site.is_empty() && site != "same-origin" && site != "none" { return other_page }
+    if r.method != "GET" && origin.is_empty() && r.path != SPEECH {
+        return .Some("Origin is missing")
+    }
+    .None
+}
+
+const BYTES_PER_MIB: u64 = 1048576
+
+fn up_to(bytes: u64) -> str { "Up to ${bytes / BYTES_PER_MIB} MiB are fine" }
+
+fn Request.size_limit(r: Request) -> (u64, str) {
+    match "${r.method} ${r.path}" {
+        "POST /api/takes" | "POST /v1/audio/speech" =>
+            (MOST_TEXT_BYTES, "This text is too long for one time. ${up_to(MOST_TEXT_BYTES)}"),
+        "POST /api/voices" | "POST /api/conversions" =>
+            (MOST_UPLOAD_BYTES, "This recording is too large. ${up_to(MOST_UPLOAD_BYTES)}"),
+        _ => (0, "Nothing is sent to this address"),
+    }
+}
+
+pub fn Request.is_too_large(r: Request) -> Option<str> {
+    let (most, why) = r.size_limit()
+    if r.body_size > most { .Some(why) } else { .None }
+}
+
+pub fn Request.lacks_length(r: Request) -> bool {
+    r.size_limit().0 > 0 && r.header("content-length").is_empty()
+}
+
+pub fn Request.parameter(r: Request, name: str) -> str {
+    let value = ""
+    for part in r.query.split("&") {
+        if part.starts_with("${name}=") {
+            std.enc.push_percent_decode_lossy(mut value, part[name.len() + 1..part.len()])
+            return value
+        }
+    }
+    value
+}
+
+fn reason(status: u64) -> str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        _ => "Internal Server Error",
+    }
+}
+
+const FIXED_HEADERS: str = "Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\n"
+
+pub fn answer_head(status: u64, kind: str, body_size: Option<u64>, more_headers: str = "") -> str {
+    let size = match body_size {
+        .Some(n) => "Content-Length: ${n}",
+        .None => "Transfer-Encoding: chunked",
+    }
+    "HTTP/1.1 ${status} ${reason(status)}\r\nContent-Type: ${kind}\r\n${size}\r\n${FIXED_HEADERS}${more_headers}\r\n"
+}

@@ -1,0 +1,77 @@
+namespace witness.device.expect
+
+pub fn turbo_t3(p: witness.pack.Pack, size: witness.speech.turbo.t3.Size) -> ()
+    fails { witness.pack.PackError }
+{
+    need(p, "t3.speaker", "f32", [size.dim / 32, 64, 32, 4])?
+    need(p, "t3.speech_emb", "f32", [witness.speech.turbo.t3.VOCAB, size.dim])?
+    need(p, "t3.positions", "f32", [witness.speech.turbo.t3.POSITIONS, size.dim])?
+    need(p, "t3.speaker_bias", "f32", [size.dim])?
+    let bytes = size.layer_floats() * 4
+    need(p, "t3.layer.0", "f32", [size.layer_floats()])?
+    let first = p.tensors[p.find("t3.layer.0")?].offset
+    for i in 0..size.layers {
+        need(p, "t3.layer.${i}", "f32", [size.layer_floats()])?
+        if p.tensors[p.find("t3.layer.${i}")?].offset != first + i * bytes {
+            fail bad(p, "the layers are not in one piece")
+        }
+    }
+    need(p, "t3.tail", "f32", [size.tail_floats()])?
+    let there = p.tensors[p.find("t3.speaker_bias")?].offset
+    for n in ["t3.speaker", "t3.speech_emb", "t3.positions"] {
+        if p.tensors[p.find(n)?].offset > there {
+            fail bad(p, "${n} comes after t3.speaker_bias, but T3 starts when that one has arrived")
+        }
+    }
+    if p.tensors[p.find("t3.tail")?].offset < first {
+        fail bad(p, "t3.tail comes before the layers")
+    }
+}
+
+pub fn turbo_small(p: witness.pack.Pack, size: witness.speech.turbo.t3.Size) -> ()
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    if !p.has("t3.small.format")
+        || p.read_bytes("t3.small.format")?.into_str_lossy() != witness.get.small.GPT
+    {
+        fail bad(p, "it is not in the format of this program")
+    }
+    let m = witness.cpu.turbo.MATRICES
+    need(p, "t3.small.bits", "u8", [size.layers, m])?
+    let bits = [b.to_u64() for b in p.read_bytes("t3.small.bits")?.view_of()]
+    for i in 0..bits.len() {
+        if !witness.cpu.t3.has_product(bits[i]) {
+            fail bad(p, "this program cannot read how many bits a weight has in layer ${i / m}")
+        }
+    }
+    let end = p.tensors[p.find("t3.small.0")?].offset
+    for i in 0..size.layers + 1 {
+        need(p, "t3.small.${i}", "u8", [
+            if i == size.layers {
+                witness.cpu.turbo.small_tail(size.dim)
+            } else {
+                witness.cpu.turbo.small_layer(size.dim, bits[i * m..i * m + m])
+            },
+        ])?
+        let t = p.tensors[p.find("t3.small.${i}")?]
+        if t.offset < end || t.offset > end + 65536 {
+            fail bad(p, "the layers do not follow each other")
+        }
+        end = t.offset + t.bytes
+    }
+}
+
+pub fn turbo_words(p: witness.pack.Pack, size: witness.speech.turbo.t3.Size) -> ()
+    fails { witness.pack.PackError }
+{
+    need(p, "t3.text_emb", "f32", [witness.speech.turbo.t3.TEXT_VOCAB, size.dim])?
+}
+
+pub fn turbo_voice(p: witness.pack.Pack) -> ()
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    need(p, "window.400", "f32", [400])?
+    finite(p, "window.400")?
+}

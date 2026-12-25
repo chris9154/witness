@@ -1,0 +1,334 @@
+namespace witness.speech.lang.chinese
+
+const TAGS: u64 = 5
+const WORD_BEGINNING_TAGS: u64 = 2
+const SHORTEST_WORD: u64 = 2
+const LONGEST_WORD: u64 = 6
+const WORD_LENGTHS: u64 = LONGEST_WORD - SHORTEST_WORD + 1
+const MOST_WORDS_JOINED: u64 = 7
+const CANGJIE_KEYS: u64 = 8
+
+pub struct Tables {
+    priv features: witness.speech.lang.data.Words,
+    priv weights: witness.speech.lang.data.Table,
+    priv start: witness.speech.lang.data.Table,
+    priv edges: witness.speech.lang.data.Table,
+    priv known_words: witness.speech.lang.data.Words,
+    priv joined_words: witness.speech.lang.data.Words,
+    priv characters: witness.speech.lang.data.Table,
+    priv codes: witness.speech.lang.data.Table,
+}
+
+pub fn tables(p: witness.pack.Pack) -> Tables fails { witness.pack.PackError } {
+    let features = witness.speech.lang.data.words(p, "zh.feature")?
+    let characters = witness.speech.lang.data.table(p, "zh.cangjie.characters", "i32", 1)?
+    let weight_bytes = features.count() * TAGS * 8
+    let code_bytes = characters.bytes / 4 * CANGJIE_KEYS
+    Tables {
+        features: features,
+        weights: witness.speech.lang.data.exactly(p, "zh.feature.weights", "u8", weight_bytes)?,
+        start: witness.speech.lang.data.exactly(p, "zh.start", "u8", TAGS * 8)?,
+        edges: witness.speech.lang.data.exactly(p, "zh.edges", "u8", TAGS * TAGS * 8)?,
+        known_words: witness.speech.lang.data.words(p, "zh.word")?,
+        joined_words: witness.speech.lang.data.words(p, "zh.merge")?,
+        characters: characters,
+        codes: witness.speech.lang.data.exactly(p, "zh.cangjie.codes", "u8", code_bytes)?,
+    }
+}
+
+struct Encoded { bytes: Vec<u8>, starts: Vec<u64> }
+
+fn encoded(piece: [u32], encode: (mut str, u32) -> ()) -> Encoded {
+    let s = ""
+    let starts: Vec<u64> = Vec.with_capacity(piece.len() + 1)
+    for c in piece {
+        starts.push(s.len())
+        encode(mut s, c)
+    }
+    starts.push(s.len())
+    Encoded { bytes: std.bytes.of_str(s), starts: move starts }
+}
+
+fn Encoded.count(e: Encoded) -> u64 { e.starts.len() - 1 }
+
+fn Encoded.part(e: Encoded, from: u64, end: u64) -> [u8] {
+    e.bytes.view_of()[e.starts[from]..e.starts[end]]
+}
+
+priv const WIDE_ZERO: u32 = 0xFF10
+priv const WIDE_NINE: u32 = 0xFF19
+priv const WIDE_CAPITAL_A: u32 = 0xFF21
+priv const WIDE_CAPITAL_Z: u32 = 0xFF3A
+priv const WIDE_SMALL_A: u32 = 0xFF41
+priv const WIDE_SMALL_J: u32 = 0xFF4A
+priv const WIDE_SMALL_Z: u32 = 0xFF5A
+
+fn is_number(c: u32) -> bool {
+    c >= '0' && c <= '9'
+        || c >= WIDE_ZERO && c <= WIDE_NINE
+        || witness.speech.lang.unicode.is_one_of("％几二三四五六七八九十千万亿兆零", c)
+}
+
+fn is_wide_letter(c: u32) -> bool {
+    c >= WIDE_CAPITAL_A && c <= WIDE_CAPITAL_Z
+        || c >= WIDE_SMALL_A && c <= WIDE_SMALL_Z && c != WIDE_SMALL_J
+        || witness.speech.lang.unicode.is_one_of("／・－", c)
+}
+
+fn push_class(mut s: str, c: u32) -> () {
+    if is_number(c) {
+        s.push("**Num")
+    } else if is_wide_letter(c) {
+        s.push("**Letter")
+    } else if witness.speech.lang.unicode.is_one_of("-._,|/*:", c) {
+        s.push("&")
+    } else {
+        std.text.push_scalar(mut s, c)
+    }
+}
+
+fn hash_of(bytes: [u8]) -> std.hash.Fnv64 {
+    let h = std.hash.Fnv64.new()
+    h.update(bytes)
+    h
+}
+
+struct Piece { text: Encoded, is_word: Vec<bool> }
+
+fn classified(d: [u8], t: Tables, piece: [u32]) -> Piece
+    fails { witness.speech.lang.data.Damaged }
+{
+    let text = encoded(piece) { s, c => push_class(mut s, c) }
+    let n = piece.len()
+    let is_word: Vec<bool> = Vec.filled(n * WORD_LENGTHS, false)
+    for from in 0..n {
+        for length in SHORTEST_WORD..=std.num.min(LONGEST_WORD, n - from) {
+            is_word[from * WORD_LENGTHS + length - SHORTEST_WORD] =
+                t.known_words.find(d, hash_of(text.part(from, from + length)))?.is_some()
+        }
+    }
+    Piece { text: move text, is_word: move is_word }
+}
+
+fn Piece.begins_word(p: Piece, from: u64, length: u64) -> bool {
+    p.is_word[from * WORD_LENGTHS + length - SHORTEST_WORD]
+}
+
+fn Piece.ends_word(p: Piece, end: u64, length: u64) -> bool {
+    end >= length && p.begins_word(end - length, length)
+}
+
+fn longest_first() -> [u64; 5] { [6, 5, 4, 3, 2] }
+
+fn add_feature(
+    d: [u8],
+    t: Tables,
+    mut score: [f64; 5],
+    head: str,
+    left: [u8],
+    between: str,
+    right: [u8],
+) -> ()
+    fails { witness.speech.lang.data.Damaged }
+{
+    let h = hash_of(std.bytes.of_str(head))
+    h.update(left)
+    h.update(std.bytes.of_str(between))
+    h.update(right)
+    let .Some(feature) = t.features.find(d, h)? else { return () }
+    for tag in 0..TAGS { score[tag] = score[tag] + t.weights.f64(d, feature * TAGS + tag)? }
+}
+
+fn Piece.add_character_features(p: Piece, d: [u8], t: Tables, mut score: [f64; 5], i: u64) -> ()
+    fails { witness.speech.lang.data.Damaged }
+{
+    let n = p.text.count()
+    let none = p.text.part(i, i)
+    let here = p.text.part(i, i + 1)
+    add_feature(d, t, mut score, "c.", here, "", none)?
+    if i > 0 {
+        let before = p.text.part(i - 1, i)
+        add_feature(d, t, mut score, "c-1.", before, "", none)?
+        add_feature(d, t, mut score, "c-1c.", before, ".", here)?
+    }
+    if i + 1 < n {
+        let next = p.text.part(i + 1, i + 2)
+        add_feature(d, t, mut score, "c1.", next, "", none)?
+        add_feature(d, t, mut score, "cc1.", here, ".", next)?
+    }
+    if i > 1 {
+        let far = p.text.part(i - 2, i - 1)
+        add_feature(d, t, mut score, "c-2.", far, "", none)?
+        add_feature(d, t, mut score, "c-2c-1.", far, ".", p.text.part(i - 1, i))?
+    }
+    if i + 2 < n { add_feature(d, t, mut score, "c2.", p.text.part(i + 2, i + 3), "", none)? }
+}
+
+fn Piece.add_word_features(p: Piece, d: [u8], t: Tables, mut score: [f64; 5], i: u64) -> ()
+    fails { witness.speech.lang.data.Damaged }
+{
+    let none = p.text.part(i, i)
+    for length in longest_first() {
+        if p.ends_word(i + 1, length) {
+            add_feature(d, t, mut score, "w-1.", p.text.part(i + 1 - length, i + 1), "", none)?
+        }
+    }
+    for length in longest_first() {
+        if p.begins_word(i, length) {
+            add_feature(d, t, mut score, "w1.", p.text.part(i, i + length), "", none)?
+        }
+    }
+}
+
+fn Piece.add_word_pairs(
+    p: Piece,
+    d: [u8],
+    t: Tables,
+    mut score: [f64; 5],
+    head: str,
+    seam: u64,
+) -> ()
+    fails { witness.speech.lang.data.Damaged }
+{
+    if seam == p.text.count() { return () }
+    for left in longest_first() {
+        if !p.ends_word(seam, left) { continue }
+        for right in longest_first() {
+            if p.begins_word(seam, right) {
+                add_feature(
+                    d,
+                    t,
+                    mut score,
+                    head,
+                    p.text.part(seam - left, seam),
+                    "*",
+                    p.text.part(seam, seam + right),
+                )?
+            }
+        }
+    }
+}
+
+fn Piece.scores(p: Piece, d: [u8], t: Tables) -> Vec<f64>
+    fails { witness.speech.lang.data.Damaged }
+{
+    let scores: Vec<f64> = Vec.with_capacity(p.text.count() * TAGS)
+    for i in 0..p.text.count() {
+        let score = [0.0f64; 5]
+        for tag in 0..TAGS { score[tag] = t.start.f64(d, tag)? }
+        p.add_character_features(d, t, mut score, i)?
+        p.add_word_features(d, t, mut score, i)?
+        p.add_word_pairs(d, t, mut score, "ww.l.", i)?
+        p.add_word_pairs(d, t, mut score, "ww.r.", i + 1)?
+        for s in score { scores.push(s) }
+    }
+    scores
+}
+
+fn word_beginnings(d: [u8], t: Tables, scores: Vec<f64>) -> Vec<u64>
+    fails { witness.speech.lang.data.Damaged }
+{
+    let n = scores.len() / TAGS
+    let best = scores.clone()
+    let next: Vec<u64> = Vec.filled(n * TAGS, 0)
+    for back in 1..n {
+        let i = n - 1 - back
+        for tag in 0..TAGS {
+            let top = 0.0f64
+            for after in 0..TAGS {
+                let s = best[(i + 1) * TAGS + after]
+                    + scores[i * TAGS + tag]
+                    + t.edges.f64(d, tag * TAGS + after)?
+                if after == 0 || s >= top {
+                    top = s
+                    next[i * TAGS + tag] = after
+                }
+            }
+            best[i * TAGS + tag] = top
+        }
+    }
+    let tag = 0u64
+    for other in 1..TAGS {
+        if best[tag] < best[other] { tag = other }
+    }
+    let out: Vec<u64> = [0]
+    for i in 1..n {
+        tag = next[(i - 1) * TAGS + tag]
+        if tag < WORD_BEGINNING_TAGS { out.push(i) }
+    }
+    out
+}
+
+fn is_joined_word(d: [u8], t: Tables, text: Encoded, from: u64, end: u64) -> bool
+    fails { witness.speech.lang.data.Damaged }
+{
+    t.joined_words.find(d, hash_of(text.part(from, end)))?.is_some()
+}
+
+fn join_words(d: [u8], t: Tables, piece: [u32], mut bounds: Vec<u64>) -> ()
+    fails { witness.speech.lang.data.Damaged }
+{
+    let text = encoded(piece) { s, c => std.text.push_scalar(mut s, c) }
+    for shorter in 0..MOST_WORDS_JOINED - 1 {
+        let count = MOST_WORDS_JOINED - shorter
+        let i = 0u64
+        while i + count < bounds.len() {
+            if is_joined_word(d, t, text, bounds[i], bounds[i + count])? {
+                let each_is_word = true
+                for k in i..i + count {
+                    each_is_word =
+                        each_is_word && is_joined_word(d, t, text, bounds[k], bounds[k + 1])?
+                }
+                if !each_is_word {
+                    for _ in 1..count { let _ = bounds.remove(i + 1) ?? break }
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn spell(d: [u8], t: Tables, mut out: str, c: u32) -> ()
+    fails { witness.speech.lang.data.Damaged }
+{
+    if c >= 128 && t.characters.find_character(d, c)? is .Some(i) {
+        for key in t.codes.slice(d, i * CANGJIE_KEYS, CANGJIE_KEYS)? {
+            if key != 0 {
+                out.push("[cj_")
+                std.text.push_scalar(mut out, key.to_u32())
+                out.push("]")
+            }
+        }
+        out.push("[cj_.]")
+    } else {
+        std.text.push_scalar(mut out, c)
+    }
+}
+
+fn spell_words(d: [u8], t: Tables, mut out: str, piece: [u32]) -> ()
+    fails { witness.speech.lang.data.Damaged }
+{
+    let bounds = word_beginnings(d, t, classified(d, t, piece)?.scores(d, t)?)?
+    bounds.push(piece.len())
+    join_words(d, t, piece, mut bounds)?
+    for k in 1..bounds.len() {
+        if !out.is_empty() { out.push(" ") }
+        for c in piece[bounds[k - 1]..bounds[k]] { spell(d, t, mut out, c)? }
+    }
+}
+
+pub fn convert(d: [u8], t: Tables, s: [u32]) -> str fails { witness.speech.lang.data.Damaged } {
+    let out = ""
+    let at = 0u64
+    while at < s.len() {
+        if witness.speech.lang.unicode.is_space(s[at]) {
+            at = at + 1
+            continue
+        }
+        let end = at
+        while end < s.len() && !witness.speech.lang.unicode.is_space(s[end]) { end = end + 1 }
+        spell_words(d, t, mut out, s[at..end])?
+        at = end
+    }
+    out
+}

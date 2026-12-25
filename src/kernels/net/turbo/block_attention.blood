@@ -1,0 +1,118 @@
+namespace witness.kernels
+
+@derive(Copy)
+priv struct TurboBlock {
+    cache: TurboCache,
+    row: V,
+    head: V,
+    first_position: V,
+    length: V,
+}
+
+fn turbo_attend_block(
+    can: Can,
+    name: str,
+    s: TurboSize,
+    tokens: i32,
+    most_positions: i32,
+    positions_in_one_pass: i32,
+) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let out = k.arg(F32)
+    let q = k.table(F32)
+    let (voice, kv) = (k.table(F32), k.table(F32))
+    let (place, list) = (k.table(I32), k.table(I32))
+    let c = TurboCache {
+        size: s,
+        voice: voice,
+        kv: kv,
+        voice_cap: k.arg_i32(),
+        cap: k.arg_i32(),
+        shared: k.arg_i32(),
+    }
+    let weights = k.shared(F32, (tokens * positions_in_one_pass).to_u32())
+    let spots = k.shared(F32, 128)
+    let (groups, h) = (16 / tokens, k.group_y())
+    let b = k.at(list, k.div(k.group_x(), k.i(groups)))
+    let t0 = k.times(k.rem(k.group_x(), k.i(groups)), tokens)
+    let token0 = k.add(k.times(b, 16), t0)
+    let row = k.at(place, k.times(token0, 2))
+    let first = k.at(place, k.plus(k.times(token0, 2), 1))
+    k.leave_if(k.eq(row, k.i(TURBO_NONE)))
+    let count = k.i(0)
+    for t in 0..tokens {
+        let who = k.at(place, k.times(k.plus(token0, t), 2))
+        count = k.pick(k.ne(who, k.i(TURBO_NONE)), k.i(t + 1), count)
+    }
+    let length = k.add(first, count)
+    k.leave_if(k.gt(length, k.i(most_positions)))
+    let pad = k.and(k.plus(length, 31), k.i(-32))
+    let blocks = k.shr(pad, k.i(5))
+    let whole = k.le(pad, k.i(positions_in_one_pass))
+    let block = TurboBlock { cache: c, row: row, head: h, first_position: first, length: length }
+    let queries = [
+        k.skip(q, k.add(k.times(k.plus(token0, t), s.dim), k.times(h, 64)))
+        for t in 0..tokens
+    ]
+    let held = k.turbo_hold(queries[0], s.dim, tokens)
+    k.loop_to(k.i(0), k.pick(whole, k.i(1), k.i(2)), 1) { k, turn =>
+        let r = token_rows(mut k, weights, spots, blocks, whole, turn, tokens)
+        let tops = turbo_block_scores(mut k, r, block, queries, held)
+        let highest = highest_of_tokens(mut k, tops, r.spots)
+        change_weights(mut k, r) { k, t, score => k.exp(k.sub(score, highest[t])) }
+        let sums = sums_of_tokens(mut k, r)
+        change_weights(mut k, r) { k, t, weight => k.div(weight, sums[t]) }
+        let four = k.times(k.shr(k.team(), k.i(1)), 4)
+        k.when(k.both(k.lt(four, k.i(tokens)), row_is_here(mut k, r, four))) { k =>
+            let to = turbo_result_of(mut k, out, s, b, h, k.add(t0, four))
+            turbo_block_values(mut k, r, block, four, to)
+        }
+        k.wait()
+    }
+    k.done()
+}
+
+priv fn turbo_block_scores(
+    mut k: Kernel,
+    r: TokenRows,
+    b: TurboBlock,
+    queries: Vec<Ptr>,
+    held: Vec<V>,
+) -> Vec<Var> {
+    let (lane, least) = (k.lane(), k.turbo_none())
+    let own = k.times(lane, 4)
+    let half = queries.len() / 2
+    let tops = [k.var(least) for _ in queries]
+    t3_team_rounds(mut k, r.blocks) { k, block =>
+        let key = k.turbo_keys(k.turbo_block(b.cache, b.row, b.head, block, false), own)
+        let score = k.turbo_scores(key, queries, held)
+        let position = k.add(k.times(block, 32), lane)
+        for t in 0..tops.len() {
+            let hidden = k.gt(position, k.plus(b.first_position, t.to_i32()))
+            let v = k.pick(hidden, least, score[t])
+            k.when(r.halves[t / half]) { k =>
+                k.put(r.weights, k.add(r.starts[t], position), v)
+                k.set(tops[t], k.max(k.get(tops[t]), v))
+            }
+        }
+    }
+    tops
+}
+
+priv fn turbo_block_values(
+    mut k: Kernel,
+    r: TokenRows,
+    b: TurboBlock,
+    first_token: V,
+    to: Ptr,
+) -> () {
+    let d = k.add(k.times(k.and(k.team(), k.i(1)), 32), k.lane())
+    let rows = [row_start(mut k, r, k.plus(first_token, t)) for t in 0i32..4]
+    let a = [k.var(k.f(0.0)) for _ in 0i32..4]
+    k.loop_to(k.i(0), r.blocks, 1) { k, block =>
+        let values = k.turbo_block(b.cache, b.row, b.head, block, true)
+        k.turbo_mix(a, r.weights, rows, values, d, k.times(block, 32), b.length)
+    }
+    let at = turbo_result_at(mut k, d)
+    for t in 0i32..4 { k.put(to, k.plus(at, t * 4), k.get(a[t.to_u64()])) }
+}

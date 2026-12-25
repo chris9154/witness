@@ -1,0 +1,25 @@
+namespace witness.speech.voice
+
+priv fn sound(n: u64) -> witness.sound.recording.Recording {
+    witness.sound.recording.Recording {
+        rate: 24000,
+        samples: [((i * i * 31 + i * 17) % 2003).to_f32() / 2003.0 - 0.5 for i in 0..n],
+    }
+}
+
+test "Turbo's way: loudness and length of a recording" {
+    let english = hear(sound(400000))?
+    let plain = hear(sound(400000), witness.speech.turbo.way(false))?
+    let loud = hear(sound(400000), witness.speech.turbo.way(true))?
+    assert english.prompt == 96000 && plain.prompt == 240000 && loud.prompt == 240000
+    assert plain.wav24 == english.wav24 && plain.wav16 == english.wav16
+    let by = witness.speech.turbo.loudness.gain(plain.wav24) ?? 1.0
+    assert by < 0.2 && loud.wav24 == [x * by for x in plain.wav24]
+    assert loud.wav16 == witness.sound.resample.resample(loud.wav24, 24000, 16000)
+    let why = try {
+        let _ = hear(sound(120000), witness.speech.turbo.way(true))?
+        ""
+    } catch { VoiceError { msg } => msg }
+    assert why == "this model needs one longer than 5 seconds"
+    let _ = hear(sound(120001), witness.speech.turbo.way(true))?
+}

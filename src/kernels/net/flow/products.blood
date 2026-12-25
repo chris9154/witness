@@ -1,0 +1,242 @@
+namespace witness.kernels
+
+const FLOW_THREADS: u32 = 64
+
+fn flow_team_block(mut k: Kernel) -> V {
+    let team = k.team()
+    k.add(k.times(k.group_x(), 2), team)
+}
+
+priv const FLOW_TEAM_COLUMNS: i32 = 16
+priv const FLOW_CHANNEL_BYTES: u64 = 128
+
+fn flow_weight_row(mut k: Kernel, p: Ptr) -> Vec<V> {
+    let v = k.at_many(p, k.i(0), 16)
+    [k.part(v, c) for c in 0u32..16]
+}
+
+priv fn flow_zeros(mut k: Kernel) -> Vec<Var> { [k.var(k.f(0.0)) for _ in 0u32..16] }
+
+priv fn flow_channel(mut k: Kernel, x: Ptr, channel: V) -> Ptr { k.skip(x, k.times(channel, 32)) }
+
+priv fn flow_accumulate(mut k: Kernel, acc: Vec<Var>, x: Ptr, w: Ptr, from: V, to: V) -> () {
+    let lane = k.lane()
+    let x_from = flow_channel(mut k, x, from)
+    let w_from = k.skip(w, k.times(from, FLOW_TEAM_COLUMNS))
+    let (x_walk, w_walk) = (k.walk(x_from), k.walk(w_from))
+    k.loop_to(from, to, 4) { k, _ =>
+        let (here, weights) = (k.walked(x, x_walk), k.walked(w, w_walk))
+        let v = [k.at(k.skip_bytes(here, u * FLOW_CHANNEL_BYTES), lane) for u in 0..4]
+        let s = [flow_weight_row(mut k, k.skip_bytes(weights, u * 64)) for u in 0..4]
+        for u in 0..4 {
+            for c in 0..16 { k.set(acc[c], k.fma(s[u][c], v[u], k.get(acc[c]))) }
+        }
+        let (x_next, w_next) =
+            (k.skip_bytes(here, 4 * FLOW_CHANNEL_BYTES), k.skip_bytes(weights, 256))
+        k.set(x_walk, scalar(x_next.id, U64))
+        k.set(w_walk, scalar(w_next.id, U64))
+    }
+}
+
+fn flow_linear(mut k: Kernel, x: Ptr, w: Ptr, inputs: V, column: V) -> Vec<V> {
+    let from = k.skip(w, k.mul(column, inputs))
+    let o = product_order(mut k, inputs, column, k.i(12))
+    let acc = flow_zeros(mut k)
+    flow_accumulate(mut k, acc, x, from, o.start, o.main)
+    flow_accumulate(mut k, acc, x, from, k.i(0), o.start)
+    flow_accumulate(mut k, acc, x, from, o.main, inputs)
+    [k.get(a) for a in acc]
+}
+
+priv struct FlowTaps {
+    x: Ptr,
+    at: Vec<V>,
+    there: Vec<V>,
+    before: Option<Ptr>,
+    early: Vec<V>,
+    near: Vec<V>,
+}
+
+priv fn FlowTaps.load(
+    t: FlowTaps,
+    mut k: Kernel,
+    channel: V,
+    tap: u64,
+    edge: bool,
+    more: u64 = 0,
+) -> V {
+    let v = k.at(
+        k.skip_bytes(flow_channel(mut k, t.x, channel), more * FLOW_CHANNEL_BYTES), t.at[tap]
+    )
+    if !edge { return v }
+    v = k.pick(t.there[tap], v, k.f(0.0))
+    if t.before is .Some(b) {
+        let o = k.at(
+            k.skip_bytes(flow_channel(mut k, b, channel), more * FLOW_CHANNEL_BYTES), t.near[tap]
+        )
+        v = k.pick(t.early[tap], o, v)
+    }
+    v
+}
+
+priv fn flow_conv_one(
+    mut k: Kernel,
+    acc: Vec<Var>,
+    t: FlowTaps,
+    w: Ptr,
+    width: i32,
+    edge: bool,
+    j: V,
+) -> () {
+    let channel = k.div(j, k.i(width))
+    let tap = k.rem(j, k.i(width))
+    let some = FlowTaps {
+        x: t.x,
+        at: [t.at[0]],
+        there: [t.there[0]],
+        before: t.before,
+        early: [t.early[0]],
+        near: [t.near[0]],
+    }
+    for i in 1..width.to_u64() {
+        let q = k.eq(tap, k.i(i.to_i32()))
+        some.at[0] = k.pick(q, t.at[i], some.at[0])
+        some.there[0] = k.pick(q, t.there[i], some.there[0])
+        some.early[0] = k.pick(q, t.early[i], some.early[0])
+        some.near[0] = k.pick(q, t.near[i], some.near[0])
+    }
+    let v = some.load(mut k, channel, 0, edge)
+    let s = flow_weight_row(mut k, k.skip(w, k.times(j, FLOW_TEAM_COLUMNS)))
+    for c in 0..16 { k.set(acc[c], k.fma(s[c], v, k.get(acc[c]))) }
+}
+
+priv fn flow_conv_run(
+    mut k: Kernel,
+    acc: Vec<Var>,
+    t: FlowTaps,
+    w: Ptr,
+    width: i32,
+    edge: bool,
+    from: V,
+    to: V,
+) -> () {
+    if width == 1 {
+        k.loop_to(from, to, 4) { k, j =>
+            let v = [t.load(mut k, j, 0, edge, u) for u in 0..4]
+            let weights = k.skip(w, k.times(j, FLOW_TEAM_COLUMNS))
+            let s = [flow_weight_row(mut k, k.skip_bytes(weights, u * 64)) for u in 0..4]
+            for u in 0..4 {
+                for c in 0..16 { k.set(acc[c], k.fma(s[u][c], v[u], k.get(acc[c]))) }
+            }
+        }
+        return ()
+    }
+    let first = k.div(k.plus(from, width - 1), k.i(width))
+    let last = k.max(k.div(to, k.i(width)), first)
+    k.loop_to(from, k.min(k.times(first, width), to), 1) { k, j =>
+        flow_conv_one(mut k, acc, t, w, width, edge, j)
+    }
+    k.loop_to(first, last, 1) { k, channel =>
+        let v = [t.load(mut k, channel, u, edge) for u in 0..width.to_u64()]
+        let weights = k.skip(w, k.times(channel, width * FLOW_TEAM_COLUMNS))
+        let s = [flow_weight_row(mut k, k.skip_bytes(weights, u * 64)) for u in 0..width.to_u64()]
+        for u in 0..width.to_u64() {
+            for c in 0..16 { k.set(acc[c], k.fma(s[u][c], v[u], k.get(acc[c]))) }
+        }
+    }
+    k.loop_to(k.max(k.times(last, width), from), to, 1) { k, j =>
+        flow_conv_one(mut k, acc, t, w, width, edge, j)
+    }
+}
+
+priv fn flow_conv_all(
+    mut k: Kernel,
+    acc: Vec<Var>,
+    t: FlowTaps,
+    w: Ptr,
+    width: i32,
+    edge: bool,
+    o: ProductOrder,
+    all: V,
+) -> () {
+    let none = k.i(0)
+    flow_conv_run(mut k, acc, t, w, width, edge, o.start, o.main)
+    flow_conv_run(mut k, acc, t, w, width, edge, none, o.start)
+    flow_conv_run(mut k, acc, t, w, width, edge, o.main, all)
+}
+
+fn flow_conv(
+    mut k: Kernel,
+    x: Ptr,
+    channels: V,
+    w: Ptr,
+    width: i32,
+    inputs: V,
+    column: V,
+    tile: V,
+    frames: V,
+    pad: i32,
+    twice: bool = false,
+    before: Option<Ptr> = .None,
+) -> Vec<V> {
+    let from = k.skip(w, k.times(k.mul(column, inputs), width))
+    let all = k.times(inputs, width)
+    let first = k.times(tile, 32)
+    let o = product_order(mut k, all, first, k.i(8))
+    let tile_before: Option<Ptr> = if before is .Some(b) {
+        let there = k.is_there(b)
+        Option.Some(k.pick_at(there, b, x))
+    } else {
+        Option.None
+    }
+    let t = FlowTaps { x: x, at: [], there: [], before: tile_before, early: [], near: [] }
+    for j in 0..width {
+        let f = k.plus(k.add(first, k.lane()), j - pad)
+        let early = k.lt(f, k.i(0))
+        let there = k.both(k.isnt(early), k.lt(f, frames))
+        let g = k.pick(there, f, k.i(0))
+        if twice { g = k.shr(g, k.i(1)) }
+        t.at.push(k.add(k.times(k.mul(k.shr(g, k.i(5)), channels), 32), k.and(g, k.i(31))))
+        t.there.push(there)
+        t.early.push(early)
+        t.near.push(k.and(f, k.i(31)))
+    }
+    let acc = flow_zeros(mut k)
+    let without = FlowTaps {
+        x: t.x,
+        at: t.at.clone(),
+        there: t.there.clone(),
+        before: .None,
+        early: t.early.clone(),
+        near: t.near.clone(),
+    }
+    let edge = k.either(
+        k.lt(k.plus(first, -pad), k.i(0)), k.ge(k.plus(first, 31 + width - 1 - pad), frames)
+    )
+    k.when_else(edge, { k =>
+        if before is .Some(b) {
+            k.when_else(k.both(k.is_there(b), k.lt(k.plus(first, -pad), k.i(0))), { k =>
+                flow_conv_all(mut k, acc, t, from, width, true, o, all)
+            }) { k => flow_conv_all(mut k, acc, without, from, width, true, o, all) }
+        } else {
+            flow_conv_all(mut k, acc, without, from, width, true, o, all)
+        }
+    }) { k => flow_conv_all(mut k, acc, without, from, width, false, o, all) }
+    [k.get(a) for a in acc]
+}
+
+fn flow_columns(mut k: Kernel, y: Ptr, tile: V, channels: V, column: V) -> Ptr {
+    k.skip(y, k.times(k.add(k.mul(tile, channels), column), 32))
+}
+
+fn flow_put(mut k: Kernel, y: Ptr, v: Vec<V>) -> () {
+    let lane = k.lane()
+    for c in 0..16 { k.put(k.skip_bytes(y, c * FLOW_CHANNEL_BYTES), lane, v[c]) }
+}
+
+fn flow_get(mut k: Kernel, x: Ptr) -> Vec<V> {
+    let lane = k.lane()
+    [k.at(k.skip_bytes(x, c * FLOW_CHANNEL_BYTES), lane) for c in 0..16]
+}
+
+fn flow_plus(mut k: Kernel, a: Vec<V>, b: Vec<V>) -> Vec<V> { [k.add(a[c], b[c]) for c in 0..16] }

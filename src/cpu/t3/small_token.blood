@@ -1,0 +1,59 @@
+namespace witness.cpu.t3
+
+priv const MOST_DOUBTFUL: u64 = 4
+
+fn small_sample(a: witness.cpu.raw.Words, room: u64, size: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let step = a.int(ARG_STEP)
+    if float(a.int(ARG_TAIL)) > 0.0 { rank(a, room) }
+    sample(a, room, size)
+    let token = witness.cpu.raw.read_u32(a.ptr(ARG_TOKENS) + step * 4).to_u64()
+    write(room, 1)
+        .read(a.ptr(ARG_LOGITS), VOCAB)
+        .run(witness.cpu.raw.Raw.entry(doubt_body, b"\0", NOTHING), [
+            a.ptr(ARG_SEED),
+            step,
+            token,
+            a.int(ARG_MIN_P),
+        ])
+    let state = a.ptr(ARG_STATE)
+    let doubt = std.f32.from_bits(witness.cpu.raw.read_u32(state + MOST_DOUBTFUL))
+        + std.f32.from_bits(witness.cpu.raw.read_u32(room))
+    let close = doubt > std.f32.from_bits(a.int(ARG_CLOSE_LIMIT).to_u32())
+    witness.cpu.raw.write_u32(
+        state + MOST_DOUBTFUL, (if close { 0 } else { std.f32.to_bits(doubt).to_u64() }).to_u32()
+    )
+    if !close { return }
+    let n = witness.cpu.raw.read_u32(state + CLOSE_COUNT_AT).to_u64()
+    if n < MOST_CLOSE_STEPS {
+        witness.cpu.raw.write_u32(state + CLOSE_STEPS_AT + n * 4, step.to_u32())
+    }
+    witness.cpu.raw.write_u32(state + CLOSE_COUNT_AT, (n + 1).to_u32())
+}
+
+priv const DOUBT_POWER: f32 = 15.0
+
+fn closeness(z: [f32], i: u64, p: [u64]) -> f32 {
+    z[i] - witness.cpu.math.log(c(witness.cpu.math.attention.sampling_noise(p[0], p[1], i))).lane(0)
+}
+
+fn doubt_body(mut out: [f32], z: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (token, min_p_bits) = (p[2], p[3])
+    let top = std.f32.NEG_INFINITY
+    for i in 0..z.len() { top = std.f32.max(top, z[i]) }
+    let cut = top + witness.cpu.math.log(c(std.f32.max(float(min_p_bits), 0.0001))).lane(0)
+    let won = closeness(z, token, p)
+    let sum = 1.0f32
+    for i in 0..z.len() {
+        if z[i] >= cut && i != token {
+            sum = sum
+                + witness.cpu.math.exp_native(c(std.f32.max(
+                    DOUBT_POWER * (closeness(z, i, p) - won),
+                    -80.0,
+                )))
+                    .lane(0)
+        }
+    }
+    out[0] = witness.cpu.math.log(c(sum)).lane(0)
+}

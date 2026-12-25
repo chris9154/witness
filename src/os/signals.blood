@@ -1,0 +1,97 @@
+namespace witness.os
+
+@derive(Copy)
+pub struct Held { pub before: u64, pub watch: u64 }
+
+pub const INT: i32 = 2
+pub const TERM: i32 = 15
+
+priv const HUP: i32 = 1
+priv const QUIT: i32 = 3
+priv const STOP_SIGNALS: [i32; 4] = [HUP, INT, QUIT, TERM]
+priv const ALL_BUT_FAULTS: u64 = if std.os.linux() {
+    18446744073709550343
+} else {
+    18446744073709547783
+}
+priv const BLOCK: i32 = if std.os.linux() { 0 } else { 1 }
+priv const SET_MASK: i32 = if std.os.linux() { 2 } else { 3 }
+priv const IGNORED: u64 = 1
+
+pub fn signal_name(signal: i32) -> str {
+    match signal {
+        HUP => "SIGHUP",
+        INT => "SIGINT",
+        QUIT => "SIGQUIT",
+        TERM => "SIGTERM",
+        _ => "signal ${signal}",
+    }
+}
+
+priv fn bit(signal: i32) -> u64 { 1u64 << (signal - 1).to_u64() }
+
+priv fn cannot_hold(what: str, code: i32) -> witness.os.Refused {
+    witness.os.Refused {
+        why: "Cannot hold back signals: ${what} failed (${code}). Without that the GPU is not used",
+        code: witness.os.NO_SIGNALS,
+    }
+}
+
+priv fn hold() -> Held needs { Libc } fails { witness.os.Refused } {
+    if std.os.target() is .Windows { hold_console()? } else { hold_posix_signals()? }
+}
+
+priv fn hold_posix_signals() -> Held needs { Libc } fails { witness.os.Refused } {
+    let set = [0u64; 16]
+    set[0] = ALL_BUT_FAULTS
+    let before = block(set)?
+    errdefer { restore(before) }
+    let now = block([0; 16])?
+    let watch = 0u64
+    for signal in STOP_SIGNALS {
+        if now & bit(signal) == 0 { fail cannot_hold("holding ${signal_name(signal)}", 0) }
+        if !is_ignored(signal)? { watch |= bit(signal) }
+    }
+    let pending = [0u64; 16]
+    let code = Libc.sigpending(mut pending)
+    if code != 0 { fail cannot_hold("sigpending", code) }
+    Held { before, watch }
+}
+
+priv fn block(set: [u64; 16]) -> u64 needs { Libc } fails { witness.os.Refused } {
+    let before = [0u64; 16]
+    let code = Libc.sigmask(BLOCK, set, mut before)
+    if code != 0 { fail cannot_hold("pthread_sigmask", code) }
+    before[0]
+}
+
+priv fn restore(mask: u64) -> () needs { Libc } {
+    let set = [0u64; 16]
+    set[0] = mask
+    let replaced = [0u64; 16]
+    let _ = Libc.sigmask(SET_MASK, set, mut replaced)
+}
+
+priv fn is_ignored(signal: i32) -> bool needs { Libc } fails { witness.os.Refused } {
+    let action = [0u64; 32]
+    let code = Libc.sigaction(signal, 0, mut action)
+    if code != 0 { fail cannot_hold("sigaction(${signal_name(signal)})", code) }
+    action[0] == IGNORED
+}
+
+priv fn pending(held: Held) -> i32 needs { Libc } {
+    if std.os.target() is .Windows {
+        told(held)
+    } else {
+        let set = [0u64; 16]
+        if Libc.sigpending(mut set) != 0 { return -1 }
+        for signal in STOP_SIGNALS {
+            if set[0] & held.watch & bit(signal) != 0 { return signal }
+        }
+        0
+    }
+}
+
+priv fn let_go(held: Held) -> () needs { Libc } {
+    if std.os.target() is .Windows { let_console(held) } else { restore(held.before) }
+}

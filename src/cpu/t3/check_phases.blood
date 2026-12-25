@@ -1,0 +1,390 @@
+namespace witness.cpu.t3
+
+@inline(always)
+fn chain_place(i: u64, k: u64) -> u64 { i / 4 % 16 * (k / 16) + i / 64 * 4 + i % 4 }
+
+fn halves_of_pairs(pairs: u64) -> u64 { std.num.min(pairs, 2) }
+
+@derive(Copy)
+struct BlockPairs { from: u64, to: u64 }
+
+fn half_of(pairs: u64, h: u64) -> BlockPairs {
+    let n = halves_of_pairs(pairs)
+    BlockPairs { from: h * pairs / n, to: (h + 1) * pairs / n }
+}
+
+@derive(Copy)
+struct Step { there: bool, row: u64, i: u64 }
+
+fn step_of(u: u64, l: u64, blocks: u64, count: u64) -> Step {
+    let b = 2 * u + l / 16
+    let i = b % blocks * 16 + l % 16
+    Step { there: i < count, row: b / blocks, i: i }
+}
+
+fn unpack_places(to: u64, w: Lines, k: u64, panels: u64) -> () needs { witness.cpu.raw.Raw } {
+    let n = (k - 1 + (k - 1) / w.run * w.gap) * w.pitch + panels * 16
+    write(to, panels * k * 16)
+        .read(w.at, n)
+        .run(witness.cpu.raw.Raw.entry(ordered_body, b"\0", NOTHING), [
+            k, panels, w.pitch, w.run, w.gap,
+        ])
+}
+
+@overflow(wrap)
+fn ordered_body(mut out: [f32], w: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (k, panels, pitch, run, gap) = (p[0], p[1], p[2], p[3], p[4])
+    for i in 0..k {
+        let from = (i + i / run * gap) * pitch
+        let to = chain_place(i, k)
+        for q in 0..panels {
+            for l in [0u64, 8] {
+                at(w, from + q * 16 + l).store_slice(mut out, (q * k + to) * 16 + l)
+            }
+        }
+    }
+}
+
+fn sixteen_chains(x: u64, w: u64, k: u64, panels: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let n = k / 16
+    for t in 0..16 {
+        let to = if t == 0 { room } else { room + SCRATCH_AT }
+        witness.cpu.product.product(
+            to,
+            x + t * n * 128,
+            w + t * n * 64,
+            16,
+            16 * k,
+            panels,
+            witness.cpu.product.Order { k: n, start: 0, main: n },
+        )
+        if t > 0 {
+            write(room, panels * 512)
+                .read(to, panels * 512)
+                .run(witness.cpu.raw.Raw.entry(add_body, b"\0", NOTHING), [])
+        }
+    }
+}
+
+fn check_embed(a: witness.cpu.raw.Words, block: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let embedded = a.ptr(0)
+    let drafted = a.ptr(2)
+    let token_vectors = a.ptr(4)
+    let place_vectors = a.ptr(6)
+    let first_step = a.int(8)
+    let step_count = a.int(9)
+    let blocks = a.int(10)
+    for i in block * 16..block * 16 + 16 {
+        for r in 0..2 {
+            let to = embedded + (r * blocks * 16 + i) * 4096
+            if i >= step_count {
+                witness.cpu.raw.clear(to, DIM)
+                continue
+            }
+            let step = first_step + i
+            let token = witness.cpu.raw.read_u32(drafted + (step - 1) * 4).to_u64()
+            witness.cpu.raw.sum(to, token_vectors + token * 4096, place_vectors + step * 4096, DIM)
+        }
+    }
+}
+
+fn check_norm(a: witness.cpu.raw.Words, u: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let normed = a.ptr(0)
+    let x = a.ptr(2)
+    let weight = a.ptr(4)
+    for l in 0..32 {
+        write(normed + u * 131072 + l * 4, 32737)
+            .read(x + (u * 32 + l) * 4096, DIM)
+            .read(weight, DIM)
+            .run(witness.cpu.raw.Raw.entry(check_norm_body, b"\0", NOTHING), [])
+    }
+}
+
+fn check_norm_body(mut out: [f32], x: [f32], w: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let scale = scale_of(x)
+    for i in 0..x.len() { out[chain_place(i, 1024) * 32] = w[i] * (x[i] * scale) }
+}
+
+fn check_qkv(a: witness.cpu.raw.Words, pairs: u64, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let layer = a.ptr(0)
+    let normed = a.ptr(2)
+    let queries = a.ptr(4)
+    let cache = a.ptr(6)
+    let angles = a.ptr(8)
+    let cap = a.int(10)
+    let first_position = a.int(11)
+    let step_count = a.int(12)
+    let blocks = a.int(13)
+    let h = unit % 16
+    unpack_places(
+        room + UNPACKED_AT,
+        Lines { at: layer + (QKV_AT + h * 196608) * 4, pitch: 192, run: DIM, gap: 0 },
+        DIM,
+        12,
+    )
+    let some = half_of(pairs, unit / 16)
+    for u in some.from..some.to {
+        sixteen_chains(pair(normed, u, DIM), room + UNPACKED_AT, DIM, 12, room)
+        let q = span(pair(queries, u, DIM) + h * 8192, 2048)
+        let sums = span(room, 6144)
+        for l in 0..32 {
+            let s = step_of(u, l, blocks, step_count)
+            let pos = first_position + s.i
+            let rope = if s.there { span(angles + pos * 256, 64) } else { none() }
+            write_span(q)
+                .read_span(sums)
+                .read_span(rope)
+                .run(witness.cpu.raw.Raw.entry(pre_turn_body, b"\0", NOTHING), [0, 32, l, l])
+            if !s.there { continue }
+            write(cache_k(cache, cap, h, s.row) + pos / 32 * 8192, 2048)
+                .read_span(sums)
+                .read_span(rope)
+                .run(witness.cpu.raw.Raw.entry(pre_turn_body, b"\0", NOTHING), [2, 32, pos % 32, l])
+            write(cache_v(cache, cap, h, s.row) + pos * 256, 64)
+                .read_span(sums)
+                .run(witness.cpu.raw.Raw.entry(pre_value_body, b"\0", NOTHING), [l])
+        }
+    }
+}
+
+fn check_attention(a: witness.cpu.raw.Words, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let heard = a.ptr(0)
+    let queries = a.ptr(2)
+    let cache = a.ptr(4)
+    let cap = a.int(6)
+    let first_position = a.int(7)
+    let step_count = a.int(8)
+    let blocks = a.int(9)
+    let u = unit / 16
+    let h = unit % 16
+    let e = room + WIDE_AT
+    let ends: [[u64; 32]; 2] = [[0; 32]; 2]
+    let length = [0u64, 0]
+    for l in 0..32 {
+        let s = step_of(u, l, blocks, step_count)
+        if s.there {
+            ends[s.row][l] = first_position + s.i + 1
+            length[s.row] = std.num.max(length[s.row], ends[s.row][l])
+        }
+    }
+    let to = span(pair(heard, u, DIM), 32768)
+    for l in 0..32 {
+        if ends[0][l] + ends[1][l] == 0 {
+            write_span(to).run(witness.cpu.raw.Raw.entry(heads_body, b"\0", NOTHING), [h, l])
+        }
+    }
+    for r in 0..2 {
+        if length[r] == 0 { continue }
+        let tiles = (length[r] + 31) / 32
+        witness.cpu.product.products(
+            e,
+            pair(queries, u, DIM) + h * 8192,
+            cache_k(cache, cap, h, r),
+            32,
+            16,
+            2,
+            tiles,
+            2048,
+            witness.cpu.product.Order { k: 64, start: 0, main: 64 },
+        )
+        write(e, tiles * 1024).run(witness.cpu.raw.Raw.entry(mask_body, b"\0", NOTHING), ends[r])
+        write(e, tiles * 1024).run(
+            witness.cpu.raw.Raw.entry(witness.cpu.flow.short_softmax_body, b"\0", NOTHING),
+            [tiles * 32],
+        )
+        witness.cpu.product.product(
+            room,
+            e,
+            cache_v(cache, cap, h, r),
+            64,
+            16,
+            4,
+            witness.cpu.product.Order { k: length[r], start: 0, main: length[r] },
+        )
+        for l in 0..32 {
+            if ends[r][l] > 0 {
+                write_span(to)
+                    .read(room, 2048)
+                    .run(witness.cpu.raw.Raw.entry(heads_body, b"\0", NOTHING), [h, l])
+            }
+        }
+    }
+}
+
+fn heads_body(mut out: [f32], v: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (head, lane) = (p[0], p[1])
+    for i in 0..64 {
+        out[chain_place(head * 64 + i, 1024) * 32 + lane] = if v.len() == 0 {
+            0.0
+        } else {
+            v[i * 32 + lane]
+        }
+    }
+}
+
+fn check_add(
+    a: witness.cpu.raw.Words,
+    pairs: u64,
+    unit: u64,
+    room: u64,
+    k: u64,
+    run: u64,
+    from: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let layer = a.ptr(0)
+    let input = a.ptr(2)
+    let x = a.ptr(4)
+    let strip = unit % 16
+    unpack_places(
+        room + UNPACKED_AT,
+        Lines {
+            at: layer + (from + strip / 4 * run * 256 + strip % 4 * 64) * 4,
+            pitch: 256,
+            run: run,
+            gap: 3 * run,
+        },
+        k,
+        4,
+    )
+    let some = half_of(pairs, unit / 16)
+    for u in some.from..some.to {
+        sixteen_chains(pair(input, u, k), room + UNPACKED_AT, k, 4, room)
+        for l in 0..32 {
+            write(x + ((u * 32 + l) * DIM + strip * 64) * 4, 64)
+                .read(room, 2048)
+                .run(witness.cpu.raw.Raw.entry(add_lane_body, b"\0", NOTHING), [l])
+        }
+    }
+}
+
+fn check_expand(a: witness.cpu.raw.Words, pairs: u64, slice: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let layer = a.ptr(0)
+    let normed = a.ptr(2)
+    let hidden = a.ptr(4)
+    unpack_places(
+        room + UNPACKED_AT,
+        Lines { at: layer + (GATE_UP_AT + slice * 262144) * 4, pitch: 256, run: DIM, gap: 0 },
+        DIM,
+        16,
+    )
+    for u in 0..pairs {
+        sixteen_chains(pair(normed, u, DIM), room + UNPACKED_AT, DIM, 16, room)
+        write(pair(hidden, u, 4096), 131072)
+            .read(room, 8192)
+            .run(witness.cpu.raw.Raw.entry(check_gate_body, b"\0", NOTHING), [slice * 128])
+    }
+}
+
+fn check_gate_body(mut out: [f32], v: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let first_value = p[0]
+    for i in 0..128 {
+        let g = (i / 4 * 8 + i % 4) * 32
+        let to = chain_place(first_value + i, 4096) * 32
+        let gate: [f32; 32] = [0.0; 32]
+        witness.cpu.math.silus(mut gate, v[g..g + 32], [])
+        for l in 0..32 { out[to + l] = gate[l] * v[g + 128 + l] }
+    }
+}
+
+fn check_logits(a: witness.cpu.raw.Words, pairs: u64, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let strips = a.ptr(0)
+    let last_outputs = a.ptr(2)
+    let normed = a.ptr(4)
+    let logit_rows = a.ptr(6)
+    let first_step = a.int(8)
+    let step_count = a.int(9)
+    let blocks = a.int(10)
+    if unit < 32 {
+        unpack_places(
+            room + UNPACKED_AT,
+            Lines { at: strips + unit * 1048576, pitch: 256, run: DIM, gap: 0 },
+            DIM,
+            16,
+        )
+    }
+    let n = if unit < 32 { 256 } else { 2 }
+    for u in 0..pairs {
+        if unit < 32 {
+            sixteen_chains(pair(normed, u, DIM), room + UNPACKED_AT, DIM, 16, room)
+        } else {
+            write(room, 64)
+                .read(last_outputs, 2048)
+                .read(pair(normed, u, DIM), 32768)
+                .run(witness.cpu.raw.Raw.entry(check_tail_body, b"\0", NOTHING), [])
+        }
+        for l in 0..32 {
+            let s = step_of(u, l, blocks, step_count)
+            if s.there {
+                write(
+                    logit_rows.wrapping_add(
+                        (((first_step + s.i) * 2 + s.row) * VOCAB + unit * 256) * 4
+                    ),
+                    n,
+                )
+                    .read(room, n * 32)
+                    .run(witness.cpu.raw.Raw.entry(lane_out_body, b"\0", NOTHING), [l])
+            }
+        }
+    }
+}
+
+fn lane_out_body(mut out: [f32], v: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let lane = p[0]
+    for i in 0..out.len() { out[i] = v[i * 32 + lane] }
+}
+
+fn check_tail_body(mut out: [f32], w: [f32], x: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for o in 0..2 {
+        for q in 0..4 {
+            let sum = c(0.0)
+            for t in 0..16 {
+                let s = c(0.0)
+                for j in 0..64 {
+                    s = fma(
+                        c(w[(j / 4 * 64 + t * 4 + j % 4) * 2 + o]),
+                        at(x, (t * 64 + j) * 32 + q * 8),
+                        s,
+                    )
+                }
+                sum = if t == 0 { s } else { sum + s }
+            }
+            sum.store_slice(mut out, o * 32 + q * 8)
+        }
+    }
+}
+
+fn check_sample(a: witness.cpu.raw.Words, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    if a.ptr(ARG_STEP_LOGITS) != 0 {
+        process_logits(
+            a, 0, VOCAB, a.ptr(ARG_STEP_LOGITS).wrapping_add(a.int(ARG_STEP) * 2 * VOCAB * 4)
+        )
+        if float(a.int(ARG_TAIL)) > 0.0 { return }
+    }
+    sample(a, room, 4)
+}
+
+fn resume(a: witness.cpu.raw.Words, size: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let step = a.int(ARG_STEP)
+    let token = witness.cpu.raw.read_u32(a.ptr(ARG_TOKENS) + (step - 1) * 4).to_u64()
+    let (emb, pos) = (
+        floats(a.ptr(ARG_TOKEN_VECTORS) + token * DIM * size, DIM, room, size),
+        floats(a.ptr(ARG_PLACE_VECTORS) + step * DIM * size, DIM, room + 4096, size),
+    )
+    for r in 0..2 { witness.cpu.raw.sum(a.ptr(ARG_INPUT) + r * 4096, emb, pos, DIM) }
+    witness.cpu.raw.clear(a.ptr(ARG_STATE), 128)
+    witness.cpu.raw.write_u32(a.ptr(ARG_STATE) + NEXT_STEP_AT, step.to_u32())
+}

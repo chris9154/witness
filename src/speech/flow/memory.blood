@@ -1,0 +1,229 @@
+namespace witness.speech.flow
+
+pub const SPARE_BYTES: u64 = 12800
+
+priv const TWIN: u64 = 3072
+
+priv const TWIN_HEADS: u64 = 3072
+pub const TWIN_BYTES: u64 = (TWIN + TWIN_HEADS) * 4
+priv const PARTS: u64 = 8
+priv const TIMES: u64 = MOST_STEPS * 1024
+const RESNETS: u64 = 14
+
+@derive(Copy)
+struct Estimator {
+    frames: u64,
+    tiles: u64,
+    batch: u64,
+    x: witness.device.DevPtr,
+    join: witness.device.DevPtr,
+    hidden: witness.device.DevPtr,
+    normed: witness.device.DevPtr,
+    q: witness.device.DevPtr,
+    k: witness.device.DevPtr,
+    v: witness.device.DevPtr,
+    others: [witness.device.DevPtr; 3],
+    attended: witness.device.DevPtr,
+    wide: witness.device.DevPtr,
+    a: witness.device.DevPtr,
+    b: witness.device.DevPtr,
+    dt: witness.device.DevPtr,
+    times: witness.device.DevPtr,
+    kept: VoiceCache = VoiceCache {},
+    keeping: bool = false,
+    kept_tiles: u64 = 0,
+    parts: Parts = Parts {},
+    bare: witness.device.DevPtr = witness.device.DevPtr { raw: 0 },
+    answers: witness.device.DevPtr = witness.device.DevPtr { raw: 0 },
+    earlier_asks: u64 = 0,
+    pairs: bool = false,
+    recorded: u64 = 0,
+    twin: witness.device.DevPtr = witness.device.DevPtr { raw: 0 },
+}
+
+@derive(Copy)
+struct Part { behind: u64 = 0, tiles: u64 = 0, frames: u64 = 0 }
+
+@derive(Copy)
+struct Parts { many: u64 = 0, at: [Part; 4] = [Part {}, Part {}, Part {}, Part {}] }
+
+priv fn parts_of(v: Vec<Part>) -> Parts {
+    let p = Parts { many: v.len() }
+    for i in 0..v.len() { p.at[i] = v[i] }
+    p
+}
+
+fn Estimator.each(s: Estimator) -> Vec<Part> {
+    if s.parts.many == 0 {
+        [Part { behind: 0, tiles: s.tiles, frames: s.frames }]
+    } else {
+        [s.parts.at[i] for i in 0..s.parts.many]
+    }
+}
+
+fn Estimator.asked(s: Estimator) -> u64 {
+    if s.pairs { s.batch } else { 1 }
+}
+
+fn Estimator.twin_of(s: Estimator) -> Estimator {
+    let t = s
+    let (tile, all) = (s.tiles * 128, (s.kept_tiles + s.tiles) * 128)
+    t.join = s.twin
+    t.hidden = t.join.add(512 * tile)
+    t.normed = t.hidden.add(256 * tile)
+    t.attended = t.normed.add(256 * tile)
+    t.wide = t.attended.add(512 * tile)
+    t.a = t.wide.add(1024 * tile)
+    t.b = t.a.add(256 * tile)
+    t.q = t.b.add(256 * tile)
+    t.k = t.q.add(512 * all)
+    t.v = t.k.add(512 * all)
+    t.others = [t.v.add(512 * all), t.v.add(1024 * all), t.v.add(1536 * all)]
+    t
+}
+
+fn Estimator.before(s: Estimator, n: u64) -> witness.device.DevPtr {
+    if n == 0 { return s.x }
+    match n % 5 {
+        1 | 3 => s.a,
+        2 | 4 => s.b,
+        _ => if n == 5 {
+            s.skip()
+        } else if n == 65 {
+            s.join
+        } else if n == 70 {
+            s.a
+        } else {
+            s.b
+        },
+    }
+}
+
+fn Estimator.skip(s: Estimator) -> witness.device.DevPtr { s.join.add(256 * 128) }
+
+fn Estimator.seen(s: Estimator, away: u64) -> Estimator {
+    Estimator {
+        frames: s.frames,
+        tiles: s.tiles,
+        batch: s.batch,
+        x: s.x.moved(away),
+        q: s.q.moved(away),
+        k: s.k.moved(away),
+        v: s.v.moved(away),
+        others: [s.others[0].moved(away), s.others[1].moved(away), s.others[2].moved(away)],
+        attended: s.attended.moved(away),
+        wide: s.wide.moved(away),
+        join: s.join.moved(away),
+        hidden: s.hidden.moved(away),
+        normed: s.normed.moved(away),
+        a: s.a.moved(away),
+        b: s.b.moved(away),
+        dt: s.dt.moved(away),
+        times: s.times.moved(away),
+        kept: VoiceCache { at: s.kept.at.moved(away), ..s.kept },
+        keeping: s.keeping,
+        kept_tiles: s.kept_tiles,
+        bare: s.bare.moved(away),
+        answers: s.answers.moved(away),
+        recorded: s.recorded,
+    }
+}
+
+priv fn memory(
+    gpu: witness.device.Device,
+    m: Flow,
+    frames: u64,
+    kept: VoiceCache = VoiceCache {},
+    apart: bool = false,
+) -> Estimator
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let l = Layout {
+        frames: frames,
+        kept: kept,
+        has_others: gpu.kind.joins() || apart,
+        has_twin: gpu.kind.pairs() && m.way.has_pairs(),
+        pairs: m.way.in_pairs(gpu),
+    }
+    if l.pairs {
+        let bytes = m.way.estimator_bytes(l)
+        let mark = gpu.mark()
+        let at: Option<witness.device.DevPtr> = try {
+            .Some(gpu.alloc(bytes + SPARE_BESIDE_PAIRS)?)
+        } catch {
+            witness.device.Error { .. } => .None,
+        }
+        gpu.reset(mark)
+        if at is .None { l.pairs = false }
+    }
+    let s = witness.device.Space.at(gpu.alloc(m.way.estimator_bytes(l))?)
+    m.way.estimator_in(mut s, l)
+}
+
+priv const SPARE_BESIDE_PAIRS: u64 = 1048576
+
+@derive(Copy)
+struct Layout {
+    frames: u64,
+    kept: VoiceCache = VoiceCache {},
+    has_others: bool = false,
+    has_twin: bool = false,
+    pairs: bool = false,
+}
+
+fn Solver.estimator_bytes(w: Solver, l: Layout) -> u64 {
+    let s = witness.device.Space.counting()
+    let _ = w.estimator_in(mut s, l)
+    s.used
+}
+
+fn tile_bytes(tiles: u64, channels: u64) -> u64 { tiles * channels * 128 }
+
+priv fn Solver.estimator_in(w: Solver, mut s: witness.device.Space, l: Layout) -> Estimator {
+    let tiles = tiles_of(l.frames)
+    let batch = if l.pairs { 2 } else { w.passes }
+    let both_halves = batch * tiles
+    let with_voice = both_halves + if l.pairs { 2 * l.kept.tiles } else { l.kept.tiles }
+    let e = Estimator {
+        frames: l.frames,
+        tiles: tiles,
+        batch: w.passes,
+        pairs: l.pairs,
+        kept: l.kept,
+        kept_tiles: l.kept.tiles,
+        x: s.take(tile_bytes(both_halves, 320)),
+        join: s.take(tile_bytes(both_halves, 512)),
+        hidden: s.take(tile_bytes(both_halves, 256)),
+        normed: s.take(tile_bytes(both_halves, 256)),
+        q: s.take(tile_bytes(with_voice, 512)),
+        k: s.take(tile_bytes(with_voice, 512)),
+        v: s.take(tile_bytes(with_voice, 512)),
+        others: [witness.device.DevPtr.null(); 3],
+        attended: s.take(tile_bytes(both_halves, 512)),
+        wide: s.take(tile_bytes(both_halves, 1024)),
+        a: s.take(tile_bytes(both_halves, 256)),
+        b: s.take(tile_bytes(both_halves, 256)),
+        dt: s.take(TIMES / 256),
+        times: if l.kept.tiles > 0 { l.kept.times() } else { s.take(RESNETS * TIMES) },
+    }
+    if w.tabled() {
+        e.bare = if l.pairs {
+            e.x.add(tile_bytes(tiles, 320))
+        } else {
+            s.take(tile_bytes(tiles, 320))
+        }
+        e.answers = s.take(tile_bytes((1 + w.asks()) * tiles, 80))
+        if l.has_twin { e.twin = s.take((TWIN * tiles + TWIN_HEADS * with_voice) * 128) }
+    }
+    e.others = if l.has_others {
+        [
+            s.take(tile_bytes(with_voice, 512)),
+            s.take(tile_bytes(with_voice, 512)),
+            s.take(tile_bytes(with_voice, 512)),
+        ]
+    } else {
+        [e.q, e.k, e.v]
+    }
+    e
+}

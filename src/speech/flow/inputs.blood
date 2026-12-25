@@ -1,0 +1,188 @@
+namespace witness.speech.flow
+
+fn Solver.time_bytes(w: Solver) -> u64 {
+    let s = witness.device.Space.counting()
+    let _ = w.times_in(mut s)
+    s.used
+}
+
+priv fn Solver.times_in(
+    w: Solver,
+    mut s: witness.device.Space,
+) -> (witness.device.DevPtr, witness.device.DevPtr, witness.device.DevPtr) {
+    let ends = if w.mean { 2 } else { 1 }
+    (s.take(tile_bytes(ends, 320)), s.take(tile_bytes(ends, 1024)), s.take(tile_bytes(ends, 1024)))
+}
+
+fn embed_times(gpu: witness.device.Device, m: Flow, s: Estimator) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let ends = if m.way.mean { 2 } else { 1 }
+    let place = witness.device.Space.at(gpu.alloc(m.way.time_bytes())?)
+    let (waves320, hidden, time) = m.way.times_in(mut place)
+    let a = witness.device.Args.with_capacity(56)
+    a.ptr(waves320)
+    if m.way.mean || m.way.tabled() {
+        for i in 0..MOST_STEPS + 1 {
+            a.f32(if i < m.way.times.len() { m.way.times[i] } else { 0.0 })
+        }
+        a.int(m.way.steps())
+        waves(gpu, m.k.mean_times, ends, 1, a)?
+    } else {
+        a.ptr(s.dt)
+        waves(gpu, m.k.time_table, 1, 1, a)?
+    }
+    linear(gpu, m, hidden, waves320, m.w.time1, 320, 1024, SILU, 0, ends)?
+    let last = if m.way.mean { PLAIN } else { MISH }
+    linear(gpu, m, time, hidden, m.w.time2, 1024, 1024, last, 0, ends)?
+    let embedding = time
+    if m.way.mean {
+        let mixer = Layer { w: m.w.mixer, b: witness.device.DevPtr.null() }
+        linear(gpu, m, hidden, time, mixer, 2048, 1024, MISH, 0, 1)?
+        embedding = hidden
+    }
+    for i in 0..RESNETS {
+        let own = s.times.add(i * TIMES)
+        let layer = m.w.resnets[i].time
+        linear(gpu, m, own, embedding, layer, 1024, 256, PLAIN, m.way.steps(), 1)?
+    }
+}
+
+fn noise_and_times(
+    gpu: witness.device.Device,
+    m: Flow,
+    s: Estimator,
+    voice: Voice,
+    mu: witness.device.DevPtr,
+    spoken: u64,
+    seed: u64,
+    offset: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if s.kept_tiles == 0 { embed_times(gpu, m, s)? }
+    if m.way.tabled() {
+        return tabled_start(
+            gpu,
+            m,
+            s,
+            Part { behind: 0, tiles: s.tiles, frames: s.frames },
+            voice,
+            mu,
+            voice.mel_frames + frames_of(m, voice, spoken),
+            seed,
+            offset,
+        )?
+    }
+    if m.way.keeps {
+        let n = frames_of(m, voice, spoken)
+        return start(gpu, m, s, voice, mu, 32 * s.kept_tiles, n, n, seed, offset)?
+    }
+    input(
+        gpu,
+        m,
+        s,
+        Part { behind: 0, tiles: s.tiles, frames: s.frames },
+        voice,
+        mu,
+        spoken,
+        seed,
+        offset,
+    )?
+}
+
+priv fn input(
+    gpu: witness.device.Device,
+    m: Flow,
+    s: Estimator,
+    p: Part,
+    voice: Voice,
+    mu: witness.device.DevPtr,
+    spoken: u64,
+    seed: u64,
+    offset: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(80)
+    a.ptr(s.x.add(p.behind * 320 * 128))
+    a.ptr(mu)
+    a.ptr(voice.speaker)
+    a.ptr(voice.mel)
+    a.u64(seed)
+    if !m.way.mean {
+        a.u64(offset)
+        a.int(p.frames)
+        a.int(voice.mel_frames)
+        a.int(s.tiles)
+        waves(gpu, m.k.estimator_input, 5, p.tiles, a)?
+    } else {
+        a.u64(noise(m, voice, spoken, offset))
+        a.u64(offset)
+        a.int(p.frames)
+        a.int(voice.mel_frames)
+        a.int(own(m, voice, spoken))
+        waves(gpu, m.k.mean_input, 5, p.tiles, a)?
+    }
+}
+
+priv fn tabled_start(
+    gpu: witness.device.Device,
+    m: Flow,
+    s: Estimator,
+    p: Part,
+    voice: Voice,
+    mu: witness.device.DevPtr,
+    across: u64,
+    seed: u64,
+    offset: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(80)
+    for (at, channels) in [(s.x, 320u64), (s.bare, 320), (s.answers, 80)] {
+        a.ptr(at.add(p.behind * channels * 128))
+    }
+    for at in [mu, voice.speaker, voice.mel] { a.ptr(at) }
+    a.u64(seed)
+    a.u64(offset)
+    a.int(32 * s.kept_tiles)
+    a.int(p.frames)
+    a.int(voice.mel_frames)
+    a.int(across)
+    waves(gpu, m.k.part_input, 5, p.tiles, a)?
+}
+
+priv fn start(
+    gpu: witness.device.Device,
+    m: Flow,
+    s: Estimator,
+    voice: Voice,
+    mu: witness.device.DevPtr,
+    first: u64,
+    spoken: u64,
+    own: u64,
+    seed: u64,
+    offset: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(80)
+    a.ptr(s.x)
+    a.ptr(mu)
+    a.ptr(voice.speaker)
+    a.ptr(voice.mel)
+    a.u64(seed)
+    a.u64(offset)
+    a.int(first)
+    a.int(s.frames)
+    a.int(voice.mel_frames)
+    a.int(spoken)
+    a.int(own)
+    waves(gpu, m.k.mean_start, 5, s.tiles, a)?
+}

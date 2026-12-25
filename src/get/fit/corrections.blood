@@ -1,0 +1,202 @@
+namespace witness.get.fit
+
+const SMALLEST_PIVOT: f64 = 1e-30
+
+@derive(Copy)
+pub struct Seen { pub position: u64, pub by: f32 }
+
+pub fn sums(x: Field, seen: [Seen]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let (n, b) = (x.dims / STRIP, x.blocks)
+    let many = (seen.len() + STRIP - 1) / STRIP * STRIP
+    let z: Vec<f32> = std.Vec.filled(n * many * STRIP, 0.0)
+    std.tasks.par_for_chunks_mut(mut z, many * STRIP) { s, mut out =>
+        for p in 0..seen.len() {
+            let (from, by) =
+                ((s * b + seen[p].position / LANES) * TILE + seen[p].position % LANES, seen[p].by)
+            let tile = x.v[from..from + 63 * LANES + 1]
+            for d in 0..STRIP { out[p * STRIP + d] = tile[d * LANES] * by }
+        }
+    }
+    let h: Vec<f32> = std.Vec.filled(n * n * 4096, 0.0)
+    std.tasks.par_for_chunks_mut(mut h, n * 4096) { i, mut out =>
+        for p in 0..many / STRIP {
+            let mine = z.view_of()[
+                (i * many + p * STRIP) * STRIP..(i * many + p * STRIP) * STRIP + 4096
+            ]
+            for j in i..n {
+                tile(
+                    mut out[j * 4096..j * 4096 + 4096],
+                    z.view_of()[
+                        (j * many + p * STRIP) * STRIP..(j * many + p * STRIP) * STRIP + 4096
+                    ],
+                    mine,
+                    STRIP,
+                    STRIP,
+                )
+            }
+        }
+    }
+    h
+}
+
+@inline(always)
+fn f(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+@inline(always)
+fn at64(v: [f64], i: u64) -> simd<f64, 4> { std.simd.f64x4.load_slice(v, i) }
+
+@inline(always) @overflow(wrap)
+fn less(mut acc: [f64], all_x: [f64], all_w: [f64], rows: u64) -> () {
+    let x = all_x[0..63 * 64 + 8]
+    let w = all_w[0..63 * 64 + rows]
+    let a = [f(0.0); 12]
+    for r in 0..rows {
+        a[2 * r] = at64(acc, r * 64)
+        a[2 * r + 1] = at64(acc, r * 64 + 4)
+    }
+    for k in 0..64 {
+        let (one, two) = (at64(x, k * 64), at64(x, k * 64 + 4))
+        for r in 0..rows {
+            let b = f(0.0 - w[k * 64 + r])
+            a[2 * r] = std.simd.f64x4.fma(one, b, a[2 * r])
+            a[2 * r + 1] = std.simd.f64x4.fma(two, b, a[2 * r + 1])
+        }
+    }
+    for r in 0..rows {
+        a[2 * r].store_slice(mut acc, r * 64)
+        a[2 * r + 1].store_slice(mut acc, r * 64 + 4)
+    }
+}
+
+@inline(never)
+fn less_five(mut acc: [f64], x: [f64], w: [f64]) -> () { less(mut acc, x, w, 5) }
+
+@inline(never)
+fn less_six(mut acc: [f64], x: [f64], w: [f64]) -> () { less(mut acc, x, w, 6) }
+
+fn less_tile(mut acc: [f64], x: [f64], w: [f64]) -> () {
+    for l in 0..8 {
+        for g in 0..4 {
+            let (r, l) = (g * 16, l * 8)
+            less_five(mut acc[r * 64 + l..], x[l..], w[r..])
+            less_five(mut acc[(r + 5) * 64 + l..], x[l..], w[r + 5..])
+            less_six(mut acc[(r + 10) * 64 + l..], x[l..], w[r + 10..])
+        }
+    }
+}
+
+pub fn corrections(h: [f32], n: u64, damp: f64) -> Vec<f32>
+    needs { std.tasks.Tasks }
+    requires h.len() == n * n * 4096
+{
+    let l = damped_and_reversed(h, n, damp)
+    for k in 0..n { factor_column(mut l, n, k) }
+    corrections_from_factor(l, n)
+}
+
+fn damped_and_reversed(h: [f32], n: u64, damp: f64) -> Vec<f64> needs { std.tasks.Tasks } {
+    let size = n * STRIP
+    let mean = 0.0f64
+    for i in 0..size { mean += h[(i / 64 * n + i / 64) * 4096 + i % 64 * 65].to_f64() }
+    let more = std.f64.max(mean / size.to_f64() * damp, SMALLEST_PIVOT)
+    let l: Vec<f64> = std.Vec.filled(n * n * 4096, 0.0)
+    std.tasks.par_for_chunks_mut(mut l, n * 4096) { a, mut out =>
+        for b in 0..=a {
+            let from = ((n - 1 - a) * n + n - 1 - b) * 4096
+            let tile = h[from..from + 4096]
+            for r in 0..64 {
+                for s in 0..64 {
+                    out[b * 4096 + r * 64 + s] = tile[4095 - (r * 64 + s)].to_f64()
+                        + if a == b && r == s { more } else { 0.0 }
+                }
+            }
+        }
+    }
+    l
+}
+
+fn factor_column(mut l: Vec<f64>, n: u64, k: u64) -> () needs { std.tasks.Tasks } {
+    let top = [0.0f64; 4096]
+    for i in 0..4096 { top[i] = l[(k * n + k) * 4096 + i] }
+    factor(mut top)
+    let below = n - k - 1
+    let side: Vec<f64> = std.Vec.filled((below + 1) * 4096, 0.0)
+    std.tasks.par_for_chunks_mut(mut side, 4096) { t, mut out =>
+        if t < below {
+            let tile = l.view_of()[
+                ((k + 1 + t) * n + k) * 4096..((k + 1 + t) * n + k) * 4096 + 4096
+            ]
+            for r in 0..64 {
+                for s in 0..64 { out[s * 64 + r] = tile[r * 64 + s] }
+            }
+            solve(top, mut out)
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut l, n * 4096) { a, mut out =>
+        if a == k {
+            for i in 0..4096 { out[k * 4096 + i] = top[i] }
+        }
+        if a > k {
+            let mine = side.view_of()[(a - k - 1) * 4096..(a - k) * 4096]
+            for b in k + 1..=a {
+                less_tile(
+                    mut out[b * 4096..b * 4096 + 4096],
+                    side.view_of()[(b - k - 1) * 4096..(b - k) * 4096],
+                    mine,
+                )
+            }
+            for r in 0..64 {
+                for s in 0..64 { out[k * 4096 + r * 64 + s] = mine[s * 64 + r] }
+            }
+        }
+    }
+}
+
+fn corrections_from_factor(l: Vec<f64>, n: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let size = n * STRIP
+    let r: Vec<f32> = std.Vec.filled(size * size, 0.0)
+    std.tasks.par_for_chunks_mut(mut r, size * 32) { g, mut out =>
+        for j in g * 32..g * 32 + 32 {
+            let q = size - 1 - j
+            let by = 1.0 / l[(q / 64 * n + q / 64) * 4096 + q % 64 * 65]
+            for i in 0..j {
+                let p = size - 1 - i
+                out[i * 32 + j % 32] =
+                    (l[(p / 64 * n + q / 64) * 4096 + p % 64 * 64 + q % 64] * by).to_f32()
+            }
+        }
+    }
+    r
+}
+
+fn factor(mut a: [f64; 4096]) -> () {
+    for j in 0..64 {
+        for i in j..64 {
+            let s = a[i * 64 + j]
+            for k in 0..j { s = std.f64.fma(0.0 - a[i * 64 + k], a[j * 64 + k], s) }
+            a[i * 64 + j] = s
+        }
+        let root = std.f64.sqrt(std.f64.max(a[j * 65], SMALLEST_PIVOT))
+        a[j * 65] = root
+        for i in j + 1..64 {
+            a[i * 64 + j] = a[i * 64 + j] / root
+            a[j * 64 + i] = 0.0
+        }
+    }
+}
+
+fn solve(top: [f64; 4096], mut x: [f64]) -> () {
+    for j in 0..64 {
+        for k in 0..j {
+            let by = f(0.0 - top[j * 64 + k])
+            for l in 0..16 {
+                std.simd.f64x4.fma(at64(x, k * 64 + l * 4), by, at64(x, j * 64 + l * 4))
+                    .store_slice(mut x, j * 64 + l * 4)
+            }
+        }
+        let by = f(1.0 / top[j * 65])
+        for l in 0..16 {
+            std.simd.f64x4.mul(at64(x, j * 64 + l * 4), by).store_slice(mut x, j * 64 + l * 4)
+        }
+    }
+}

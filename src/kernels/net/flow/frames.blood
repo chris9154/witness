@@ -1,0 +1,96 @@
+namespace witness.kernels
+
+fn flow_embed(can: Can) -> Program {
+    let k = Kernel.new(can, "embed", 32)
+    let (y, table, first, second) = (k.arg(F32), k.table(F32), k.table(I32), k.table(I32))
+    let (n_first, n) = (k.arg_i32(), k.arg_i32())
+    let (column, tile, lane) = (k.times(k.group_x(), 128), k.group_y(), k.lane())
+    let i = k.add(k.times(tile, 32), lane)
+    let token = k.var(k.i(0))
+    k.when_else(k.lt(i, n_first), { k => k.set(token, k.at(first, i)) }) { k =>
+        k.when(k.lt(i, n)) { k => k.set(token, k.at(second, k.sub(i, n_first))) }
+    }
+    let from = k.skip(table, column)
+    let to = k.skip(y, k.times(k.add(k.times(tile, 512), column), 32))
+    let row = k.times(k.get(token), 512)
+    for c in 0..32 {
+        let v = k.at_many(k.skip_bytes(from, c * 16), row, 4)
+        for j in 0u32..4 { k.put(k.skip_bytes(to, (c * 4 + j.to_u64()) * 128), lane, k.part(v, j)) }
+    }
+    k.done()
+}
+
+fn flow_mel_out(can: Can) -> Program {
+    let k = Kernel.new(can, "mel_out", 256)
+    let (mel, x) = (k.arg(F32), k.table(F32))
+    let (first, frames) = (k.arg_i32(), k.arg_i32())
+    let t = k.add(k.times(k.group_x(), 256), k.me())
+    let (channel, f, n) = (k.group_y(), k.add(first, t), k.sub(frames, first))
+    k.leave_if(k.ge(t, n))
+    let from = k.add(k.times(k.add(k.times(k.shr(f, k.i(5)), 320), channel), 32), k.and(f, k.i(31)))
+    k.put(mel, k.add(k.mul(channel, n), t), k.at(x, from))
+    k.done()
+}
+
+fn flow_stretch(can: Can) -> Program {
+    let k = Kernel.new(can, "stretch", FLOW_THREADS)
+    let (y, x, places) = (k.arg(F32), k.table(F32), k.table(F32))
+    let (before, old, new) = (k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let (tile, lane, channel, none) = (k.group_y(), k.lane(), flow_team_block(mut k), k.i(0))
+    let f = k.add(k.times(tile, 32), lane)
+    let n = k.sub(f, before)
+    let spoken = k.ge(n, none)
+    let last = k.plus(new, -1)
+    let p = k.at(places, k.min(k.max(n, none), last))
+    let whole = k.to(I32, p)
+    let w = k.pick(spoken, k.sub(p, k.to(F32, whole)), k.f(0.0))
+    let end = k.plus(k.add(before, old), -1)
+    let one = k.min(k.pick(spoken, k.add(whole, before), f), end)
+    let two = k.pick(spoken, k.min(k.plus(one, 1), end), one)
+    let a = flow_frame_of(mut k, x, one, channel)
+    let b = flow_frame_of(mut k, x, two, channel)
+    let v = k.pick(k.lt(n, new), k.add(a, k.mul(w, k.sub(b, a))), k.f(0.0))
+    k.put(y, k.add(k.times(k.add(k.times(tile, 80), channel), 32), lane), v)
+    k.done()
+}
+
+priv fn flow_frame_of(mut k: Kernel, x: Ptr, frame: V, channel: V) -> V {
+    let at = k.add(k.times(k.shr(frame, k.i(5)), 80), channel)
+    k.at(x, k.add(k.times(at, 32), k.and(frame, k.i(31))))
+}
+
+fn flow_copy_tile(can: Can) -> Program {
+    let k = Kernel.new(can, "copy_tile", 32)
+    let (y, x) = (k.arg(F32), k.table(F32))
+    let at = k.times(k.group_x(), 512)
+    let v = flow_get(mut k, k.skip(x, at))
+    flow_put(mut k, k.skip(y, at), v)
+    k.done()
+}
+
+fn flow_halves(can: Can) -> Program {
+    let k = Kernel.new(can, "halves", 32)
+    let (kept, keys, v) = (k.arg(F16), k.arg(F32), k.arg(F32))
+    let (had, tiles, store) = (k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let (which, tile, at) = (k.group_x(), k.group_y(), k.times(k.lane(), 4))
+    let place = k.times(k.add(k.mul(k.and(which, k.i(7)), tiles), tile), 2048)
+    let small = k.skip(kept, k.times(k.add(k.mul(which, had), tile), 2048))
+    k.when_else(k.lt(which, k.i(8)), { k =>
+        flow_half(mut k, small, k.skip(keys, place), at, store)
+    }) { k => flow_half(mut k, small, k.skip(v, place), at, store) }
+    k.done()
+}
+
+priv fn flow_half(mut k: Kernel, small: Ptr, whole: Ptr, at: V, store: V) -> () {
+    k.when_else(k.ne(store, k.i(0)), { k =>
+        let v = [k.at_many(k.skip_bytes(whole, i * 512), at, 4) for i in 0..16]
+        let bits = k.seen_as(small, U16)
+        for i in 0..16 {
+            let four = [k.to_half(k.part(v[i], j)) for j in 0u32..4]
+            k.put(k.skip_bytes(bits, i * 256), at, k.to(U16.by(4), k.vec(four)))
+        }
+    }) { k =>
+        let v = [k.at_many(k.skip_bytes(small, i * 256), at, 4) for i in 0..16]
+        for i in 0..16 { k.put(k.skip_bytes(whole, i * 512), at, k.to(F32.by(4), v[i])) }
+    }
+}

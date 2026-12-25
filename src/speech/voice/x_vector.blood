@@ -1,0 +1,257 @@
+namespace witness.speech.voice
+
+const HEAD_CHANNELS: u64 = 32
+const FIRST_CHANNELS: u64 = 128
+
+fn Voice.filter_bank(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    t: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let mean = v.floats(gpu, t)?
+    v.reduce(gpu, v.kernels.mean_rows, mean, x, t, 400, 160, 4)?
+    let f = v.floats(gpu, t * 512)?
+    v.run(
+        gpu, v.kernels.kaldi_frames, [t, 1, 1], 128, args([f, x, mean, v.w("window.kaldi")?], [])
+    )?
+    let z = v.floats(gpu, t * 257 * 2)?
+    v.run(gpu, v.kernels.fft512, [t, 1, 1], 64, args([z, f, v.w512], []))?
+    let power = v.spectrum(gpu, z, t * 257, 1)?
+    let m = v.product(gpu, t * 80, power, v.w("mel.kaldi")?, witness.device.DevPtr.null(), Dot {
+        rows: t,
+        columns: 80,
+        terms: 257,
+        left_row: 257,
+        left_term: 1,
+        right_term: 1,
+        right_column: 257,
+        out_row: 80,
+        out_column: 1,
+        unroll: 12,
+    })?
+    let l = v.map(gpu, m, t * 80, LOG, 1.1920928955078125e-7, witness.device.DevPtr.null())?
+    v.run(gpu, v.kernels.center_columns, [1, 1, 1], 80, args([l], [t, 80]))?
+    v.transpose(gpu, l, t, 80)?
+}
+
+fn Voice.conv_norm(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    conv: str,
+    norm: str,
+    c: Conv,
+    relu: bool,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let (channels, places) = (c.out_channels, c.out_height * c.out_width)
+    v.norm(gpu, v.convolved(gpu, x, conv, c)?, norm, channels, places, relu)?
+}
+
+fn square_conv(channels: u64, height: u64, width: u64, stride_height: u64) -> Conv {
+    Conv {
+        channels: channels,
+        height: height,
+        width: width,
+        kernel_height: 3,
+        kernel_width: 3,
+        stride_height: stride_height,
+        padding_height: 1,
+        padding_width: 1,
+        out_channels: HEAD_CHANNELS,
+        out_height: height / stride_height,
+        out_width: width,
+    }
+}
+
+fn Voice.residual(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    name: str,
+    height: u64,
+    width: u64,
+    stride: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let out_height = height / stride
+    let count = HEAD_CHANNELS * out_height * width
+    let out = v.floats(gpu, count)?
+    let mark = gpu.mark()
+    let first = square_conv(HEAD_CHANNELS, height, width, stride)
+    let a = v.conv_norm(gpu, x, "${name}.conv1", "${name}.bn1", first, true)?
+    let second = square_conv(HEAD_CHANNELS, out_height, width, 1)
+    let b = v.conv_norm(gpu, a, "${name}.conv2", "${name}.bn2", second, false)?
+    let shortcut = if stride == 1 {
+        x
+    } else {
+        v.conv_norm(
+            gpu,
+            x,
+            "${name}.shortcut.0",
+            "${name}.shortcut.1",
+            Conv {
+                channels: HEAD_CHANNELS,
+                height: height,
+                width: width,
+                kernel_width: 1,
+                stride_height: stride,
+                out_channels: HEAD_CHANNELS,
+                out_height: out_height,
+                out_width: width,
+            },
+            false,
+        )?
+    }
+    v.add(gpu, out, b, shortcut, count, true)?
+    gpu.checkpoint()?
+    gpu.reset(mark)
+    out
+}
+
+fn Voice.dense(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    name: str,
+    channels: u64,
+    t: u64,
+    dilation: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let mark = gpu.mark()
+    let normed = v.norm(gpu, x, "${name}.nonlinear1.batchnorm", channels, t, true)?
+    let narrow = v.conv1(gpu, normed, "${name}.linear1", channels, t, 128, 1, 1)?
+    let h = v.norm(gpu, narrow, "${name}.nonlinear2.batchnorm", 128, t, true)?
+    let added = x.add(channels * t * 4)
+    v.conv(
+        gpu,
+        added,
+        h,
+        v.w("${name}.cam_layer.linear_local.weight")?,
+        witness.device.DevPtr.null(),
+        Conv {
+            channels: 128,
+            width: t,
+            kernel_width: 3,
+            padding_width: dilation,
+            dilation: dilation,
+            out_channels: CHANNELS_PER_LAYER,
+            out_width: t,
+        },
+        .ChannelsFirst,
+    )?
+    let gates = v.context_gates(gpu, h, "${name}.cam_layer", t)?
+    let count = CHANNELS_PER_LAYER * t
+    v.run(gpu, v.kernels.gate, [ceil_div(count, 256), 1, 1], 256, args([added, gates], [count]))?
+    gpu.checkpoint()?
+    gpu.reset(mark)
+}
+
+fn Voice.context_gates(
+    v: Voice,
+    gpu: witness.device.Device,
+    h: witness.device.DevPtr,
+    name: str,
+    t: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let mean = v.floats(gpu, 128)?
+    v.reduce(gpu, v.kernels.mean_rows, mean, h, 128, t, t, 4)?
+    let context = v.floats(gpu, 128 * t)?
+    v.run(gpu, v.kernels.context, [ceil_div(t, 100), 128, 1], 100, args([context, h, mean], [t]))?
+    let m = v.conv1(gpu, context, "${name}.linear1", 128, t, 64, 1, 1)?
+    let bent = v.map(gpu, m, 64 * t, RELU, 0.0, witness.device.DevPtr.null())?
+    v.conv1(gpu, bent, "${name}.linear2", 64, t, CHANNELS_PER_LAYER, 1, 1)?
+}
+
+fn Voice.x_vector_head(
+    v: Voice,
+    gpu: witness.device.Device,
+    bank: witness.device.DevPtr,
+    t: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let first = square_conv(1, 80, t, 1)
+    let h = v.conv_norm(gpu, bank, "camp.head.conv1", "camp.head.bn1", first, true)?
+    h = v.residual(gpu, h, "camp.head.layer1.0", 80, t, 2)?
+    h = v.residual(gpu, h, "camp.head.layer1.1", 40, t, 1)?
+    h = v.residual(gpu, h, "camp.head.layer2.0", 40, t, 2)?
+    h = v.residual(gpu, h, "camp.head.layer2.1", 20, t, 1)?
+    let last = square_conv(HEAD_CHANNELS, 20, t, 2)
+    v.conv_norm(gpu, h, "camp.head.conv2", "camp.head.bn2", last, true)?
+}
+
+fn Voice.dense_block(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    i: u64,
+    channels: u64,
+    t: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let layers = BLOCK_LAYERS[i]
+    let end = channels + layers * CHANNELS_PER_LAYER
+    let dilation = if i == 0 { 1 } else { 2 }
+    let all = v.floats(gpu, end * t)?
+    gpu.copy_within(all, x, channels * t * 4)?
+    for l in 0..layers {
+        let so_far = channels + l * CHANNELS_PER_LAYER
+        v.dense(gpu, all, "camp.block${i + 1}.tdnnd${l + 1}", so_far, t, dilation)?
+    }
+    let transit = "camp.transit${i + 1}"
+    let normed = v.norm(gpu, all, "${transit}.nonlinear.batchnorm", end, t, true)?
+    v.conv1(gpu, normed, "${transit}.linear", end, t, end / 2, 1, 1)?
+}
+
+fn Voice.x_vector(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    samples: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let t = 1 + (samples - 400) / 160
+    let head = v.x_vector_head(gpu, v.filter_bank(gpu, x, t)?, t)?
+    let half = (t + 1) / 2
+    let c = FIRST_CHANNELS
+    let down = Conv {
+        channels: HEAD_CHANNELS * 10,
+        width: t,
+        kernel_width: 5,
+        stride_width: 2,
+        padding_width: 2,
+        out_channels: c,
+        out_width: half,
+    }
+    let y = v.conv_norm(gpu, head, "camp.tdnn.linear", "camp.tdnn.nonlinear.batchnorm", down, true)?
+    for i in 0..BLOCK_LAYERS.len() {
+        y = v.dense_block(gpu, y, i, c, half)?
+        c = (c + BLOCK_LAYERS[i] * CHANNELS_PER_LAYER) / 2
+    }
+    y = v.norm(gpu, y, "camp.out_nonlinear.batchnorm", c, half, true)?
+    let stats = v.floats(gpu, 2 * c)?
+    v.reduce(gpu, v.kernels.mean_rows, stats, y, c, half, half, 4)?
+    v.reduce(gpu, v.kernels.std_rows, stats.add(c * 4), y, c, half, half, 2)?
+    let dense = v.conv1(gpu, stats, "camp.dense.linear", 2 * c, 1, X_VECTOR_VALUES, 1, 1)?
+    v.norm(gpu, dense, "camp.dense.nonlinear.batchnorm", X_VECTOR_VALUES, 1, false)?
+}

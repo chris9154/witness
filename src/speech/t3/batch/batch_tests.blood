@@ -1,0 +1,453 @@
+namespace witness.speech.t3
+
+priv fn tokens_with(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    v: Voice,
+    lines: Vec<Reading>,
+    at_once: u64,
+    bytes: u64,
+) -> Vec<Speech>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let mark = gpu.mark()
+    let .Some(room) = room_for(
+        [l.ids.clone() for l in lines], bytes, shape(gpu.kind, t.unit).at_most(at_once)
+    ) else { return [] }
+    let b = many_of(gpu, t, pack, v, copies(lines), witness.speech.settings.Settings {}, room)?
+    let out: Vec<Speech> = [Speech { tokens: [], sampled: 0, offset: 0 } for _ in lines]
+    while b.busy() {
+        for s in next_said(gpu, t, mut b)? {
+            out[s.index] = Speech {
+                tokens: s.speech.tokens.clone(),
+                sampled: s.speech.sampled,
+                offset: s.speech.offset,
+            }
+        }
+    }
+    gpu.reset(mark)
+    out
+}
+
+fn next_said(gpu: witness.device.Device, t: T3, mut b: Many) -> Vec<Finished>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    b.start(gpu, t)?
+    b.look(gpu)?
+}
+
+priv fn none_of(wrong: Vec<str>) -> bool needs { std.sys.Stdio } {
+    for w in wrong { std.sys.Stdio.eprintln(w) }
+    wrong.is_empty()
+}
+
+priv fn unlike(got: Vec<Speech>, want: Vec<Speech>, how: str) -> Vec<str> {
+    let wrong: Vec<str> = []
+    if got.len() != want.len() { wrong.push("${how}: ${got.len()} lines of ${want.len()}") }
+    for i in 0..std.num.min(got.len(), want.len()) {
+        if got[i].tokens != want[i].tokens
+            || got[i].sampled != want[i].sampled
+            || got[i].offset != want[i].offset
+        {
+            wrong.push(
+                "${how}: line ${i} has ${got[i].sampled} tokens, and alone ${want[i].sampled}"
+            )
+        }
+    }
+    wrong
+}
+
+priv const ROOM_FOR_LINES: u64 = 2684354560
+
+fn opened(name: str) -> witness.pack.Pack
+    needs { witness.os.Io, std.sys.Env }
+    fails { witness.pack.PackError }
+{
+    witness.pack.open("${models()}/${name}.cbw")?
+}
+
+priv fn against_the_original() -> Vec<str>
+    needs { std.Unsafe, witness.device.Drivers, witness.os.Io, std.sys.Env, std.sys.Fs }
+    fails {
+        witness.device.Error,
+        witness.pack.PackError,
+        std.sys.IoError,
+        std.Malformed,
+        std.json.Bad,
+    }
+{
+    let gpu = witness.device.start(
+        ROOM_FOR_LINES + if witness.device.choose()?.is_card() { 1073741824 } else { 0 }
+    )?
+    defer gpu.deinit()
+    let pack = opened("t3")?
+    defer pack.close()
+    pack.place(gpu)?
+    let model = prepare(gpu, pack)?
+    pack.upload(gpu)?
+    let tokenizer = tokenizer_of(pack)?
+    let of_it: Vec<Reading> = []
+    let want: Vec<Speech> = []
+    for l in lines()? {
+        if l.voice != "default" { continue }
+        of_it.push(Reading {
+            index: of_it.len(),
+            seed: l.seed,
+            ids: witness.speech.text.tokens(tokenizer, l.text),
+        })
+        want.push(Speech {
+            tokens: spoken(l.tokens.view_of()),
+            sampled: l.tokens.len(),
+            offset: 4 * l.tokens.len(),
+        })
+    }
+    let v = default_voice()?
+    let wrong: Vec<str> = if of_it.len() < 17 {
+        ["only ${of_it.len()} lines to compare"]
+    } else {
+        []
+    }
+    for n in [16u64, 3, 1] {
+        for w in unlike(
+            tokens_with(gpu, model, pack, v, of_it, n, ROOM_FOR_LINES)?, want, "${n} at once"
+        ) {
+            wrong.push(w.clone())
+        }
+    }
+    wrong
+}
+
+@tag("models", "gpu")
+test "batch: English tokens of the original" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["t3.cbw", "voices/default.cbv"]) { return () }
+            assert none_of(against_the_original()?)
+        }
+    }
+}
+
+priv const TEXTS: [str; 17] = [
+    "Yes.",
+    "The ferry leaves at seven, and we should all be there by half past six, because the last time we came too late and had to wait for two hours in the rain without a roof above us, a chair to sit on or a cup of coffee anywhere on the whole long pier.",
+    "No.",
+    "Who told you that?",
+    "The lamp was lit by hand until nineteen sixty two.",
+    "Nobody said much on the way back.",
+    "He still climbs the stairs every evening, although nobody asks him to do it any more, and when he comes down again he writes the hour and the wind into a book.",
+    "Good.",
+    "From the top you can see three countries on a clear day.",
+    "Really?",
+    "My sister will meet us at the ticket office, and she has promised to bring coffee for everybody.",
+    "It rained.",
+    "If the weather holds, we can sit outside on the upper deck and watch the islands go by.",
+    "Come in, please.",
+    "The museum is right next to the landing.",
+    "Thank you very much for everything.",
+    "One more.",
+]
+
+priv fn against_single_lines() -> Vec<str>
+    needs {
+        std.Unsafe,
+        witness.device.Drivers,
+        witness.os.Io,
+        std.sys.Env,
+        std.sys.Stdio,
+        std.os.Libc,
+    }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    if witness.device.choose()?.is_card() {
+        std.sys.Stdio.eprintln("SKIPPED: a card has V3 in half precision only")
+        return []
+    }
+    let gpu = witness.device.start(joined_layers_bytes(false) + ROOM_FOR_LINES)?
+    defer gpu.deinit()
+    let pack = opened("t3-v3-split")?
+    defer pack.close()
+    pack.place(gpu)?
+    let model = prepare_joined(gpu, pack)?
+    let v = default_voice()?
+    let ids = witness.device.expect.lines(pack, [t.clone() for t in TEXTS], "en", models())?
+    let of_it: Vec<Reading> = [
+        Reading { index: i, seed: 8 + i, ids: ids[i].clone() }
+        for i in 0..ids.len()
+    ]
+    let mark = gpu.mark()
+    let how = witness.speech.settings.Settings {}
+    let want: Vec<Speech> = []
+    for l in of_it {
+        want.push(finish(gpu, model, start(gpu, model, pack, v, l.ids, l.seed, how)?)?)
+        gpu.reset(mark)
+    }
+    let wrong: Vec<str> = []
+    for n in [16u64, 3, 1] {
+        for w in unlike(
+            tokens_with(gpu, model, pack, v, of_it, n, ROOM_FOR_LINES)?, want, "${n} at once"
+        ) {
+            wrong.push(w.clone())
+        }
+    }
+    wrong
+}
+
+@tag("models", "gpu")
+test "batch: V3 tokens as alone" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            witness.device.Drivers,
+            witness.os.Io,
+            std.tasks.PoolTasks,
+            std.os.Libc,
+        } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["t3-v3-split.cbw", "voices/default.cbv"]) { return () }
+            assert none_of(against_single_lines()?)
+        }
+    }
+}
+
+priv fn alone_sums(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    v: Voice,
+    ids: Vec<i32>,
+    seed: u64,
+) -> Vec<u32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    [alone_sum(gpu, t, pack, v, ids, seed, i)? for i in 0..TOGETHER]
+}
+
+priv fn no_match(got: Vec<u32>, want: Vec<u32>) -> str {
+    if got == want { "" } else { "found ${std.text.join(["${x}u32" for x in got], ", ")}" }
+}
+
+priv fn their_ids(pack: witness.pack.Pack, language: str) -> Vec<i32>
+    needs { witness.os.Io, std.os.Libc, std.sys.Env }
+    fails { witness.pack.PackError }
+{
+    witness.device.expect.lines(
+        pack, [witness.device.proof.TOGETHER_SAY.clone()], language, models()
+    )?[0]
+        .clone()
+}
+
+priv fn alone_on_the_processor(name: str, language: str, want: Vec<u32>) -> str
+    needs { std.Unsafe, witness.device.Drivers, witness.os.Io, std.sys.Env, std.os.Libc }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let pack = opened(name)?
+    defer pack.close()
+    let gpu = witness.device.open_processor(witness.device.hold()?, workspace(100) + 4194304)?
+    defer gpu.deinit()
+    pack.place(gpu)?
+    pack.wait(gpu)?
+    let t = prepare(gpu, pack)?
+    let ids = their_ids(pack, language)?
+    if ids.len() > 28 { return "the text has ${ids.len()} tokens" }
+    no_match(
+        alone_sums(gpu, t, pack, default_voice()?, ids, witness.device.proof.TOGETHER_SEED)?, want
+    )
+}
+
+@derive(Copy)
+priv enum Stored { Whole, Once, Half }
+
+priv fn together_on_the_gpu(name: str, language: str, form: Stored, want: Vec<u32>) -> Vec<str>
+    needs {
+        std.Unsafe,
+        witness.device.Drivers,
+        witness.os.Io,
+        std.sys.Env,
+        std.sys.Stdio,
+        std.os.Libc,
+    }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    if witness.device.choose()?.is_card() {
+        std.sys.Stdio.eprintln("SKIPPED: these kernels are for Metal")
+        return []
+    }
+    let half = form is .Half
+    let pack = opened(name)?
+    defer pack.close()
+    let gpu = witness.device.start(
+        (if form is .Whole { 0 } else { joined_layers_bytes(half) })
+            + (if half { tables_half(pack) } else { 0 })
+            + ROOM_FOR_LINES,
+    )?
+    defer gpu.deinit()
+    pack.place(gpu)?
+    let t = if half {
+        prepare_half(gpu, pack)?
+    } else if form is .Whole {
+        prepare(gpu, pack)?
+    } else {
+        prepare_joined(gpu, pack)?
+    }
+    let v = default_voice()?
+    let ids = their_ids(pack, language)?
+    let odd: Vec<str> = []
+    for n in [16u64, 5, 3] {
+        let mark = gpu.mark()
+        let .Some(room) = room_for(
+            [ids.clone() for _ in 0..n], ROOM_FOR_LINES, shape(gpu.kind, t.unit)
+        ) else { return ["no room for ${n} lines"] }
+        let got = many_sums(gpu, t, pack, v, ids, witness.device.proof.TOGETHER_SEED, room)?
+        gpu.reset(mark)
+        if got.len() != n
+            || want.len() != TOGETHER
+            || got != want[TOGETHER - n..TOGETHER].to_vec()
+        {
+            odd.push("${n} lines: ${no_match(got, [])}")
+        }
+    }
+    if half {
+        let why = no_match(
+            alone_sums(gpu, t, pack, v, ids, witness.device.proof.TOGETHER_SEED)?, want
+        )
+        if !why.is_empty() { odd.push("alone: ${why}") }
+    }
+    odd
+}
+
+priv struct Known { pack: str, model: str, language: str, form: Stored }
+
+priv fn known_models() -> Vec<Known> {
+    [
+        Known { pack: "t3-v3", model: "multilingual-v3", language: "en", form: .Whole },
+        Known { pack: "t3", model: "english", language: "", form: .Whole },
+        Known { pack: "t3-v2", model: "multilingual-v2", language: "en", form: .Whole },
+        Known { pack: "t3-zh-cmn", model: "zh-cmn", language: "zh", form: .Whole },
+        Known { pack: "t3-pt-br", model: "pt-br", language: "pt", form: .Whole },
+    ]
+}
+
+priv fn processor_differs() -> Vec<str>
+    needs {
+        std.Unsafe,
+        witness.device.Drivers,
+        witness.os.Io,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Stdio,
+        std.os.Libc,
+    }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let odd: Vec<str> = []
+    for k in known_models() {
+        if !witness.device.has_weights(["${k.pack}.cbw"]) { continue }
+        if k.language == "zh" && !witness.device.has_weights(["zh.cbw"]) { continue }
+        let want = witness.device.proof.together(k.model, false) ?? []
+        let why = alone_on_the_processor(k.pack, k.language, want)?
+        if !why.is_empty() { odd.push("${k.model}: ${why}") }
+    }
+    odd
+}
+
+priv fn gpu_differs(models: Vec<Known>) -> Vec<str>
+    needs {
+        std.Unsafe,
+        witness.device.Drivers,
+        witness.os.Io,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Stdio,
+        std.os.Libc,
+    }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let odd: Vec<str> = []
+    for k in models {
+        if !witness.device.has_weights(["${k.pack}.cbw"]) { continue }
+        if k.language == "zh" && !witness.device.has_weights(["zh.cbw"]) { continue }
+        let want = witness.device.proof.together(k.model, k.form is .Half) ?? []
+        for why in together_on_the_gpu(k.pack, k.language, k.form, want)? {
+            odd.push("${k.model}: ${why}")
+        }
+    }
+    odd
+}
+
+@tag("models") @timeout(secs: 3600)
+test "proof: processor, line after line" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            witness.device.Drivers,
+            witness.os.Io,
+            std.tasks.PoolTasks,
+            std.os.Libc,
+        } {
+            if !witness.device.has_weights(["voices/default.cbv"]) { return () }
+            assert none_of(processor_differs()?)
+        }
+    }
+}
+
+@tag("models", "gpu")
+test "proof: sixteen lines at once" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            witness.device.Drivers,
+            witness.os.Io,
+            std.tasks.PoolTasks,
+            std.os.Libc,
+        } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["voices/default.cbv"]) { return () }
+            let known = known_models()
+            known[0].pack = "t3-v3-split"
+            known[0].form = .Once
+            assert none_of(gpu_differs(known)?)
+        }
+    }
+}
+
+@tag("models", "gpu")
+test "proof: sixteen lines in float16" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            witness.device.Drivers,
+            witness.os.Io,
+            std.tasks.PoolTasks,
+            std.os.Libc,
+        } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["voices/default.cbv"]) { return () }
+            let half = Known {
+                pack: "t3-v3-split",
+                model: "multilingual-v3",
+                language: "en",
+                form: .Half,
+            }
+            assert none_of(gpu_differs([half])?)
+        }
+    }
+}
+
+test "batch: narrowest kernels with all rows" {
+    let metal = shape(.Metal, 2)
+    let vulkan = shape(.Vulkan, 2)
+    for (rows, name) in [(2u64, "8"), (8, "8"), (10, "16"), (16, "16"), (18, ""), (32, "")] {
+        let w = widths_of(metal)
+        let k = narrowest(w, rows)
+        assert w[k].name == name
+            && w[k].rows >= rows
+            && witness.device.round_up(rows, metal.rows) / metal.rows == 1
+    }
+    for rows in [2u64, 8, 32] { assert narrowest(widths_of(vulkan), rows) == 0 }
+    assert widths_of(vulkan)[0].rows == vulkan.rows && widths_of(metal)[2].rows == metal.rows
+}

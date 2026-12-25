@@ -1,0 +1,90 @@
+namespace witness.sound.aac
+
+@overflow(wrap)
+fn next_random(mut seed: u64) -> f64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    (seed >> 40).to_f64() / 8388608.0 - 1.0
+}
+
+fn fill_with_noise(mut x: [f64], scale: i64, mut seed: u64) {
+    let power = 0.0f64
+    for v in mut x {
+        v = next_random(mut seed)
+        power += v * v
+    }
+    let factor = if power > 0.0 { power_of_2_in_quarters(scale) / std.f64.sqrt(power) } else { 0.0 }
+    for v in mut x { v = v * factor }
+}
+
+fn Channel.add_noise(mut c: Channel, mut seed: u64) {
+    let first_window = 0u64
+    for g in 0..c.layout.groups {
+        let end_window = first_window + c.layout.windows_in_group[g]
+        for w in first_window..end_window {
+            for band in 0..c.layout.bands {
+                let k = BANDS_PER_GROUP * g + band
+                if c.books[k] != NOISE_BOOK { continue }
+                let from = SHORT_BLOCK * w + c.layout.band_starts[band]
+                let to = SHORT_BLOCK * w + c.layout.band_starts[band + 1]
+                fill_with_noise(mut c.x[from..to], c.scales[k], mut seed)
+            }
+        }
+        first_window = end_window
+    }
+}
+
+const MASKED_MIDDLE_AND_SIDE: u64 = 1
+const FULL_MIDDLE_AND_SIDE: u64 = 2
+
+struct Pair { layout: Layout, mode: u64, is_middle_and_side: Vec<bool> }
+
+fn pair(h: Header, mut r: witness.sound.Bits, b: [u8]) -> Pair fails { Broken } {
+    let l = layout(h, mut r, b)?
+    let mode = r.read(b, 2)
+    if mode > FULL_MIDDLE_AND_SIDE { fail Broken {} }
+    let mask = Vec.filled(MOST_GROUPS * BANDS_PER_GROUP, mode == FULL_MIDDLE_AND_SIDE)
+    if mode == MASKED_MIDDLE_AND_SIDE {
+        for g in 0..l.groups {
+            for band in 0..l.bands { mask[BANDS_PER_GROUP * g + band] = r.flag(b) }
+        }
+    }
+    Pair { layout: move l, mode: mode, is_middle_and_side: move mask }
+}
+
+fn Pair.to_left_and_right(p: Pair, mut left: Channel, mut right: Channel) {
+    let first_window = 0u64
+    for g in 0..p.layout.groups {
+        let end_window = first_window + p.layout.windows_in_group[g]
+        for w in first_window..end_window {
+            for band in 0..p.layout.bands {
+                let from = SHORT_BLOCK * w + p.layout.band_starts[band]
+                let to = SHORT_BLOCK * w + p.layout.band_starts[band + 1]
+                p.convert_band(mut left, mut right, BANDS_PER_GROUP * g + band, from, to)
+            }
+        }
+        first_window = end_window
+    }
+}
+
+fn Pair.convert_band(p: Pair, mut left: Channel, mut right: Channel, k: u64, from: u64, to: u64) {
+    let is_middle_and_side = p.is_middle_and_side[k]
+    let book = right.books[k]
+    let has_noise = book == NOISE_BOOK
+    let left_has_noise = left.books[k] == NOISE_BOOK
+    if book >= INTENSITY_OPPOSITE_BOOK {
+        let factor = power_of_2_in_quarters(-right.scales[k])
+        let is_turned = p.mode == MASKED_MIDDLE_AND_SIDE && is_middle_and_side
+        if (book == INTENSITY_OPPOSITE_BOOK) != is_turned { factor = -factor }
+        for i in from..to { right.x[i] = left.x[i] * factor }
+    } else if is_middle_and_side && has_noise && left_has_noise {
+        let factor = power_of_2_in_quarters(right.scales[k] - left.scales[k])
+        for i in from..to { right.x[i] = left.x[i] * factor }
+    } else if is_middle_and_side && !has_noise && !left_has_noise {
+        for i in from..to {
+            let middle = left.x[i]
+            let side = right.x[i]
+            left.x[i] = middle + side
+            right.x[i] = middle - side
+        }
+    }
+}

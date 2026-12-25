@@ -1,0 +1,37 @@
+namespace witness.cli
+
+test "only settings that the original refuses are refused" {
+    assert wrong_setting(witness.speech.settings.Settings {}).is_empty()
+    for (name, value, fine) in [
+        ("--exaggeration", "0", true),
+        ("--exaggeration", "-1", true),
+        ("--exaggeration", "10", true),
+        ("--exaggeration", "1e39", false),
+        ("--cfg-weight", "0", true),
+        ("--cfg-weight", "3", true),
+        ("--cfg-weight", "-0.1", false),
+        ("--cfg-weight", "1e39", false),
+        ("--temperature", "0", false),
+        ("--temperature", "-0.8", true),
+        ("--temperature", "1", true),
+        ("--temperature", "1e-40", false),
+        ("--temperature", "1e39", false),
+        ("--repetition-penalty", "0", false),
+        ("--repetition-penalty", "-1", false),
+        ("--repetition-penalty", "0.5", true),
+        ("--repetition-penalty", "1e-46", false),
+        ("--min-p", "0", true),
+        ("--min-p", "1", true),
+        ("--min-p", "1.01", false),
+        ("--min-p", "-0.01", false),
+        ("--top-p", "0", true),
+        ("--top-p", "1", true),
+        ("--top-p", "1.01", false),
+        ("--top-p", "-0.01", false),
+    ] {
+        let s = witness.speech.settings.Settings {}
+        assert take_setting(mut s, name, value)?
+        assert wrong_setting(s).is_empty() == fine
+        assert fine || wrong_setting(s).starts_with(name)
+    }
+}

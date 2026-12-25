@@ -1,0 +1,92 @@
+# Contributing
+
+A bug report is most useful with the seed and the command that reproduce it. Open an [issue](https://github.com/chris9154/witness/issues), or send a pull request if the change is small. For anything larger, open an issue first so we can talk about it. Please report security problems [privately](.github/SECURITY.md).
+
+## Build and check
+
+The [README](README.md#build) lists what you need. The build needs exactly Blood 0.0.19, which this installs:
+
+```sh
+curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.19/tools/install/install.sh | sh -s -- --version 0.0.19
+export PATH="$HOME/.blood/bin:$PATH"
+```
+
+`tools/build.sh` then creates `build/witness`. Before you open a pull request, run:
+
+```sh
+blood check
+blood lint
+blood test --skip-tag models --skip-tag gpu --skip-tag slow
+```
+
+`blood test TEXT` runs the tests with TEXT in their names. A tag says what a test needs:
+
+| Tag | Needs |
+|---|---|
+| `models` | the real models in the usual folder, or in the one that `WITNESS_MODELS` names |
+| `gpu` | a graphics card and `WITNESS_TEST_GPU=1`. Without the variable these tests say `SKIPPED` |
+| `slow` | time, because some of them try every number there is |
+
+On a Mac, the `gpu` tests need the built kernels, so they run in the copy that the build made:
+
+```sh
+tools/build.sh
+cd build/source
+WITNESS_TEST_GPU=1 WITNESS_KERNELS=../kernels blood test --tag gpu --skip-tag models
+```
+
+## Where the tests are
+
+- `src/**/*_tests.blood` stand beside the code they test. Their longer inputs and expected values are in `tests/data`.
+- `tests/program` starts the whole program with tiny made-up models. It needs neither a graphics card nor a download, because the packages in `tests/standins` play the part of Vulkan, Metal and the system's signals.
+- `tests/program/work.txt` holds the work of each way to speak: launches, operations, and bytes read and written. The test fails if a change makes it more or less, and writes a new list. Put that in place only if the change is meant.
+- `tests/golden` compares whole WAV files by their SHA-256. Run `tools/build.sh`, then `blood test` in that folder, with `models` and `gpu` as above.
+- `tests/standins/vulkan` and `python/tests` have tests of their own, and `tests/install` tries the installers without the network. [checks.yml](.github/workflows/checks.yml) shows how all of them are started.
+
+The sums in `tests/golden/cases` for `--exact` at the usual pace come from Chatterbox itself, run in PyTorch 2.9.1. Those with `--pace` or `--sound`, and the one for `convert`, come from an earlier version of this program, because Chatterbox has no such thing or its bytes are not promised. Never change an expected value just to make a test pass. If it has to change, say where the new one comes from.
+
+## House rules
+
+- The program is written in Blood, except for its web page and a few lines of assembly that start it. The Python package and the scripts in `tools` stand beside it.
+- There are no comments. Use a better name or a smaller function instead.
+- `--exact` keeps its bytes. A change that is faster but alters the bytes belongs in `--fast`.
+- `src/serve/page.blood` is made from `page.html` by `tools/page.sh`, and `docs/manual.md` from `man/witness.1` by `tools/manual.sh`. Commit both sides.
+- Code that follows another project is named in [licenses/NOTICE.md](licenses/NOTICE.md).
+
+## Releases
+
+1. Set the new version in `package.blood`, `src/cli/version.blood`, `python/witness/__init__.py` and the file names in `README.md`. In `CHANGELOG.md`, replace "unreleased" with the date. Commit.
+2. Run `tests/golden` on the processor and on a graphics card. Update the table of results in the change log.
+3. On a Mac with Xcode, LLVM and `lld`, run `tools/release.sh`. It builds the last commit, checks it, and writes three archives and `SHA256SUMS` to `build/release`.
+4. Publish a release on GitHub with the tag `v` and the version, and attach those four files. Don't mark it as a pre-release, because the installers only look at the latest full release.
+
+## The map
+
+T3 is Chatterbox's language model. It turns text into speech tokens, 25 for each second. The flow turns tokens into a spectrum, and the vocoder turns that into samples.
+
+| Folder in `src` | What it does |
+|---|---|
+| `cli` | reads the command line, plans the work, and writes the file |
+| `serve` | the page and the speech endpoint. Each speech is a run of the program itself |
+| `get` | downloads the published models and makes this program's files from them |
+| `speech` | the networks, step by step, the same for every device: `text` and `lang` (sentences and tokens), `voice`, `t3`, `draft`, `turbo` (Turbo and Nano), `flow`, `vocoder`, `watermark`, and `long` for several sentences at once |
+| `sound` | reads and writes sound files |
+| `device` | one interface for the three backends, the choice between them, and the checks before a file or a card is used |
+| `cpu`, `metal`, `vulkan` | the backends |
+| `kernels` | the programs for graphics cards. `builder` makes SPIR-V, `net` holds the kernels, and `metal` turns them into Metal's language |
+| `pack` | the format of the model files |
+| `os`, `base` | the operating system, and events and timing |
+
+Two names occur often:
+
+- **t3**: `speech/t3` runs the model, `cpu/t3` and `kernels/net/t3` are its arithmetic for processors and graphics cards. `t3_first_pass` takes in the text and the voice, and `t3_many` speaks several sentences at once. `get/t3.blood` makes its files. `speech/draft` lets small weights write the tokens and the exact ones check them.
+- **proof**: a graphics card has to show that it calculates like the original before `--exact` uses it. `device/proof.blood` compares sums of its arithmetic, `speech/t3/proof.blood` and `speech/flow/proof.blood` compute some of them, and `cli/proof` speaks a sample sentence, decides, and keeps the answer.
+
+### From the command line to the WAV file
+
+1. `cli/start.blood` and `cli/run.blood` read the arguments and find the command. `cli/speak/run.blood` takes over for speech.
+2. `cli/plan/script.blood` has `speech/text` cut the text into sentences.
+3. `device/choice.blood` picks the device, and `cli/plan/plan.blood` the files and the way that fit its memory.
+4. `cli/speak/work.blood` loads the voice and goes from sentence to sentence: T3 in `cli/speak/speech.blood`, then flow and vocoder in `cli/speak/sound.blood`.
+5. `cli/output/writer.blood` receives the samples, adds the watermark and the pauses, and writes a file with a temporary name.
+6. `cli/output/file.blood` gives it the name you asked for when all is there.

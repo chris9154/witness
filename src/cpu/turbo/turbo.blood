@@ -1,0 +1,497 @@
+namespace witness.cpu.turbo
+
+pub const FIRST_TURBO_KERNEL: u64 = 384
+pub const FIRST_NANO_KERNEL: u64 = 416
+priv const SIZES_APART: u64 = 32
+
+@derive(Copy)
+enum Kernel {
+    Norm,
+    Qkv,
+    Attention16,
+    Attention8,
+    AttentionStep,
+    AttentionLong,
+    Out,
+    Up,
+    Down,
+    OutStep,
+    UpStep,
+    DownStep,
+    Head,
+    Speaker,
+    Embed,
+    Seat,
+    Sample,
+    SmallStep,
+    SmallKeep,
+    SmallSettle,
+}
+
+priv const KERNELS: [(str, Kernel); 20] = [
+    ("norm", .Norm),
+    ("qkv", .Qkv),
+    ("attention16", .Attention16),
+    ("attention8", .Attention8),
+    ("attention_step", .AttentionStep),
+    ("attention_long", .AttentionLong),
+    ("out", .Out),
+    ("up", .Up),
+    ("down", .Down),
+    ("out_step", .OutStep),
+    ("up_step", .UpStep),
+    ("down_step", .DownStep),
+    ("head", .Head),
+    ("speaker", .Speaker),
+    ("embed", .Embed),
+    ("seat", .Seat),
+    ("sample", .Sample),
+    ("small_step", .SmallStep),
+    ("small_keep", .SmallKeep),
+    ("small_settle", .SmallSettle),
+]
+
+pub fn find(name: str) -> Option<u64> {
+    for i in 0..KERNELS.len() {
+        if KERNELS[i].0 == name { return .Some(i) }
+    }
+    .None
+}
+
+priv const ARG_LOGITS: u64 = 0
+priv const ARG_TOKEN_VECTORS: u64 = 2
+priv const ARG_PLACE_VECTORS: u64 = 4
+priv const ARG_INPUT: u64 = 6
+priv const ARG_SEATS: u64 = 8
+priv const ARG_STATES: u64 = 10
+priv const ARG_SAID: u64 = 12
+priv const ARG_TOKENS: u64 = 14
+priv const ARG_LIVE: u64 = 16
+priv const ARG_WHO: u64 = 18
+priv const ARG_INVERSE_TEMPERATURE: u64 = 19
+priv const ARG_TOP_K: u64 = 20
+priv const ARG_TAIL: u64 = 21
+priv const ARG_HAS_TOP_P: u64 = 22
+priv const ARG_PENALTY: u64 = 23
+priv const ARG_INVERSE_PENALTY: u64 = 24
+priv const ARG_SHARES: u64 = 26
+priv const WHOLE_HEAD_STRIPS: u64 = 206
+priv const LOGITS: u64 = 6592
+priv const VOCAB: u64 = 6563
+priv const START: u64 = 6561
+priv const STOP: u64 = 6562
+priv const MOST_TOKENS: u64 = 1001
+priv const NO_ROW: u32 = 4294967294
+priv const VOICE_ROW: u32 = 4294967295
+priv const ROOT_OF_ATTENTION_SCALE: f32 = 0.35355338
+priv const MOST_POSITIONS: u64 = 2432
+priv const SCRATCH_AT: u64 = 65536
+priv const STRIP_AT: u64 = 131072
+
+fn kernel_of(j: witness.cpu.kernels.Job) -> Kernel { KERNELS[j.kernel % SIZES_APART].1 }
+
+priv fn dim(j: witness.cpu.kernels.Job) -> u64 {
+    if j.kernel < FIRST_NANO_KERNEL { 1024 } else { 768 }
+}
+
+pub fn units(j: witness.cpu.kernels.Job) -> u64 {
+    let n = dim(j)
+    match kernel_of(j) {
+        .Qkv => 3 * n / 32,
+        .Attention16 | .Attention8 | .AttentionStep | .AttentionLong => j.x * j.y,
+        .Up | .UpStep => n / 8,
+        .Out | .Down | .OutStep | .DownStep => n / 32,
+        .Head => WHOLE_HEAD_STRIPS,
+        .Speaker | .Seat => 1,
+        .Sample => j.x + 1,
+        .SmallStep | .SmallKeep | .SmallSettle => small_units(j),
+        _ => j.x,
+    }
+}
+
+pub fn after(j: witness.cpu.kernels.Job, unit: u64) -> u64 {
+    match kernel_of(j) {
+        .SmallStep => small_after(j, unit),
+        .Sample | .SmallSettle if unit == j.x => j.x,
+        _ => 0,
+    }
+}
+
+pub fn run(j: witness.cpu.kernels.Job, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let a = witness.cpu.raw.words(j.args)
+    let n = dim(j)
+    let square = n * n
+    let (out, up) = (16 * n + 3 * square, 16 * n + 4 * square)
+    match kernel_of(j) {
+        .Norm => norm(a, unit, room, n),
+        .Qkv => qkv(a, j.x, unit, room, n),
+        .Attention16 => attention(a, 16, unit, j.x, room, n, a.ptr(10), 0),
+        .Attention8 => attention(a, 8, unit, j.x, room, n, a.ptr(10), 0),
+        .AttentionStep | .AttentionLong => attention(a, 4, unit, j.x, room, n, 0, a.ptr(10)),
+        .Out => add(a, j.x, unit, room, n, n, out, 7 * n, 0),
+        .Up => expand(a, j.x, unit, room, n, up, 0),
+        .Down => add(a, j.x, unit, room, n, 4 * n, up + 4 * square, 12 * n, 0),
+        .OutStep => add(a, j.x, unit, room, n, n, out, 7 * n, a.ptr(8)),
+        .UpStep => expand(a, j.x, unit, room, n, up, a.ptr(8)),
+        .DownStep => add(a, j.x, unit, room, n, 4 * n, up + 4 * square, 12 * n, a.ptr(8)),
+        .Head => head(a, j.x, unit, room, n),
+        .Speaker => embed_speaker(a, room, n),
+        .Embed => embed(a, unit, n),
+        .Seat => seat_sentences(a, j.x, n),
+        .SmallStep | .SmallKeep | .SmallSettle => small_run(j, unit, room),
+        .Sample => if unit == j.x {
+            count_live(a.ptr(ARG_LIVE), a.ptr(ARG_SEATS), j.x)
+        } else {
+            sample(a, unit, room, n, a.ptr(ARG_LOGITS) + unit * LOGITS * 4)
+        },
+    }
+}
+
+priv const NOTHING: std.ffi.CSize = witness.cpu.raw.NOTHING
+
+@inline(always)
+fn write(at: u64, n: u64) -> witness.cpu.raw.Loop { witness.cpu.raw.write(at, n) }
+
+@inline(always)
+fn write_span(s: witness.cpu.raw.Span) -> witness.cpu.raw.Loop { witness.cpu.raw.write_span(s) }
+
+@inline(always)
+fn span(at: u64, n: u64) -> witness.cpu.raw.Span { witness.cpu.raw.span(at, n) }
+
+@inline(always)
+fn at(v: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, i) }
+
+@inline(always)
+fn c(x: f32) -> simd<f32, 8> { witness.cpu.math.c(x) }
+
+@inline(always)
+fn fma(a: simd<f32, 8>, b: simd<f32, 8>, d: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.fma(a, b, d)
+}
+
+fn float_of(i: u32) -> f32 { std.f32.from_bits(i) }
+
+fn token_count(live: u64) -> u64 needs { witness.cpu.raw.Raw } {
+    if live == 0 { return 16 }
+    if witness.cpu.raw.read_u32(live) == 0 { return 0 }
+    let places = witness.cpu.raw.read_u32(live + 4)
+    if places == 0 { 16 } else { 32 - places.leading_zeros().to_u64() }
+}
+
+@overflow(wrap)
+fn strip_body(mut out: [f32], w: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..w.len() / 128 {
+        let v = w[i * 128..i * 128 + 128]
+        let o = i * 128
+        for l in 0..32 {
+            out[o + l] = v[l * 4]
+            out[o + 32 + l] = v[l * 4 + 1]
+            out[o + 64 + l] = v[l * 4 + 2]
+            out[o + 96 + l] = v[l * 4 + 3]
+        }
+    }
+}
+
+fn strip(w: u64, k: u64, i: u64, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    write(room + STRIP_AT, k * 32)
+        .read(w + i * k * 128, k * 32)
+        .run(witness.cpu.raw.Raw.entry(strip_body, b"\0", NOTHING), [])
+}
+
+fn product(input: u64, block: u64, k: u64, i: u64, unroll: u64, count: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    witness.cpu.product.columns(
+        room,
+        room + STRIP_AT,
+        input + block * k * 64,
+        count,
+        witness.cpu.product.order(k, i * 32, unroll),
+    )
+}
+
+fn qkv(a: witness.cpu.raw.Words, blocks: u64, unit: u64, room: u64, n: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let x = a.ptr(2)
+    let queries = a.ptr(4)
+    let voice_cache = a.ptr(6)
+    let cache = a.ptr(8)
+    let seats = a.ptr(10)
+    let block_list = a.ptr(12)
+    let live = a.ptr(14)
+    let voice_cap = a.int(16)
+    let cap = a.int(17)
+    let shared = a.int(18)
+    let count = token_count(live)
+    if count == 0 { return }
+    let heads = n / 64
+    let (kind, h, half) = (unit * 32 / n, unit / 2 % heads, unit % 2 * 32)
+    let (layer, rows) = (a.ptr(0), a.int(19))
+    let k = Cache {
+        voice: voice_cache,
+        kv: cache,
+        voice_cap: voice_cap,
+        cap: cap,
+        shared: shared,
+        heads: heads,
+    }
+    strip(layer + 64 * n, n, unit, room)
+    let bias = span(layer + (4 * n + unit * 32) * 4, 32)
+    for i in 0..blocks {
+        let b = witness.cpu.raw.read_u32(block_list + i * 4).to_u64()
+        product(x, b, n, unit, 8, count, room)
+        for t in 0..count {
+            let token = b * 16 + t
+            let sums = span(room + t * 128, 32)
+            if kind == 0 {
+                write(queries + (token * n + h * 64 + half) * 4, 32)
+                    .read_span(sums)
+                    .read_span(bias)
+                    .run(witness.cpu.raw.Raw.entry(query_body, b"\0", NOTHING), [])
+                continue
+            }
+            let (row, pos) = (
+                witness.cpu.raw.read_u32(seats + token * 8),
+                witness.cpu.raw.read_u32(seats + token * 8 + 4).to_u64(),
+            )
+            keep_kind(k, kind, h, half, Position { row: row, at: pos, rows: rows }, sums, bias)
+        }
+    }
+}
+
+@derive(Copy)
+struct Position { row: u32, at: u64, rows: u64 }
+
+fn keep_kind(
+    k: Cache,
+    kind: u64,
+    h: u64,
+    half: u64,
+    position: Position,
+    sums: witness.cpu.raw.Span,
+    bias: witness.cpu.raw.Span,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let (row, pos, rows) = (position.row, position.at, position.rows)
+    if row == NO_ROW { return }
+    let all = row == VOICE_ROW && pos / 32 >= k.shared
+    for r in 0..(if all { rows + 1 } else { 1 }) {
+        let to = if all && r > 0 { (r - 1).to_u32() } else { row }
+        if kind == 1 {
+            write(k.keys(to, h, pos / 32) + (half * 32 + pos % 32) * 4, 993)
+                .read_span(sums)
+                .read_span(bias)
+                .run(witness.cpu.raw.Raw.entry(key_body, b"\0", NOTHING), [])
+        } else {
+            write(k.values(to, h, pos / 32) + (pos % 32 * 64 + half) * 4, 32)
+                .read_span(sums)
+                .read_span(bias)
+                .run(witness.cpu.raw.Raw.entry(value_body, b"\0", NOTHING), [])
+        }
+    }
+}
+
+fn query_body(mut out: [f32], s: [f32], bias: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..32 { out[i] = (s[i] + bias[i]) * ROOT_OF_ATTENTION_SCALE }
+}
+
+fn key_body(mut out: [f32], s: [f32], bias: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..32 { out[i * 32] = (s[i] + bias[i]) * ROOT_OF_ATTENTION_SCALE }
+}
+
+fn value_body(mut out: [f32], s: [f32], bias: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..32 { out[i] = s[i] + bias[i] }
+}
+
+fn add(
+    a: witness.cpu.raw.Words,
+    blocks: u64,
+    unit: u64,
+    room: u64,
+    n: u64,
+    k: u64,
+    from: u64,
+    bias: u64,
+    live: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let count = token_count(live)
+    if count == 0 { return }
+    let w = a.ptr(0)
+    strip(w + from * 4, k, unit, room)
+    for i in 0..blocks {
+        let b = witness.cpu.raw.read_u32(a.ptr(6) + i * 4).to_u64()
+        product(a.ptr(2), b, k, unit, 8, count, room)
+        for t in 0..count {
+            write(a.ptr(4) + ((b * 16 + t) * n + unit * 32) * 4, 32)
+                .read(room + t * 128, 32)
+                .read(w + (bias + unit * 32) * 4, 32)
+                .run(witness.cpu.raw.Raw.entry(add_body, b"\0", NOTHING), [])
+        }
+    }
+}
+
+fn add_body(mut x: [f32], s: [f32], bias: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..32 { x[i] = (s[i] + bias[i]) + x[i] }
+}
+
+fn expand(
+    a: witness.cpu.raw.Words,
+    blocks: u64,
+    unit: u64,
+    room: u64,
+    n: u64,
+    from: u64,
+    live: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let count = token_count(live)
+    if count == 0 { return }
+    let w = a.ptr(0)
+    strip(w + from * 4, n, unit, room)
+    for i in 0..blocks {
+        let b = witness.cpu.raw.read_u32(a.ptr(6) + i * 4).to_u64()
+        product(a.ptr(2), b, n, unit, 8, count, room)
+        write(a.ptr(4) + (b * 4 * n + unit * 32) * 64, 512)
+            .read(room, count * 32)
+            .read(w + (8 * n + unit * 32) * 4, 32)
+            .run(witness.cpu.raw.Raw.entry(gelu_body, b"\0", NOTHING), [])
+    }
+}
+
+@overflow(wrap)
+fn gelu_body(mut out: [f32], s: [f32], bias: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (x, y, e) = ([0.0f32; 512], [0.0f32; 512], [0.0f32; 512])
+    let n = s.len()
+    for i in 0..n / 8 {
+        let v = at(s, i * 8) + at(bias, i * 8 % 32)
+        let z = c(std.f32.from_bits(1061962282)) * (v + c(0.044715) * (v * v * v))
+        v.store_slice(mut x, i * 8)
+        z.store_slice(mut y, i * 8)
+        (witness.cpu.math.magnitude(z) * c(2.0)).store_slice(mut e, i * 8)
+    }
+    witness.cpu.math.exps(mut e[0..n])
+    for i in 0..n / 8 {
+        let v = at(x, i * 8)
+        (
+            v
+                * c(0.5)
+                * (witness.cpu.math.tanh_from_exponential(at(y, i * 8), at(e, i * 8)) + c(1.0))
+        ).store_slice(mut x, i * 8)
+    }
+    for t in 0..n / 32 {
+        for i in 0..32 { out[i * 16 + t] = x[t * 32 + i] }
+    }
+}
+
+fn head(a: witness.cpu.raw.Words, blocks: u64, unit: u64, room: u64, n: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let count = token_count(a.ptr(8))
+    if count == 0 { return }
+    let tail = a.ptr(0)
+    strip(tail + (2 * n + LOGITS) * 4, n, unit, room)
+    for i in 0..blocks {
+        let b = witness.cpu.raw.read_u32(a.ptr(6) + i * 4).to_u64()
+        product(a.ptr(2), b, n, unit, 12, count, room)
+        for t in 0..count {
+            write(a.ptr(4) + ((b * 16 + t) * LOGITS + unit * 32) * 4, 32)
+                .read(room + t * 128, 32)
+                .read(tail + (2 * n + unit * 32) * 4, 32)
+                .run(witness.cpu.raw.Raw.entry(value_body, b"\0", NOTHING), [])
+        }
+    }
+}
+
+fn apart_body(mut out: [f32], x: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..x.len() { out[i * 16] = x[i] }
+}
+
+fn embed_speaker(a: witness.cpu.raw.Words, room: u64, n: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let embedded = a.ptr(0)
+    let voice = a.ptr(2)
+    let weights = a.ptr(4)
+    let bias = a.ptr(6)
+    for i in 0..n / 32 {
+        strip(weights, 256, i, room)
+        write(room + SCRATCH_AT, 4081)
+            .read(voice, 256)
+            .run(witness.cpu.raw.Raw.entry(apart_body, b"\0", NOTHING), [])
+        product(room + SCRATCH_AT, 0, 256, i, 12, 1, room)
+        write(embedded + i * 128, 32)
+            .read(room, 32)
+            .read(bias + i * 128, 32)
+            .run(witness.cpu.raw.Raw.entry(value_body, b"\0", NOTHING), [])
+    }
+}
+
+fn embed(a: witness.cpu.raw.Words, t: u64, n: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let embedded = a.ptr(0)
+    let ids = a.ptr(2)
+    let seats = a.ptr(4)
+    let given = a.ptr(6)
+    let token_vectors = a.ptr(8)
+    let place_vectors = a.ptr(10)
+    let x = embedded + t * n * 4
+    let id = witness.cpu.raw.read_u32(ids + t * 4)
+    if witness.cpu.raw.read_u32(seats + t * 8) == NO_ROW {
+        witness.cpu.raw.clear(x, n)
+        return
+    }
+    let e = if id < 2147483648 {
+        token_vectors + id.to_u64() * n * 4
+    } else {
+        given + (~id).to_u64() * n * 4
+    }
+    let position = witness.cpu.raw.read_u32(seats + t * 8 + 4).to_u64()
+    witness.cpu.raw.sum(x, e, place_vectors + position * n * 4, n)
+}
+
+fn seat_sentences(a: witness.cpu.raw.Words, places: u64, n: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let x = a.ptr(0)
+    let seats = a.ptr(2)
+    let states = a.ptr(4)
+    let said = a.ptr(6)
+    let live = a.ptr(8)
+    let newcomers = a.ptr(10)
+    let prefilled = a.ptr(12)
+    for t in 0..places {
+        let from = newcomers + t * 24
+        let token = witness.cpu.raw.read_u32(from)
+        if token >= 2147483648 { continue }
+        witness.cpu.raw.copy(x + t * n * 4, prefilled + token.to_u64() * n * 4, n)
+        witness.cpu.raw.clear(said + t * LOGITS * 4, LOGITS)
+        witness.cpu.raw.write_u32(said + (t * LOGITS + START) * 4, 1)
+        witness.cpu.raw.write_u32(seats + t * 8, witness.cpu.raw.read_u32(from + 4))
+        witness.cpu.raw.write_u32(seats + t * 8 + 4, witness.cpu.raw.read_u32(from + 8))
+        for (i, v) in [(0u64, 0u32), (1, 0), (2, witness.cpu.raw.read_u32(from + 16)), (
+            3,
+            witness.cpu.raw.read_u32(from + 20),
+        )] {
+            witness.cpu.raw.write_u32(states + t * 16 + i * 4, v)
+        }
+    }
+    count_live(live, seats, places)
+}
+
+fn count_live(live: u64, places: u64, n: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let (count, who) = (0u32, 0u32)
+    for t in 0..n {
+        if witness.cpu.raw.read_u32(places + t * 8) != NO_ROW {
+            count = count + 1
+            who = who | (1u32 << t.to_u32())
+        }
+    }
+    witness.cpu.raw.write_u32(live, count)
+    witness.cpu.raw.write_u32(live + 4, who)
+}

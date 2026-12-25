@@ -1,0 +1,261 @@
+namespace witness.sound.opus.decoder
+
+const PCM_SCALE: f32 = 1.0 / 32768.0
+const FIRST_HYBRID_BAND: u64 = 17
+const ALL_BANDS: u64 = 21
+
+pub struct Decoder {
+    channels: u64,
+    rate: u64,
+    silk: witness.sound.opus.silk.Silk,
+    celt: witness.sound.opus.celt.Celt,
+    mode_before: Option<Mode>,
+    ended_with_redundancy: bool,
+    coded_channels: u64,
+    end_band: u64,
+    pub final_range: u32,
+}
+
+@derive(Copy)
+struct Redundancy { main_bytes: u64, bytes: u64, is_for_start: bool }
+
+pub fn Decoder.new(channels: u64, rate: u64) -> Decoder {
+    Decoder {
+        channels: channels,
+        rate: rate,
+        silk: witness.sound.opus.silk.Silk.new(),
+        celt: witness.sound.opus.celt.Celt.new(channels, rate),
+        mode_before: .None,
+        ended_with_redundancy: false,
+        coded_channels: channels,
+        end_band: ALL_BANDS,
+        final_range: 0,
+    }
+}
+
+pub fn Decoder.decode_packet(mut d: Decoder, packet: [u8]) -> Vec<f32> {
+    if packet.is_empty() { return [] }
+    let format = PacketFormat.of(packet[0], d.rate)
+    let blocks = find_blocks(packet) ?? []
+    let out: Vec<f32> = []
+    if blocks.is_empty() { return out }
+    d.coded_channels = format.channels
+    for (from, to) in blocks {
+        let block = if to - from <= 1 {
+            d.final_range = 0
+            d.conceal(format.samples)
+        } else {
+            d.decode_block(packet[from..to], format)
+        }
+        for v in block { out.push(v) }
+    }
+    out
+}
+
+fn Decoder.samples_of_5_ms(d: Decoder) -> u64 { d.rate / 200 }
+
+fn Decoder.values_of_crossfade(d: Decoder) -> u64 { d.rate / 400 * d.channels }
+
+fn Decoder.conceal(mut d: Decoder, samples: u64) -> Vec<f32> {
+    let out = Vec.filled(samples * d.channels, 0.0)
+    let before = d.mode_before ?? return out
+    let mode = if d.ended_with_redundancy { Mode.Celt } else { before }
+    let most = d.rate / 50
+    if samples > most { return d.conceal_in_parts(samples, most) }
+    if mode != .Celt {
+        let nothing = witness.sound.opus.range.Range.new([])
+        let x = d.silk.block(mut nothing, witness.sound.opus.silk.Block {
+            is_lost: true,
+            starts_packet: true,
+            packet_ms: std.num.max(10, 1000 * samples / d.rate),
+            coded_channels: std.num.max(1, d.silk.coded_channels),
+            khz: d.silk.mid_and_side[0].khz,
+            channels: d.channels,
+            rate: d.rate,
+        })
+        for i in 0..out.len() { out[i] = PCM_SCALE * x[i].to_f32() }
+    }
+    if mode != .Silk {
+        let nothing = witness.sound.opus.range.Range.new([])
+        let start = if mode == .Celt { 0 } else { FIRST_HYBRID_BAND }
+        let x = d.celt.block(mut nothing, 0, d.coded_channels, start, d.end_band, samples)
+        add(mut out, x)
+    }
+    d.mode_before = .Some(mode)
+    d.ended_with_redundancy = false
+    out
+}
+
+fn Decoder.conceal_in_parts(mut d: Decoder, samples: u64, most: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let left = samples
+    while left > 0 {
+        let part = d.conceal(std.num.min(left, most))
+        left = left.saturating_sub(part.len() / d.channels)
+        for v in part { out.push(v) }
+    }
+    out
+}
+
+fn add(mut out: [f32], x: [f32]) {
+    for i in 0..x.len() { out[i] = x[i] + out[i] }
+}
+
+fn Decoder.crossfade(d: Decoder, from: [f32], to: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(from.len())
+    for i in 0..from.len() {
+        let w = d.celt.window[i / d.channels * d.celt.decimation]
+        out.push(w * w * to[i] + (1.0 - w * w) * from[i])
+    }
+    out
+}
+
+fn Decoder.replace_start(d: Decoder, mut out: [f32], start: [f32]) {
+    let n = d.values_of_crossfade()
+    let faded = d.crossfade(start[n..2 * n], out[n..2 * n])
+    for i in 0..n {
+        out[i] = start[i]
+        out[n + i] = faded[i]
+    }
+}
+
+fn Decoder.changes_mode(d: Decoder, mode: Mode) -> bool {
+    let before = d.mode_before ?? return false
+    if mode == .Celt { before != .Celt && !d.ended_with_redundancy } else { before == .Celt }
+}
+
+fn Decoder.decode_block(mut d: Decoder, b: [u8], f: PacketFormat) -> Vec<f32> {
+    let r = witness.sound.opus.range.Range.new(b)
+    let out = Vec.filled(f.samples * d.channels, 0.0f32)
+    let redundancy = Redundancy { main_bytes: b.len(), bytes: 0, is_for_start: false }
+    let needs_transition = d.changes_mode(f.mode)
+    let transition_samples = std.num.min(d.samples_of_5_ms(), f.samples)
+    let transition: Vec<f32> = []
+    if f.mode == .Celt {
+        if needs_transition { transition = d.conceal(transition_samples) }
+    } else {
+        d.decode_silk(mut r, f, mut out)
+        redundancy = read_redundancy(mut r, f, b.len())
+        needs_transition = needs_transition && redundancy.bytes == 0
+        if needs_transition { transition = d.conceal(transition_samples) }
+    }
+    d.end_band = f.end_band
+    let redundant = b[redundancy.main_bytes..redundancy.main_bytes + redundancy.bytes]
+    let range = 0u32
+    let is_start_sent = redundancy.bytes > 0 && redundancy.is_for_start
+    let is_end_sent = redundancy.bytes > 0 && !redundancy.is_for_start
+    let start: Vec<f32> = []
+    if is_start_sent { start = d.decode_redundant(redundant, mut range) }
+    d.add_celt(mut r, f, redundancy.main_bytes, is_start_sent, mut out)
+    if is_end_sent {
+        d.celt.reset()
+        let end = d.decode_redundant(redundant, mut range)
+        d.fade_into(mut out, end)
+    }
+    if is_start_sent && (d.mode_before != .Some(.Silk) || d.ended_with_redundancy) {
+        d.replace_start(mut out, start)
+    }
+    if needs_transition { d.fade_from(transition, mut out) }
+    d.final_range = if redundancy.main_bytes <= 1 { 0 } else { r.range ^ range }
+    d.mode_before = .Some(f.mode)
+    d.ended_with_redundancy = is_end_sent
+    out
+}
+
+fn Decoder.decode_silk(
+    mut d: Decoder,
+    mut r: witness.sound.opus.range.Range,
+    f: PacketFormat,
+    mut out: [f32],
+) {
+    if d.mode_before == .Some(.Celt) { d.silk = witness.sound.opus.silk.Silk.new() }
+    let done = 0u64
+    while done < out.len() {
+        let x = d.silk.block(mut r, witness.sound.opus.silk.Block {
+            is_lost: false,
+            starts_packet: done == 0,
+            packet_ms: 1000 * f.samples / d.rate,
+            coded_channels: f.channels,
+            khz: f.khz,
+            channels: d.channels,
+            rate: d.rate,
+        })
+        for v in x {
+            if done < out.len() { out[done] = PCM_SCALE * v.to_f32() }
+            done += 1
+        }
+    }
+}
+
+fn read_redundancy(
+    mut r: witness.sound.opus.range.Range,
+    f: PacketFormat,
+    bytes: u64,
+) -> Redundancy {
+    let none = Redundancy { main_bytes: bytes, bytes: 0, is_for_start: false }
+    let least_bits = if f.mode == .Hybrid { 37 } else { 17 }
+    if r.used() + least_bits > 8 * bytes.to_i64() { return none }
+    if f.mode == .Hybrid && !r.read_flag(12) { return none }
+    let is_for_start = r.read_flag(1)
+    let redundant = if f.mode == .Hybrid {
+        r.read_uniform(256).to_u64() + 2
+    } else {
+        bytes - ((r.used() + 7) >> 3).to_u64()
+    }
+    if redundant > bytes || 8 * (bytes - redundant).to_i64() < r.used() {
+        return Redundancy { main_bytes: 0, bytes: 0, is_for_start: false }
+    }
+    r.size -= redundant
+    Redundancy { main_bytes: bytes - redundant, bytes: redundant, is_for_start: is_for_start }
+}
+
+fn Decoder.decode_redundant(mut d: Decoder, b: [u8], mut range: u32) -> Vec<f32> {
+    let r = witness.sound.opus.range.Range.new(b)
+    let samples = d.samples_of_5_ms()
+    let out = d.celt.block(mut r, b.len(), d.coded_channels, 0, d.end_band, samples)
+    range = r.range
+    out
+}
+
+fn Decoder.add_celt(
+    mut d: Decoder,
+    mut r: witness.sound.opus.range.Range,
+    f: PacketFormat,
+    bytes: u64,
+    is_start_sent: bool,
+    mut out: [f32],
+) {
+    if f.mode == .Silk {
+        let needs_fade_out =
+            d.mode_before == .Some(.Hybrid) && !(is_start_sent && d.ended_with_redundancy)
+        if needs_fade_out { add(mut out, d.decode_celt_silence()) }
+        return
+    }
+    let is_new_mode = d.mode_before is .Some(before) && before != f.mode
+    if is_new_mode && !d.ended_with_redundancy { d.celt.reset() }
+    let start = if f.mode == .Celt { 0 } else { FIRST_HYBRID_BAND }
+    let samples = std.num.min(d.rate / 50, f.samples)
+    add(mut out, d.celt.block(mut r, bytes, d.coded_channels, start, d.end_band, samples))
+}
+
+fn Decoder.decode_celt_silence(mut d: Decoder) -> Vec<f32> {
+    let silence = witness.sound.opus.range.Range.new([255u8, 255][0..])
+    d.celt.block(mut silence, 2, d.coded_channels, 0, d.end_band, d.rate / 400)
+}
+
+fn Decoder.fade_into(d: Decoder, mut out: [f32], end: [f32]) {
+    let n = d.values_of_crossfade()
+    let from = out.len() - n
+    let faded = d.crossfade(out[from..], end[n..])
+    for i in 0..n { out[from + i] = faded[i] }
+}
+
+fn Decoder.fade_from(d: Decoder, transition: [f32], mut out: [f32]) {
+    if out.len() >= d.samples_of_5_ms() * d.channels {
+        d.replace_start(mut out, transition)
+        return
+    }
+    let n = d.values_of_crossfade()
+    let faded = d.crossfade(transition[..n], out[..n])
+    for i in 0..n { out[i] = faded[i] }
+}

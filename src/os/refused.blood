@@ -1,0 +1,12 @@
+namespace witness.os
+
+pub struct Refused { pub why: str, pub code: i32 }
+
+pub const BUSY: i32 = -10
+pub const NO_ROOM: i32 = -11
+pub const WRONG_KERNELS: i32 = -12
+pub const NO_SIGNALS: i32 = -16
+pub const BAD_SETTING: i32 = -17
+pub const NOT_HERE: i32 = -18
+pub const GAVE_UP: i32 = -19
+pub const STOPPED: i32 = -100

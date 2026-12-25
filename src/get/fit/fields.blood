@@ -1,0 +1,218 @@
+namespace witness.get.fit
+
+pub const LANES: u64 = 16
+pub const STRIP: u64 = 64
+pub const TILE: u64 = 1024
+
+@inline(always)
+fn at(v: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, i) }
+
+@inline(always)
+fn c(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+fn fma(a: simd<f32, 8>, b: simd<f32, 8>, d: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.fma(a, b, d)
+}
+
+pub struct Field { pub v: Vec<f32>, pub dims: u64, pub blocks: u64 }
+
+pub fn field(dims: u64, blocks: u64) -> Field {
+    Field { v: std.Vec.filled(dims * blocks * LANES, 0.0), dims: dims, blocks: blocks }
+}
+
+pub fn Field.zero(mut f: Field) -> () needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut f.v, f.blocks * TILE) { _, mut out =>
+        for x in mut out { x = 0.0 }
+    }
+}
+
+pub fn Field.put(mut f: Field, position: u64, x: [f32]) -> () {
+    for d in 0..f.dims { f.v[place(f.blocks, d, position)] = x[d] }
+}
+
+pub fn Field.get(f: Field, position: u64) -> Vec<f32> {
+    [f.v[place(f.blocks, d, position)] for d in 0..f.dims]
+}
+
+fn place(blocks: u64, d: u64, position: u64) -> u64 {
+    (d / STRIP * blocks + position / LANES) * TILE + d % STRIP * LANES + position % LANES
+}
+
+@inline(always) @overflow(wrap)
+fn chains(mut acc: [f32], all_x: [f32], all_w: [f32], n: u64, xs: u64, out: u64, rows: u64) -> () {
+    let a = [c(0.0); 12]
+    for r in 0..rows {
+        a[2 * r] = at(acc, r * out)
+        a[2 * r + 1] = at(acc, r * out + 8)
+    }
+    for i in 0..n / 8 {
+        let x = all_x[i * 8 * xs..i * 8 * xs + 7 * xs + 16]
+        let w = all_w[i * 512..i * 512 + 448 + rows]
+        for k in 0..8 {
+            let (one, two) = (at(x, k * xs), at(x, k * xs + 8))
+            for r in 0..rows {
+                let b = c(w[k * 64 + r])
+                a[2 * r] = fma(one, b, a[2 * r])
+                a[2 * r + 1] = fma(two, b, a[2 * r + 1])
+            }
+        }
+    }
+    for r in 0..rows {
+        a[2 * r].store_slice(mut acc, r * out)
+        a[2 * r + 1].store_slice(mut acc, r * out + 8)
+    }
+}
+
+@inline(never)
+fn five_16(mut acc: [f32], x: [f32], w: [f32], n: u64) -> () { chains(mut acc, x, w, n, 16, 16, 5) }
+
+@inline(never)
+fn six_16(mut acc: [f32], x: [f32], w: [f32], n: u64) -> () { chains(mut acc, x, w, n, 16, 16, 6) }
+
+@inline(never)
+fn five_32(mut acc: [f32], x: [f32], w: [f32], n: u64) -> () { chains(mut acc, x, w, n, 32, 32, 5) }
+
+@inline(never)
+fn six_32(mut acc: [f32], x: [f32], w: [f32], n: u64) -> () { chains(mut acc, x, w, n, 32, 32, 6) }
+
+@inline(never)
+fn five_64(mut acc: [f32], x: [f32], w: [f32], n: u64) -> () { chains(mut acc, x, w, n, 64, 64, 5) }
+
+@inline(never)
+fn six_64(mut acc: [f32], x: [f32], w: [f32], n: u64) -> () { chains(mut acc, x, w, n, 64, 64, 6) }
+
+fn tile(mut acc: [f32], all_x: [f32], w: [f32], n: u64, s: u64) -> ()
+    requires n % 8 == 0
+        && (s == 16 || s == 32 || s == 64)
+        && acc.len() >= 64 * s
+        && all_x.len() >= n * s
+        && w.len() >= n * 64
+{
+    if n == 0 { return }
+    for g in 0..4 {
+        for l in 0..s / 16 {
+            let (r, l) = (g * 16, l * 16)
+            let x = all_x[l..]
+            if s == 16 {
+                five_16(mut acc[r * s + l..], x, w[r..], n)
+                five_16(mut acc[(r + 5) * s + l..], x, w[r + 5..], n)
+                six_16(mut acc[(r + 10) * s + l..], x, w[r + 10..], n)
+            } else if s == 32 {
+                five_32(mut acc[r * s + l..], x, w[r..], n)
+                five_32(mut acc[(r + 5) * s + l..], x, w[r + 5..], n)
+                six_32(mut acc[(r + 10) * s + l..], x, w[r + 10..], n)
+            } else {
+                five_64(mut acc[r * s + l..], x, w[r..], n)
+                five_64(mut acc[(r + 5) * s + l..], x, w[r + 5..], n)
+                six_64(mut acc[(r + 10) * s + l..], x, w[r + 10..], n)
+            }
+        }
+    }
+}
+
+pub fn product(mut y: Field, x: Field, w: [f32]) -> ()
+    needs { std.tasks.Tasks }
+    requires w.len() == y.dims * x.dims
+        && x.blocks == y.blocks
+        && x.dims % 64 == 0
+        && y.dims % 64 == 0
+{
+    let k = x.dims
+    std.tasks.par_for_chunks_mut(mut y.v, x.blocks * TILE) { s, mut out =>
+        one_strip(mut out, x, w[s * STRIP * k..(s + 1) * STRIP * k])
+    }
+}
+
+fn one_strip(mut out: [f32], x: Field, w: [f32]) -> () {
+    let (k, b) = (x.dims, x.blocks)
+    let some = [0.0f32; 4096]
+    for g in 0..k / STRIP {
+        for o in 0..STRIP {
+            let row = w[o * k + g * STRIP..o * k + g * STRIP + STRIP]
+            for i in 0..STRIP { some[i * STRIP + o] = row[i] }
+        }
+        for i in 0..b {
+            tile(
+                mut out[i * TILE..i * TILE + TILE],
+                x.v[(g * b + i) * TILE..(g * b + i) * TILE + TILE],
+                some,
+                STRIP,
+                LANES,
+            )
+        }
+    }
+}
+
+pub fn shift(mut y: Field, bias: [f32]) -> () needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut y.v, y.blocks * TILE) { s, mut out =>
+        for i in 0..out.len() / 8 {
+            (at(out, i * 8) + c(bias[s * STRIP + i / 2 % STRIP])).store_slice(mut out, i * 8)
+        }
+    }
+}
+
+pub fn middle(x: Field, seen: [Seen]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let r: Vec<f32> = std.Vec.filled(x.dims, 0.0)
+    std.tasks.par_for_chunks_mut(mut r, STRIP) { g, mut out =>
+        for d in 0..STRIP {
+            let s = 0.0f64
+            for p in seen { s = s + x.v[place(x.blocks, g * STRIP + d, p.position)].to_f64() }
+            out[d] = (s / seen.len().to_f64()).to_f32()
+        }
+    }
+    r
+}
+
+pub fn alike(q: Field, k: Field, seen: [Seen]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let r: Vec<f32> = std.Vec.filled(q.dims, 1.0)
+    std.tasks.par_for_chunks_mut(mut r, STRIP) { g, mut out =>
+        for d in 0..STRIP {
+            let (a, b) = (0.0f64, 0.0f64)
+            for p in seen {
+                let i = place(q.blocks, g * STRIP + d, p.position)
+                a = a + q.v[i].to_f64() * q.v[i].to_f64()
+                b = b + k.v[i].to_f64() * k.v[i].to_f64()
+            }
+            if a > 0.0 && b > 0.0 { out[d] = std.f64.sqrt(std.f64.sqrt(b / a)).to_f32() }
+        }
+    }
+    r
+}
+
+pub fn times(w: [f32], by: [f32], divide: bool) -> Vec<f32> {
+    let k = w.len() / by.len()
+    let r: Vec<f32> = Vec.with_capacity(w.len())
+    for o in 0..by.len() {
+        for i in 0..k {
+            r.push(if divide { w[o * k + i] / by[o] } else { w[o * k + i] * by[o] })
+        }
+    }
+    r
+}
+
+pub fn carried(bias: [f32], w: [f32], m: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let r: Vec<f32> = std.Vec.filled(bias.len(), 0.0)
+    let k = m.len()
+    std.tasks.par_for_chunks_mut(mut r, STRIP) { g, mut out =>
+        for o in 0..out.len() {
+            let s = bias[g * STRIP + o].to_f64()
+            for i in 0..k { s = s + w[(g * STRIP + o) * k + i].to_f64() * m[i].to_f64() }
+            out[o] = s.to_f32()
+        }
+    }
+    r
+}
+
+pub fn without(a: [f32], b: [f32]) -> Vec<f32> { [a[i] - b[i] for i in 0..a.len()] }
+
+pub fn turned(w: [f32], rows: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let columns = w.len() / rows
+    let r: Vec<f32> = std.Vec.filled(w.len(), 0.0)
+    std.tasks.par_for_chunks_mut(mut r, 64 * rows) { g, mut out =>
+        for i in 0..rows {
+            for j in 0..out.len() / rows { out[j * rows + i] = w[i * columns + g * 64 + j] }
+        }
+    }
+    r
+}

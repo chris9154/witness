@@ -1,0 +1,81 @@
+namespace witness.os
+
+@repr(C) @derive(Copy)
+pub struct U64Box { pub val: u64 }
+
+pub shareable extern service Lib {
+    @target(os: "linux", os: "macos")
+    fn posix_dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "linux", os: "macos")
+    fn posix_dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os: "macos") fn dlclose(handle: u64) -> i32 = "dlclose"
+    @target(os: "linux", os: "macos") fn posix_dlerror() -> u64 = "dlerror"
+    @target(os: "windows")
+    fn load_library(@ptr path: [u16], reserved: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    @target(os: "windows")
+    fn get_proc_address(library: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    @target(os: "windows") fn get_last_error() -> u32 = "GetLastError"
+
+    fn addr_u8(@ptr a: [u8], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+    fn addr_f32(@ptr a: [f32], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+    fn addr_i32(@ptr a: [i32], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+    fn addr_mut_u8(@ptr mut a: [u8], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+    fn addr_mut_f32(@ptr mut a: [f32], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+    fn addr_mut_i32(@ptr mut a: [i32], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+    fn copy_in(@ptr mut to: [u8], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+    fn copy_out(to: u64, @ptr from: [u8], bytes: std.ffi.CSize) -> u64 = "memcpy"
+
+    @indirect fn one(function: u64, a: u64) -> i32
+    @indirect fn two(function: u64, a: u64, b: u64) -> i32
+    @indirect fn three(function: u64, a: u64, b: u64, c: u64) -> i32
+    @indirect fn four(function: u64, a: u64, b: u64, c: u64, d: u64) -> i32
+}
+
+priv const BACKSLASH: u16 = 92
+pub const RTLD_NOW: i32 = 2
+priv const LOADED_LIBRARIES: u64 = if std.os.macos() { 18446744073709551614 } else { 0 }
+priv const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 2048
+priv const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 8
+
+pub fn Lib.dlopen(path: std.ffi.CStr, flags: i32) -> u64 needs { Lib } {
+    if std.os.target() is .Windows {
+        let name = wide(path)
+        let names_folder = name.contains(BACKSLASH)
+        Lib.load_library(
+            name.view_of(),
+            0,
+            if names_folder { LOAD_WITH_ALTERED_SEARCH_PATH } else { LOAD_LIBRARY_SEARCH_SYSTEM32 },
+        )
+    } else {
+        Lib.posix_dlopen(path, flags)
+    }
+}
+
+pub fn Lib.dlsym(handle: u64, name: std.ffi.CStr) -> u64 needs { Lib } {
+    if std.os.target() is .Windows {
+        Lib.get_proc_address(handle, name)
+    } else {
+        Lib.posix_dlsym(handle, name)
+    }
+}
+
+pub fn Lib.dlerror() -> u64 needs { Lib } {
+    if std.os.target() is .Windows { 0 } else { Lib.posix_dlerror() }
+}
+
+pub fn Lib.system_function(name: std.ffi.CStr) -> u64 needs { Lib } {
+    let library = if std.os.target() is .Windows {
+        Lib.dlopen(c"kernel32.dll", RTLD_NOW)
+    } else {
+        LOADED_LIBRARIES
+    }
+    Lib.dlsym(library, name)
+}
+
+pub fn why_not(path: str) -> str needs { Lib, witness.os.Libc } {
+    if std.os.target() is .Windows {
+        "${path} cannot be loaded (error ${Lib.get_last_error()})"
+    } else {
+        witness.os.text_at(Lib.dlerror())
+    }
+}

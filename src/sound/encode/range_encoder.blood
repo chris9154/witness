@@ -1,0 +1,188 @@
+namespace witness.sound.encode.range_encoder
+
+const SMALLEST_RANGE: u32 = 8388608
+
+pub struct RangeEncoder {
+    bytes: Vec<u8>,
+    front_bytes: u64,
+    back_bytes: u64,
+    plain_bits: u64,
+    plain_bit_count: u64,
+    bits_used: u64,
+    pub range: u32,
+    low: u32,
+    last_byte: u32,
+    has_last_byte: bool,
+    carry_bytes: u64,
+}
+
+pub fn RangeEncoder.new(size: u64) -> RangeEncoder {
+    RangeEncoder {
+        bytes: Vec.filled(size, 0),
+        front_bytes: 0,
+        back_bytes: 0,
+        plain_bits: 0,
+        plain_bit_count: 0,
+        bits_used: 33,
+        range: 0x80000000,
+        low: 0,
+        last_byte: 0,
+        has_last_byte: false,
+        carry_bytes: 0,
+    }
+}
+
+fn RangeEncoder.push_byte(mut w: RangeEncoder, v: u32) {
+    if w.front_bytes < w.bytes.len() { w.bytes[w.front_bytes] = v.to_u8() }
+    w.front_bytes += 1
+}
+
+fn RangeEncoder.carry(mut w: RangeEncoder, c: u32) {
+    let may_still_overflow = c == 255
+    if may_still_overflow {
+        w.carry_bytes += 1
+        return
+    }
+    let over = c >> 8
+    if w.has_last_byte { w.push_byte((w.last_byte + over) & 255) }
+    while w.carry_bytes > 0 {
+        w.push_byte((255 + over) & 255)
+        w.carry_bytes = w.carry_bytes - 1
+    }
+    w.last_byte = c & 255
+    w.has_last_byte = true
+}
+
+fn RangeEncoder.normalize(mut w: RangeEncoder) {
+    while w.range <= SMALLEST_RANGE {
+        w.carry(w.low >> 23)
+        w.low = (w.low << 8) & 0x7fffffff
+        w.range = w.range << 8
+        w.bits_used += 8
+    }
+}
+
+pub fn RangeEncoder.tell(w: RangeEncoder) -> i64 {
+    w.bits_used.to_i64() - 32 + w.range.leading_zeros().to_i64()
+}
+
+pub fn RangeEncoder.tell_eighths(w: RangeEncoder) -> i64 {
+    witness.sound.opus.range.eighths(w.bits_used, w.range)
+}
+
+@overflow(wrap)
+pub fn RangeEncoder.encode(mut w: RangeEncoder, from: u32, to: u32, total: u32) {
+    let unit = w.range / total
+    if from > 0 {
+        w.low += w.range - unit * (total - from)
+        w.range = unit * (to - from)
+    } else {
+        w.range = w.range - unit * (total - to)
+    }
+    w.normalize()
+}
+
+@overflow(wrap)
+pub fn RangeEncoder.encode_bit(mut w: RangeEncoder, bit: bool, log_of_rarity: u32) {
+    let s = w.range >> log_of_rarity
+    let range_of_zero = w.range - s
+    if bit {
+        w.low += range_of_zero
+        w.range = s
+    } else {
+        w.range = range_of_zero
+    }
+    w.normalize()
+}
+
+pub fn RangeEncoder.encode_from(mut w: RangeEncoder, i: u64, list: [u8], bits: u32 = 8) {
+    let all = 1u32 << bits
+    w.encode(if i == 0 { 0 } else { all - list[i - 1].to_u32() }, all - list[i].to_u32(), all)
+}
+
+@overflow(wrap)
+pub fn RangeEncoder.encode_uniform(mut w: RangeEncoder, v: u32, total: u32) {
+    let most = total - 1
+    let n = 32 - most.leading_zeros()
+    if n <= 8 {
+        w.encode(v, v + 1, total)
+        return
+    }
+    let low = n - 8
+    w.encode(v >> low, (v >> low) + 1, (most >> low) + 1)
+    w.put_plain(v & ((1u32 << low) - 1), low)
+}
+
+pub fn RangeEncoder.put_plain(mut w: RangeEncoder, v: u32, n: u32) {
+    w.plain_bits = w.plain_bits | (v.to_u64() << w.plain_bit_count)
+    w.plain_bit_count += n.to_u64()
+    w.bits_used += n.to_u64()
+    while w.plain_bit_count >= 8 {
+        w.back_bytes += 1
+        if w.back_bytes <= w.bytes.len() {
+            let at = w.bytes.len() - w.back_bytes
+            w.bytes[at] = (w.plain_bits & 255).to_u8()
+        }
+        w.plain_bits = w.plain_bits >> 8
+        w.plain_bit_count = w.plain_bit_count - 8
+    }
+}
+
+@overflow(wrap)
+pub fn RangeEncoder.encode_laplace(
+    mut w: RangeEncoder,
+    v: i64,
+    zero_share: u32,
+    decay: u32,
+) -> i64 {
+    if v == 0 {
+        w.encode(0, zero_share, 32768)
+        return 0
+    }
+    let far = v.abs().to_u32()
+    let low = zero_share
+    let size = ((32736 - zero_share) * (16384 - decay)) >> 15
+    let i = 1u32
+    while size > 0 && i < far {
+        size = size * 2
+        low += size + 2
+        size = (size * decay) >> 15
+        i += 1
+    }
+    let minus = v < 0
+    if size == 0 {
+        let steps_left = (32768 - low + (if minus { 1 } else { 0 })) / 2
+        let more = std.num.min(far - i, if steps_left > 0 { steps_left - 1 } else { 0 })
+        low += 2 * more + (if minus { 0 } else { 1 })
+        w.encode(low, std.num.min(low + 1, 32768), 32768)
+        i += more
+    } else {
+        size += 1
+        if !minus { low += size }
+        w.encode(low, low + size, 32768)
+    }
+    if minus { -i.to_i64() } else { i.to_i64() }
+}
+
+@overflow(wrap)
+pub fn RangeEncoder.finish(mut w: RangeEncoder) -> Vec<u8> {
+    let left = w.range.leading_zeros().to_i64()
+    let mask = 0x7fffffffu32 >> left.to_u32()
+    let end = (w.low + mask) & ~mask
+    if (end | mask) >= w.low + w.range {
+        left += 1
+        mask = mask >> 1
+        end = (w.low + mask) & ~mask
+    }
+    while left > 0 {
+        w.carry(end >> 23)
+        end = (end << 8) & 0x7fffffff
+        left -= 8
+    }
+    if w.has_last_byte || w.carry_bytes > 0 { w.carry(0) }
+    if w.plain_bit_count > 0 && w.back_bytes < w.bytes.len() {
+        let at = w.bytes.len() - w.back_bytes - 1
+        w.bytes[at] = w.bytes[at] | (w.plain_bits & 255).to_u8()
+    }
+    w.bytes.clone()
+}

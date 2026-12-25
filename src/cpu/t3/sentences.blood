@@ -1,0 +1,74 @@
+namespace witness.cpu.t3
+
+fn several_units(j: witness.cpu.kernels.Job) -> u64 {
+    EMBED_UNITS + j.x * UNITS_OF_A_CHECKED_LAYER + SAMPLER_UNIT + j.z
+}
+
+fn several_run(j: witness.cpu.kernels.Job, a: witness.cpu.raw.Words, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let size = size_of(j)
+    let s = steps_at(0, j.z, size, a.ptr(4), a.ptr(6), a.ptr(8))
+    let w = a.ptr(0)
+    if unit < EMBED_UNITS {
+        let lane = unit
+        while lane < s.lanes {
+            let one = sentence(a, lane % s.count)
+            witness.cpu.raw.copy(s.x + lane * 4096, one.ptr(8) + lane / s.count * 4096, DIM)
+            norm_lane(s, w, lane, room)
+            lane = lane + 16
+        }
+        return
+    }
+    let layer = (unit - EMBED_UNITS) / UNITS_OF_A_CHECKED_LAYER
+    let u = (unit - EMBED_UNITS) % UNITS_OF_A_CHECKED_LAYER
+    let at = layer_at(w, layer, size)
+    if layer >= j.x {
+        let u = unit - EMBED_UNITS - j.x * UNITS_OF_A_CHECKED_LAYER
+        if u < LAST_TWO_UNIT {
+            check_slice(s, at, u, room)
+        } else if u == LAST_TWO_UNIT {
+            check_last_two(s, at, room)
+        } else {
+            let one = sentence(a, u - SAMPLER_UNIT)
+            process_logits(one, 0, VOCAB, logits_at(s, u - SAMPLER_UNIT))
+            if float(one.int(ARG_TAIL)) > 0.0 { rank(one, room) }
+            sample(one, room, plain(size))
+        }
+        return
+    }
+    if u < OUT_PHASE {
+        several_attend(a, s, at, layer, u, room)
+    } else {
+        behind_attention(s, at, u, room)
+    }
+}
+
+fn sentence(a: witness.cpu.raw.Words, i: u64) -> witness.cpu.raw.Words
+    needs { witness.cpu.raw.Raw }
+{
+    sentence_in(a.ptr(2), i).0
+}
+
+fn several_attend(a: witness.cpu.raw.Words, s: Steps, w: u64, layer: u64, h: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    slice_of(s, qkv_lines(w, h, s.size), s.normed, room)
+    let two = room + SCRATCH_AT
+    for i in 0..s.count {
+        let one = sentence(a, i)
+        one.w[ARG_LAYER] = layer.to_u32()
+        for r in 0..2 { witness.cpu.raw.copy(two + r * 768, room + (r * s.count + i) * 768, 192) }
+        heads(one, h, room, two, 6, 2)
+        for r in 0..2 {
+            write(input_at(s.heard, DIM, s, h * 64, r * s.count + i), stride(64, s))
+                .read(one.ptr(10) + h * 512 + r * 4, 127)
+                .run(witness.cpu.raw.Raw.entry(between_body, b"\0", NOTHING), [s.wide])
+        }
+    }
+}
+
+fn between_body(mut out: [f32], v: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let width = p[0]
+    for i in 0..64 { out[i * width] = v[i * 2] }
+}

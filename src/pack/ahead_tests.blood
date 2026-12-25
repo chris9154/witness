@@ -1,0 +1,250 @@
+namespace witness.pack.ahead
+
+priv struct Shelf {
+    files: Vec<(str, u64)>,
+    log: Vec<str>,
+    broken: u64,
+    asked: u64,
+    waited: u64,
+    most: u64,
+    open: u64,
+    opened: u64,
+}
+
+priv shareable service Notes {
+    fn fill(files: Vec<(str, u64)>) -> ()
+    fn broken(at: u64) -> ()
+    fn log() -> Vec<str>
+    fn most() -> u64
+    fn left_open() -> u64
+    fn opened() -> u64
+    fn waited() -> u64
+}
+
+priv layer Disk.Fake: Disk, Notes {
+    let shelf: std.sync.Shared<std.sync.Mutex<Shelf>> = std.sync.Shared.new_mutex<Shelf>(Shelf {
+        files: [],
+        log: [],
+        broken: 0,
+        asked: 0,
+        waited: 0,
+        most: 0,
+        open: 0,
+        opened: 0,
+    })
+    fn fill(files: Vec<(str, u64)>) -> () {
+        std.sync.Shared.with_mutex<Shelf, ()>(shelf, |mut s: Shelf| { s.files = files.clone() })
+    }
+
+    fn broken(at: u64) -> () {
+        std.sync.Shared.with_mutex<Shelf, ()>(shelf, |mut s: Shelf| { s.broken = at })
+    }
+
+    fn log() -> Vec<str> {
+        std.sync.Shared.with_mutex<Shelf, Vec<str>>(shelf, |mut s: Shelf| { s.log.clone() })
+    }
+
+    fn most() -> u64 { std.sync.Shared.with_mutex<Shelf, u64>(shelf, |mut s: Shelf| { s.most }) }
+
+    fn left_open() -> u64 {
+        std.sync.Shared.with_mutex<Shelf, u64>(shelf, |mut s: Shelf| { s.open })
+    }
+
+    fn opened() -> u64 {
+        std.sync.Shared.with_mutex<Shelf, u64>(shelf, |mut s: Shelf| { s.opened })
+    }
+
+    fn waited() -> u64 {
+        std.sync.Shared.with_mutex<Shelf, u64>(shelf, |mut s: Shelf| { s.waited })
+    }
+
+    fn open(path: str) -> i32 {
+        std.sync.Shared.with_mutex<Shelf, i32>(shelf, |mut s: Shelf| {
+            s.opened = s.opened + 1
+            for i in 0..s.files.len() {
+                let (name, _) = s.files[i].clone()
+                if name == path {
+                    s.open = s.open + 1
+                    return i.to_i32()
+                }
+            }
+            -1
+        })
+    }
+
+    fn size(fd: i32) -> u64 {
+        std.sync.Shared.with_mutex<Shelf, u64>(shelf, |mut s: Shelf| {
+            let (_, n) = s.files[fd.to_u64()].clone()
+            n
+        })
+    }
+
+    fn ask(fd: i32, from: u64, bytes: u64) -> () {
+        std.sync.Shared.with_mutex<Shelf, ()>(shelf, |mut s: Shelf| {
+            s.log.push("${fd} ${from} ${bytes}")
+            s.asked = s.asked + 1
+            s.most = std.num.max(s.most, s.asked - s.waited)
+        })
+    }
+
+    fn wait(fd: i32, at: u64) -> bool {
+        std.sync.Shared.with_mutex<Shelf, bool>(shelf, |mut s: Shelf| {
+            s.waited = s.waited + 1
+            s.broken == 0 || at < s.broken
+        })
+    }
+
+    fn close(fd: i32) -> () {
+        std.sync.Shared.with_mutex<Shelf, ()>(shelf, |mut s: Shelf| { s.open = s.open - 1 })
+    }
+}
+
+priv fn whole(paths: Vec<str>) -> Vec<Span> { [Span { path: p.clone() } for p in paths] }
+
+priv fn numbers(line: str) -> Vec<u64> { [std.num.parse_u64(w) ?? 0 for w in line.split(" ")] }
+
+priv fn shelf() -> Vec<(str, u64)> {
+    [("/lib/a", 5000000), ("/lib/b", 300000), ("t3", 30000000), ("flow", 1048576)]
+}
+
+test "packs come in order, eight parts at once" {
+    provide { Disk.Fake } {
+        Notes.fill(shelf())
+        let a = plan(whole(["t3", "flow"]))
+        assert !a.has(0, 1) && !a.has(1, 1) && a.has(2, 1)
+        a.run(witness.base.timeline.Timeline.new())
+        let log = Notes.log()
+        let end: u64 = 0
+        for line in log {
+            let n = numbers(line)
+            assert n[1] == end % 30000000
+                && n[2] <= PART
+                && n[0] == if end < 30000000 { 2 } else { 3 }
+            end = end + n[2]
+        }
+        assert end == 31048576
+        assert Notes.most() == WINDOW && Notes.left_open() == 0
+        assert a.has(0, 30000000) && a.has(1, 1048576)
+    }
+}
+
+test "small files are asked for first" {
+    provide { Disk.Fake } {
+        Notes.fill(shelf())
+        let a = plan(whole(["t3"]), ["/lib/b", "gone", "flow"])
+        a.run(witness.base.timeline.Timeline.new())
+        assert Notes.log().slice(0, 3) == ["1 0 300000", "3 0 1048576", "2 0 1048576"]
+        assert a.has(0, 30000000) && a.has(1, 1) && Notes.left_open() == 0 && Notes.waited() == 31
+    }
+}
+
+test "one pack can be read first" {
+    provide { Disk.Fake } {
+        Notes.fill([("a", 100), ("b", 200), ("c", 300)])
+        let a = plan(whole(["a", "b", "c"]))
+        a.first = 1
+        a.run(witness.base.timeline.Timeline.new())
+        assert Notes.log() == ["0 0 200", "1 0 100", "2 0 300"]
+            || Notes.log() == ["1 0 200", "0 0 100", "2 0 300"]
+        assert a.has(1, 200) && a.has(0, 100) && Notes.left_open() == 0
+    }
+}
+
+test "a file in two parts" {
+    provide { Disk.Fake } {
+        Notes.fill(shelf())
+        let a = plan([
+            Span { path: "t3", to: 3000000 },
+            Span { path: "flow" },
+            Span { path: "t3", from: 3000000 },
+        ])
+        a.run(witness.base.timeline.Timeline.new())
+        let ends: Vec<u64> = [0, 0, 3000000]
+        let turn: u64 = 0
+        for line in Notes.log() {
+            let n = numbers(line)
+            if turn == 0 && n[0] == 3 { turn = 1 }
+            if turn == 1 && n[0] == 2 { turn = 2 }
+            assert n[0] == [2u64, 3, 2][turn] && n[1] == ends[turn] && n[2] <= PART
+            ends[turn] = ends[turn] + n[2]
+        }
+        assert ends == [3000000, 1048576, 30000000]
+        let b = plan([Span { path: "t3", from: 3000000 }])
+        let w = Window { parts: [], done: 0 }
+        b.ask(mut w, 2, 3000000, 30000000, 0, witness.base.timeline.Timeline.new())
+        while w.done < 4 { b.wait_one(mut w, witness.base.timeline.Timeline.new()) }
+        let there = w.parts[w.done - 1].end
+        assert b.has(0, there) && !b.has(0, there + 1)
+    }
+}
+
+test "a broken disk ends the wait" {
+    for broken in [0u64, 1000000] {
+        provide { Disk.Fake } {
+            Notes.fill([("flow", 9000000)])
+            Notes.broken(broken)
+            let a = plan(whole(["t3", "flow"]))
+            a.run(witness.base.timeline.Timeline.new())
+            assert a.has(0, 30000000)
+                && a.has(1, 9000000)
+                && Notes.left_open() == 0
+                && Notes.log().len() == 9
+        }
+    }
+    assert none().has(0, 5)
+}
+
+test "a stop ends all reading" {
+    provide { Disk.Fake } {
+        Notes.fill(shelf())
+        let a = plan(whole(["t3", "flow"]))
+        a.stop()
+        a.run(witness.base.timeline.Timeline.new())
+        assert Notes.log().is_empty() && Notes.opened() == 0 && a.has(0, 30000000)
+        let b = plan(whole(["t3"]))
+        let w = Window { parts: [], done: 0 }
+        b.ask(mut w, 2, 0, 8 * PART, 0, witness.base.timeline.Timeline.new())
+        assert Notes.log().len() == 8 && Notes.waited() == 0
+        b.stop()
+        b.ask(mut w, 2, 8 * PART, 20 * PART, 0, witness.base.timeline.Timeline.new())
+        assert Notes.log().len() == 8 && Notes.waited() == 0
+    }
+}
+
+test "files on the real disk" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Files, witness.os.Io, witness.os.Lib } {
+            provide { std.os.Libc } {
+                provide { Disk.Live } {
+                    let dir = std.r#test.TempDir.new()?
+                    defer dir.close_quiet()
+                    std.sys.Fs.write("${dir.path()}/x", std.bytes.of_str("0123456789"))?
+                    let a = plan(whole(["${dir.path()}/x", "${dir.path()}/y"]))
+                    assert !a.has(0, 10)
+                    a.run(witness.base.timeline.Timeline.new())
+                    assert a.has(0, 10) && a.has(1, 10)
+                    for path in [
+                        "${dir.path()}/y",
+                        dir.path().clone(),
+                        "/dev/zero",
+                        "/dev/null",
+                        "",
+                    ] {
+                        assert Disk.open(path) < 0
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a pack that is in memory is noted at its own stage" {
+    provide { Disk.Fake } {
+        Notes.fill(shelf())
+        let tl = witness.base.timeline.Timeline.new()
+        let flow = Span { path: "flow", stage: .Some(witness.base.timeline.FLOW_READ) }
+        plan([Span { path: "t3" }, move flow]).run(tl)
+        let said = tl.report()
+        assert said.contains("flow in memory") && !said.contains("t3 in memory")
+    }
+}

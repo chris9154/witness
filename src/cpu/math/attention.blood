@@ -1,0 +1,79 @@
+namespace witness.cpu.math.attention
+
+@inline(always)
+fn at(v: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, i) }
+
+@inline(always)
+fn c(x: f32) -> simd<f32, 8> { witness.cpu.math.c(x) }
+
+@inline(always) @overflow(wrap)
+pub fn scores(mut e: [f32], k: [f32], q: [f32]) -> () {
+    for b in 0..e.len() / 32 {
+        let s: [simd<f32, 8>; 4] = [c(0.0); 4]
+        for i in 0..64 {
+            for l in 0..4 {
+                s[l] = std.simd.f32x8.fma(at(k, b * 2048 + i * 32 + l * 8), c(q[i]), s[l])
+            }
+        }
+        for l in 0..4 { s[l].store_slice(mut e, b * 32 + l * 8) }
+    }
+}
+
+pub fn greatest(mut e: [f32], last: u64) -> f32 {
+    for i in last + 1..e.len() { e[i] = std.f32.NEG_INFINITY }
+    let v = c(std.f32.NEG_INFINITY)
+    for i in 0..e.len() / 8 { v = witness.cpu.math.larger(v, at(e, i * 8)) }
+    v.reduce_max()
+}
+
+@inline(always) @overflow(wrap)
+pub fn shares(mut e: [f32], last: u64) -> () {
+    let s: [f32; 32] = [0.0; 32]
+    witness.cpu.math.exps_less(mut e, [greatest(mut e, last); 32], mut s)
+    let sum = c(lanes_down(s))
+    for i in 0..e.len() / 8 { (at(e, i * 8) / sum).store_slice(mut e, i * 8) }
+}
+
+pub fn lanes_down(s: [f32; 32]) -> f32 {
+    let v = s
+    let n = 16u64
+    while n > 0 {
+        for i in 0..n { v[i] = v[i] + v[i + n] }
+        n = n / 2
+    }
+    v[0]
+}
+
+@overflow(wrap)
+pub fn running_sums(own: [f32; 256]) -> [f32; 256] {
+    let o: [f32; 32] = [0.0; 32]
+    for l in 0..32 {
+        let v = own[l * 8]
+        for i in 1..8 { v = v + own[l * 8 + i] }
+        o[l] = v
+    }
+    for d in [1u64, 2, 4, 8] {
+        let was = o
+        for l in 0..32 {
+            if l % 16 >= d { o[l] = was[l - d] + was[l] }
+        }
+    }
+    let middle = o[15]
+    for l in 16..32 { o[l] = middle + o[l] }
+    let out: [f32; 256] = [0.0; 256]
+    for l in 0..32 {
+        let v = if l > 0 { o[l - 1] + own[l * 8] } else { own[0] }
+        out[l * 8] = v
+        for i in 1..8 {
+            v = v + own[l * 8 + i]
+            out[l * 8 + i] = v
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn sampling_noise(seed: u64, drawn: u64, i: u64) -> f32 {
+    let u = witness.cpu.math.noise.uniform(witness.cpu.math.noise.draw(seed, 4 * drawn, i)[0])
+    if u >= 0.99999994 { 0.000000059604645 } else { 0.0 - witness.cpu.math.log(c(u)).lane(0) }
+}

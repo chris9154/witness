@@ -1,0 +1,513 @@
+namespace witness.cpu.math
+
+@inline(always)
+pub fn c(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+pub fn fma(a: simd<f32, 8>, b: simd<f32, 8>, d: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.fma(a, b, d)
+}
+
+@inline(always)
+pub fn pick(m: simd<bool, 8>, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.select(m, a, b)
+}
+
+@inline(always)
+pub fn bits(x: simd<f32, 8>) -> simd<u32, 8> {
+    let b: [u8; 32] = [0; 32]
+    x.store(mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+
+@inline(always)
+pub fn float(x: simd<u32, 8>) -> simd<f32, 8> {
+    let b: [u8; 32] = [0; 32]
+    x.store(mut b, 0)
+    std.simd.f32x8.load(b, 0)
+}
+
+@inline(always)
+fn u(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+
+@inline(always) @overflow(wrap)
+pub fn add(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { a + b }
+
+@inline(always) @overflow(wrap)
+pub fn sub(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { a - b }
+
+@inline(always) @overflow(wrap)
+pub fn whole(x: simd<f32, 8>) -> simd<u32, 8> {
+    if witness.cpu.native.is_arm() {
+        let v = x.to_array()
+        let b: [u8; 32] = [0; 32]
+        std.simd.i32x8.from_array([
+            v[0].to_i32(),
+            v[1].to_i32(),
+            v[2].to_i32(),
+            v[3].to_i32(),
+            v[4].to_i32(),
+            v[5].to_i32(),
+            v[6].to_i32(),
+            v[7].to_i32(),
+        ])
+            .store(mut b, 0)
+        return std.simd.u32x8.load(b, 0)
+    }
+    let b = bits(x)
+    shifted(((b << 8) | u(2147483648)) >> 1, u(157) - (b >> 23))
+}
+
+@inline(always) @overflow(wrap)
+fn shifted(v: simd<u32, 8>, n: simd<u32, 8>) -> simd<u32, 8> {
+    let (values, counts) = (v.to_array(), std.simd.u32x8.min(n, u(31)).to_array())
+    std.simd.u32x8.from_array([
+        values[0] >> counts[0],
+        values[1] >> counts[1],
+        values[2] >> counts[2],
+        values[3] >> counts[3],
+        values[4] >> counts[4],
+        values[5] >> counts[5],
+        values[6] >> counts[6],
+        values[7] >> counts[7],
+    ])
+}
+
+@inline(always)
+pub fn real(x: simd<u32, 8>) -> simd<f32, 8> {
+    let b: [u8; 32] = [0; 32]
+    x.store(mut b, 0)
+    let v = std.simd.i32x8.load(b, 0).to_array()
+    std.simd.f32x8.from_array([
+        v[0].to_f32(),
+        v[1].to_f32(),
+        v[2].to_f32(),
+        v[3].to_f32(),
+        v[4].to_f32(),
+        v[5].to_f32(),
+        v[6].to_f32(),
+        v[7].to_f32(),
+    ])
+}
+
+@inline(always)
+pub fn floats(x: simd<i32, 8>) -> simd<f32, 8> {
+    let v = x.to_array()
+    std.simd.f32x8.from_array([
+        v[0].to_f32(),
+        v[1].to_f32(),
+        v[2].to_f32(),
+        v[3].to_f32(),
+        v[4].to_f32(),
+        v[5].to_f32(),
+        v[6].to_f32(),
+        v[7].to_f32(),
+    ])
+}
+
+@inline(always)
+pub fn low_bytes(x: simd<i8, 16>) -> simd<f32, 8> {
+    if witness.cpu.native.is_arm() {
+        let v = std.simd.i16x16.widen_i8(x).to_array()
+        return floats(std.simd.i32x8.from_array([
+            v[0].to_i32(),
+            v[1].to_i32(),
+            v[2].to_i32(),
+            v[3].to_i32(),
+            v[4].to_i32(),
+            v[5].to_i32(),
+            v[6].to_i32(),
+            v[7].to_i32(),
+        ]))
+    }
+    let v = x.to_array()
+    floats(std.simd.i32x8.from_array([
+        v[0].to_i32(),
+        v[1].to_i32(),
+        v[2].to_i32(),
+        v[3].to_i32(),
+        v[4].to_i32(),
+        v[5].to_i32(),
+        v[6].to_i32(),
+        v[7].to_i32(),
+    ]))
+}
+
+@inline(always)
+pub fn high_bytes(x: simd<i8, 16>) -> simd<f32, 8> {
+    if witness.cpu.native.is_arm() {
+        let v = std.simd.i16x16.widen_i8(x).to_array()
+        return floats(std.simd.i32x8.from_array([
+            v[8].to_i32(),
+            v[9].to_i32(),
+            v[10].to_i32(),
+            v[11].to_i32(),
+            v[12].to_i32(),
+            v[13].to_i32(),
+            v[14].to_i32(),
+            v[15].to_i32(),
+        ]))
+    }
+    let v = x.to_array()
+    floats(std.simd.i32x8.from_array([
+        v[8].to_i32(),
+        v[9].to_i32(),
+        v[10].to_i32(),
+        v[11].to_i32(),
+        v[12].to_i32(),
+        v[13].to_i32(),
+        v[14].to_i32(),
+        v[15].to_i32(),
+    ]))
+}
+
+@inline(always)
+pub fn magnitude(x: simd<f32, 8>) -> simd<f32, 8> { float(bits(x) & u(2147483647)) }
+
+@inline(always)
+pub fn larger(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { pick(a > b, a, b) }
+
+@inline(always)
+pub fn smaller(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { pick(a < b, a, b) }
+
+@inline(always)
+pub fn root(x: simd<f32, 8>) -> simd<f32, 8> {
+    let v = x.to_array()
+    std.simd.f32x8.from_array([
+        std.f32.sqrt(v[0]),
+        std.f32.sqrt(v[1]),
+        std.f32.sqrt(v[2]),
+        std.f32.sqrt(v[3]),
+        std.f32.sqrt(v[4]),
+        std.f32.sqrt(v[5]),
+        std.f32.sqrt(v[6]),
+        std.f32.sqrt(v[7]),
+    ])
+}
+
+priv const SIGN: u32 = 2147483648
+priv const ROUNDS_TO_WHOLE: f32 = 12582912.0
+priv const ROUNDS_TO_WHOLE_BITS: u32 = 1262485504
+
+@inline(always)
+pub fn with_sign_of(x: simd<f32, 8>, s: simd<f32, 8>) -> simd<f32, 8> {
+    float(bits(x) | (bits(s) & u(SIGN)))
+}
+
+@inline(always) @overflow(wrap)
+fn times_power_of_two(x: simd<f32, 8>, n: simd<u32, 8>) -> simd<f32, 8> {
+    let m = add(n, u(256))
+    let a = m >> 1
+    let b = sub(m, a)
+    x * float(sub(a, u(1)) << 23) * float(sub(b, u(1)) << 23)
+}
+
+pub fn exps(mut v: [f32]) -> () {
+    let none: [f32; 0] = []
+    exps_less(mut v, [], mut none)
+}
+
+@overflow(wrap)
+pub fn exps_less(mut v: [f32], less: [f32], mut sums: [f32]) -> ()
+    requires v.len() % 8 == 0
+        && (less.len() == 0 || less.len() == 32)
+        && (sums.len() == 0 || sums.len() == 32 || sums.len() == 1024)
+{
+    let from = 0u64
+    if witness.cpu.native.is_arm() || v.len() <= 32 {
+        while from < v.len() {
+            let x = lower(v, from, less)
+            let (k, y) = table_position(x)
+            let (e, close) = power(k, y, eight_table_rows(EXP, numbers(row(y)).to_array()))
+            if (close | needs_the_long_way(x, y)).any() { e = exp(x) }
+            e.store_slice(mut v, from)
+            if sums.len() > 0 { add_to_sums(mut sums, from, e) }
+            from = from + 8
+        }
+        return
+    }
+    let (x, k, y, at) = ([c(0.0); 16], [u(0); 16], [u(0); 16], [0.0f64; 64])
+    let (first, c1, c2, c3) = ([u(0); 16], [c(0.0); 16], [c(0.0); 16], [c(0.0); 16])
+    let again = [0u32; 16]
+    while from < v.len() {
+        let n = std.num.min((v.len() - from) / 8, 16)
+        let (far, top) = (c(0.0), u(0))
+        for l in 0..n {
+            x[l] = lower(v, from + l * 8, less)
+            let r = table_position(x[l])
+            k[l] = r.0
+            y[l] = r.1
+            numbers(row(r.1)).store_slice(mut at, l * 4)
+            far = larger(magnitude(x[l]), far)
+            top = std.simd.u32x8.max(r.1, top)
+        }
+        for l in 0..n {
+            let i = l * 4
+            let r = eight_table_rows(EXP, [at[i], at[i + 1], at[i + 2], at[i + 3]])
+            first[l] = r.0
+            c1[l] = r.1
+            c2[l] = r.2
+            c3[l] = r.3
+        }
+        let some = needs_the_long_way(far, top).bitmask()
+        for l in 0..n {
+            let (e, close) = power(k[l], y[l], (first[l], c1[l], c2[l], c3[l]))
+            e.store_slice(mut v, from + l * 8)
+            again[l] = close.bitmask()
+            some = some | again[l]
+        }
+        if some != 0 {
+            for l in 0..n {
+                if again[l] != 0 || needs_the_long_way(x[l], y[l]).any() {
+                    exp(x[l]).store_slice(mut v, from + l * 8)
+                }
+            }
+        }
+        if sums.len() > 0 {
+            for l in 0..n {
+                add_to_sums(mut sums, from + l * 8, std.simd.f32x8.load_slice(v, from + l * 8))
+            }
+        }
+        from = from + n * 8
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn add_to_sums(mut sums: [f32], i: u64, e: simd<f32, 8>) -> () {
+    let j = i & (sums.len() - 8)
+    (std.simd.f32x8.load_slice(sums, j) + e).store_slice(mut sums, j)
+}
+
+@inline(always)
+fn needs_the_long_way(x: simd<f32, 8>, y: simd<u32, 8>) -> simd<bool, 8> {
+    (y > u(4294967263)) | (magnitude(x) > c(87.0))
+}
+
+@inline(always)
+fn lower(v: [f32], i: u64, less: [f32]) -> simd<f32, 8> {
+    let x = std.simd.f32x8.load_slice(v, i)
+    if less.len() == 32 { x - std.simd.f32x8.load_slice(less, i % 32) } else { x }
+}
+
+@inline(always) @overflow(wrap)
+fn table_position(x: simd<f32, 8>) -> (simd<u32, 8>, simd<u32, 8>) {
+    let p = x * c(1.442695)
+    let n = p + c(12583038.0)
+    let a = (p - (n - c(12583038.0))) - fma(x, c(-0.000000019259629), fma(x, c(-1.442695), p))
+    (bits(n), fraction_in_29_bits(a) ^ below(a))
+}
+
+@inline(always) @overflow(wrap)
+fn fraction_in_29_bits(a: simd<f32, 8>) -> simd<u32, 8> {
+    if witness.cpu.native.is_arm() { return whole(magnitude(a) * c(536870912.0)) }
+    shifted(((bits(a) << 7) & u(1073741696)) | u(1073741824), u(128) - ((bits(a) << 1) >> 24))
+}
+
+@inline(always)
+fn row(y: simd<u32, 8>) -> simd<u32, 8> { (y >> 24) & u(31) }
+
+@inline(always) @overflow(wrap)
+fn power(
+    k: simd<u32, 8>,
+    y: simd<u32, 8>,
+    t: (simd<u32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>),
+) -> (simd<f32, 8>, simd<bool, 8>) {
+    let (first, c1, c2, c3) = t
+    let r = y & u(16777215)
+    let f = real(r)
+    let h = real(r >> 6)
+    let even = fma(c1, f, c(16777216.0))
+    let rest = fma(c1, f, c(16777216.0) - even)
+    let low = pick(c1 * f >= c(8388608.0), c(-0.5), c(-0.25))
+    let z = first
+        + (bits(even) << 1)
+        - u(DOUBLED_BITS_OF_2_TO_THE_24)
+        - float_mask(rest < low)
+        + float_mask(rest >= low + c(1.0))
+    let w = fma(c3, f, c2) * (h * h)
+    let near_w = w + c(ROUNDS_TO_WHOLE)
+    let over = w - (near_w - c(ROUNDS_TO_WHOLE))
+    let sum = z + bits(near_w) - u(ROUNDS_TO_WHOLE_BITS)
+    let close = ((sum << 27) == u(0)) & (magnitude(over) < c(0.0166))
+    (float((k - (y >> 31) << 23) + (sum - (bits(over) >> 31) >> 5)), close)
+}
+
+priv const DOUBLED_BITS_OF_2_TO_THE_24: u32 = 2533359616
+
+@inline(always)
+fn below(a: simd<f32, 8>) -> simd<u32, 8> { std.simd.u32x8.select(a < c(0.0), u(4294967295), u(0)) }
+
+@inline(always)
+fn float_mask(m: simd<bool, 8>) -> simd<u32, 8> { std.simd.u32x8.select(m, u(1), u(0)) }
+
+pub fn exp(x: simd<f32, 8>) -> simd<f32, 8> {
+    let p = x * c(1.442695)
+    let k = p + c(ROUNDS_TO_WHOLE)
+    let e = fma(x, c(0.000000019259629), fma(x, c(1.442695), c(0.0) - p))
+    let y = times_power_of_two(
+        witness.cpu.reference.exp2((p - (k - c(ROUNDS_TO_WHOLE))) + e),
+        sub(bits(k), u(ROUNDS_TO_WHOLE_BITS)),
+    )
+    pick(x > c(88.72284), c(std.f32.INFINITY), pick(x < c(-103.27893), c(0.0), y))
+}
+
+@inline(always) @overflow(wrap)
+pub fn eight_table_rows(
+    t: [f64; 64],
+    at: [f64; 4],
+) -> (simd<u32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let (a, b, d, e) = (
+        std.f64.to_bits(at[0]),
+        std.f64.to_bits(at[1]),
+        std.f64.to_bits(at[2]),
+        std.f64.to_bits(at[3]),
+    )
+    let (g, h, i, j) = (
+        two_table_rows(t, a, d),
+        two_table_rows(t, a >> 32, d >> 32),
+        two_table_rows(t, b, e),
+        two_table_rows(t, b >> 32, e >> 32),
+    )
+    let (l, m) = (pairs([g[0], h[0], g[2], h[2]]), pairs([i[0], j[0], i[2], j[2]]))
+    let (n, o) = (pairs([g[1], h[1], g[3], h[3]]), pairs([i[1], j[1], i[3], j[3]]))
+    (bits(even(l, m)), odd(l, m), even(n, o), odd(n, o))
+}
+
+@inline(always)
+fn two_table_rows(t: [f64; 64], a: u64, b: u64) -> [f64; 4] {
+    let (x, y) = (
+        std.simd.f64x2.load_slice(t, (a & 31) * 2).to_array(),
+        std.simd.f64x2.load_slice(t, (b & 31) * 2).to_array(),
+    )
+    std.simd.f64x4.from_array([x[0], x[1], y[0], y[1]]).to_array()
+}
+
+@inline(always)
+fn pairs(a: [f64; 4]) -> [f32; 8] {
+    let v: [u8; 32] = [0; 32]
+    std.simd.f64x4.from_array(a).store(mut v, 0)
+    std.simd.f32x8.load(v, 0).to_array()
+}
+
+@inline(always)
+fn even(a: [f32; 8], b: [f32; 8]) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a[0], a[2], b[0], b[2], a[4], a[6], b[4], b[6]])
+}
+
+@inline(always)
+fn odd(a: [f32; 8], b: [f32; 8]) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a[1], a[3], b[1], b[3], a[5], a[7], b[5], b[7]])
+}
+
+@inline(always)
+pub fn numbers(row: simd<u32, 8>) -> simd<f64, 4> {
+    let b: [u8; 32] = [0; 32]
+    row.store(mut b, 0)
+    std.simd.f64x4.load(b, 0)
+}
+
+fn two_columns(t: [u32; 128]) -> [f64; 64] {
+    let p: [f64; 64] = [0.0; 64]
+    for i in 0..64 { p[i] = std.f64.from_bits(t[2 * i].to_u64() | t[2 * i + 1].to_u64() << 32) }
+    p
+}
+
+pub const EXP: [f64; 64] = two_columns(witness.cpu.reference.tables.EXP_ROWS)
+pub const RCP: [f64; 64] = two_columns(witness.cpu.reference.tables.RCP_ROWS)
+
+@inline(always)
+pub fn exp_native(x: simd<f32, 8>) -> simd<f32, 8> {
+    let p = x * c(1.442695)
+    let a = smaller(magnitude(p), c(160.0))
+    let k = real(whole(a))
+    let n = with_sign_of(k, p)
+    let y = times_power_of_two(
+        witness.cpu.reference.exp2(with_sign_of(a - k, p)),
+        sub(bits(n + c(ROUNDS_TO_WHOLE)), u(ROUNDS_TO_WHOLE_BITS)),
+    )
+    pick(p < c(-126.0), c(0.0), pick(p < c(128.0), y, p * c(std.f32.INFINITY)))
+}
+
+@inline(always)
+pub fn tanh(x: simd<f32, 8>) -> simd<f32, 8> {
+    tanh_from_exponential(x, exp(magnitude(x) * c(2.0)))
+}
+
+@inline(always)
+pub fn tanh_from_exponential(x: simd<f32, 8>, e: simd<f32, 8>) -> simd<f32, 8> {
+    tanh_from_reciprocal(x, witness.cpu.reference.rcp(e + c(1.0)))
+}
+
+@inline(always)
+pub fn tanh_from_reciprocal(x: simd<f32, 8>, r: simd<f32, 8>) -> simd<f32, 8> {
+    let a = magnitude(x)
+    let t = a * a
+    let s = fma(
+        t,
+        fma(t, fma(t, fma(t, c(-0.0057000206), c(0.020634072)), c(-0.05373793)), c(0.13331416)),
+        c(-0.3333328),
+    )
+    let far = fma(r, c(-2.0), c(1.0))
+    with_sign_of(pick(a < c(0.625), fma(t, a * s, a), pick(a > c(40.0), c(1.0), far)), x)
+}
+
+@inline(always)
+fn quadrant(a: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>, simd<u32, 8>) {
+    let k = a * c(0.63661975) + c(ROUNDS_TO_WHOLE)
+    let n = k - c(ROUNDS_TO_WHOLE)
+    let r = fma(
+        n, c(-0.0000000000000053903025), fma(n, c(-0.000000075497894), fma(n, c(-1.5707963), a))
+    )
+    let t = r * r
+    let s = fma(r, t * fma(t, fma(t, c(-0.00019464458), c(0.00833172)), c(-0.16666646)), r)
+    let o = fma(
+        t,
+        fma(t, fma(t, fma(t, c(0.000025668742), c(-0.001390911)), c(0.041667905)), c(-0.50000024)),
+        c(1.0),
+    )
+    (s, o, sub(bits(k), u(ROUNDS_TO_WHOLE_BITS)))
+}
+
+@inline(always)
+pub fn sin(x: simd<f32, 8>) -> simd<f32, 8> {
+    let (s, o, n) = quadrant(magnitude(x))
+    float(bits(pick(n & u(1) == u(0), s, o)) ^ ((n & u(2)) << 30) ^ (bits(x) & u(SIGN)))
+}
+
+@inline(always)
+pub fn cos(x: simd<f32, 8>) -> simd<f32, 8> {
+    let (s, o, n) = quadrant(magnitude(x))
+    float(bits(pick(n & u(1) == u(0), o, c(0.0) - s)) ^ ((n & u(2)) << 30))
+}
+
+@inline(always)
+pub fn expm1(x: simd<f32, 8>) -> simd<f32, 8> {
+    let k = x * c(1.442695) + c(ROUNDS_TO_WHOLE)
+    let n = k - c(ROUNDS_TO_WHOLE)
+    let t = fma(n, c(0.0000000019046542), fma(n, c(-0.6931472), x))
+    let q = fma(
+        t,
+        fma(
+            t,
+            fma(t, fma(t, fma(t, c(0.0001995105), c(0.00139305)), c(0.0083332)), c(0.04166651)),
+            c(0.16666667),
+        ),
+        c(0.5),
+    )
+    let p = fma(t, t * q, t)
+    let s = float(add(sub(bits(k), u(ROUNDS_TO_WHOLE_BITS)), u(127)) << 23)
+    pick(x < c(-17.0), c(-1.0), fma(s, p, s - c(1.0)))
+}
+
+@inline(always)
+fn log_in_base(x: simd<f32, 8>, high: f32, low: f32) -> simd<f32, 8> {
+    let l = witness.cpu.reference.log2(x)
+    let p = l * c(high)
+    p + fma(l, c(low), fma(l, c(high), c(0.0) - p))
+}
+
+@inline(always)
+pub fn log(x: simd<f32, 8>) -> simd<f32, 8> { log_in_base(x, 0.6931471, 0.00000005769999) }
+
+@inline(always)
+pub fn log10(x: simd<f32, 8>) -> simd<f32, 8> { log_in_base(x, 0.30102998, 0.000000015481332) }

@@ -1,0 +1,115 @@
+namespace witness.sound.encode.mp3
+
+const MPEG_2_LAYER_3_64_KBIT_24_KHZ_MONO: u64 = 0xfff384c0
+
+fn header(
+    block: witness.sound.encode.Block,
+    c: Coding,
+    main_data_begin: u64,
+) -> witness.sound.encode.Bits {
+    let private_bit = 0u64
+    let mixed_block = 0u64
+    let window_gains = 0u64
+    let sizes = c.scale_bits
+    let h = witness.sound.encode.Bits.new()
+    h.put(MPEG_2_LAYER_3_64_KBIT_24_KHZ_MONO, 32)
+    h.put(main_data_begin, 8)
+    h.put(private_bit, 1)
+    h.put(c.bits, 12)
+    h.put(c.pairs, 9)
+    h.put(c.gain, 8)
+    h.put((sizes[0] * 5 + sizes[1]) * 16 + sizes[2] * 4 + sizes[3], 9)
+    if block == .Long {
+        h.put(0, 1)
+        for k in 0..3 { h.put(c.tables[k], 5) }
+        h.put(c.regions[0], 4)
+        h.put(c.regions[1], 3)
+    } else {
+        h.put(1, 1)
+        h.put(block.code(), 2)
+        h.put(mixed_block, 1)
+        h.put(c.tables[0], 5)
+        h.put(c.tables[1], 5)
+        h.put(window_gains, 9)
+    }
+    h.put(if c.is_coarse { 1 } else { 0 }, 1)
+    h.put(if c.has_plain_quads { 1 } else { 0 }, 1)
+    h
+}
+
+fn write(
+    t: Tables,
+    mut w: witness.sound.encode.Bits,
+    g: witness.sound.encode.Spectrum,
+    block: witness.sound.encode.Block,
+    c: Coding,
+) {
+    let b: u64 = 0
+    let part: u64 = 0
+    for bands in bands_by_scale_size(block) {
+        for _ in 0..bands {
+            if c.scale_bits[part] > 0 { w.put(c.scale[b], c.scale_bits[part]) }
+            b += 1
+        }
+        part += 1
+    }
+    let (second_region, third_region) = if block == .Long {
+        (g.starts[c.regions[0] + 1], g.starts[c.regions[0] + c.regions[1] + 2])
+    } else {
+        (g.starts[first_region_bands(block)], FRAME)
+    }
+    for pair in 0..c.pairs {
+        let i = 2 * pair
+        let number = if i < second_region {
+            0
+        } else if i < third_region {
+            1
+        } else {
+            2
+        }
+        if c.tables[number] > 0 { write_pair(t, mut w, g, c, i, c.tables[number]) }
+    }
+    let i = 2 * c.pairs
+    while i < c.end_of_quads {
+        write_quad(t, mut w, g, c, i)
+        i += 4
+    }
+}
+
+fn put_sign(mut w: witness.sound.encode.Bits, line: f64) {
+    w.put(if line < 0.0 { 1 } else { 0 }, 1)
+}
+
+fn write_pair(
+    t: Tables,
+    mut w: witness.sound.encode.Bits,
+    g: witness.sound.encode.Spectrum,
+    c: Coding,
+    at: u64,
+    table: u64,
+) {
+    let row: u64 = 0
+    while row + 1 < TABLES.len() && TABLES[row + 1] <= table { row += 1 }
+    put_code(mut w, t.pair_code(row, c.quantized[at], c.quantized[at + 1]))
+    let extra_bits = witness.sound.mp3.EXTRA_BITS[table]
+    for k in at..at + 2 {
+        if c.quantized[k] >= LARGEST_IN_PAIR_CODE && extra_bits > 0 {
+            w.put(c.quantized[k] - LARGEST_IN_PAIR_CODE, extra_bits)
+        }
+        if c.quantized[k] > 0 { put_sign(mut w, g.lines[k]) }
+    }
+}
+
+fn write_quad(
+    t: Tables,
+    mut w: witness.sound.encode.Bits,
+    g: witness.sound.encode.Spectrum,
+    c: Coding,
+    at: u64,
+) {
+    let quad = quad_at(c.quantized.view_of(), at)
+    if c.has_plain_quads { w.put(15 - quad, 4) } else { put_code(mut w, t.quad_codes[quad]) }
+    for k in 0..4 {
+        if quad & 8u64 >> k != 0 { put_sign(mut w, g.lines[at + k]) }
+    }
+}

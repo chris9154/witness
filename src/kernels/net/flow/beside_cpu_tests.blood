@@ -1,0 +1,101 @@
+namespace witness.kernels
+
+fn flow_groups(p: Program, of: [u32; 3]) -> [u32; 3] {
+    if p.threads == FLOW_THREADS { [of[0] / 2, of[1], of[2]] } else { of }
+}
+
+fn flow_on_cpu(name: str, groups: [u32; 3], threads: u32, given: Vec<Given>) -> Vec<Vec<u8>>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let gpu = witness.device.open(.Cpu, witness.device.hold()?, 268435456)?
+    defer gpu.deinit()
+    let f = gpu.function(gpu.load_kernels("flow")?, name)?
+    let a = witness.device.Args.new()
+    let outs: Vec<(witness.device.DevPtr, u64)> = []
+    let places: Vec<witness.device.DevPtr> = []
+    for g in given {
+        places.push(witness.device.DevPtr.null())
+        let last = places.len() - 1
+        match g {
+            .In(b) => {
+                let p = gpu.alloc(b.len())?
+                gpu.upload(p, b.view_of())?
+                a.ptr(p)
+                places[last] = p
+            },
+            .InOut(b) => {
+                let p = gpu.alloc(b.len())?
+                gpu.upload(p, b.view_of())?
+                a.ptr(p)
+                places[last] = p
+                outs.push((p, b.len()))
+            },
+            .Ref(n, into) => a.ptr(places[n].add(into)),
+            .Null => a.ptr(witness.device.DevPtr.null()),
+            .I32(v) => a.i32(v),
+            .U64(v) => a.u64(v),
+            .F32(v) => a.f32(v),
+            _ => { assert false },
+        }
+    }
+    gpu.launch(
+        f,
+        witness.device.Dim3.d3(groups[0], groups[1], groups[2]),
+        witness.device.Dim3.d1(if threads == FLOW_THREADS { 32 } else { threads }),
+        a.bytes(),
+    )?
+    let back: Vec<Vec<u8>> = []
+    for (p, n) in outs {
+        let b: Vec<u8> = Vec.filled(n, 0)
+        gpu.download(mut b.items.slice_mut(0, n), p)?
+        back.push(b)
+    }
+    back
+}
+
+fn flow_beside(
+    p: Program,
+    name: str,
+    groups: [u32; 3],
+    given: Vec<Given>,
+    channels: u64,
+    frames: u64,
+    some: u64 = 512,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    assert p.wrong.is_empty()
+    let want = flow_on_cpu(name, groups, p.threads, given)?
+    let got = launched(p, flow_groups(p, groups), given)?
+    assert got.len() == want.len()
+    let wrong = 0u64
+    for o in 0..got.len() {
+        let (a, b) = (as_floats(got[o]), as_floats(want[o]))
+        for i in 0..a.len() {
+            if channels > 0 {
+                let frame = i / (channels * 32) * 32 + i % 32
+                if frame >= frames || i / 32 % channels >= some { continue }
+            }
+            if a[i].to_bits() != b[i].to_bits() {
+                if wrong < 5 {
+                    dbg("${name}, output ${o}, number ${i}: ${a[i]} and on the processor ${b[i]}")
+                }
+                wrong = wrong + 1
+            }
+        }
+    }
+    if wrong > 0 { dbg("${name}: ${wrong} numbers differ") }
+    assert wrong == 0
+}
+
+fn flow_in(n: u64, seed: u64) -> Given { Given.In(floats(flow_noise(n, seed))) }
+
+fn flow_out(n: u64) -> Given { Given.InOut(floats(flow_noise(n, 99))) }
+
+fn flow_scaled(n: u64, seed: u64, by: f32) -> Given {
+    Given.In(floats([x * by for x in flow_noise(n, seed)]))
+}
+
+fn flow_words(n: u64) -> Given { Given.In(ints([(i * 7 % 11).to_i32() for i in 0..n])) }

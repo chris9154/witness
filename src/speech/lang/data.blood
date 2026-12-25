@@ -1,0 +1,107 @@
+namespace witness.speech.lang.data
+
+@derive(Copy)
+pub struct Damaged {}
+
+pub fn unusable(path: str) -> witness.pack.PackError {
+    witness.pack.PackError {
+        path: path.clone(),
+        msg: "it is not what this program needs. Make the pack again with `witness get`",
+    }
+}
+
+@derive(Copy)
+pub struct Table { priv at: u64, pub bytes: u64 }
+
+pub fn table(p: witness.pack.Pack, name: str, dtype: str, row: u64) -> Table
+    fails { witness.pack.PackError }
+{
+    let t = p.tensors[p.find(name)?]
+    if t.dtype.name() != dtype || t.count() == 0 || t.count() % row != 0 { fail unusable(p.path) }
+    Table { at: t.offset, bytes: t.bytes }
+}
+
+pub fn exactly(p: witness.pack.Pack, name: str, dtype: str, count: u64) -> Table
+    fails { witness.pack.PackError }
+{
+    if count == 0 || p.tensors[p.find(name)?].count() != count { fail unusable(p.path) }
+    table(p, name, dtype, count)?
+}
+
+fn Table.place(t: Table, i: u64, width: u64) -> u64 fails { Damaged } {
+    if i >= t.bytes / width { fail Damaged {} }
+    t.at + i * width
+}
+
+pub fn Table.u16(t: Table, d: [u8], i: u64) -> u64 fails { Damaged } {
+    std.bytes.load_u16_le(d, t.place(i, 2)?).to_u64()
+}
+
+pub fn Table.i16(t: Table, d: [u8], i: u64) -> i64 fails { Damaged } {
+    let v = t.u16(d, i)?.to_i64()
+    if v < 0x8000 { v } else { v - 0x10000 }
+}
+
+pub fn Table.u32(t: Table, d: [u8], i: u64) -> u64 fails { Damaged } {
+    std.bytes.load_u32_le(d, t.place(i, 4)?).to_u64()
+}
+
+pub fn Table.i32(t: Table, d: [u8], i: u64) -> i64 fails { Damaged } {
+    std.bytes.load_u32_le(d, t.place(i, 4)?).cast_signed().to_i64()
+}
+
+pub fn Table.u64(t: Table, d: [u8], i: u64) -> u64 fails { Damaged } {
+    std.bytes.load_u64_le(d, t.place(i, 8)?)
+}
+
+pub fn Table.f64(t: Table, d: [u8], i: u64) -> f64 fails { Damaged } {
+    std.f64.from_bits(t.u64(d, i)?)
+}
+
+pub fn Table.slice(t: Table, d: [u8], from: u64, bytes: u64) -> [u8] fails { Damaged } {
+    if from > t.bytes || bytes > t.bytes - from { fail Damaged {} }
+    d[t.at + from..t.at + from + bytes]
+}
+
+pub fn Table.find_character(t: Table, d: [u8], c: u32) -> Option<u64> fails { Damaged } {
+    let lo = 0u64
+    let hi = t.bytes / 4
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.u32(d, mid)? < c.to_u64() { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < t.bytes / 4 && t.u32(d, lo)? == c.to_u64() { .Some(lo) } else { .None }
+}
+
+const HASH_PREFIXES: u64 = 65536
+const MURMUR_MULTIPLIER: u64 = 18397679294719823053
+
+@derive(Copy)
+pub struct Words { keys: Table, starts: Table }
+
+pub fn words(p: witness.pack.Pack, name: str) -> Words fails { witness.pack.PackError } {
+    Words {
+        keys: table(p, "${name}.keys", "u8", 8)?,
+        starts: exactly(p, "${name}.starts", "i32", HASH_PREFIXES + 1)?,
+    }
+}
+
+pub fn Words.count(w: Words) -> u64 { w.keys.bytes / 8 }
+
+@overflow(wrap)
+fn mixed(fnv: u64) -> u64 {
+    let h = (fnv ^ (fnv >> 33)) * MURMUR_MULTIPLIER
+    h ^ (h >> 33)
+}
+
+pub fn Words.find(w: Words, d: [u8], text: std.hash.Fnv64) -> Option<u64> fails { Damaged } {
+    let key = mixed(text.finish())
+    let prefix = key >> 48
+    let end = w.starts.u32(d, prefix + 1)?
+    for i in w.starts.u32(d, prefix)?..end {
+        let here = w.keys.u64(d, i)?
+        if here == key { return .Some(i) }
+        if here > key { return .None }
+    }
+    .None
+}

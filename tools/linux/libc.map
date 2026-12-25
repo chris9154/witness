@@ -1,0 +1,151 @@
+GLIBC_2.2.5 {
+    __cxa_atexit;
+    __errno_location;
+    _exit;
+    accept;
+    bcmp;
+    bind;
+    calloc;
+    close;
+    dprintf;
+    environ;
+    exit;
+    fchmod;
+    fcntl;
+    fdatasync;
+    fflush;
+    flock;
+    free;
+    fsync;
+    ftruncate;
+    getcwd;
+    getenv;
+    getpagesize;
+    getpid;
+    getppid;
+    getrlimit;
+    getsockname;
+    getsockopt;
+    getuid;
+    isatty;
+    kill;
+    link;
+    listen;
+    lseek;
+    madvise;
+    malloc;
+    memchr;
+    memcmp;
+    memmove;
+    memset;
+    mkdir;
+    mmap;
+    mprotect;
+    munmap;
+    nanosleep;
+    open;
+    poll;
+    posix_memalign;
+    posix_spawn_file_actions_adddup2;
+    posix_spawn_file_actions_addopen;
+    posix_spawn_file_actions_destroy;
+    posix_spawn_file_actions_init;
+    posix_spawnattr_destroy;
+    posix_spawnattr_init;
+    posix_spawnattr_setflags;
+    posix_spawnattr_setpgroup;
+    posix_spawnattr_setsigdefault;
+    posix_spawnattr_setsigmask;
+    pread;
+    pthread_attr_destroy;
+    pthread_attr_init;
+    pthread_self;
+    pwrite;
+    raise;
+    read;
+    readlink;
+    realloc;
+    recv;
+    rename;
+    rmdir;
+    sched_yield;
+    send;
+    setpriority;
+    setsockopt;
+    shutdown;
+    sigaction;
+    sigaltstack;
+    signal;
+    sigpending;
+    sigprocmask;
+    socket;
+    strlen;
+    syscall;
+    sysconf;
+    uname;
+    unlink;
+    usleep;
+    waitpid;
+    write;
+};
+GLIBC_2.3.2 {
+    __register_atfork;
+    epoll_ctl;
+    epoll_wait;
+};
+GLIBC_2.3.4 {
+    sched_getaffinity;
+};
+GLIBC_2.4 {
+    openat;
+    renameat;
+    symlinkat;
+    unlinkat;
+};
+GLIBC_2.7 {
+    eventfd;
+};
+GLIBC_2.9 {
+    epoll_create1;
+    pipe2;
+};
+GLIBC_2.14 {
+    memcpy;
+};
+GLIBC_2.15 {
+    posix_spawnp;
+};
+GLIBC_2.16 {
+    getauxval;
+};
+GLIBC_2.17 {
+    clock_gettime;
+};
+GLIBC_2.25 {
+    getentropy;
+};
+GLIBC_2.29 {
+    posix_spawn_file_actions_addchdir_np;
+};
+GLIBC_2.32 {
+    pthread_sigmask;
+};
+GLIBC_2.33 {
+    fstat;
+    fstatat;
+    lstat;
+};
+GLIBC_2.34 {
+    __libc_start_main;
+    dlerror;
+    dlopen;
+    dlsym;
+    pthread_attr_setguardsize;
+    pthread_attr_setstacksize;
+    pthread_create;
+    pthread_detach;
+    pthread_getspecific;
+    pthread_join;
+    pthread_key_create;
+    pthread_setspecific;
+};

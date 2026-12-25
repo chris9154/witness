@@ -1,0 +1,131 @@
+namespace witness.kernels
+
+fn voc_mel(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let out = k.arg(F32)
+    let mel = k.table(F32)
+    let m = k.arg_i32()
+    let t_all = k.arg_i32()
+    let os = k.arg_i32()
+    let t = k.add(k.times(k.group_x(), 256), k.me())
+    k.leave_if(k.ge(t, t_all))
+    k.loop_to(k.i(0), m, 1) { k, row =>
+        k.put(k.skip(out, k.mul(row, os)), t, k.at(k.skip(mel, k.mul(row, t_all)), t))
+    }
+    k.done()
+}
+
+fn voc_join(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let out = k.arg(F32)
+    let r = [k.table(F32), k.table(F32), k.table(F32)]
+    let _m = k.arg_i32()
+    let t_all = k.arg_i32()
+    let os = k.arg_i32()
+    let slope = k.arg_f32()
+    let t0 = k.times(k.group_x(), 256)
+    k.leave_if(k.ge(k.add(t0, k.me()), t_all))
+    let at = k.add(k.mul(k.group_y(), os), t0)
+    let v = [k.at(k.skip(p, at), k.me()) for p in r]
+    let mean = k.mul(k.add(k.add(v[0], v[1]), v[2]), k.f(1.0 / 3.0))
+    k.put(k.skip(out, at), k.me(), voc_leaky(mut k, mean, slope))
+    k.done()
+}
+
+fn voc_f0(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let f0 = k.arg(F32)
+    let x = k.table(F32)
+    let w = k.table(F32)
+    let b = k.table(F32)
+    let c = k.arg_i32()
+    let t_all = k.arg_i32()
+    let xs = k.arg_i32()
+    let t = k.add(k.times(k.group_x(), 256), k.me())
+    k.leave_if(k.ge(t, t_all))
+    let sum = k.var(k.f(0.0))
+    k.loop_to(k.i(0), c, 1) { k, i =>
+        k.set(sum, k.fma(k.at(k.skip(x, k.mul(i, xs)), t), k.at(w, i), k.get(sum)))
+    }
+    k.put(f0, t, k.abs(k.add(k.get(sum), k.at(b, k.i(0)))))
+    k.done()
+}
+
+fn voc_cumsum(can: Can, name: str, threads: u32) -> Program {
+    let k = Kernel.new(can, name, threads)
+    let out = k.arg(F32)
+    let f0 = k.table(F32)
+    let n_all = k.arg_i32()
+    let n = threads.to_i32()
+    let buf = k.shared(F32, 2 * threads)
+    let i = k.me()
+    let row = k.skip(out, k.mul(k.group_x(), n_all))
+    let h = k.to(F32, k.plus(k.group_x(), 1))
+    let rate = k.f(1.0 / 24000.0)
+    let total = k.var(k.f(0.0))
+    k.loop_to(k.i(0), n_all, 2 * n) { k, base =>
+        let places = [k.add(base, i), k.add(base, k.plus(i, n))]
+        let read = [k.var(k.f(0.0)) for _ in 0i32..2]
+        for half in 0..2 {
+            k.when(k.lt(places[half], n_all)) { k =>
+                k.set(read[half], k.mul(k.mul(k.at(f0, k.div(places[half], k.i(480))), h), rate))
+            }
+        }
+        for half in 0..2 {
+            let v = read[half]
+            let first = if half == 0 {
+                k.pick(k.eq(i, k.i(0)), k.add(k.get(v), k.get(total)), k.get(v))
+            } else {
+                k.get(v)
+            }
+            k.put(buf, k.plus(i, half.to_i32() * n), first)
+        }
+        k.wait()
+        let m = 0i32
+        while (1i32 << m) <= n {
+            let s = 1i32 << m
+            let a = k.or(k.shl(k.shr(i, k.i(m)), k.i(m + 1)), k.i(s))
+            let to = k.add(a, k.and(i, k.i(s - 1)))
+            k.put(buf, to, k.add(k.at(buf, to), k.at(buf, k.plus(a, -1))))
+            k.wait()
+            m = m + 1
+        }
+        for half in 0..2 {
+            k.when(k.lt(places[half], n_all)) { k =>
+                k.put(row, places[half], k.at(buf, k.plus(i, half.to_i32() * n)))
+            }
+        }
+        k.set(total, k.at(buf, k.i(2 * n - 1)))
+        k.wait()
+    }
+    k.done()
+}
+
+fn voc_source(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let s = k.arg(F32)
+    let cum = k.table(F32)
+    let f0 = k.table(F32)
+    let w = k.table(F32)
+    let b = k.table(F32)
+    let seed = k.arg_u64()
+    let offset = k.arg_u64()
+    let n_all = k.arg_i32()
+    let (phases, first_phase) = k.arg_row(F32, 9)
+    let n = k.add(k.times(k.group_x(), 256), k.me())
+    k.leave_if(k.ge(n, n_all))
+    let uv = k.pick(k.gt(k.at(f0, k.div(n, k.i(480))), k.f(10.0)), k.f(1.0), k.f(0.0))
+    let amp0 = k.mul(k.sub(k.f(1.0), uv), k.f(0.1))
+    let amp = k.add(k.mul(uv, k.f(0.003)), k.mul(amp0, k.f(1.0 / 3.0)))
+    let sum = k.var(k.f(0.0))
+    k.loop_to(k.i(0), k.i(9), 1) { k, h =>
+        let place = k.add(k.mul(n_all, h), n)
+        let c = k.at(cum, place)
+        let theta = k.mul(k.sub(c, k.floor(c)), k.f(6.283185307179586))
+        let wave = k.mul(k.sin(k.add(theta, k.at(phases, k.plus(h, first_phase)))), k.f(0.1))
+        let noise = k.mul(amp, k.normal(seed, offset, k.to(U32, place)))
+        k.set(sum, k.fma(k.add(k.mul(wave, uv), noise), k.at(w, h), k.get(sum)))
+    }
+    k.put(s, n, k.tanh(k.add(k.get(sum), k.at(b, k.i(0)))))
+    k.done()
+}

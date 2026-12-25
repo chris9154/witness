@@ -1,0 +1,70 @@
+namespace witness.speech.turbo.t3
+
+priv fn is_refused(drawn: i32, flag: i32, least: u64, most: u64) -> bool {
+    try {
+        let _ = progress([0, 0, 0, 0, drawn, flag, 0, 0], 1, least, most)?
+        false
+    } catch { witness.device.Error { .. } => true }
+}
+
+test "Turbo: impossible counts refused" {
+    assert !is_refused(1, 1, 1, 1)
+    assert !is_refused(9, 0, 4, 40)
+    assert !is_refused(1001, 2, 990, 1022)
+    assert is_refused(-1, 0, 0, 40)
+    assert is_refused(3, 0, 4, 40)
+    assert is_refused(41, 0, 4, 40)
+    assert !is_refused(1000, 0, 990, 1022)
+    assert !is_refused(1001, 1, 990, 1001)
+    assert is_refused(1001, 0, 990, 1022)
+    assert is_refused(1002, 0, 990, 1022)
+    assert is_refused(9, 3, 4, 40)
+}
+
+test "Turbo memory: every voice length" {
+    let null = witness.device.DevPtr.null()
+    for size in [TURBO, NANO] {
+        for (few, checked, cut) in [
+            (false, false, false), (true, false, false), (true, true, false), (false, true, true)
+        ] {
+            for text in [1u64, 30, 31, 63] {
+                let most = workspace(size, text, FEW_ROWS, few, checked, cut)
+                for prompt in 1..MAX_PROMPT + 1 {
+                    let plan = Plan {
+                        prompt: prompt,
+                        text: text,
+                        rows: FEW_ROWS,
+                        small: few,
+                        checked: checked,
+                        cut: cut,
+                    }
+                    let j = place(null, size, plan)
+                    assert j.bytes <= most
+                    let rest = place(null, size, plan, .Some(null)).bytes
+                    assert rest <= workspace(size, text, FEW_ROWS, few, checked, cut, true)
+                    assert rest + past_bytes(size, prompt) == j.bytes
+                }
+            }
+        }
+    }
+}
+
+test "Turbo speech tokens: silence at the end" {
+    assert spoken([5, 6, 6562]).view_of() == [5, 6, 4299, 4299, 4299]
+    assert spoken([6562, 7, 6561, 8]).view_of() == [7, 8, 4299, 4299, 4299]
+}
+
+test "Turbo prefill: one line a block" {
+    let j = place(witness.device.DevPtr.null(), NANO, Plan { prompt: 20, text: 17, rows: 2 })
+    let v = Voice { speaker: Vec.filled(256, 0.0), prompt: Vec.filled(20, 7) }
+    let lines: Vec<Line> = [Line { ids: Vec.filled(17, 9), seed: 1 }, Line { ids: [3], seed: 2 }]
+    let b = batch(j, .Some(v), lines, [Seat { line: 0, row: 1 }, Seat { line: 1, row: 0 }])
+    assert b.ids.len() == 80 && b.ids.len() <= j.most_tokens
+    assert b.ids[0] == -1
+        && b.ids[20] == 7
+        && b.row_and_position[40] == VOICE
+        && b.row_and_position[42] == NONE
+    assert b.ids[32] == -2 && b.row_and_position[64] == 1 && b.row_and_position[65] == 21
+    assert b.last.view_of() == [49, 65] && b.ids[49] == START && b.row_and_position[99] == 38
+    assert b.ids[64] == -19 && b.text[17] == 3
+}

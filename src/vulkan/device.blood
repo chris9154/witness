@@ -1,0 +1,200 @@
+namespace witness.vulkan
+
+const MAX_HANDLES: u64 = 2048
+priv const EXTENSION_POINTERS_SLOT: u64 = 13
+priv const EXTENSION_NAMES_SLOT: u64 = 14
+priv const EXTENSION_NAME_BYTES: u64 = 64
+priv const FLOAT_ONE: u64 = 0x3f80_0000
+priv const POOL_TRANSIENT: u32 = 1
+priv const SEMAPHORE_TIMELINE: u64 = 1
+
+fn Gpu.create_device(mut g: Gpu) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let c = g.card.clone()
+    let features = g.features_to_enable()
+    let names = g.write_extension_names(c.extensions)
+    let priority = write_words(g.slot(0), [FLOAT_ONE])
+    let queue = write_words(g.slot(1), [
+        DEVICE_QUEUE_CREATE_INFO,
+        0,
+        pair(0, c.family),
+        1,
+        priority,
+    ])
+    let info = write_words(g.slot(2), [
+        DEVICE_CREATE_INFO,
+        features,
+        pair(0, 1),
+        queue,
+        0,
+        0,
+        c.extensions.len(),
+        names,
+        0,
+    ])
+    check("vkCreateDevice", Lib.create(g.root.create_device, c.raw, info, 0, g.answer()))?
+    g.device = read_u64(g.slot(ANSWER))
+    g.api = device_functions(
+        g.root.get_device_proc_addr, g.device, c.extensions.contains(MODULE_IDENTIFIER)
+    )?
+    Lib.get_queue(g.api.get_device_queue, g.device, c.family, 0, g.answer())
+    g.queue = read_u64(g.slot(ANSWER))
+}
+
+priv fn Gpu.write_extension_names(g: Gpu, extensions: Vec<str>) -> u64
+    needs { witness.cpu.Memory }
+{
+    let pointers = g.slot(EXTENSION_POINTERS_SLOT)
+    for i in 0..extensions.len() {
+        let name = std.bytes.of_str(extensions[i])
+        let at = cleared(
+            g.slot(EXTENSION_NAMES_SLOT) + EXTENSION_NAME_BYTES * i, EXTENSION_NAME_BYTES
+        )
+        let _ = witness.cpu.Memory.put(at, name.view_of(), size(name.len()))
+        let _ = write_words(pointers + 8 * i, [at])
+    }
+    pointers
+}
+
+fn Gpu.keep_handle(g: Gpu, op: str, rc: i32, destroy: u64) -> u64
+    needs { Lib, witness.cpu.Memory }
+    fails { witness.device.Error }
+{
+    check(op, rc)?
+    let handle = read_u64(g.slot(ANSWER))
+    g.track_handle(handle, destroy)?
+    handle
+}
+
+fn Gpu.track_handle(g: Gpu, handle: u64, destroy: u64) -> ()
+    needs { Lib }
+    fails { witness.device.Error }
+{
+    let i = get(g.handle_count)
+    if i >= MAX_HANDLES {
+        Lib.destroy(destroy, g.device, handle, 0)
+        fail refused("More than ${MAX_HANDLES} things for the graphics card", INTERNAL_ERROR)
+    }
+    put(g.handles[2 * i], destroy)
+    put(g.handles[2 * i + 1], handle)
+    put(g.handle_count, i + 1)
+}
+
+fn Gpu.destroy_handles(g: Gpu, range: (u64, u64)) -> () needs { witness.device.Drivers } {
+    for i in range.0..range.1 {
+        let handle = get(g.handles[2 * i + 1])
+        if handle == 0 { continue }
+        Lib.destroy(get(g.handles[2 * i]), g.device, handle, 0)
+        put(g.handles[2 * i + 1], 0)
+    }
+}
+
+fn Gpu.prepare(mut g: Gpu, move blocks: Division) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.create_semaphore()?
+    g.create_pipeline_layout()?
+    for _ in 0..MAX_SUBMISSIONS { g.create_command_buffer()? }
+    g.allocate_model_memory(move blocks)?
+    g.allocate_transfer_memory()?
+    g.prepare_kernel_tables()?
+    g.submission_ends = std.Vec.zeroed_atomic_u64(MAX_SUBMISSIONS)
+    g.submitted_ms = std.Vec.zeroed_atomic_u64(MAX_SUBMISSIONS)
+    g.submitted_launches = std.Vec.zeroed_atomic_u64(MAX_SUBMISSIONS)
+    g.flags = std.Vec.zeroed_atomic_u64(MAX_FLAGS)
+    g.write_lasting_structures()
+    g.open_cache()?
+    g.upload_math_tables()?
+}
+
+priv fn Gpu.create_semaphore(mut g: Gpu) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let kind = write_words(g.slot(1), [SEMAPHORE_TYPE_CREATE_INFO, 0, SEMAPHORE_TIMELINE, 0])
+    let info = write_words(g.slot(0), [SEMAPHORE_CREATE_INFO, kind, 0])
+    let rc = Lib.create(g.api.create_semaphore, g.device, info, 0, g.answer())
+    g.semaphore = g.keep_handle("vkCreateSemaphore", rc, g.api.destroy_semaphore)?
+}
+
+priv fn Gpu.create_pipeline_layout(mut g: Gpu) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let pushed = write_words(g.slot(1), [pair(SHADER_STAGE_COMPUTE, 0), PUSH_CONSTANT_BYTES])
+    let info = write_words(g.slot(0), [PIPELINE_LAYOUT_CREATE_INFO, 0, 0, 0, 1, pushed])
+    let rc = Lib.create(g.api.create_pipeline_layout, g.device, info, 0, g.answer())
+    g.layout = g.keep_handle("vkCreatePipelineLayout", rc, g.api.destroy_pipeline_layout)?
+}
+
+priv fn Gpu.create_command_buffer(mut g: Gpu) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let info = write_words(g.slot(0), [
+        COMMAND_POOL_CREATE_INFO,
+        0,
+        pair(POOL_TRANSIENT, g.card.family),
+    ])
+    let rc = Lib.create(g.api.create_command_pool, g.device, info, 0, g.answer())
+    let pool = g.keep_handle("vkCreateCommandPool", rc, g.api.destroy_command_pool)?
+    g.pools.push(pool)
+    let one_primary = pair(0, 1)
+    let request = write_words(g.slot(0), [COMMAND_BUFFER_ALLOCATE_INFO, 0, pool, one_primary])
+    check(
+        "vkAllocateCommandBuffers",
+        Lib.allocate_command_buffers(g.api.allocate_command_buffers, g.device, request, g.answer()),
+    )?
+    g.buffers.push(read_u64(g.slot(ANSWER)))
+}
+
+priv fn Gpu.allocate_model_memory(mut g: Gpu, move blocks: Division) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if blocks.arena > 0 {
+        let first = get(g.handle_count)
+        g.arena_block = g.block(blocks.arena, [DEVICE_LOCAL], "the models")?
+        g.arena_handles = (first, get(g.handle_count))
+        g.arena = witness.device.Arena.over(g.arena_block.address, blocks.arena)
+    }
+    for p in blocks.parts {
+        let first = get(g.handle_count)
+        let block = g.block(p.bytes, [DEVICE_LOCAL], "the models")?
+        g.extra_blocks.push(ExtraBlock {
+            of: p.of,
+            block: block,
+            arena: witness.device.Arena.over(block.address, p.bytes),
+            handles: (first, get(g.handle_count)),
+            freed_after: number(0),
+        })
+    }
+    g.spare = blocks.spare.clone()
+}
+
+priv fn Gpu.allocate_transfer_memory(mut g: Gpu) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let shared = HOST_VISIBLE | HOST_COHERENT
+    g.arguments = g.block(
+        MAX_SUBMISSIONS * ARGUMENT_BYTES, [DEVICE_LOCAL | shared, shared], "arguments"
+    )?
+    g.uploads = g.block(UPLOAD_RING_BYTES, [shared], "uploads")?
+    g.downloads = g.block(DOWNLOAD_PIECE_BYTES, [shared | HOST_CACHED, shared], "downloads")?
+}
+
+priv fn Gpu.upload_math_tables(mut g: Gpu) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let words = witness.kernels.constants()
+    if words.is_empty() { return () }
+    let bytes = std.bytes.Bytes.with_capacity(4 * words.len())
+    for w in words { bytes.push_u32_le(w) }
+    g.math_tables = g.block(bytes.len(), [DEVICE_LOCAL], "tables")?
+    g.upload_to_buffer(g.math_tables.buffer, 0, bytes.view_of())?
+}

@@ -1,0 +1,269 @@
+namespace witness.serve
+
+const FILE_POLL_NS: u64 = 10000000
+const QUEUE_POLL_NS: u64 = 100000000
+const BYTES_PER_SAMPLE: u64 = 2
+const MOST_SAMPLES: u64 = 4294967296
+const SAMPLES_PER_PEAK: u64 = 240
+const MOST_PEAKS_AT_ONCE: u64 = 1024
+const CHUNK_BYTES: u64 = 65536
+const LAST_PEAK_LENGTH: u64 = 65280
+const RAW: str = "application/octet-stream"
+
+fn pause_for(ns: u64) -> () needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ns)) }
+
+@derive(Copy)
+enum UseGrowing { Never, OfSeveralSentences, Always }
+
+@derive(Copy)
+struct Making { state: Option<State>, pid: u64, sentences: u64 }
+
+fn Server.making(server: Server, id: str) -> Making {
+    server.takes.with { mut l =>
+        match l.index_of(id) {
+            .Some(i) => Making {
+                state: .Some(l.takes[i].state),
+                pid: l.pid_of(id),
+                sentences: l.takes[i].lines.len(),
+            },
+            .None => Making { state: .None, pid: 0, sentences: 0 },
+        }
+    }
+}
+
+fn UseGrowing.applies_to(u: UseGrowing, m: Making) -> bool {
+    match u {
+        .Never => false,
+        .OfSeveralSentences => m.pid > 0 && m.sentences != 1,
+        .Always => m.pid > 0,
+    }
+}
+
+fn Server.state_of(server: Server, id: str) -> Option<State> {
+    server.takes.with { mut l => l.state_of(id) }
+}
+
+fn is_unfinished(state: Option<State>) -> bool {
+    match state {
+        .Some(s) => s == .Waiting || s == .Running,
+        .None => false,
+    }
+}
+
+fn open_with_header(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let .Some(file) = open_to_read(path) else { return .None }
+    if (std.sys.Fs.size(file) ?? 0) >= witness.sound.wav.HEADER { return .Some(move file) }
+    std.sys.Fs.close_quiet(move file)
+    .None
+}
+
+enum SoundFile { Finished { file: std.os.Fd }, Growing { file: std.os.Fd }, NotThere, HungUp }
+
+fn Server.wait_for_sound(
+    server: Server,
+    c: Connection,
+    id: str,
+    use_growing: UseGrowing,
+) -> SoundFile
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+{
+    loop {
+        let m = server.making(id)
+        if server.ending.load(.SeqCst) { return .HungUp }
+        if use_growing.applies_to(m) {
+            if open_with_header(server.config.growing_sound_file(id, m.pid)) is .Some(file) {
+                return .Growing { file: move file }
+            }
+        }
+        if !is_unfinished(m.state) {
+            if m.state != .Some(.Done) { return .NotThere }
+            if open_with_header(server.config.sound_file(id)) is .Some(file) {
+                return .Finished { file: move file }
+            }
+            return .NotThere
+        }
+        if c.has_hung_up() { return .HungUp }
+        pause_for(if m.state == .Some(.Waiting) { QUEUE_POLL_NS } else { FILE_POLL_NS })
+    }
+}
+
+enum Next { Samples { bytes: std.bytes.Bytes }, End, Broken }
+
+@derive(Copy)
+struct Wanted { at: u64, end: u64, most: u64, multiple: u64 }
+
+fn Server.next_samples(server: Server, c: Connection, file: std.os.Fd, id: str, w: Wanted) -> Next
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+{
+    loop {
+        let state = server.state_of(id)
+        let size = std.num.min(std.sys.Fs.size(file) ?? 0, w.end)
+        let there = std.num.min(size.saturating_sub(w.at), w.most)
+        let is_finished = state == .Some(.Done)
+        let unit = if is_finished { BYTES_PER_SAMPLE } else { w.multiple }
+        let n = there / unit * unit
+        if n > 0 {
+            let bytes = std.bytes.Bytes.with_capacity(n)
+            let read = std.sys.Fs.read_at(file, w.at, n, mut bytes) ?? 0
+            if read < n { return .Broken }
+            return .Samples { bytes: move bytes }
+        }
+        if is_finished || w.at >= w.end { return .End }
+        if !is_unfinished(state) || server.ending.load(.SeqCst) || c.has_hung_up() {
+            return .Broken
+        }
+        pause_for(FILE_POLL_NS)
+    }
+}
+
+fn Server.answer_with_samples(server: Server, c: Connection, id: str, from: u64, most: u64) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    match server.wait_for_sound(c, id, .Always) {
+        .Growing { file } | .Finished { file } => {
+            let start =
+                witness.sound.wav.HEADER + BYTES_PER_SAMPLE * std.num.min(from, MOST_SAMPLES)
+            let length = BYTES_PER_SAMPLE * std.num.min(most, MOST_SAMPLES)
+            let head = witness.serve.http.answer_head(200, RAW, .None)
+            if c.send_text(head, server.ending) {
+                server.stream_samples(c, file, id, start, start + length)
+            }
+            std.sys.Fs.close_quiet(move file)
+        },
+        .NotThere => c.reply(plain_text(404, "There is no sound of this"), server.ending),
+        .HungUp => (),
+    }
+}
+
+fn Server.stream_samples(
+    server: Server,
+    c: Connection,
+    file: std.os.Fd,
+    id: str,
+    start: u64,
+    end: u64,
+) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    let at = start
+    loop {
+        let w = Wanted { at: at, end: end, most: CHUNK_BYTES, multiple: BYTES_PER_SAMPLE }
+        match server.next_samples(c, file, id, w) {
+            .Samples { bytes } => {
+                if !c.send_chunk(bytes.view_of(), server.ending) { return () }
+                at += bytes.len()
+            },
+            .End => return c.end_chunks(server.ending),
+            .Broken => return (),
+        }
+    }
+}
+
+fn Server.answer_with_peaks(server: Server, c: Connection, id: str, first_peak: u64) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    match server.wait_for_sound(c, id, .Always) {
+        .Growing { file } | .Finished { file } => {
+            let from = std.num.min(first_peak, MOST_SAMPLES / SAMPLES_PER_PEAK) * SAMPLES_PER_PEAK
+            let head = witness.serve.http.answer_head(200, RAW, .None)
+            if c.send_text(head, server.ending) {
+                server.stream_peaks(c, file, id, witness.sound.wav.HEADER + BYTES_PER_SAMPLE * from)
+            }
+            std.sys.Fs.close_quiet(move file)
+        },
+        .NotThere => c.reply(plain_text(404, "There is no sound of this"), server.ending),
+        .HungUp => (),
+    }
+}
+
+fn Server.stream_peaks(server: Server, c: Connection, file: std.os.Fd, id: str, start: u64) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    let at = start
+    let whole_peak = BYTES_PER_SAMPLE * SAMPLES_PER_PEAK
+    loop {
+        let w = Wanted {
+            at: at,
+            end: witness.sound.wav.HEADER + BYTES_PER_SAMPLE * MOST_SAMPLES,
+            most: MOST_PEAKS_AT_ONCE * whole_peak,
+            multiple: whole_peak,
+        }
+        match server.next_samples(c, file, id, w) {
+            .Samples { bytes } => {
+                if !c.send_chunk(peaks_of(bytes.view_of()).view_of(), server.ending) { return () }
+                at += bytes.len()
+            },
+            .End => break,
+            .Broken => return (),
+        }
+    }
+    let sound_bytes = (std.sys.Fs.size(file) ?? 0).saturating_sub(witness.sound.wav.HEADER)
+    let samples_in_last_peak = sound_bytes / BYTES_PER_SAMPLE % SAMPLES_PER_PEAK
+    let last = std.bytes.Bytes.new()
+    last.push_u16_le((LAST_PEAK_LENGTH + samples_in_last_peak).to_u16())
+    if c.send_chunk(last.view_of(), server.ending) { c.end_chunks(server.ending) }
+}
+
+fn peaks_of(samples: [u8]) -> std.bytes.Bytes {
+    let peaks = std.bytes.Bytes.with_capacity(samples.len() / SAMPLES_PER_PEAK + 4)
+    let at = 0u64
+    while at + 1 < samples.len() {
+        let end = std.num.min(at + BYTES_PER_SAMPLE * SAMPLES_PER_PEAK, samples.len())
+        let loudest = 0u32
+        while at + 1 < end {
+            loudest = std.num.max(loudest, magnitude(samples[at], samples[at + 1]))
+            at += BYTES_PER_SAMPLE
+        }
+        peaks.push_u16_le(loudest.to_u16())
+    }
+    peaks
+}
+
+fn magnitude(low: u8, high: u8) -> u32 {
+    let v = low.to_u32() + high.to_u32() * 256
+    if v > 32768 { 65536 - v } else { v }
+}
+
+fn Server.answer_with_file(server: Server, c: Connection, id: str) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    let .Some(take) = server.takes.with({ mut l => l.find(id) }) else {
+        return c.reply(plain_text(404, "This speech is not there any more"), server.ending)
+    }
+    let sound: Option<std.os.Fd> = if take.state == .Done {
+        open_with_header(server.config.sound_file(id))
+    } else {
+        .None
+    }
+    let .Some(file) = sound else {
+        return c.reply(plain_text(404, "This speech is not there any more"), server.ending)
+    }
+    let more = "Content-Disposition: attachment; filename=\"${take.title()}\"\r\n"
+    c.send_file(file, 0, "audio/wav", more, server.ending)
+    std.sys.Fs.close_quiet(move file)
+}
+
+fn Connection.send_file(
+    c: Connection,
+    file: std.os.Fd,
+    from: u64,
+    kind: str,
+    more_headers: str,
+    ending: std.sync.Atomic<bool>,
+) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    let size = std.sys.Fs.size(file) ?? 0
+    let head = witness.serve.http.answer_head(
+        200, kind, .Some(size.saturating_sub(from)), more_headers
+    )
+    if !c.send_text(head, ending) { return () }
+    let at = from
+    while at < size {
+        let bytes = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+        let wanted = std.num.min(size - at, CHUNK_BYTES)
+        let read = std.sys.Fs.read_at(file, at, wanted, mut bytes) ?? 0
+        if read == 0 || !c.send(bytes.view_of(), ending) { return () }
+        at += read
+    }
+}

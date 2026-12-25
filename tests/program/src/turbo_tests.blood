@@ -1,0 +1,252 @@
+namespace program_tests.turbo
+
+priv fn small(
+    name: str,
+    model: str,
+    args: Vec<str>,
+    env: Vec<(str, str)>,
+) -> program_tests.program.Outcome
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    let all: Vec<str> = [
+        "--model",
+        model.clone(),
+        "--seed",
+        "1",
+        "-o",
+        program_tests.stage.out(name),
+    ]
+    for a in args { all.push(a.clone()) }
+    program_tests.program.run(name, all, env)?
+}
+
+priv fn lines(n: u64) -> str { std.text.join(["This is line ${i}." for i in 0..n], " ") }
+
+test "Turbo: lines at once while weights arrive" {
+    provide { program_tests.stage.Host } {
+        for (model, title) in [("nano", "Nano"), ("turbo", "Turbo")] {
+            let r = small(
+                "small-${model}",
+                model,
+                [lines(18), "--top-k", "50", "--cfg-weight", "0.5"],
+                [("STANDIN_TOKENS", "20"), ("STANDIN_READ_AHEAD_US", "50")],
+            )?
+            assert r.code == 0 && r.fault() == ""
+            let said = r.err.lines()
+            assert said[0]
+                == "CFG, min_p and exaggeration are not supported by the ${title} version and will be ignored."
+                && said[1] == "Speaking 18 lines, 16 at once"
+            assert std.sys.Fs.read(program_tests.stage.out("small-${model}"))?.len() > 18 * 48000
+            let last: u64 = 0
+            for i in 0..r.calls.len() {
+                if r.calls[i] == "to-card" { last = i }
+            }
+            assert r.first("launch") < last
+        }
+    }
+}
+
+test "Turbo: --whole speaks one line" {
+    provide { program_tests.stage.Host } {
+        let r = small("small-whole", "nano", ["One is here now. Two are here.", "--whole"], [(
+            "STANDIN_TOKENS",
+            "20",
+        )])?
+        assert r.code == 0 && r.err.contains("Speaking 1 line, 1 at once")
+        let r = small("small-lines", "nano", ["One is here now. Two are here."], [(
+            "STANDIN_TOKENS",
+            "20",
+        )])?
+        assert r.code == 0 && r.err.contains("Speaking 2 lines, 2 at once")
+    }
+}
+
+test "Turbo: as many lines as fit into memory" {
+    provide { program_tests.stage.Host } {
+        let free: u64 = 3884
+        let r = small("small-room", "turbo", [lines(18)], [
+            ("STANDIN_TOKENS", "20"),
+            program_tests.stage.card_with(free),
+        ])?
+        assert r.code == 0 && r.fault() == ""
+        let n = std.num.parse_u64(r.err.split("18 lines, ")[1].split(" at once")[0])?
+        let size = (r.sum("AllocateMemory") >> 20) + 1024
+        assert n > 1 && n < 16
+        assert size <= free + 64 && free < size + 210
+        let r = small("small-no-room", "turbo", ["--device", "vulkan", lines(2)], [
+            ("STANDIN_TOKENS", "20"),
+            program_tests.stage.card_with(1500),
+        ])?
+        assert r.code == 1
+            && r.started_no_device()
+            && r.err.contains("MiB")
+            && !program_tests.stage.exists(program_tests.stage.out("small-no-room"))
+    }
+}
+
+test "Turbo: options of other models are refused" {
+    provide { program_tests.stage.Host } {
+        let o = program_tests.stage.out("small-refused")
+        let cases: Vec<(Vec<str>, str)> = [
+            (
+                ["--model", "huge"],
+                "--model huge is not one of v3, v2, zh-cmn, hi, es-es, es-mx-latam, pt-br, pt-pt, english, turbo, nano",
+            ),
+            (["--top-k", "5"], "--top-k is a setting of --model turbo and nano"),
+            (["--no-norm-loudness"], "--no-norm-loudness is a setting of --model turbo and nano"),
+            (["--model", "nano", "--top-p", "-1"], "--top-p has to be from 0 to 1"),
+            (["--model", "nano", "--top-k", "x"], "--top-k needs a whole number, not x"),
+            (
+                ["--model", "turbo", "--repetition-penalty", "0"],
+                "--repetition-penalty has to be above 0",
+            ),
+            (
+                ["--model", "turbo", "--temperature", "warm"],
+                "--temperature needs a number, not warm",
+            ),
+            (["--model", "nano", "--language", "de"], "--model nano speaks English only"),
+            (["--model", "turbo", "--vocoder", "v3"], "--model turbo has one vocoder"),
+        ]
+        for i in 0..cases.len() {
+            let args: Vec<str> = ["Hello.", "-o", o.clone()]
+            for a in cases[i].0 { args.push(a.clone()) }
+            let r = program_tests.program.run("small-refused-${i}", args, [])?
+            assert r.code == 2 && r.lines.is_empty()
+            assert r.err.lines()[0].starts_with("witness: ${cases[i].1}")
+        }
+        assert !program_tests.stage.exists(o)
+    }
+}
+
+priv fn kept(file: str, end: str) -> str
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError }
+{
+    "${program_tests.stage.dir()}/models/voices/turbo/${program_tests.stage.sha256(std.sys.Fs.read(file)?.view_of())}${end}.cbv"
+}
+
+test "Turbo: a new voice is made once for Nano too" {
+    provide { program_tests.stage.Host } {
+        let (file, english) = program_tests.voice.fresh(
+            "small-new.wav", program_tests.stage.recording(408000, 170).view_of()
+        )?
+        let (made, own) = (kept(file, "")?, kept(file, "-asis")?)
+        let r = small("small-voice", "nano", ["Hi.", "--voice", file.clone()], [
+            ("STANDIN_TOKENS", "9"),
+            ("STANDIN_READ_AHEAD_US", "100"),
+        ])?
+        assert r.code == 0
+            && r.err.contains("New voice: making the voice pack of ${file}, once\n")
+            && r.fault() == ""
+        assert program_tests.stage.exists(made)
+            && !program_tests.stage.exists(own)
+            && !program_tests.stage.exists(english)
+        let last: u64 = 0
+        for i in 0..r.calls.len() {
+            if r.calls[i] == "to-card" { last = i }
+        }
+        assert r.first("launch") < last
+        let pack = program_tests.proc.text(made)
+        for (name, n) in [("t3.cond_prompt_speech_tokens", 375u64), ("gen.prompt_token", 250)] {
+            assert pack.split("\"${name}\"")[1].split("]")[0].contains("[1,${n}")
+        }
+        let r = small("small-voice-again", "turbo", ["Hi.", "--voice", file.clone()], [(
+            "STANDIN_TOKENS",
+            "9",
+        )])?
+        assert r.code == 0 && !r.err.contains("New voice") && r.fault() == ""
+        let r = small(
+            "small-voice-asis",
+            "nano",
+            ["Hi.", "--voice", file.clone(), "--no-norm-loudness"],
+            [("STANDIN_TOKENS", "9")],
+        )?
+        assert r.code == 0
+            && r.err.contains("New voice")
+            && r.fault() == ""
+            && program_tests.stage.exists(own)
+        let (short, _) = program_tests.voice.fresh(
+            "small-short.wav", program_tests.stage.recording(120000, 171).view_of()
+        )?
+        let r = small("small-voice-short", "nano", ["Hi.", "--voice", short.clone()], [])?
+        assert r.code == 1
+            && r.started_no_device()
+            && r.last_line().contains(
+                "The recording ${short} cannot be a voice: this model needs one longer than 5 seconds",
+            )
+    }
+}
+
+test "Turbo: voice files" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let (file, _) = program_tests.voice.fresh(
+            "small-file.wav", program_tests.stage.recording(408000, 172).view_of()
+        )?
+        let out = "${s}/small-file.pt"
+        let r = program_tests.program.run(
+            "small-file-written",
+            ["voice", file.clone(), "--model", "turbo", "-o", out.clone()],
+            [],
+        )?
+        assert r.code == 0
+            && r.out == "${out}\n"
+            && r.fault() == ""
+            && program_tests.stage.exists(out)
+            && program_tests.stage.exists(kept(file, "")?)
+        let r = program_tests.program.run(
+            "small-file-check", ["--check", "--model", "nano", "--voice", out.clone()], []
+        )?
+        assert r.code == 0
+            && r.started_no_device()
+            && r.err.contains("voice       readable: ${out}")
+        let r = small("small-file-read", "nano", ["Hi.", "--voice", out.clone()], [(
+            "STANDIN_TOKENS",
+            "9",
+        )])?
+        assert r.code == 0 && !r.err.contains("New voice") && r.fault() == ""
+        assert std.sys.Fs.read(kept(out, "-nano")?)? == std.sys.Fs.read(kept(file, "")?)?
+        for (name, width, last, model, fine) in [
+            ("turbo", 1024u64, 0.0f32, "turbo", true),
+            ("other", 1024, 1.0, "turbo", false),
+            ("size", 1024, 0.0, "nano", false),
+            ("nano", 768, 0.0, "nano", true),
+        ] {
+            let (spoken, _) = program_tests.voice.fresh(
+                "small-spoken-${name}.pt",
+                program_tests.voice_file.spoken(375, width, last).view_of(),
+            )?
+            let r = small("small-spoken-${name}", model, ["Hi.", "--voice", spoken.clone()], [(
+                "STANDIN_TOKENS",
+                "9",
+            )])?
+            assert r.code == if fine { 0 } else { 1 }
+            if !fine { assert r.started_no_device() && r.err.contains("belongs to another model") }
+        }
+    }
+}
+
+test "Turbo: --check names missing weights" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.run("small-check", ["--check", "--model", "nano"], [])?
+        assert r.code == 0 && r.started_no_device()
+        let d = "${program_tests.stage.dir()}/models-no-words"
+        std.sys.Fs.make_dir_all("${d}/voices/turbo")?
+        for f in [
+            "nano.cbw", "flow_turbo.cbw", "vocoder.cbw", "watermark.cbw",
+            "voices/turbo/default.cbv",
+        ] {
+            let _ = std.sys.Fs.symlink("${program_tests.stage.dir()}/models/${f}", "${d}/${f}")?
+        }
+        let r = program_tests.program.run("small-lacks", ["--check", "--model", "nano"], [(
+            "WITNESS_MODELS",
+            d.clone(),
+        )])?
+        assert r.code == 1
+            && r.started_no_device()
+            && r.err.ends_with(
+                "nano_words.cbw is not in ${d}. This loads the original's files and makes it: witness get nano\n",
+            )
+    }
+}

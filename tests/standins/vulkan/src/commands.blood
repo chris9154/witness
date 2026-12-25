@@ -1,0 +1,250 @@
+namespace vulkan_standin
+
+const POOL_UNDER_WAY: u64 = 0
+
+const LIST_NEEDS_BARRIER: u64 = 0
+const LIST_POOL: u64 = 8
+const LIST_FIRST: u64 = 16
+priv const LIST_LAST: u64 = 24
+priv const LIST_PIPELINE: u64 = 32
+priv const LIST_PUSHED: u64 = 40
+priv const PUSHED_BYTES: u64 = 24
+const LIST_OPEN: u64 = 72
+const LIST_LENGTH: u64 = 80
+const LIST_SUBMITTED: u64 = 88
+priv const LIST_BYTES: u64 = 96
+
+const COMMAND_NEXT: u64 = 0
+const COMMAND_KIND: u64 = 8
+const LAUNCH: u64 = 1
+const COPY: u64 = 2
+const FILL: u64 = 3
+
+const LAUNCH_PIPELINE: u64 = 16
+const LAUNCH_X: u64 = 24
+const LAUNCH_Y: u64 = 32
+const LAUNCH_Z: u64 = 40
+const LAUNCH_ARGUMENTS: u64 = 48
+const LAUNCH_ARGUMENT_BYTES: u64 = 56
+const LAUNCH_TABLES: u64 = 64
+const COPY_FROM: u64 = 16
+const COPY_TO: u64 = 24
+const COPY_BYTES: u64 = 32
+const FILL_AT: u64 = 16
+const FILL_BYTES: u64 = 24
+const FILL_VALUE: u64 = 32
+priv const COMMAND_BYTES: u64 = 72
+
+@export("vkCreateCommandPool")
+pub fn vk_pool(d: u64, info: u64, how: u64, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { new("vkCreateCommandPool", to, 16) }
+    }
+}
+
+fn pool_again(p: u64) -> i32 needs { Host } {
+    let r = call("vkResetCommandPool", 0)
+    if r64(p + POOL_UNDER_WAY) != 0 { wrong(FREED_IN_USE) }
+    r
+}
+
+@export("vkResetCommandPool")
+pub fn vk_pool_again(d: u64, p: u64, flags: u32) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { pool_again(p) }
+    }
+}
+
+fn no_pool(p: u64) -> () needs { Host } {
+    let _ = call("vkDestroyCommandPool", 0)
+    if p != 0 && r64(p + POOL_UNDER_WAY) != 0 { wrong(FREED_IN_USE) }
+}
+
+@export("vkDestroyCommandPool")
+pub fn vk_no_pool(d: u64, p: u64, how: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { no_pool(p) }
+    }
+}
+
+fn lists(info: u64, to: u64) -> i32 needs { Host } {
+    let n = r32(info + 28).to_u64()
+    let r = call("vkAllocateCommandBuffers", n)
+    if r != 0 { return r }
+    for i in 0..n {
+        let c = made(LIST_BYTES)
+        w64(c + LIST_POOL, r64(info + 16))
+        w64(to + 8 * i, c)
+    }
+    0
+}
+
+@export("vkAllocateCommandBuffers")
+pub fn vk_lists(d: u64, info: u64, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { lists(info, to) }
+    }
+}
+
+fn open_list(c: u64) -> i32 needs { Host } {
+    let r = call("vkBeginCommandBuffer", 0)
+    if r != 0 { return r }
+    if r64(c + LIST_SUBMITTED) != 0 && r64(r64(c + LIST_POOL) + POOL_UNDER_WAY) != 0 {
+        wrong(FREED_IN_USE)
+    }
+    for field in [LIST_NEEDS_BARRIER, LIST_LAST, LIST_PIPELINE, LIST_LENGTH, LIST_SUBMITTED] {
+        w64(c + field, 0)
+    }
+    let _ = Sys.fill(c + LIST_PUSHED, 0, size(PUSHED_BYTES))
+    w64(c + LIST_OPEN, 1)
+    0
+}
+
+@export("vkBeginCommandBuffer")
+pub fn vk_open(c: u64, info: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { open_list(c) }
+    }
+}
+
+fn close_list(c: u64) -> i32 needs { Host } {
+    w64(c + LIST_OPEN, 0)
+    call("vkEndCommandBuffer", r64(c + LIST_LENGTH))
+}
+
+@export("vkEndCommandBuffer")
+pub fn vk_close(c: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { close_list(c) }
+    }
+}
+
+fn take(c: u64, p: u64) -> () needs { std.Unsafe } { w64(c + LIST_PIPELINE, p) }
+
+@export("vkCmdBindPipeline")
+pub fn vk_take(c: u64, point: i32, p: u64) -> () {
+    provide { std.Unsafe } { take(c, p) }
+}
+
+fn push(c: u64, off: u32, n: u32, from: u64) -> () needs { Host } {
+    if off.to_u64() + n.to_u64() > PUSHED_BYTES {
+        wrong(OUT_OF_BOUNDS)
+        return ()
+    }
+    let _ = Sys.copy(c + LIST_PUSHED + off.to_u64(), from, size(n.to_u64()))
+}
+
+@export("vkCmdPushConstants")
+pub fn vk_push(c: u64, layout: u64, stages: u32, off: u32, n: u32, from: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { push(c, off, n, from) }
+    }
+}
+
+priv fn next_place(c: u64) -> u64 needs { Host } {
+    let last = r64(c + LIST_LAST)
+    let link = if last == 0 { c + LIST_FIRST } else { last + COMMAND_NEXT }
+    if r64(link) == 0 { w64(link, made(COMMAND_BYTES)) }
+    r64(link)
+}
+
+priv fn command(c: u64, kind: u64) -> u64 needs { Host } {
+    if r64(c + LIST_OPEN) == 0 { wrong(MALFORMED) }
+    let at = next_place(c)
+    w64(at + COMMAND_KIND, kind)
+    w64(c + LIST_LAST, at)
+    w64(c + LIST_LENGTH, r64(c + LIST_LENGTH) + 1)
+    if r64(c + LIST_NEEDS_BARRIER) != 0 { wrong(MISSING_BARRIER) }
+    w64(c + LIST_NEEDS_BARRIER, 1)
+    at
+}
+
+fn dispatch(c: u64, x: u32, y: u32, z: u32) -> () needs { Host } {
+    let at = command(c, LAUNCH)
+    w64(at + LAUNCH_PIPELINE, r64(c + LIST_PIPELINE))
+    w64(at + LAUNCH_X, x.to_u64())
+    w64(at + LAUNCH_Y, y.to_u64())
+    w64(at + LAUNCH_Z, z.to_u64())
+    w64(at + LAUNCH_ARGUMENTS, r64(c + LIST_PUSHED))
+    w64(at + LAUNCH_TABLES, r64(c + LIST_PUSHED + 8))
+    w64(at + LAUNCH_ARGUMENT_BYTES, r32(c + LIST_PUSHED + 16).to_u64())
+}
+
+@export("vkCmdDispatch")
+pub fn vk_launch(c: u64, x: u32, y: u32, z: u32) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { dispatch(c, x, y, z) }
+    }
+}
+
+fn barrier(c: u64, n: u32) -> () needs { std.Unsafe } {
+    if n > 0 { w64(c + LIST_NEEDS_BARRIER, 0) }
+}
+
+@export("vkCmdPipelineBarrier")
+pub fn vk_barrier(
+    c: u64,
+    from: u32,
+    to: u32,
+    flags: u32,
+    n: u32,
+    a: u64,
+    m: u32,
+    b: u64,
+    k: u32,
+    d: u64,
+) -> () {
+    provide { std.Unsafe } { barrier(c, n) }
+}
+
+fn copy_command(c: u64, from: u64, to: u64, n: u32, parts: u64) -> () needs { Host } {
+    for i in 0..n.to_u64() {
+        let part = parts + 24 * i
+        let (a, b, bytes) = (r64(part), r64(part + 8), r64(part + 16))
+        if bytes == 0
+            || a + bytes > r64(from + BUFFER_BYTES)
+            || b + bytes > r64(to + BUFFER_BYTES)
+        {
+            wrong(OUT_OF_BOUNDS)
+            continue
+        }
+        let same_copy = i > 0
+        if same_copy { w64(c + LIST_NEEDS_BARRIER, 0) }
+        let at = command(c, COPY)
+        w64(at + COPY_FROM, r64(from + BUFFER_ADDRESS) + a)
+        w64(at + COPY_TO, r64(to + BUFFER_ADDRESS) + b)
+        w64(at + COPY_BYTES, bytes)
+    }
+}
+
+@export("vkCmdCopyBuffer")
+pub fn vk_copy(c: u64, from: u64, to: u64, n: u32, parts: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { copy_command(c, from, to, n, parts) }
+    }
+}
+
+fn fill_command(c: u64, to: u64, off: u64, n: u64, v: u32) -> () needs { Host } {
+    let whole = r64(to + BUFFER_BYTES)
+    let to_the_end = std.u64.MAX
+    if off > whole {
+        wrong(OUT_OF_BOUNDS)
+        return ()
+    }
+    let bytes = if n == to_the_end { whole - off } else { n }
+    if bytes == 0 || off % 4 != 0 || bytes % 4 != 0 || bytes > whole - off {
+        wrong(OUT_OF_BOUNDS)
+        return ()
+    }
+    let at = command(c, FILL)
+    w64(at + FILL_AT, r64(to + BUFFER_ADDRESS) + off)
+    w64(at + FILL_BYTES, bytes)
+    w64(at + FILL_VALUE, v.to_u64())
+}
+
+@export("vkCmdFillBuffer")
+pub fn vk_fill(c: u64, to: u64, off: u64, n: u64, v: u32) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { fill_command(c, to, off, n, v) }
+    }
+}

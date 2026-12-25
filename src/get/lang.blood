@@ -1,0 +1,78 @@
+namespace witness.get.lang
+
+fn bad(what: str) -> witness.get.file.Failed { witness.get.file.stop("${what} is damaged") }
+
+fn checked(b: [u8], from: u64, bytes: u64, what: str) -> [u8]
+    from { b }
+    fails { witness.get.file.Failed }
+{
+    if from > b.len() || bytes > b.len() - from { fail bad(what) }
+    b[from..from + bytes]
+}
+
+fn put_u64(mut o: witness.get.file.Out, name: str, x: [u64]) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let bytes = std.bytes.Bytes.with_capacity(x.len() * 8)
+    for v in x { bytes.push_u64_le(v) }
+    put_u8(mut o, name, [bytes.len()], bytes.view_of())?
+}
+
+fn put_u8(mut o: witness.get.file.Out, name: str, shape: [u64], x: [u8]) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    o.begin(name, "u8", shape)
+    o.put_u8(x)?
+}
+
+fn put_i32(mut o: witness.get.file.Out, name: str, x: [i32]) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    o.begin(name, "i32", [x.len()])
+    o.put_i32(x)?
+}
+
+fn compare<T: std.Ord>(a: T, b: T) -> std.Ordering {
+    if a < b {
+        std.Ordering.Less
+    } else if a > b {
+        std.Ordering.Greater
+    } else {
+        std.Ordering.Equal
+    }
+}
+
+@overflow(wrap)
+fn key(b: [u8]) -> u64 {
+    let fnv_1a = 14695981039346656037u64
+    for x in b { fnv_1a = (fnv_1a ^ x.to_u64()) * 1099511628211 }
+    let murmur = (fnv_1a ^ fnv_1a >> 33) * 18397679294719823053
+    murmur ^ murmur >> 33
+}
+
+fn put_key_table(mut o: witness.get.file.Out, name: str, strings: [Vec<u8>]) -> Vec<u64>
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let entries: Vec<(u64, u64)> = [(key(strings[i]), i) for i in 0..strings.len()]
+    entries.sort_by({ a, b => compare(a.0, b.0) })
+    let keys: Vec<u64> = [entry.0 for entry in entries]
+    for i in 1..keys.len() {
+        if keys[i] == keys[i - 1] {
+            fail witness.get.file.stop("two words of ${name} have one key")
+        }
+    }
+    let starts: Vec<i32> = Vec.with_capacity(65537)
+    let at = 0u64
+    for top in 0..65536 {
+        while at < keys.len() && keys[at] >> 48 < top { at += 1 }
+        starts.push(at.to_i32())
+    }
+    starts.push(keys.len().to_i32())
+    put_u64(mut o, "${name}.keys", keys)?
+    put_i32(mut o, "${name}.starts", starts)?
+    [entry.1 for entry in entries]
+}

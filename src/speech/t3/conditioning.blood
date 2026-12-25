@@ -1,0 +1,98 @@
+namespace witness.speech.t3
+
+priv const SUM_ORDER: u64 = 12
+
+priv fn linear(
+    gpu: witness.device.Device,
+    t: T3,
+    m: Matrix,
+    from: witness.device.DevPtr,
+    to: witness.device.DevPtr,
+    tokens: u64,
+    add: witness.device.DevPtr,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.new()
+    a.ptr(m.w)
+    a.ptr(m.bias)
+    a.ptr(from)
+    a.ptr(to)
+    a.ptr(add)
+    a.int(SUM_ORDER)
+    gpu.launch_grid(t.cond_linear, witness.device.round_up(tokens, 16) / 16, 2, 128, a)?
+}
+
+priv fn cond_embed(
+    gpu: witness.device.Device,
+    t: T3,
+    j: Job,
+    ids: witness.device.DevPtr,
+    emb: witness.device.DevPtr,
+    pos: witness.device.DevPtr,
+    tokens: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.new()
+    a.ptr(j.x)
+    a.ptr(ids)
+    a.ptr(emb)
+    a.ptr(pos)
+    a.int(tokens)
+    gpu.launch_grid(t.cond_embed, witness.device.round_up(tokens, 16), 1, 256, a)?
+}
+
+priv fn cond_norm(gpu: witness.device.Device, t: T3, j: Job, tokens: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.new()
+    a.ptr(j.normed)
+    a.ptr(j.x)
+    a.ptr(t.norm)
+    a.ptr(t.norm.add(1024 * t.unit))
+    gpu.launch_grid(t.cond_norm, witness.device.round_up(tokens, 16), 1, 256, a)?
+}
+
+fn condition(gpu: witness.device.Device, t: T3, j: Job, prompt: u64, emotion: f32) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let none = witness.device.DevPtr.null()
+    let a = witness.device.Args.new()
+    a.ptr(j.cond)
+    a.ptr(j.speaker)
+    a.f32(emotion)
+    a.ptr(t.speaker.w)
+    a.ptr(t.speaker.bias)
+    a.ptr(t.emotion)
+    a.int(SUM_ORDER)
+    gpu.launch_grid(t.cond_small, 4, 1, 256, a)?
+    let keys = j.h
+    let values = j.h.add(std.num.max(witness.device.round_up(prompt, 16), 32) * 4096)
+    let queries = j.q
+    cond_embed(gpu, t, j, j.ids, t.speech_emb, t.speech_pos, prompt)?
+    cond_norm(gpu, t, j, prompt)?
+    linear(gpu, t, t.to_k, j.normed, keys, prompt, none)?
+    linear(gpu, t, t.to_v, j.normed, values, prompt, none)?
+    cond_embed(gpu, t, j, none, t.query, none, 32)?
+    for round in 0..2 {
+        cond_norm(gpu, t, j, 32)?
+        linear(gpu, t, t.to_q, j.normed, queries, 32, none)?
+        if round == 1 {
+            linear(gpu, t, t.to_k, j.normed, keys, 32, none)?
+            linear(gpu, t, t.to_v, j.normed, values, 32, none)?
+        }
+        a.clear()
+        a.ptr(j.a)
+        a.ptr(queries)
+        a.ptr(keys)
+        a.ptr(values)
+        a.int(if round == 0 { prompt } else { 32 })
+        gpu.launch_grid(t.cond_attention, 32, 4, 256, a)?
+        linear(gpu, t, t.proj_out, j.a, if round == 0 { j.x } else { j.cond.add(4096) }, 32, j.x)?
+    }
+}

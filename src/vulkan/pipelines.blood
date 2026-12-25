@@ -1,0 +1,333 @@
+namespace witness.vulkan
+
+const MAX_NAMES: u64 = 1024
+const MAX_NAME_BYTES: u64 = 128
+priv const MAX_GROUP_SIZES: u64 = 8
+
+const ENTRY_WORDS: u64 = 4
+
+@derive(Copy)
+struct PipelineEntry { threads: u64, pipeline: u64, argument_bytes: u64, address_mask: u64 }
+
+fn read_entry(table: Vec<std.sync.Atomic<u64>>, at: u64) -> PipelineEntry {
+    PipelineEntry {
+        threads: get(table[at]),
+        pipeline: get(table[at + 1]),
+        argument_bytes: get(table[at + 2]),
+        address_mask: get(table[at + 3]),
+    }
+}
+
+fn write_entry(table: Vec<std.sync.Atomic<u64>>, at: u64, e: PipelineEntry) -> () {
+    put(table[at + 1], e.pipeline)
+    put(table[at + 2], e.argument_bytes)
+    put(table[at + 3], e.address_mask)
+    put(table[at], e.threads)
+}
+
+fn Gpu.prepare_kernel_tables(mut g: Gpu) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.names = witness.os.map(MAX_NAMES * MAX_NAME_BYTES)
+    if g.names == 0 { fail refused("No memory for the names of the kernels", INTERNAL_ERROR) }
+    g.pipelines = std.Vec.zeroed_atomic_u64(MAX_NAMES * MAX_GROUP_SIZES * ENTRY_WORDS)
+    g.new_identifiers = std.Vec.zeroed_atomic_u64(MAX_NAMES * RECORD_WORDS)
+    g.prepare_compile_queue()
+}
+
+fn Gpu.name_index(g: Gpu, text: str) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let n = get(g.name_count)
+    for i in 0..n {
+        if g.name_of(i) == text { return i }
+    }
+    let bytes = std.bytes.of_str(text)
+    if n >= MAX_NAMES || bytes.len() >= MAX_NAME_BYTES {
+        fail refused("No place for the kernel ${text}", INTERNAL_ERROR)
+    }
+    let _ = witness.cpu.Memory.put(g.names + n * MAX_NAME_BYTES, bytes.view_of(), size(bytes.len()))
+    store_shared(g.name_count, n + 1)
+    n
+}
+
+fn Gpu.name_of(g: Gpu, i: u64) -> str needs { witness.os.Libc } {
+    witness.os.text_at(g.names + i * MAX_NAME_BYTES)
+}
+
+priv struct KernelName { module: str, kernel: str }
+
+fn Gpu.kernel_name(g: Gpu, i: u64) -> KernelName needs { witness.os.Libc } {
+    let both = g.name_of(i)
+    let parts = both.split(" ")
+    KernelName { module: parts[0].clone(), kernel: parts[parts.len() - 1].clone() }
+}
+
+pub fn Gpu.load_kernels(g: Gpu, name: str) -> witness.device.Module
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.usable()?
+    witness.device.Module { raw: g.name_index(name)? }
+}
+
+pub fn Gpu.function(g: Gpu, m: witness.device.Module, name: str) -> witness.device.Function
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let module = g.name_of(m.raw)
+    let f = g.name_index("${module} ${name}")?
+    g.queue_kernel(f, module, name)
+    witness.device.Function { raw: f }
+}
+
+@inline
+fn Gpu.pipeline(g: Gpu, f: u64, threads: u64) -> PipelineEntry
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let first = f * MAX_GROUP_SIZES * ENTRY_WORDS
+    if get(g.pipelines[first]) == threads {
+        read_entry(g.pipelines, first)
+    } else {
+        g.pipeline_for_threads(f, threads)?
+    }
+}
+
+@cold
+priv fn Gpu.pipeline_for_threads(g: Gpu, f: u64, threads: u64) -> PipelineEntry
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let first = f * MAX_GROUP_SIZES * ENTRY_WORDS
+    for i in 0..MAX_GROUP_SIZES {
+        let at = first + ENTRY_WORDS * i
+        let known = get(g.pipelines[at])
+        if known == threads { return read_entry(g.pipelines, at) }
+        if known != 0 { continue }
+        let entry = match g.adopt_compiled(f, threads)? {
+            .Some(e) => e,
+            .None => g.compile_now(f, threads)?,
+        }
+        write_entry(g.pipelines, at, entry)
+        return entry
+    }
+    fail refused(
+        "The kernel ${g.name_of(f)} is launched with more than ${MAX_GROUP_SIZES} numbers of threads",
+        INTERNAL_ERROR,
+    )
+}
+
+priv fn Gpu.compile_now(g: Gpu, f: u64, threads: u64) -> PipelineEntry
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.submit()?
+    let entry = g.compiled_kernel(g.scratch, f, threads)?
+    g.keep_pipeline(entry.pipeline)?
+    if entry.threads != threads {
+        fail refused(
+            "The kernel ${g.name_of(f)} has groups of ${entry.threads} threads and is launched with ${threads}",
+            INTERNAL_ERROR,
+        )
+    }
+    entry
+}
+
+fn Gpu.keep_pipeline(g: Gpu, pipeline: u64) -> () needs { Lib } fails { witness.device.Error } {
+    g.track_handle(pipeline, g.api.destroy_pipeline)?
+}
+
+priv const MODULE_SLOT: u64 = 0
+priv const PIPELINE_SLOT: u64 = 0
+priv const ENTRY_NAME_SLOT: u64 = 1
+priv const SUBGROUP_SIZE_SLOT: u64 = 2
+priv const IDENTIFIER_SLOT: u64 = 3
+priv const IDENTIFIER_BYTES_SLOT: u64 = 4
+
+fn Gpu.compiled_kernel(g: Gpu, scratch: u64, f: u64, threads: u64) -> PipelineEntry
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if g.pipeline_by_identifier(scratch, f, threads)? is .Some(e) { return e }
+    let name = g.kernel_name(f)
+    let .Some(p) = witness.kernels.kernel(
+        name.module, name.kernel, g.card.can, threads.to_u32()
+    ) else {
+        fail witness.device.refused_as(
+            "There is no kernel ${g.name_of(f)} for Vulkan",
+            witness.os.WRONG_KERNELS,
+            .DeviceCannot,
+        )
+    }
+    let identified: Option<u64> = if p.name == name.kernel { .Some(f) } else { .None }
+    PipelineEntry {
+        threads: p.threads.to_u64(),
+        pipeline: g.compile_program(scratch, identified, p)?,
+        argument_bytes: p.argument_bytes.to_u64(),
+        address_mask: p.address_mask,
+    }
+}
+
+priv fn Gpu.pipeline_by_identifier(
+    g: Gpu,
+    scratch: u64,
+    f: u64,
+    threads: u64,
+) -> Option<PipelineEntry>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let name = g.name_of(f)
+    for r in g.known_identifiers {
+        if r.name != name || threads != 0 && r.threads != threads { continue }
+        let bytes = write_words(slot_of(scratch, IDENTIFIER_BYTES_SLOT), r.identifier.view_of())
+        let identifier = write_words(slot_of(scratch, IDENTIFIER_SLOT), [
+            SHADER_MODULE_IDENTIFIER_CREATE_INFO,
+            0,
+            r.identifier_bytes,
+            bytes,
+        ])
+        let entry_name = g.kernel_name(f).kernel
+        let rc = g.create_pipeline(scratch, 0, identifier, entry_name, r.threads)?
+        if rc != 0 { return .None }
+        return .Some(PipelineEntry {
+            threads: r.threads,
+            pipeline: read_u64(slot_of(scratch, ANSWER)),
+            argument_bytes: r.argument_bytes,
+            address_mask: r.address_mask,
+        })
+    }
+    .None
+}
+
+fn Gpu.compile_program(
+    g: Gpu,
+    scratch: u64,
+    identified: Option<u64>,
+    p: witness.kernels.Program,
+) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if !p.wrong.is_empty() { fail unfit(p.name, p.wrong) }
+    if p.reads_tables && g.math_tables.address == 0 {
+        fail unfit(p.name, "it reads the tables for mathematics, and the card has not got them")
+    }
+    let module = g.create_shader_module(scratch, p)?
+    defer Lib.destroy(g.api.destroy_shader_module, g.device, module, 0)
+    if identified is .Some(f) { g.record_identifier(scratch, f, module, p) }
+    let rc = g.create_pipeline(scratch, module, 0, p.name, p.threads.to_u64())?
+    if rc != 0 { fail unfit(p.name, "the driver cannot compile it (Vulkan's code ${rc})") }
+    read_u64(slot_of(scratch, ANSWER))
+}
+
+priv fn Gpu.create_shader_module(g: Gpu, scratch: u64, p: witness.kernels.Program) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let code = std.bytes.Bytes.with_capacity(4 * p.words.len())
+    for w in p.words { code.push_u32_le(w) }
+    let mapped = mapped_copy(code.view_of())?
+    defer witness.os.unmap(mapped, code.len())
+    let info = write_words(slot_of(scratch, MODULE_SLOT), [
+        SHADER_MODULE_CREATE_INFO,
+        0,
+        0,
+        code.len(),
+        mapped,
+    ])
+    check(
+        "vkCreateShaderModule(${p.name})",
+        Lib.create(g.api.create_shader_module, g.device, info, 0, empty_answer(scratch)),
+    )?
+    read_u64(slot_of(scratch, ANSWER))
+}
+
+fn mapped_copy(bytes: [u8]) -> u64 needs { witness.device.Drivers } fails { witness.device.Error } {
+    let at = witness.os.map(bytes.len())
+    if at == 0 { fail refused("No memory for the kernels", INTERNAL_ERROR) }
+    let _ = witness.cpu.Memory.put(at, bytes, size(bytes.len()))
+    at
+}
+
+priv const FAIL_IF_COMPILE_REQUIRED: u64 = 0x100
+priv const REQUIRE_FULL_SUBGROUPS: u32 = 2
+
+priv fn Gpu.create_pipeline(
+    g: Gpu,
+    scratch: u64,
+    module: u64,
+    identifier: u64,
+    entry_name: str,
+    threads: u64,
+) -> i32
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let name = cleared(slot_of(scratch, ENTRY_NAME_SLOT), SLOT_BYTES)
+    let bytes = std.bytes.of_str(entry_name)
+    if bytes.len() >= SLOT_BYTES {
+        fail refused("The name of a kernel is too long", INTERNAL_ERROR)
+    }
+    let _ = witness.cpu.Memory.put(name, bytes.view_of(), size(bytes.len()))
+    let fixed_subgroups = g.card.can.subgroups_of_32 && threads % 32 == 0
+    let stage_next = if fixed_subgroups {
+        write_words(slot_of(scratch, SUBGROUP_SIZE_SLOT), [
+            REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+            identifier,
+            32,
+        ])
+    } else {
+        identifier
+    }
+    let stage_flags = if fixed_subgroups { REQUIRE_FULL_SUBGROUPS } else { 0 }
+    let info = write_words(slot_of(scratch, PIPELINE_SLOT), [
+        COMPUTE_PIPELINE_CREATE_INFO,
+        0,
+        if module == 0 { FAIL_IF_COMPILE_REQUIRED } else { 0 },
+        PIPELINE_SHADER_STAGE_CREATE_INFO,
+        stage_next,
+        pair(stage_flags, SHADER_STAGE_COMPUTE),
+        module,
+        name,
+        0,
+        g.layout,
+        0,
+        0,
+    ])
+    let rc = Lib.create_pipelines(
+        g.api.create_compute_pipelines, g.device, g.cache, 1, info, 0, empty_answer(scratch)
+    )
+    if rc == VK_DEVICE_LOST || is_out_of_memory(rc) {
+        fail error("vkCreateComputePipelines(${entry_name})", rc)
+    }
+    rc
+}
+
+priv fn Gpu.record_identifier(
+    g: Gpu,
+    scratch: u64,
+    f: u64,
+    module: u64,
+    p: witness.kernels.Program,
+) -> ()
+    needs { witness.device.Drivers }
+{
+    if g.identifier_key.is_empty() { return () }
+    let answer = write_words(cleared(slot_of(scratch, IDENTIFIER_SLOT), 64), [
+        SHADER_MODULE_IDENTIFIER,
+    ])
+    Lib.inspect(g.api.shader_module_identifier, g.device, module, answer)
+    let bytes = read_u32(answer + 16).to_u64()
+    if bytes == 0 || bytes > MAX_IDENTIFIER_BYTES { return () }
+    let first_word = answer + 20
+    let identifier: [u64; 4] = [0; 4]
+    for i in 0..4 {
+        let at = first_word + 8 * i
+        identifier[i] = pair(read_u32(at), read_u32(at + 4))
+    }
+    g.store_identifier(f, p, bytes, identifier)
+}

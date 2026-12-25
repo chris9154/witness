@@ -1,0 +1,184 @@
+namespace witness.speech.flow
+
+pub const FAST_BYTES: u64 = 134217728
+
+priv fn long_cases() -> Vec<(bool, u64, u64)> {
+    [(false, 1000, 960), (false, 2100, 2080), (false, 2102, 2080), (true, 1000, 0), (true, 2102, 0)]
+}
+
+pub fn long_sums(
+    gpu: witness.device.Device,
+    cases: Vec<(bool, u64, u64)> = long_cases(),
+) -> Vec<u32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let m = gpu.load_kernels("flow")?
+    let mark = gpu.mark()
+    let most = 0u64
+    for (_, frames, _) in cases { most = std.num.max(most, tiles_of(frames)) }
+    let (plain, placed) = long_kernels(gpu, m, most * 32)?
+    let made = made_up_inputs(gpu, most)?
+    let out = gpu.alloc(most * 65536)?
+    let sums: Vec<u32> = []
+    for (rel, frames, from) in cases {
+        let (tiles, first) = (tiles_of(frames), from / 32)
+        let a = witness.device.Args.new()
+        for p in [out, made[0], made[1], made[2]] { a.ptr(p) }
+        a.int(frames)
+        a.int(tiles)
+        if rel {
+            a.ptr(made[3].add(most * 65536))
+            a.ptr(made[4])
+            a.ptr(made[5])
+        } else {
+            a.int(first)
+        }
+        gpu.zero(out, most * 65536)?
+        if gpu.kind == .Metal && rel && frames > 2048 {
+            head_by_head(gpu, placed[2], out, made, most, frames)?
+        } else {
+            attention(gpu, if rel { placed } else { plain }, from, frames, 1, a)?
+        }
+        let got: Vec<f32> = Vec.filled((tiles - first) * 16384, 0.0)
+        gpu.download_f32(mut got.items.slice_mut(0, got.len()), out)?
+        sums.push(summed(got, frames - from))
+    }
+    gpu.reset(mark)
+    sums
+}
+
+priv fn long_kernels(
+    gpu: witness.device.Device,
+    m: witness.device.Module,
+    frames: u64,
+) -> ([witness.device.Function; 4], [witness.device.Function; 4])
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let plain = [
+        gpu.function(m, "attention16")?,
+        gpu.function(m, "attention8")?,
+        gpu.function(m, "attention4")?,
+        witness.device.Function { raw: 0 },
+    ]
+    let placed = [
+        gpu.function(m, "attention_rel16")?,
+        gpu.function(m, "attention_rel8")?,
+        gpu.function(m, "attention_rel4")?,
+        witness.device.Function { raw: 0 },
+    ]
+    if gpu.kind != .Metal && frames > 2560 {
+        plain[3] = gpu.function(m, "attention2")?
+        placed[3] = gpu.function(m, "attention_rel2")?
+    }
+    (plain, placed)
+}
+
+priv fn made_up_inputs(gpu: witness.device.Device, most: u64) -> Vec<witness.device.DevPtr>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let made: Vec<witness.device.DevPtr> = []
+    let sizes = [most * 16384, most * 16384, most * 16384, most * 32768, 512, 512]
+    for i in 0..6 {
+        let n = sizes[i]
+        let x: Vec<f32> = Vec.with_capacity(n)
+        let s = 7 + i
+        for _ in 0..n {
+            s = (s * 1103515245 + 12345) % 2147483648
+            x.push(((s >> 8).to_f32() - 4194304.0) / 8388608.0)
+        }
+        made.push(gpu.alloc(n * 4)?)
+        gpu.upload_f32(made[i], x.view_of())?
+    }
+    made
+}
+
+priv fn head_by_head(
+    gpu: witness.device.Device,
+    kernel: witness.device.Function,
+    out: witness.device.DevPtr,
+    made: Vec<witness.device.DevPtr>,
+    most: u64,
+    frames: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let tiles = tiles_of(frames)
+    for head in 0..8 {
+        let a = witness.device.Args.new()
+        a.ptr(out.add(head * 8192))
+        for p in [made[0], made[1], made[2]] { a.ptr(p.add(head * tiles * 8192)) }
+        a.int(frames)
+        a.int(tiles)
+        a.ptr(made[3].add(most * 65536 + head * 8192))
+        for p in [made[4], made[5]] { a.ptr(p.add(head * 256)) }
+        gpu.launch(
+            kernel,
+            witness.device.Dim3.d3(((frames + 7) / 8).to_u32(), 1, 1),
+            witness.device.Dim3.d1(32),
+            a.bytes(),
+        )?
+    }
+}
+
+pub fn fast_sum(gpu: witness.device.Device, weights: witness.device.DevPtr) -> u32
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let by_turns = fast().shortened()
+    by_turns.quick = false
+    let in_pairs = by_turns.clone()
+    by_turns.by_turns = true
+    let sum = sum_of_sound(gpu, weights, by_turns)?
+    if !in_pairs.in_pairs(gpu) { return sum }
+    if sum_of_sound(gpu, weights, in_pairs)? != sum {
+        fail witness.device.Error {
+            op: "flow",
+            code: 1,
+            msg: "the network answers differently when it is asked in pairs",
+        }
+    }
+    sum
+}
+
+priv fn sum_of_sound(gpu: witness.device.Device, weights: witness.device.DevPtr, way: Solver) -> u32
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let mark = gpu.mark()
+    let tokens: Vec<i32> = [(i * 1237 % 6561).to_i32() for i in 0..46]
+    let mel: Vec<f32> = [((i * 7919 % 1000).to_f32() / 125.0) - 9.0 for i in 0..6560]
+    let speaker: Vec<f32> = [((i * 31 % 101).to_f32() - 50.0) / 700.0 for i in 0..192]
+    let m = prepare(gpu, weights, way)?
+    let voice = keep(
+        gpu, m, load_voice(gpu, m, tokens.view_of()[0..41], mel.view_of(), speaker.view_of())?
+    )?
+    let r = begin(gpu, m, voice, tokens.view_of()[41..46], 7, 0)?
+    if way.in_pairs(gpu) && !r.s.pairs {
+        fail witness.device.Error {
+            op: "flow",
+            code: 1,
+            msg: "no room to check the network's answers in pairs",
+        }
+    }
+    for i in 0..r.steps() { step(gpu, m, r, i)? }
+    let made = end(gpu, m, r)?
+    let got: Vec<f32> = Vec.filled(80 * made.frames, 0.0)
+    gpu.download_f32(mut got.items.slice_mut(0, got.len()), made.at)?
+    let sum = 0u32
+    for x in got { sum = sum.wrapping_mul(31).wrapping_add(x.to_bits()) }
+    gpu.reset(mark)
+    sum
+}
+
+@overflow(wrap)
+priv fn summed(v: Vec<f32>, frames: u64) -> u32 {
+    let s = 0u32
+    for i in 0..v.len() {
+        if i / 16384 * 32 + i % 32 < frames { s = s * 31 + v[i].to_bits() }
+    }
+    s
+}

@@ -1,0 +1,212 @@
+namespace witness.speech.t3
+
+priv const LAYER_NUMBERS: u64 = 16779264
+pub const ROOM: u64 = 4 * LAYER_NUMBERS
+priv const HALF: u64 = 2 * LAYER_NUMBERS
+pub const SMALL_ROOM: u64 = POSITIONS * SMALL_PAST
+
+@derive(Copy)
+struct Matrix { w: witness.device.DevPtr, bias: witness.device.DevPtr }
+
+struct Layers { at: Vec<witness.device.DevPtr>, stride: u64, weights: Weights }
+
+enum Weights {
+    Whole,
+    Restored { parts: Parts, room: witness.device.DevPtr },
+    Joined { parts: Parts, halved: Option<Halved> },
+}
+
+struct Parts {
+    names: Vec<str>,
+    tensors: Vec<Vec<witness.device.DevPtr>>,
+    rest_bytes: Vec<u64>,
+    restore: witness.device.Function,
+}
+
+@derive(Copy)
+struct Halved { tables: Tables, halve: witness.device.Function }
+
+@derive(Copy)
+struct Tables { from: witness.device.DevPtr, to: witness.device.DevPtr, bytes: u64 }
+
+fn bytes_of_tables(pack: witness.pack.Pack) -> u64 fails { witness.pack.PackError } {
+    let from = pack.offset_of("t3.speech_emb")?
+    let to = pack.offset_of("t3.rope_freq")?
+    for t in pack.tensors {
+        let is_table = match t.name {
+            "t3.speech_emb" | "t3.speech_pos" | "t3.text_emb" | "t3.text_pos" => true,
+            _ => t.name.starts_with("t3.cond."),
+        }
+        if is_table && (t.offset < from || t.offset + t.bytes > to) {
+            fail witness.pack.PackError {
+                path: pack.path.clone(),
+                msg: "${t.name} does not lie between t3.speech_emb and t3.rope_freq",
+            }
+        }
+    }
+    to - from
+}
+
+priv fn table_at(
+    pack: witness.pack.Pack,
+    halved: Option<Halved>,
+    name: str,
+) -> witness.device.DevPtr
+    fails { witness.pack.PackError }
+{
+    let p = pack.tensor(name)?
+    if halved is .Some(h) { h.tables.to.add((p.raw - h.tables.from.raw) / 2) } else { p }
+}
+
+priv fn matrix(pack: witness.pack.Pack, halved: Option<Halved>, name: str) -> Matrix
+    fails { witness.pack.PackError }
+{
+    Matrix {
+        w: table_at(pack, halved, "t3.cond.${name}")?,
+        bias: table_at(pack, halved, "t3.cond.${name}_bias")?,
+    }
+}
+
+pub fn unit(pack: witness.pack.Pack) -> u64 fails { witness.pack.PackError } {
+    if is_split(pack) || is_sixteen(pack) {
+        4
+    } else {
+        pack.tensors[pack.find("t3.layer.0")?].bytes / LAYER_NUMBERS
+    }
+}
+
+pub fn is_sixteen(pack: witness.pack.Pack) -> bool { pack.has("t3.numbers") }
+
+pub fn is_split(pack: witness.pack.Pack) -> bool { pack.has("t3.format") }
+
+pub fn is_small(pack: witness.pack.Pack) -> bool { pack.has("t3.small.format") }
+
+pub fn small_bits(small: witness.pack.Pack) -> Vec<u64>
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    [b.to_u64() for b in small.read_bytes("t3.small.bits")?.view_of()]
+}
+
+pub fn kernels(unit: u64) -> str {
+    if unit == 4 { "t3f32" } else { "t3" }
+}
+
+fn inside(ids: [i32], rows: u64) -> bool {
+    for id in ids {
+        if id < 0 || id >= rows.to_i32() { return false }
+    }
+    true
+}
+
+priv fn tables_there(gpu: witness.device.Device, t: T3, pack: witness.pack.Pack) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    pack.wait_through(gpu, "t3.rope_freq")?
+    let .Joined { halved, .. } = t.layers.weights else { return () }
+    let .Some(h) = halved else { return () }
+    if !pack.take("t3.rope_freq")? { return () }
+    let a = witness.device.Args.new()
+    a.ptr(h.tables.to)
+    a.ptr(h.tables.from)
+    gpu.launch_grid(h.halve, h.tables.bytes / 4096, 1, 256, a)?
+}
+
+fn last_of(t: T3, i: u64) -> str {
+    match t.layers.weights {
+        .Whole => name_of_whole(i),
+        .Restored { parts, .. } | .Joined { parts, .. } =>
+            "t3.${parts.names[parts.names.len() - 1]}.${i}",
+    }
+}
+
+priv fn name_of_whole(i: u64) -> str {
+    if i == LAYERS { "t3.head" } else { "t3.layer.${i}" }
+}
+
+fn weights_of(gpu: witness.device.Device, t: T3, i: u64) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    match t.layers.weights {
+        .Whole => t.layers.at[i],
+        .Restored { parts, room } => parts.restore_layer(gpu, i, room)?,
+        .Joined { parts, .. } => parts.restore_layer(gpu, i, t.layers.at[i])?,
+    }
+}
+
+fn Parts.restore_layer(
+    p: Parts,
+    gpu: witness.device.Device,
+    i: u64,
+    to: witness.device.DevPtr,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.new()
+    a.ptr(to)
+    for part in 0..PARTS.len() {
+        a.ptr(
+            if part < p.tensors.len() { p.tensors[part][i] } else { witness.device.DevPtr.null() }
+        )
+    }
+    a.int(if i == LAYERS { 1 } else { 0 })
+    a.int(if p.rest_bytes.is_empty() { 0 } else { p.rest_bytes[i] })
+    gpu.launch_grid(p.restore, if i == LAYERS { 4096 } else { 8192 }, 1, 256, a)?
+    to
+}
+
+fn first_weights(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    i: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    if t.layers.weights is .Joined { .. } && !pack.take(last_of(t, i))? {
+        t.layers.at[i]
+    } else {
+        weights_of(gpu, t, i)?
+    }
+}
+
+pub fn embeds(p: witness.pack.Pack, tokens: [i32], x: [f32]) -> bool
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    if x.len() != tokens.len() * 1024 { return false }
+    let emb = p.tensors[p.find("t3.speech_emb")?]
+    let pos = p.tensors[p.find("t3.speech_pos")?]
+    if !is_table(emb) || !is_table(pos) { return false }
+    let size = emb.bytes / (emb.shape[0] * 1024)
+    if size != 2 && size != 4 || pos.bytes != pos.shape[0] * 1024 * size { return false }
+    let row: Vec<u8> = std.Vec.filled(1024 * size, 0)
+    for i in 0..tokens.len() {
+        let id = tokens[i].to_u64()
+        if tokens[i] < 0 || id >= emb.shape[0] || i >= pos.shape[0] { return false }
+        let sum: Vec<f32> = std.Vec.filled(1024, 0.0)
+        for at in [emb.offset + id * 1024 * size, pos.offset + i * 1024 * size] {
+            p.read_at(mut row, at)?
+            for j in 0..1024 {
+                sum[j] = sum[j]
+                    + if size == 2 {
+                        std.f16.from_bits(std.bytes.load_u16_le(row, 2 * j)).to_f32()
+                    } else {
+                        std.f32.from_bits(std.bytes.load_u32_le(row, 4 * j))
+                    }
+            }
+        }
+        for j in 0..1024 {
+            if std.f32.to_bits(sum[j]) != std.f32.to_bits(x[i * 1024 + j]) { return false }
+        }
+    }
+    true
+}
+
+priv fn is_table(t: witness.pack.Tensor) -> bool {
+    t.shape.len() == 2 && t.shape[0] > 0 && t.shape[1] == 1024
+}

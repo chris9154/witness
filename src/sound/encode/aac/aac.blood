@@ -1,0 +1,279 @@
+namespace witness.sound.encode.aac
+
+const FRAME: u64 = 1024
+const SHORT_BLOCK: u64 = 128
+const SHORT_BLOCKS_START: u64 = 448
+const RATE_24_KHZ: u64 = 6
+
+const BITS_PER_FRAME: f64 = 2730.0
+const MOST_SAVED_BITS: f64 = 54600.0
+const SAVED_SHARE_PER_FRAME: f64 = 0.125
+const MOST_PAYLOAD_BITS: u64 = 6144
+const ADTS_BYTES: u64 = 7
+const FINEST_NOISE_OFFSET: f64 = -3.0
+
+const LOOKAHEAD_SAMPLES: u64 = 2560
+const ATTACK_WINDOW: u64 = 128
+const LEAST_ATTACK_ENERGY: f64 = 384000.0
+const ATTACK_RATIO: f64 = 12.0
+
+const FULL_SCALE_LONG_LINE_ENERGY: f64 = 4e14
+const FULL_SCALE_SHORT_LINE_ENERGY: f64 = 6e12
+
+struct Transform {
+    turn: witness.sound.aac.transform.Rotations,
+    real: Vec<f64>,
+    imaginary: Vec<f64>,
+}
+
+fn Transform.new(lines: u64) -> Transform {
+    Transform {
+        turn: witness.sound.aac.transform.rotations(lines),
+        real: Vec.filled(lines / 2, 0.0),
+        imaginary: Vec.filled(lines / 2, 0.0),
+    }
+}
+
+fn Transform.mdct(mut t: Transform, windowed: [f64], mut lines: [f64]) {
+    witness.sound.encode.fold(windowed, mut lines)
+    witness.sound.aac.transform.dct_4(t.turn, mut lines, mut t.real[0..], mut t.imaginary[0..])
+}
+
+pub struct Aac {
+    long: Transform,
+    short: Transform,
+    long_windows: Vec<f64>,
+    short_window: Vec<f64>,
+    long_bands: Vec<u64>,
+    short_bands: Vec<u64>,
+    long_masking: witness.sound.encode.masking.Masking,
+    short_masking: witness.sound.encode.masking.Masking,
+    samples: Vec<f64>,
+    last_sample: f64,
+    high_energy: f64,
+    usual_high_energy: f64,
+    attacks: witness.sound.encode.Attacks,
+    saved_bits: f64,
+    samples_taken: u64,
+    frames_written: u64,
+}
+
+fn long_windows(short: [f64]) -> Vec<f64> {
+    let windows = Vec.filled(4 * 2 * FRAME, 0.0)
+    for i in 0..2 * FRAME {
+        let long = std.f64.sin(std.f64.PI / 2048.0 * (i.to_f64() + 0.5))
+        let before_short = if i < 1024 {
+            long
+        } else if i < 1472 {
+            1.0
+        } else if i < 1600 {
+            short[i - 1344]
+        } else {
+            0.0
+        }
+        windows[2 * FRAME * witness.sound.encode.Block.Long.code() + i] = long
+        windows[2 * FRAME * witness.sound.encode.Block.Start.code() + i] = before_short
+        windows[2 * FRAME * witness.sound.encode.Block.Stop.code() + 2 * FRAME - 1 - i] =
+            before_short
+    }
+    windows
+}
+
+fn band_starts(table: [u16], first: u64, bands: u64) -> Vec<u64> {
+    [table[first + b].to_u64() for b in 0..bands + 1]
+}
+
+pub fn Aac.new() -> Aac {
+    let short_window = [
+        std.f64.sin(std.f64.PI / 256.0 * (i.to_f64() + 0.5))
+        for i in 0..2 * SHORT_BLOCK
+    ]
+    let long_bands = band_starts(
+        witness.sound.aac.tables.LONG,
+        witness.sound.aac.tables.LONG_AT[RATE_24_KHZ],
+        witness.sound.aac.tables.LONG_BANDS[RATE_24_KHZ],
+    )
+    let short_bands = band_starts(
+        witness.sound.aac.tables.SHORT,
+        witness.sound.aac.tables.SHORT_AT[RATE_24_KHZ],
+        witness.sound.aac.tables.SHORT_BANDS[RATE_24_KHZ],
+    )
+    Aac {
+        long: Transform.new(FRAME),
+        short: Transform.new(SHORT_BLOCK),
+        long_windows: long_windows(short_window),
+        long_masking: witness.sound.encode.masking.Masking.new(
+            long_bands.view_of(), 12000.0 / 1024.0, FULL_SCALE_LONG_LINE_ENERGY
+        ),
+        short_masking: witness.sound.encode.masking.Masking.new(
+            short_bands.view_of(), 12000.0 / 128.0, FULL_SCALE_SHORT_LINE_ENERGY
+        ),
+        short_window: move short_window,
+        long_bands: move long_bands,
+        short_bands: move short_bands,
+        samples: Vec.filled(FRAME, 0.0),
+        last_sample: 0.0,
+        high_energy: 0.0,
+        usual_high_energy: 0.0,
+        attacks: witness.sound.encode.Attacks.new(),
+        saved_bits: MOST_SAVED_BITS / 2.0,
+        samples_taken: 0,
+        frames_written: 0,
+    }
+}
+
+pub fn Aac.push(mut e: Aac, pcm: [u8], mut out: std.bytes.Bytes) {
+    let n = pcm.len() / 2
+    for i in 0..n { e.take(witness.sound.encode.sample_at(pcm, i).to_f64(), mut out) }
+    e.samples_taken += n
+}
+
+pub fn Aac.finish(mut e: Aac, mut out: std.bytes.Bytes) {
+    if e.samples_taken == 0 { return () }
+    while e.frames_written * FRAME < e.samples_taken + FRAME { e.take(0.0, mut out) }
+}
+
+fn Aac.take(mut e: Aac, sample: f64, mut out: std.bytes.Bytes) {
+    e.samples.push(sample)
+    let change = sample - e.last_sample
+    e.last_sample = sample
+    e.high_energy += change * change
+    if e.samples.len() % ATTACK_WINDOW != 0 { return () }
+    e.look_for_attack()
+    if e.samples.len() < LOOKAHEAD_SAMPLES { return () }
+    e.write_frame(mut out)
+    e.frames_written += 1
+    for i in 0..LOOKAHEAD_SAMPLES - FRAME { e.samples[i] = e.samples[i + FRAME] }
+    e.samples.truncate(LOOKAHEAD_SAMPLES - FRAME)
+}
+
+fn Aac.look_for_attack(mut e: Aac) {
+    let now = e.high_energy
+    if now > LEAST_ATTACK_ENERGY && now > ATTACK_RATIO * e.usual_high_energy { e.attacks.found() }
+    e.usual_high_energy = std.f64.max(0.7 * e.usual_high_energy + 0.3 * now, 1.0)
+    e.high_energy = 0.0
+}
+
+struct Granule {
+    spectrum: witness.sound.encode.Spectrum,
+    block: witness.sound.encode.Block,
+    group_sizes: Vec<u64>,
+    bands_per_group: u64,
+}
+
+fn Aac.long_granule(mut e: Aac, block: witness.sound.encode.Block) -> Granule {
+    let window = 2 * FRAME * block.code()
+    let windowed = [2.0 * e.samples[i] * e.long_windows[window + i] for i in 0..2 * FRAME]
+    let lines = Vec.filled(FRAME, 0.0f64)
+    e.long.mdct(windowed, mut lines[0..])
+    let noise = e.long_masking.allowed_noise(lines, e.long_bands.view_of(), false)
+    Granule {
+        spectrum: witness.sound.encode.Spectrum.new(move lines, e.long_bands.clone(), move noise),
+        block: block,
+        group_sizes: [1],
+        bands_per_group: e.long_bands.len() - 1,
+    }
+}
+
+fn groups_of_similar_loudness(energy: [f64; 8]) -> Vec<u64> {
+    let sizes: Vec<u64> = [1]
+    for i in 1..8 {
+        let similar = energy[i] < 4.0 * energy[i - 1] + 1.0 && energy[i - 1] < 4.0 * energy[i] + 1.0
+        if similar { sizes[sizes.len() - 1] += 1 } else { sizes.push(1) }
+    }
+    sizes
+}
+
+fn Aac.short_granule(mut e: Aac) -> Granule {
+    let blocks = Vec.filled(FRAME, 0.0f64)
+    let energy = [0.0f64; 8]
+    let block_noise: Vec<Vec<f64>> = []
+    for w in 0..8 {
+        let from = SHORT_BLOCK * w
+        let windowed = [
+            2.0 * e.samples[SHORT_BLOCKS_START + from + i] * e.short_window[i]
+            for i in 0..2 * SHORT_BLOCK
+        ]
+        e.short.mdct(windowed, mut blocks[from..from + SHORT_BLOCK])
+        for i in from..from + SHORT_BLOCK { energy[w] += blocks[i] * blocks[i] }
+        block_noise.push(e.short_masking.allowed_noise(
+            blocks[from..from + SHORT_BLOCK],
+            e.short_bands.view_of(),
+            true,
+        ))
+    }
+    e.long_masking.forget()
+
+    let group_sizes = groups_of_similar_loudness(energy)
+    let bands = e.short_bands.len() - 1
+    let lines: Vec<f64> = Vec.with_capacity(FRAME)
+    let starts: Vec<u64> = [0]
+    let noise: Vec<f64> = []
+    let first = 0u64
+    for size in group_sizes {
+        for b in 0..bands {
+            let sum = 0.0f64
+            for w in first..first + size {
+                sum += block_noise[w][b]
+                for i in e.short_bands[b]..e.short_bands[b + 1] {
+                    lines.push(blocks[SHORT_BLOCK * w + i])
+                }
+            }
+            noise.push(sum)
+            starts.push(lines.len())
+        }
+        first += size
+    }
+    Granule {
+        spectrum: witness.sound.encode.Spectrum.new(move lines, move starts, move noise),
+        block: .Short,
+        group_sizes: move group_sizes,
+        bands_per_group: bands,
+    }
+}
+
+fn Aac.payload_budget(e: Aac) -> u64 {
+    let bits = (BITS_PER_FRAME + SAVED_SHARE_PER_FRAME * e.saved_bits).to_u64()
+    std.num.min(bits / 8 * 8 - 8 * ADTS_BYTES, MOST_PAYLOAD_BITS)
+}
+
+fn Aac.write_frame(mut e: Aac, mut out: std.bytes.Bytes) {
+    let block = e.attacks.next_block()
+    let g = if block == .Short { e.short_granule() } else { e.long_granule(block) }
+    let most_bits = e.payload_budget()
+    let coded = attempt(g, FINEST_NOISE_OFFSET)
+    if coded.bits > most_bits {
+        coded = witness.sound.encode.finest_that_fits(
+            FINEST_NOISE_OFFSET,
+            most_bits,
+            { offset => attempt(g, offset) },
+            { t: Attempt => t.bits },
+        )
+    }
+    let payload = witness.sound.encode.Bits.new()
+    write_payload(mut payload, g, coded)
+    payload.fill_last_byte()
+    let frame_bytes = payload.bytes.len() + ADTS_BYTES
+    let saved = e.saved_bits + BITS_PER_FRAME - (8 * frame_bytes).to_f64()
+    e.saved_bits = std.f64.clamp(saved, 0.0, MOST_SAVED_BITS)
+    write_adts_header(mut out, frame_bytes)
+    out.push_bytes(payload.bytes.view_of())
+}
+
+fn write_adts_header(mut out: std.bytes.Bytes, frame_bytes: u64) {
+    let sync_mpeg4_without_checksum = 0xfff1u64
+    let variable_bit_rate = 0x7ffu64
+    let low_complexity = 1u64
+    let channels = 1u64
+    let h = witness.sound.encode.Bits.new()
+    h.put(sync_mpeg4_without_checksum, 16)
+    h.put(low_complexity, 2)
+    h.put(RATE_24_KHZ, 4)
+    h.put(0, 1)
+    h.put(channels, 3)
+    h.put(0, 4)
+    h.put(frame_bytes, 13)
+    h.put(variable_bit_rate, 11)
+    h.put(0, 2)
+    out.push_bytes(h.bytes.view_of())
+}

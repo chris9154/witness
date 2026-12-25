@@ -1,0 +1,56 @@
+namespace witness.kernels
+
+const TURBO_CUT: i32 = 800
+
+fn TurboSize.cut_qkv(_s: TurboSize) -> i32 { 0 }
+
+fn TurboSize.cut_out(s: TurboSize) -> i32 { turbo_cut_words(3 * s.dim, s.dim) }
+
+fn TurboSize.cut_up(s: TurboSize) -> i32 { s.cut_out() + turbo_cut_words(s.dim, s.dim) }
+
+fn TurboSize.cut_down(s: TurboSize) -> i32 { s.cut_up() + turbo_cut_words(4 * s.dim, s.dim) }
+
+priv fn turbo_cut_words(outputs: i32, inputs: i32) -> i32 {
+    outputs / 32 * (inputs / 64) * TURBO_CUT
+}
+
+fn turbo_cut(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let from = k.table(F32)
+    let to = k.arg(U32)
+    let inputs = k.arg_i32()
+    let l = k.lane()
+    let block = k.add(k.times(k.group_y(), 4), k.team())
+    let here = k.skip(from, k.add(k.times(k.mul(k.group_x(), inputs), 32), k.times(block, 2048)))
+    let v = [k.at_many(k.skip(here, k.i(f * 128)), k.times(l, 4), 4) for f in 0i32..16]
+    let top = k.f(0.0)
+    for x in v {
+        for j in 0u32..4 { top = k.max(top, k.abs(k.part(x, j))) }
+    }
+    let scale = k.pick(k.gt(top, k.f(0.0)), k.div(top, k.f(2047.0)), k.f(1.0))
+    let there = k.skip(
+        to, k.times(k.add(k.mul(k.group_x(), k.shr(inputs, k.i(6))), block), TURBO_CUT)
+    )
+    for t in 0..8 {
+        let q: Vec<V> = []
+        for j in 0..8 {
+            let n = k.to(
+                I32,
+                k.floor(k.add(k.div(k.part(v[2 * t + j / 4], (j % 4).to_u32()), scale), k.f(0.5))),
+            )
+            q.push(k.and(k.same_bits(U32, k.max(k.min(n, k.i(2047)), k.i(-2047))), k.u(4095)))
+        }
+        let a = k.or(k.or(q[0], k.shl(q[1], k.u(12))), k.shl(q[2], k.u(24)))
+        let b = k.or(
+            k.or(k.shr(q[2], k.u(8)), k.shl(q[3], k.u(4))),
+            k.or(k.shl(q[4], k.u(16)), k.shl(q[5], k.u(28))),
+        )
+        let c = k.or(k.or(k.shr(q[5], k.u(4)), k.shl(q[6], k.u(8))), k.shl(q[7], k.u(20)))
+        let at = k.plus(k.times(l, 3), t.to_i32() * 96)
+        k.put(there, at, a)
+        k.put(there, k.plus(at, 1), b)
+        k.put(there, k.plus(at, 2), c)
+    }
+    k.put(k.seen_as(there, F32), k.plus(l, 768), scale)
+    k.done()
+}

@@ -1,0 +1,91 @@
+namespace witness.speech.long
+
+const SLOTS: u64 = 4
+pub const FRAMES: u64 = 2 * (witness.speech.turbo.t3.MAX_TOKENS + 3)
+pub const VOICE: u64 = 1048576
+priv const FLOW_BYTES_A_FRAME: u64 = 37000
+priv const MEL_BYTES_A_FRAME: u64 = 320
+priv const PLENTY_OF_BYTES: u64 = 17179869184
+
+pub fn sound_workspace(pace: f64 = 1.0) -> u64 {
+    let frames = witness.speech.text.pace.most(FRAMES, pace)
+    let flow = FLOW_BYTES_A_FRAME * (frames + 2 * witness.device.expect.PROMPT_TOKENS)
+    MEL_BYTES_A_FRAME * frames + 256 + std.num.max(flow, witness.speech.vocoder.workspace(frames))
+}
+
+pub fn helper_workspace(kind: witness.device.Kind, way: witness.speech.flow.Solver) -> u64
+    needs { witness.device.Drivers }
+{
+    if kind != .Metal || !way.is_shared() || !witness.cpu.has_matrix_unit() {
+        0
+    } else {
+        beside_sound_workspace(way.pace)
+    }
+}
+
+fn beside_sound_workspace(pace: f64) -> u64 {
+    sound_workspace(pace)
+        + witness.speech.flow.aside_bytes(
+            witness.speech.text.pace.most(FRAMES, pace) + 2 * witness.device.expect.PROMPT_TOKENS
+        )
+}
+
+fn voice_room(
+    flow: witness.speech.flow.Flow,
+    who: witness.speech.voice.Conditioning,
+    kind: witness.device.Kind,
+) -> u64 {
+    VOICE + flow.way.room(who.mel.len() / 80, kind)
+}
+
+pub fn most(lines: Vec<Vec<i32>>, shape: witness.speech.t3.Shape) -> u64 {
+    match witness.speech.t3.room_for(lines, PLENTY_OF_BYTES, shape) {
+        .Some(room) => room.bytes,
+        .None => 0,
+    }
+}
+
+pub fn places(lines: u64, own: u64, free: u64) -> Option<u64> {
+    if lines < 2 || free < own {
+        .None
+    } else {
+        .Some(std.num.min(std.num.min(lines, SLOTS), 1 + free / own))
+    }
+}
+
+pub fn most_places(lines: u64, own: u64) -> u64 {
+    if lines < 2 { 0 } else { (std.num.min(lines, SLOTS) - 1) * own }
+}
+
+pub fn beside_places(spare: Vec<u64>, n: u64, each: u64) -> u64 {
+    if spare.is_empty() { return 0 }
+    let left = n
+    for i in 1..spare.len() { left = left.saturating_sub(spare[i] / padded(each)) }
+    spare[0].saturating_sub(left * padded(each))
+}
+
+pub fn for_places(spare: Vec<u64>, each: u64) -> u64 {
+    if spare.len() == 1 {
+        spare[0]
+    } else {
+        let n = 0u64
+        for s in spare { n = n + s / padded(each) }
+        n * each
+    }
+}
+
+priv fn padded(n: u64) -> u64 { witness.device.round_up(n, witness.device.ARENA_ALIGN) }
+
+fn room_after(
+    flow: witness.speech.flow.Flow,
+    voice: witness.speech.flow.Voice,
+    tokens: Vec<u64>,
+) -> u64 {
+    let (mels, most) = (0u64, 0u64)
+    for n in tokens {
+        let frames = witness.speech.flow.frames_of(flow, voice, n)
+        mels = mels + MEL_BYTES_A_FRAME * frames + 256
+        most = std.num.max(most, witness.speech.vocoder.workspace(frames))
+    }
+    mels + most
+}

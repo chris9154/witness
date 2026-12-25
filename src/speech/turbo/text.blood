@@ -1,0 +1,186 @@
+namespace witness.speech.turbo.text
+
+pub const MOST: u64 = 1024
+
+priv const SIMPLER_MARKS: [(str, str); 9] = [
+    ("…", ", "), (":", ","), ("—", "-"), ("–", "-"), (" ,", ","), ("“", "\""), ("”", "\""),
+    ("‘", "'"), ("’", "'"),
+]
+
+pub fn clean(raw: str) -> str {
+    if raw.is_empty() { return witness.speech.text.NOTHING_TO_SAY.clone() }
+    let s = witness.speech.text.capitalized(raw)
+    for (mark, simpler) in SIMPLER_MARKS { s = s.replace(mark, simpler) }
+    witness.speech.text.ended(s.trim(), witness.speech.text.SENTENCE_ENDS)
+}
+
+pub struct Tokenizer {
+    priv bytes: Vec<i32>,
+    priv start: Vec<i32>,
+    priv second: Vec<i32>,
+    priv id: Vec<i32>,
+    priv tags: Vec<Tag>,
+}
+
+priv struct Tag { text: Vec<u8>, id: i32 }
+priv const NONE: i32 = 2147483647
+
+pub fn load(p: witness.pack.Pack) -> Tokenizer
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let t = Tokenizer {
+        bytes: p.read_i32("bpe.bytes")?,
+        start: p.read_i32("bpe.start")?,
+        second: p.read_i32("bpe.second")?,
+        id: p.read_i32("bpe.id")?,
+        tags: [],
+    }
+    let json = p.read_bytes("bpe.tags")?
+    let tags = try { std.json.decode<Map<str, i32>>(json.to_str()?)? } catch {
+        std.json.Bad { .. } => fail bad(p),
+        std.Malformed { .. } => fail bad(p),
+    }
+    for name in tags.keys_view() {
+        t.tags.push(Tag { text: std.bytes.of_str(name), id: tags.lookup(name) ?? 0 })
+    }
+    let ok = t.bytes.len() == 256
+        && t.start.len() > 1
+        && t.second.len() == t.id.len()
+        && t.start[t.start.len() - 1].to_u64() == t.id.len()
+    if ok {
+        for i in 1..t.start.len() { ok = ok && t.start[i - 1] >= 0 && t.start[i] >= t.start[i - 1] }
+    }
+    if !ok { fail bad(p) }
+    t
+}
+
+priv fn bad(p: witness.pack.Pack) -> witness.pack.PackError {
+    witness.pack.PackError { path: p.path.clone(), msg: "damaged tokenizer" }
+}
+
+priv fn joined(t: Tokenizer, a: i32, b: i32) -> i32 {
+    if a < 0 || a.to_u64() + 1 >= t.start.len() { return NONE }
+    let lo = t.start[a.to_u64()].to_u64()
+    let end = t.start[a.to_u64() + 1].to_u64()
+    let hi = end
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.second[mid] < b { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < end && t.second[lo] == b { t.id[lo] } else { NONE }
+}
+
+priv fn piece(t: Tokenizer, text: [u8], mut out: Vec<i32>) -> () {
+    let ids: Vec<i32> = Vec.with_capacity(text.len())
+    for b in text { ids.push(t.bytes[b.to_u64()]) }
+    let next: Vec<i32> = Vec.with_capacity(text.len())
+    for i in 1..ids.len() { next.push(joined(t, ids[i - 1], ids[i])) }
+    let n = ids.len()
+    while n > 1 {
+        let best = NONE
+        let at: u64 = 0
+        for i in 0..n - 1 {
+            if next[i] < best {
+                best = next[i]
+                at = i
+            }
+        }
+        if best == NONE { break }
+        ids[at] = best
+        for i in at + 1..n - 1 { ids[i] = ids[i + 1] }
+        for i in at + 1..n - 2 { next[i] = next[i + 1] }
+        n = n - 1
+        if at + 1 < n { next[at] = joined(t, ids[at], ids[at + 1]) }
+        if at > 0 { next[at - 1] = joined(t, ids[at - 1], ids[at]) }
+    }
+    for i in 0..n { out.push(ids[i]) }
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Space, Letter, Number, Other }
+
+priv fn kind(c: u32) -> Kind {
+    if c == 32 {
+        .Space
+    } else if witness.speech.lang.unicode.within(witness.speech.turbo.letters.LETTER, c) {
+        .Letter
+    } else if witness.speech.lang.unicode.within(witness.speech.turbo.letters.NUMBER, c) {
+        .Number
+    } else {
+        .Other
+    }
+}
+
+priv fn plain(t: Tokenizer, s: str, mut out: Vec<i32>) -> () {
+    let bytes = std.bytes.of_str(s)
+    let at: u64 = 0
+    while at < s.len() {
+        let from = at
+        let rest: view str = s[at..s.len()]
+        let short: u64 = 0
+        if bytes[at] == 39 {
+            for e in ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"] {
+                if short == 0 && rest.starts_with(e) { short = e.len() }
+            }
+        }
+        if short > 0 {
+            at = at + short
+        } else {
+            let spaces: u64 = 0
+            while at + spaces < s.len() && bytes[at + spaces] == 32 { spaces = spaces + 1 }
+            if spaces > 1 || at + spaces == s.len() {
+                at = at + (if at + spaces == s.len() { spaces } else { spaces - 1 })
+            } else {
+                at = at + spaces
+                let first = kind(std.text.decode_char(s, at).c)
+                loop {
+                    let d = std.text.decode_char(s, at)
+                    if kind(d.c) != first { break }
+                    at = at + d.len
+                    if at >= s.len() { break }
+                }
+            }
+        }
+        piece(t, bytes.view_of()[from..at], mut out)
+    }
+}
+
+pub fn tokens(t: Tokenizer, raw: str) -> Vec<i32> { first_tokens(t, raw, MOST) }
+
+pub fn is_cut(t: Tokenizer, raw: str) -> bool { first_tokens(t, raw, MOST + 1).len() > MOST }
+
+priv fn first_tokens(t: Tokenizer, raw: str, most: u64) -> Vec<i32> {
+    let s = clean(raw)
+    let bytes = std.bytes.of_str(s)
+    let out: Vec<i32> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < s.len() && out.len() < most {
+        let len: u64 = 0
+        let id = 0i32
+        if bytes[at] == 91 || bytes[at] == 60 {
+            for tag in t.tags {
+                if tag.text.len() > len
+                    && at + tag.text.len() <= bytes.len()
+                    && std.bytes.cmp(bytes.view_of()[at..at + tag.text.len()], tag.text)
+                        == std.Ordering.Equal
+                {
+                    len = tag.text.len()
+                    id = tag.id
+                }
+            }
+        }
+        if len == 0 {
+            at = at + 1
+            continue
+        }
+        if at > from { plain(t, s[from..at], mut out) }
+        out.push(id)
+        at = at + len
+        from = at
+    }
+    if from < s.len() && out.len() < most { plain(t, s[from..s.len()], mut out) }
+    out.truncate(std.num.min(out.len(), most))
+    out
+}

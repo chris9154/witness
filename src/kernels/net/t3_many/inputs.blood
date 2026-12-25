@@ -1,0 +1,48 @@
+namespace witness.kernels
+
+fn t3m_begin(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (seen, state) = (k.arg(I32), k.arg(I32))
+    let i = k.add(k.times(k.group_x(), 256), k.me())
+    k.when(k.lt(i, k.i(T3_VOCAB))) { k =>
+        k.put(seen, i, k.pick(k.eq(i, k.i(T3M_BOS)), k.i(1), k.i(0)))
+    }
+    k.when(k.lt(i, k.i(128))) { k => k.put(state, i, k.i(0)) }
+    k.done()
+}
+
+fn t3m_rope(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (rope, freq) = (k.arg(F32), k.table(F32))
+    let i = k.add(k.times(k.group_x(), 256), k.me())
+    k.when(k.lt(i, k.i(T3_MAXPOS * 32))) { k => t3m_turn(mut k, rope, freq, i) }
+    k.done()
+}
+
+fn t3m_turn(mut k: Kernel, rope: Ptr, freq: Ptr, i: V) -> () {
+    let a = k.mul(k.to(F32, k.shr(i, k.i(5))), k.at(freq, k.and(i, k.i(31))))
+    let both = k.vec([k.cos(a), k.sin(a)])
+    k.put(rope, k.times(i, 2), both)
+}
+
+fn t3m_embed(can: Can, name: str, form: T3mForm) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let c = t3m_batch(mut k, form, [.X])
+    let which = k.group_x()
+    let slot = k.at_many(c.slots, k.times(which, 4), 4)
+    let (step, row) = (k.part(slot, 2), k.part(slot, 3))
+    k.leave_if(k.lt(row, k.i(0)))
+    let token = k.at(t3m_line(mut k, c.tokens, which, T3M_TOKENS), k.plus(step, -1))
+    let me = k.me()
+    t3m_next_input(mut k, c, token, step, row, me)
+    k.done()
+}
+
+fn t3m_copy(can: Can, name: str, form: T3mForm) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (to, from) = (k.arg(form.kept), k.table(form.kept))
+    let first = k.add(k.times(k.group_x(), 4096), k.times(k.me(), 4))
+    let v = [k.at_many(from, k.plus(first, 1024 * i), 4) for i in 0i32..4]
+    for i in 0i32..4 { k.put(to, k.plus(first, 1024 * i), v[i.to_u64()]) }
+    k.done()
+}

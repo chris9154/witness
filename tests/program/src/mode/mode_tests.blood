@@ -1,0 +1,409 @@
+namespace program_tests.mode
+
+priv const LINES: str = "Hello there, my friend. Hello there, my friend. Hello there, my friend. Hello there, my friend. Hello there, my friend. Hello there, my friend."
+
+pub fn without(name: str, file: str) -> str
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let d = "${program_tests.stage.dir()}/mode-${name}"
+    std.sys.Fs.make_dir_all(d)?
+    for f in [
+        "t3.cbw", "flow.cbw", "flow_turbo.cbw", "vocoder.cbw", "watermark.cbw", "detector.cbw",
+        "positions.cbw", "voice.cbw", "voices",
+    ] {
+        if f != file { std.os.symlink("${program_tests.stage.dir()}/models/${f}", "${d}/${f}")? }
+    }
+    d
+}
+
+priv fn load(name: str, models: str, exact: str, more: Vec<str>) -> program_tests.program.Outcome
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, program_tests.proc.Failed }
+{
+    let args: Vec<str> = ["--load-only"]
+    for a in more { args.push(a.clone()) }
+    program_tests.program.run(name, args, [
+        ("WITNESS_MODELS", models.clone()),
+        ("WITNESS_EXACT", exact.clone()),
+    ])?
+}
+
+priv fn asked(r: program_tests.program.Outcome) -> u64 { r.sum("AllocateMemory") }
+
+priv fn with_sound(name: str, text: str, way: str) -> program_tests.program.Outcome
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    let out = program_tests.stage.out(name)
+    program_tests.program.run(
+        name,
+        [text.clone(), "--sound", way.clone(), "--seed", "1", "-o", out],
+        program_tests.program.short_speech(),
+    )?
+}
+
+test "sound: each way for one sentence and for six" {
+    provide { program_tests.stage.Host } {
+        let one: Vec<program_tests.program.Outcome> = []
+        let several: Vec<program_tests.program.Outcome> = []
+        for way in ["original", "turbo", "two-steps", "two-steps-kept", "fast"] {
+            let name = "mode-${way}"
+            let r = with_sound(name, "Hello.", way)?
+            assert r.code == 0
+                && r.fault() == ""
+                && program_tests.wav.fault(
+                    std.sys.Fs.read(program_tests.stage.out(name))?.view_of()
+                )
+                    == ""
+            one.push(move r)
+            let many = "mode-lines-${way}"
+            let r = with_sound(many, LINES, way)?
+            assert r.code == 0
+                && r.fault() == ""
+                && r.err.contains("Speaking 6/6\n")
+                && program_tests.wav.fault(
+                    std.sys.Fs.read(program_tests.stage.out(many))?.view_of()
+                )
+                    == ""
+            several.push(move r)
+        }
+        let n = [r.count("launch") for r in one]
+        assert n[1] == n[2] && n[2] < n[3] && n[3] < n[0]
+        assert asked(one[1]) == asked(one[2]) && asked(one[3]) > asked(one[2]) + 104857600
+        assert asked(one[4]) > asked(one[0]) + 209715200
+            && asked(several[4]) > asked(several[0]) + 209715200
+        for (name, text, then) in [("one", "Hello.", 0u64), ("six", LINES, 1)] {
+            let r = program_tests.program.run(
+                "mode-fast-${name}",
+                [
+                    text.clone(),
+                    "--fast",
+                    "--pace",
+                    "1",
+                    "--seed",
+                    "1",
+                    "-o",
+                    program_tests.stage.out("mode-fast-${name}"),
+                ],
+                program_tests.program.short_speech(),
+            )?
+            let named = if then == 0 { "mode-fast" } else { "mode-lines-fast" }
+            assert r.code == 0
+                && r.fault() == ""
+                && std.sys.Fs.read(program_tests.stage.out("mode-fast-${name}"))?
+                    == std.sys.Fs.read(program_tests.stage.out(named))?
+            assert asked(r) == asked(if then == 0 { one[4].clone() } else { several[4].clone() })
+        }
+    }
+}
+
+priv fn addresses(name: str, kernel: str, n: u64) -> Vec<u64>
+    needs { program_tests.stage.Machine }
+{
+    let out: Vec<u64> = []
+    let ids: Vec<str> = []
+    for l in program_tests.proc.text("${program_tests.stage.dir()}/${name}.tape").lines() {
+        let f = l.split(" ")
+        if f[0] == "function" && f[2] == kernel { ids.push(f[1].clone()) }
+        if f[0] != "launch" || !ids.contains(f[1]) { continue }
+        let hex = std.bytes.of_str(f[8])
+        let v: u64 = 0
+        for i in 0..8 {
+            for k in 0..2 {
+                let c = hex[16 * n + 14 - 2 * i + k].to_u64()
+                v = v * 16 + if c < 58 { c - 48 } else { c - 87 }
+            }
+        }
+        out.push(v)
+    }
+    out
+}
+
+test "sound: no sentence overwrites what is kept of the voice" {
+    provide { program_tests.stage.Host } {
+        let name = "mode-apart"
+        let r = program_tests.program.run(
+            name,
+            [
+                LINES,
+                "--sound",
+                "two-steps-kept",
+                "--seed",
+                "1",
+                "-o",
+                program_tests.stage.out(name),
+            ],
+            program_tests.stage.with(
+                program_tests.program.short_speech(),
+                "STANDIN_TAPE",
+                "${program_tests.stage.dir()}/${name}.tape",
+            ),
+        )?
+        assert r.code == 0
+        let kept = addresses(name, "recall", 2)
+        let begins = addresses(name, "mean_start", 0)
+        kept.sort()
+        assert kept.len() == 6 * 112 && begins.len() == 7
+        for x in begins { assert x < kept[0] || x > kept[kept.len() - 1] }
+    }
+}
+
+test "mode: WITNESS_EXACT, --exact, --fast and --sound decide" {
+    provide { program_tests.stage.Host } {
+        let files: Vec<Vec<u8>> = []
+        for sound in ["original", "fast"] {
+            let name = "mode-is-${sound}"
+            assert with_sound(name, "Hello.", sound)?.code == 0
+            files.push(std.sys.Fs.read(program_tests.stage.out(name))?)
+        }
+        assert files[0] != files[1]
+        for (exact, more, fast) in [
+            ("0", "", true),
+            ("1", "", false),
+            ("", "", true),
+            ("0", "--sound original", false),
+            ("", "--sound original", false),
+            ("", "--exact", false),
+            ("1", "--sound fast", true),
+            ("1", "--fast", true),
+            ("", "--fast", true),
+            ("0", "--exact", false),
+        ] {
+            let args: Vec<str> = [
+                "Hello.",
+                "--pace",
+                "1",
+                "--seed",
+                "1",
+                "-o",
+                program_tests.stage.out("mode-said"),
+            ]
+            for a in more.split(" ") {
+                if !a.is_empty() { args.push(a.clone()) }
+            }
+            program_tests.proc.remove(program_tests.stage.out("mode-said"))
+            let r = program_tests.program.run(
+                "mode-said",
+                args,
+                program_tests.stage.with(
+                    program_tests.program.short_speech(), "WITNESS_EXACT", exact
+                ),
+            )?
+            assert r.code == 0
+                && r.err.contains("Way: fast. For Chatterbox's own result: --exact\n")
+                    == (exact.is_empty() && more.is_empty())
+            assert std.sys.Fs.read(program_tests.stage.out("mode-said"))?
+                == files[if fast { 1u64 } else { 0 }]
+        }
+    }
+}
+
+test "mode: --help says which way is the usual one" {
+    provide { program_tests.stage.Host } {
+        let usual = program_tests.program.run("mode-help", ["--help"], [])?
+        let said = "${usual.out}${usual.err}"
+        assert said.contains(
+            "Without either, English is spoken the fast way and every other language the exact way"
+        )
+    }
+}
+
+test "mode: Turbo sounds the same either way" {
+    provide { program_tests.stage.Host } {
+        let made: Vec<Vec<u8>> = []
+        for exact in ["0", "1"] {
+            let name = "mode-turbo-${exact}"
+            let env = program_tests.stage.with(
+                program_tests.program.short_speech(), "WITNESS_EXACT", exact
+            )
+            assert program_tests.program.run(
+                name,
+                [
+                    "Hello.",
+                    "--model",
+                    "turbo",
+                    "--pace",
+                    "1",
+                    "--seed",
+                    "1",
+                    "-o",
+                    program_tests.stage.out(name),
+                ],
+                env,
+            )?.code
+                == 0
+            made.push(std.sys.Fs.read(program_tests.stage.out(name))?)
+        }
+        assert made[0] == made[1]
+    }
+}
+
+test "mode: --fast in another language speaks the exact way" {
+    provide { program_tests.stage.Host } {
+        for (name, language, option, told) in [
+            ("german", "de", "--fast", true),
+            ("german-none", "de", "--seed=1", false),
+            ("german-sound", "de", "--sound=fast", false),
+            ("english", "en", "--fast", false),
+        ] {
+            let r = program_tests.program.run(
+                "mode-only-${name}",
+                [
+                    "Hello.",
+                    "--model",
+                    "v2",
+                    "--language",
+                    language.clone(),
+                    option.clone(),
+                    "--seed",
+                    "1",
+                    "-o",
+                    program_tests.stage.out("mode-only-${name}"),
+                ],
+                program_tests.stage.with(program_tests.program.short_speech(), "WITNESS_EXACT", ""),
+            )?
+            assert r.code == 0
+                && r.fault() == ""
+                && r.err.contains(
+                    "The fast way is for English, so this text is spoken the exact way\n"
+                )
+                    == told
+        }
+        let made = [
+            std.sys.Fs.read(program_tests.stage.out("mode-only-${name}"))?
+            for name in ["german", "german-none", "german-sound"]
+        ]
+        assert made[0] == made[1] && made[0] != made[2]
+    }
+}
+
+test "mode: neither way needs flow_turbo.cbw" {
+    provide { program_tests.stage.Host } {
+        let d = without("lacks", "flow_turbo.cbw")?
+        for sound in ["two-steps", "two-steps-kept", "turbo"] {
+            let r = load("mode-lacks-${sound}", d, "1", ["--sound", sound.clone()])?
+            assert r.code == 1 && r.started_no_device()
+            assert r.err
+                == "flow_turbo.cbw, which --sound ${sound} needs, is not in ${d}. Load it with witness get flow_turbo\n"
+        }
+        for way in ["--exact", "--fast"] {
+            assert load("mode-lacks${way}", d, "", [way.clone()])?.code == 0
+        }
+        let r = program_tests.program.run("mode-lacks-check", ["--check"], [("WITNESS_MODELS", d)])?
+        assert r.code == 0 && !r.err.contains("flow_turbo")
+    }
+}
+
+test "mode: --exact refuses --fast and --sound" {
+    provide { program_tests.stage.Host } {
+        for (way, code) in [("fast", 2i32), ("two-steps", 2), ("two-steps-kept", 2), ("turbo", 2), (
+            "original",
+            0,
+        )] {
+            let r = program_tests.program.run(
+                "mode-both-${way}",
+                [
+                    "Hello.",
+                    "--exact",
+                    "--sound",
+                    way.clone(),
+                    "--seed",
+                    "1",
+                    "-o",
+                    program_tests.stage.out("mode-both-${way}"),
+                ],
+                program_tests.program.short_speech(),
+            )?
+            assert r.code == code
+                && (code == 0)
+                    != r.err.contains(
+                        "--exact is the original's sound, so --sound ${way} does not go with it"
+                    )
+        }
+        let r = program_tests.program.run(
+            "mode-both",
+            [
+                "Hello.",
+                "--exact",
+                "--fast",
+                "--seed",
+                "1",
+                "-o",
+                program_tests.stage.out("mode-both"),
+            ],
+            program_tests.program.short_speech(),
+        )?
+        assert r.code == 2
+            && r.started_no_device()
+            && r.err.lines()[0]
+                == "witness: --exact and --fast are the two ways to speak, so take one of them"
+            && !program_tests.stage.exists(program_tests.stage.out("mode-both"))
+    }
+}
+
+test "own weights: a trained flow has the original's sound" {
+    provide { program_tests.stage.Host } {
+        let d = without("flow/own/one", "flow.cbw")?
+        program_tests.packs.write_flow("${d}/flow.cbw")?
+        let files: Vec<Vec<u8>> = []
+        for (name, args) in [
+            ("before", ["--fast"].to_vec()),
+            ("fast", ["--fast"].to_vec()),
+            ("original", ["--sound", "original"].to_vec()),
+            ("t3", ["--fast"].to_vec()),
+        ] {
+            if name == "fast" { program_tests.stage.write("${d}/own.txt", "")? }
+            if name == "t3" {
+                program_tests.proc.remove("${d}/flow.cbw")
+                std.os.symlink("${program_tests.stage.dir()}/models/flow.cbw", "${d}/flow.cbw")?
+            }
+            let all: Vec<str> = [
+                "Hello.",
+                "--pace",
+                "1",
+                "--seed",
+                "1",
+                "-o",
+                program_tests.stage.out("mode-own-${name}"),
+            ]
+            for a in args { all.push(a.clone()) }
+            let r = program_tests.program.run(
+                "mode-own-${name}",
+                all,
+                program_tests.stage.with(
+                    program_tests.stage.with(
+                        program_tests.program.short_speech(), "WITNESS_DEVICE", "vulkan"
+                    ),
+                    "WITNESS_MODELS",
+                    d,
+                ),
+            )?
+            assert r.code == 0
+                && r.fault() == ""
+                && program_tests.wav.fault(
+                    std.sys.Fs.read(program_tests.stage.out("mode-own-${name}"))?.view_of()
+                )
+                    == ""
+            files.push(std.sys.Fs.read(program_tests.stage.out("mode-own-${name}"))?)
+        }
+        assert files[0] != files[1] && files[1] == files[2] && files[3] == files[0]
+    }
+}
+
+pub fn needed_for(name: str, args: Vec<str>) -> u64
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    let all = args.clone()
+    for a in ["--seed", "1", "-o", program_tests.stage.out(name)] { all.push(a.clone()) }
+    let said = program_tests.program.run(name, all, [
+        program_tests.stage.card_with(300),
+        ("WITNESS_DEVICE", "vulkan"),
+    ])?
+        .err
+        .split(" MiB of free video memory are needed")[0]
+        .lines()
+    if said.is_empty() { return 0 }
+    std.num.parse_u64(said[said.len() - 1]) ?? 0
+}

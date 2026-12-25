@@ -1,0 +1,34 @@
+namespace witness.kernels
+
+pub fn turbo_kernel(module: str, name: str, can: Can) -> Option<Program> {
+    let s = match module {
+        "turbo" => TurboSize { dim: 1024 },
+        "nano" => TurboSize { dim: 768 },
+        _ => { return .None },
+    }
+    let d = s.dim
+    .Some(match name {
+        "norm" => turbo_norm(can, name, s),
+        "qkv" => turbo_qkv(can, name, s),
+        "attention16" => turbo_attend_block(can, name, s, 16, 960, 480),
+        "attention8" => turbo_attend_block(can, name, s, 8, 1536, 960),
+        "attention_step" => turbo_attend_step(can, name, s, 2048),
+        "attention_long" => turbo_attend_step(can, name, s, 2432),
+        "out" => turbo_add_product(can, name, s, d, 2, 4, s.out(), 7 * d, false),
+        "up" => turbo_up(can, name, s, 4, 2, false),
+        "down" => turbo_add_product(can, name, s, 4 * d, 2, 4, s.down(), 12 * d, false),
+        "out_step" => turbo_add_product(can, name, s, d, 1, 8, s.out(), 7 * d, true),
+        "up_step" => turbo_up(can, name, s, 1, 8, true),
+        "down_step" => turbo_add_product(can, name, s, 4 * d, 1, 8, s.down(), 12 * d, true),
+        "head" => turbo_head(can, name, s),
+        "speaker" => turbo_speaker(can, name),
+        "embed" => turbo_embed(can, name, s),
+        "seat" => turbo_seat(can, name, s),
+        "sample" => turbo_sample(can, name, s, .Exact),
+        "cut" => turbo_cut(can, name),
+        "look" => turbo_sample(can, name, s, .LookAhead),
+        "draft_sample" => turbo_sample(can, name, s, .Draft),
+        "settle" => turbo_settle(can, name, s),
+        _ => { return .None },
+    })
+}

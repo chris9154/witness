@@ -1,0 +1,614 @@
+namespace witness.kernels
+
+test "vocoder: every kernel builds" {
+    let names = [
+        "voc_down", "voc_up", "voc_mel", "voc_join", "voc_f0", "voc_source", "voc_stft",
+        "voc_frames", "voc_overlap",
+    ].to_vec()
+    for w in ["1_1", "3_1", "3_3", "3_5", "7_1", "7_3", "7_5", "11_1", "11_3", "11_5"] {
+        names.push("voc_conv_${w}")
+    }
+    provide { std.sys.Host } {
+        for can in [Can.least(), Can.most()] {
+            for name in names { voc_builds(name, can, 256) }
+            for threads in [16u32, 32, 64, 128, 256, 512] { voc_builds("voc_cumsum", can, threads) }
+        }
+    }
+}
+
+priv fn voc_builds(name: str, can: Can, threads: u32) -> () {
+    let .Some(p) = kernel("vocoder", name, can, threads) else {
+        assert false
+        return ()
+    }
+    let args = match name {
+        "voc_down" => 88,
+        "voc_up" => 140,
+        "voc_mel" => 28,
+        "voc_join" => 48,
+        "voc_f0" => 44,
+        "voc_cumsum" => 20,
+        "voc_source" => 96,
+        "voc_stft" => 36,
+        "voc_frames" => 32,
+        "voc_overlap" => 40,
+        _ => 92,
+    }
+    assert p.wrong.is_empty() && p.threads == threads && p.argument_bytes == args
+}
+
+@overflow(wrap)
+fn voc_noise(count: u64, seed: u64, size: f32) -> Vec<f32> {
+    let s = seed * 0x9e3779b97f4a7c15 + 1
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for _ in 0..count {
+        s = s * 6364136223846793005 + 1442695040888963407
+        out.push(((s >> 40).to_f32() / 8388608.0 - 1.0) * size)
+    }
+    out
+}
+
+priv fn voc_rows_of(rows: u64, t: u64, seed: u64, size: f32) -> Vec<f32> {
+    let x = voc_noise(rows * voc_wide_row(t), seed, size)
+    for i in 0..x.len() {
+        let at = i % voc_wide_row(t)
+        if at < 32 || at >= 32 + t { x[i] = 0.0 }
+    }
+    x
+}
+
+priv fn voc_wide_row(t: u64) -> u64 { (t + 95) / 32 * 32 + 32 }
+
+fn against_cpu(module: str, name: str, groups: [u32; 3], threads: u32, given: Vec<Given>) -> u64
+    needs { std.sys.Stdio, witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let .Some(p) = kernel(module, name, witness.vulkan.abilities_for_tests()?, threads) else {
+        assert false
+        return 1
+    }
+    let got = launched(p, groups, given)?
+    let gpu = witness.device.open(.Cpu, witness.device.hold()?, 268435456)?
+    defer gpu.deinit()
+    let a = witness.device.Args.with_capacity(256)
+    let places: Vec<witness.device.DevPtr> = []
+    for g in given {
+        let place = witness.device.DevPtr.null()
+        match g {
+            .In(b) | .InOut(b) => {
+                place = gpu.alloc(b.len())?
+                gpu.upload(place, b.view_of())?
+                a.ptr(place)
+            },
+            .Out(_) => { assert false },
+            .Ref(n, into) => {
+                place = places[n].add(into)
+                a.ptr(place)
+            },
+            .Null => a.ptr(place),
+            .I32(v) => a.i32(v),
+            .U32(v) => a.i32(v.to_i32()),
+            .U64(v) => a.u64(v),
+            .F32(v) => a.f32(v),
+        }
+        places.push(place)
+    }
+    let f = gpu.function(gpu.load_kernels(module)?, name)?
+    gpu.launch(
+        f,
+        witness.device.Dim3.d3(groups[0], groups[1], groups[2]),
+        witness.device.Dim3.d1(threads),
+        a.bytes(),
+    )?
+    let (wrong, all, n) = (0u64, 0u64, 0u64)
+    for i in 0..given.len() {
+        if given[i] is .InOut(b) {
+            let want: Vec<u8> = Vec.filled(b.len(), 0)
+            gpu.download(mut want.items.slice_mut(0, b.len()), places[i])?
+            let (w, g) = (as_ints(want), as_ints(got[n]))
+            let first = true
+            for j in 0..w.len() {
+                if w[j] != g[j] {
+                    wrong = wrong + 1
+                    if first {
+                        first = false
+                        std.sys.Stdio.eprintln(
+                            "${name}, argument ${i}: number ${j} is ${std.f32.from_bits(g[j].to_u32())} and should be ${std.f32.from_bits(w[j].to_u32())}",
+                        )
+                    }
+                }
+            }
+            all = all + w.len()
+            n = n + 1
+        }
+    }
+    std.sys.Stdio.eprintln("${name}: ${wrong} of ${all} numbers differ")
+    wrong
+}
+
+priv fn voc_conv_case(width: u64, apart: u64, m: u64, c: u64, t: u64, post: i32, act: bool) -> u64
+    needs { std.sys.Stdio, witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let row = voc_wide_row(t)
+    let wide = (m + 15) / 16 * 16
+    let all = voc_rows_of(wide, t, 1, 0.5)
+    let x = voc_rows_of(c, t, 2, 1.0)
+    for v in x { all.push(v) }
+    let given = [
+        Given.InOut(floats(all)),
+        Given.Ref(0, (wide * row + 32) * 4),
+        Given.In(floats(voc_noise(wide * c * width, 3, 0.1))),
+        Given.In(floats(voc_noise(wide, 4, 0.1))),
+        Given.In(floats([v + 1.5 for v in voc_noise(wide, 5, 0.5)])),
+        Given.In(floats([v + 1.0 for v in voc_noise(wide, 6, 0.5)])),
+        if post == VOC_RESIDUAL { Given.Ref(0, 0) } else { Given.Null },
+        if act { Given.InOut(floats(voc_rows_of(wide, t, 7, 0.5))) } else { Given.Null },
+        Given.I32(m.to_i32()),
+        Given.I32(c.to_i32()),
+        Given.I32(t.to_i32()),
+        Given.I32(row.to_i32()),
+        Given.I32(row.to_i32()),
+        Given.F32(0.1),
+        Given.I32(post),
+    ].to_vec()
+    against_cpu(
+        "vocoder",
+        "voc_conv_${width}_${apart}",
+        [((t + 127) / 128).to_u32(), ((m + 31) / 32).to_u32(), 1],
+        256,
+        given,
+    )?
+}
+
+@tag("gpu")
+test "vocoder: voc_conv: width 3, every 1, leaky" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert voc_conv_case(3, 1, 32, 64, 300, VOC_LEAKY, false)? == 0
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_conv: width 3, every 3, leaky" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert voc_conv_case(3, 3, 32, 64, 300, VOC_LEAKY, false)? == 0
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_conv: width 3, every 5, leaky" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert voc_conv_case(3, 5, 32, 64, 300, VOC_LEAKY, false)? == 0
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_conv: width 7, every 1, leaky" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert voc_conv_case(7, 1, 32, 64, 300, VOC_LEAKY, false)? == 0
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_conv: width 7, every 3, leaky" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert voc_conv_case(7, 3, 32, 64, 300, VOC_LEAKY, false)? == 0
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_conv: width 7, every 5, leaky" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert voc_conv_case(7, 5, 32, 64, 300, VOC_LEAKY, false)? == 0
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_conv: width 11, every 1, leaky" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert voc_conv_case(11, 1, 32, 64, 300, VOC_LEAKY, false)? == 0
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_conv: width 11, every 3, leaky" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert voc_conv_case(11, 3, 32, 64, 300, VOC_LEAKY, false)? == 0
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_conv: width 11, every 5, leaky" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert voc_conv_case(11, 5, 32, 64, 300, VOC_LEAKY, false)? == 0
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_conv: width 1, raw" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert voc_conv_case(1, 1, 64, 128, 130, VOC_RAW, false)? == 0
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_conv: width 7, 18 channels, plain" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert voc_conv_case(7, 1, 18, 64, 129, VOC_PLAIN, false)? == 0
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_conv: width 3, added in place" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert voc_conv_case(3, 1, 48, 64, 200, VOC_RESIDUAL, false)? == 0
+        }
+    }
+}
+
+priv fn voc_same(name: str, x: u64, y: u64, threads: u32, given: Vec<Given>) -> ()
+    needs { std.sys.Stdio, witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    assert against_cpu("vocoder", name, [x.to_u32(), y.to_u32(), 1], threads, given)? == 0
+}
+
+fn voc_given(count: u64, seed: u64) -> Given { Given.In(floats(voc_noise(count, seed, 1.0))) }
+
+fn voc_place(count: u64) -> Given { Given.InOut(floats(voc_noise(count, 99, 1.0))) }
+
+@tag("gpu")
+test "vocoder: voc_mel, voc_join and voc_f0" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let (t, row) = (300i32, 416u64)
+            voc_same(
+                "voc_mel",
+                2,
+                1,
+                256,
+                [
+                    voc_place(80 * row),
+                    voc_given(80 * 300, 1),
+                    Given.I32(80),
+                    Given.I32(t),
+                    Given.I32(416),
+                ].to_vec(),
+            )?
+            voc_same(
+                "voc_join",
+                2,
+                5,
+                256,
+                [
+                    voc_place(5 * row),
+                    voc_given(5 * row, 1),
+                    voc_given(5 * row, 2),
+                    voc_given(5 * row, 3),
+                    Given.I32(5),
+                    Given.I32(t),
+                    Given.I32(416),
+                    Given.F32(0.1),
+                ].to_vec(),
+            )?
+            voc_same(
+                "voc_f0",
+                2,
+                1,
+                256,
+                [
+                    voc_place(300),
+                    voc_given(512 * row, 1),
+                    voc_given(512, 2),
+                    voc_given(1, 3),
+                    Given.I32(512),
+                    Given.I32(t),
+                    Given.I32(416),
+                ].to_vec(),
+            )?
+        }
+    }
+}
+
+priv fn voc_sums_case(frames: u64, threads: u32) -> ()
+    needs { std.sys.Stdio, witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let pitch = [v.abs() * 200.0 for v in voc_noise(frames, 1, 1.0)]
+    voc_same(
+        "voc_cumsum",
+        9,
+        1,
+        threads,
+        [
+            voc_place(9 * 480 * frames),
+            Given.In(floats(pitch)),
+            Given.I32((480 * frames).to_i32()),
+        ].to_vec(),
+    )?
+}
+
+@tag("gpu")
+test "vocoder: voc_cumsum: 2 frames" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            voc_sums_case(2, 128)?
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_cumsum: 8 frames" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            voc_sums_case(8, 256)?
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_cumsum: 11 frames" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            voc_sums_case(11, 512)?
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_stft and voc_overlap" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let window = [0.05 + v.abs() for v in voc_noise(16, 5, 0.9)]
+            voc_same(
+                "voc_stft",
+                2,
+                1,
+                256,
+                [
+                    voc_place(18 * 608),
+                    voc_given(1920, 1),
+                    Given.In(floats(window)),
+                    Given.I32(1920),
+                    Given.I32(481),
+                    Given.I32(608),
+                ].to_vec(),
+            )?
+            voc_same(
+                "voc_overlap",
+                8,
+                1,
+                256,
+                [
+                    voc_place(1920),
+                    voc_given(481 * 16, 1),
+                    Given.In(floats(window)),
+                    voc_given(960, 3),
+                    Given.I32(1920),
+                    Given.I32(481),
+                ].to_vec(),
+            )?
+        }
+    }
+}
+
+priv fn voc_snakes(count: u64, seed: u64, size: f32) -> Given {
+    Given.In(floats(voc_noise(count, seed, size)))
+}
+
+priv fn voc_down_case(width: u64, stride: u64, pad: u64, size: f32) -> ()
+    needs { std.sys.Stdio, witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let (m, c, t) = (32u64, 18u64, 150u64)
+    let tin = t * stride
+    let (xs, os) = (voc_wide_row(tin), voc_wide_row(t))
+    let all = voc_noise(m * os, 98, 1.0)
+    for v in voc_rows_of(c, tin, 1, 1.0) { all.push(v) }
+    voc_same(
+        "voc_down",
+        2,
+        1,
+        256,
+        [
+            Given.InOut(floats(all)),
+            voc_place(m * os),
+            Given.Ref(0, (m * os + 32) * 4),
+            voc_given(m * c * width, 2),
+            voc_given(m, 3),
+            voc_snakes(m, 4, size),
+            voc_given(m, 5),
+            Given.I32(m.to_i32()),
+            Given.I32(c.to_i32()),
+            Given.I32(width.to_i32()),
+            Given.I32(stride.to_i32()),
+            Given.I32(pad.to_i32()),
+            Given.I32(t.to_i32()),
+            Given.I32(xs.to_i32()),
+            Given.I32(os.to_i32()),
+        ].to_vec(),
+    )?
+}
+
+priv fn voc_up_case(width: u64, stride: u64, pad: u64, reflect: bool, size: f32) -> ()
+    needs { std.sys.Stdio, witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let (m, tin) = (5u64, 70u64)
+    let t = tin * stride + if reflect { 1 } else { 0 }
+    let (cs, os) = (96u64, voc_wide_row(t))
+    let given = [
+        voc_place(m * os),
+        voc_place(m * os),
+        voc_place(m * os),
+        voc_place(m * os),
+        voc_given(m * width * cs, 1),
+        voc_given(m * os, 2),
+        voc_given(m, 3),
+    ].to_vec()
+    for i in 0..3 {
+        given.push(voc_snakes(m, 4 + i, size))
+        given.push(voc_given(m, 8 + i))
+    }
+    for v in [m, width, stride, pad, tin, t, cs, os, if reflect { 1 } else { 0 }] {
+        given.push(Given.I32(v.to_i32()))
+    }
+    voc_same("voc_up", (t + 255) / 256, m, 256, given)?
+}
+
+@tag("gpu")
+test "vocoder: voc_down" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            voc_down_case(4, 2, 1, 0.0)?
+            voc_down_case(16, 8, 4, 0.0)?
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_up" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            voc_up_case(16, 8, 4, false, 0.0)?
+            voc_up_case(4, 2, 1, true, 0.0)?
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_down with math" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            voc_down_case(4, 2, 1, 2.0)?
+            voc_down_case(16, 8, 4, 2.0)?
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_up with math" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            voc_up_case(16, 8, 4, false, 2.0)?
+            voc_up_case(4, 2, 1, true, 2.0)?
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_source with math" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [
+                voc_place(960),
+                Given.In(floats([v.abs() * 90.0 for v in voc_noise(9 * 960, 1, 1.0)])),
+                Given.In(floats([200.0f32, 0.0].to_vec())),
+                voc_given(9, 3),
+                voc_given(1, 4),
+                Given.U64(1234567890123),
+                Given.U64(77),
+                Given.I32(960),
+            ].to_vec()
+            for v in voc_noise(9, 6, 3.0) { given.push(Given.F32(v)) }
+            voc_same("voc_source", 4, 1, 256, given)?
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_frames with math" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            voc_same(
+                "voc_frames",
+                2,
+                1,
+                256,
+                [
+                    voc_place(481 * 16),
+                    Given.In(floats(voc_noise(18 * 608, 1, 5.0))),
+                    voc_given(16, 2),
+                    Given.I32(481),
+                    Given.I32(608),
+                ].to_vec(),
+            )?
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_conv with math: elu" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert voc_conv_case(3, 1, 32, 64, 200, VOC_ELU, false)? == 0
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_conv with math: snake" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert voc_conv_case(3, 1, 32, 64, 200, VOC_SNAKE, false)? == 0
+        }
+    }
+}
+
+@tag("gpu")
+test "vocoder: voc_conv with math: residual and snake" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert voc_conv_case(3, 1, 32, 64, 200, VOC_RESIDUAL, true)? == 0
+        }
+    }
+}

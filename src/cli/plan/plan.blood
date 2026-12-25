@@ -1,0 +1,244 @@
+namespace witness.cli
+
+@derive(Copy, Eq)
+pub enum Draft { Off, ForExact, ForLarger, Alone, HalfPrecision }
+
+@derive(Copy, Eq)
+pub enum LastWord { Exact, SixteenBits, TwelveBits }
+
+pub enum Goal { WriteFile, LoadOnly, RetrySentence, MatchSum { sha256: str }, CompareLines }
+
+pub struct Job {
+    pub request: Request,
+    pub reading: Reading,
+    pub goal: Goal = .WriteFile,
+    pub parts: Parts = Parts {},
+}
+
+pub fn Job.is_proof(j: Job) -> bool { j.goal is .MatchSum { .. } | .CompareLines }
+
+pub fn Job.is_quiet(j: Job) -> bool { !(j.goal is .WriteFile) }
+
+pub fn Job.loads_only(j: Job) -> bool { j.goal is .LoadOnly | .CompareLines }
+
+pub fn Job.writes(j: Job) -> bool { !j.loads_only() }
+
+pub fn Job.reads_one_piece(j: Job) -> bool {
+    j.reading.must_end || j.request.in_one_piece && j.request.mode.promises_original()
+}
+
+pub struct Progress {
+    pub on: witness.device.choice.Seen,
+    pub written: Written = Written {},
+    pub is_unchecked: bool = false,
+    pub one_at_a_time: bool = false,
+    pub slowdown: u64 = 1,
+    pub sound: Option<str> = .None,
+}
+
+pub struct Plan {
+    pub on: witness.device.choice.Seen,
+    pub way: witness.speech.flow.Solver,
+    pub t3: Vec<str> = [],
+    pub draft: Draft = .Off,
+    pub last_word: LastWord = .Exact,
+    pub lines_at_once: u64 = 0,
+    pub lines_after_first: u64 = 0,
+    pub batches_exact: bool = false,
+    pub batches_draft: bool = false,
+    pub one_at_a_time: bool = false,
+    pub slowdown: u64 = 1,
+}
+
+pub fn Plan.kind(p: Plan) -> witness.device.Kind { p.on.kind }
+
+pub fn Plan.exact_t3(p: Plan) -> str { p.t3[p.t3.len() - 1].clone() }
+
+pub fn Plan.speaks_unchecked(p: Plan) -> bool {
+    p.kind() == .Cpu && p.t3.len() == 2 && p.draft == .Alone
+}
+
+pub fn Plan.is_checked_by_sixteen_bits(p: Plan) -> bool {
+    p.t3.len() == 2 && is_sixteen_bit_pack(p.t3[1])
+}
+
+pub fn Plan.takes_one_line_at_a_time(mut p: Plan) -> () {
+    p.one_at_a_time = true
+    p.batches_exact = false
+    p.batches_draft = false
+}
+
+pub fn Plan.lines_beside_sound(p: Plan, lines: u64) -> u64 {
+    if lines == 1 && p.kind() == .Cpu && p.is_checked_by_sixteen_bits() {
+        1
+    } else {
+        p.lines_at_once
+    }
+}
+
+priv fn plan_of(
+    job: Job,
+    progress: Progress,
+    lines: Vec<str>,
+    held: Option<witness.os.Held>,
+) -> Plan
+    needs { witness.device.Drivers, witness.os.Io, std.sys.Fs, std.sys.Env }
+    fails { Stop, witness.device.Error }
+{
+    let p = Plan {
+        on: progress.on.clone(),
+        way: flow_way_named(job.request, progress.sound ?? job.request.sound),
+        one_at_a_time: progress.one_at_a_time,
+        slowdown: progress.slowdown,
+    }
+    let count = lines.len()
+    if job.request.converts() {
+        if p.kind() == .Cpu { require_memory(job.request, p, count)? }
+        return p
+    }
+    p.draft = draft_of(job.request, p.kind(), progress.is_unchecked)
+    p.t3 = t3_packs(job.request, p.draft, p.kind())
+    match p.kind() {
+        .Cpu => plan_processor(job, mut p, count)?,
+        .Metal => plan_mac(job, mut p, lines),
+        .Vulkan => plan_card(job.request, mut p, lines, held)?,
+    }
+    if job.request.is_small() && !job.is_proof() { p.way = small_model_way(job.request, p, count) }
+    p
+}
+
+priv fn draft_of(r: Request, kind: witness.device.Kind, is_unchecked: bool) -> Draft {
+    if kind != .Cpu {
+        return if r.mode.is_exact() { .ForExact } else { .HalfPrecision }
+    }
+    if !witness.get.list.small_speaks(r.small_pack()) || !r.is_small() && r.mode.is_exact() {
+        return .ForExact
+    }
+    if is_unchecked { .Alone } else { .ForLarger }
+}
+
+priv fn t3_packs(r: Request, draft: Draft, kind: witness.device.Kind) -> Vec<str>
+    needs { std.sys.Fs }
+{
+    let files = model_files(r.model)
+    let exact = r.models.pack(files.t3)
+    let small = r.models.pack(files.small)
+    if kind != .Cpu {
+        let split = r.models.pack(files.split)
+        let has_split = !files.split.is_empty() && (exists(split) || !exists(exact))
+        return [if has_split { split } else { exact }]
+    }
+    if files.small.is_empty() || !exists(small) { return [exact] }
+    if r.is_small() { return [exact, small] }
+    let sixteen = r.models.pack(sixteen_bits_of(files.t3))
+    [small, if draft != .ForExact && exists(sixteen) { sixteen } else { exact }]
+}
+
+priv fn small_model_way(r: Request, p: Plan, lines: u64) -> witness.speech.flow.Solver
+    needs { witness.os.Machine, witness.os.Io }
+{
+    if p.kind() != .Cpu || r.mode.is_exact() { return flow_way_named(r, "") }
+    let kept = witness.speech.flow.turbo_kept()
+    let fits = match witness.device.memory.free() {
+        .Some(free) => free
+            >= memory_with(r, p.t3, lines)
+                + kept.room(2 * witness.device.expect.PROMPT_TOKENS, .Cpu),
+        .None => true,
+    }
+    flow_way_named(r, if fits { kept.name } else { witness.speech.flow.turbo_quick().name })
+}
+
+priv fn may_batch(r: Request, p: Plan, lines: Vec<str>) -> bool {
+    !p.one_at_a_time
+        && witness.speech.t3.takes_many(r.settings)
+        && witness.speech.long.at_once([l.len() for l in lines])
+}
+
+priv fn plan_mac(job: Job, mut p: Plan, lines: Vec<str>) -> ()
+    needs { witness.device.Drivers, witness.os.Io }
+{
+    if !is_split_pack(p.t3[0]) { return () }
+    let r = job.request
+    if p.draft == .HalfPrecision { p.last_word = .SixteenBits }
+    let is_long = !(job.goal is .CompareLines)
+        && witness.speech.long.is_long_text([l.len() for l in lines])
+    p.batches_exact = may_batch(r, p, lines)
+        && (p.last_word == .Exact || is_long)
+        && fits_joined_layers(witness.pack.bytes_of(p.t3[0]), false, p.way)
+    if !p.batches_exact && p.last_word == .SixteenBits {
+        p.batches_draft = witness.speech.t3.looks_at_many(p.kind()) && may_batch(r, p, lines)
+    }
+}
+
+priv fn plan_card(r: Request, mut p: Plan, lines: Vec<str>, held: Option<witness.os.Held>) -> ()
+    needs { witness.device.Drivers, witness.os.Io, std.sys.Fs, std.sys.Env }
+    fails { Stop, witness.device.Error }
+{
+    if !is_split_pack(p.t3[0]) { return () }
+    if p.draft == .HalfPrecision { p.last_word = .SixteenBits }
+    let need = card_memory_with_draft(r, p, lines.len())
+    if voice_of(r)?.is_new() { need = need + witness.pack.bytes_of(r.models.pack("voice")) }
+    let has_lock = false
+    let began = 0
+    loop {
+        let .Some(memory) = witness.device.choice.memory(p.on) else { return () }
+        if memory.free >= need {
+            p.batches_exact = may_batch(r, p, lines) && joined_layers_fit_one_block(p)
+            return ()
+        }
+        let may_wait = match held {
+            .Some(h) => {
+                if !has_lock {
+                    take_card(h)?
+                    has_lock = true
+                    began = witness.os.Machine.now_ms()
+                    continue
+                }
+                witness.os.Machine.now_ms() - began < witness.device.guard.ROOM_SOON_MS
+            },
+            .None => false,
+        }
+        if !may_wait {
+            plan_without_second_look(mut p, memory, need)
+            return ()
+        }
+        witness.os.Machine.sleep_us(MEMORY_POLL_US)
+    }
+}
+
+priv const MEMORY_POLL_US: u64 = 10000
+priv const MIB: u64 = 1048576
+
+priv fn plan_without_second_look(mut p: Plan, memory: witness.device.guard.Vram, need: u64) -> ()
+    needs { witness.os.Notices }
+{
+    let free = "Only ${memory.free / MIB} of ${memory.total / MIB} MiB of video memory are free."
+    if p.last_word == .Exact {
+        p.batches_exact = true
+        witness.os.Notices.say(
+            "${free} With a draft it needs ${need / MIB}, so this one takes longer. The sound is the same",
+        )
+    } else {
+        p.last_word = .TwelveBits
+        witness.os.Notices.say(
+            "${free} With ${need / MIB} it would look twice where a word could come out in two ways. Without, the result can be another take",
+        )
+    }
+}
+
+priv fn joined_layers_fit_one_block(p: Plan) -> bool needs { witness.device.Drivers } {
+    witness.speech.t3.joined_layers_bytes(false) + 3 * witness.speech.t3.ROOM <= p.on.at_once()
+}
+
+priv fn take_card(held: witness.os.Held) -> ()
+    needs { witness.os.Notices, witness.os.Machine }
+    fails { witness.device.Error }
+{
+    let _ = try {
+        witness.device.guard.take_lock(
+            witness.device.guard.lock_path(), witness.device.guard.lock_wait(), held
+        )?
+    } catch {
+        witness.os.Refused { why, code } => fail witness.device.refused(why, code),
+    }
+}

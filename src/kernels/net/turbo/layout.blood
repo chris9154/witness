@@ -1,0 +1,54 @@
+namespace witness.kernels
+
+@derive(Copy)
+struct TurboSize { dim: i32 }
+
+fn TurboSize.heads(s: TurboSize) -> i32 { s.dim / 64 }
+
+fn TurboSize.units(s: TurboSize) -> i32 { s.dim / 4 }
+
+fn TurboSize.qkv(s: TurboSize) -> i32 { 16 * s.dim }
+
+fn TurboSize.out(s: TurboSize) -> i32 { s.qkv() + 3 * s.dim * s.dim }
+
+fn TurboSize.up(s: TurboSize) -> i32 { s.out() + s.dim * s.dim }
+
+fn TurboSize.down(s: TurboSize) -> i32 { s.up() + 4 * s.dim * s.dim }
+
+const TURBO_VOCAB: i32 = 6563
+const TURBO_STRIPS: i32 = 206
+const TURBO_START: i32 = 6561
+const TURBO_NONE: i32 = -2
+const TURBO_VOICE: i32 = -1
+const TURBO_SCALE: u32 = 0x3eb504f3
+
+fn Kernel.turbo_bits(mut k: Kernel, bits: u32) -> V { k.f(std.f32.from_bits(bits)) }
+
+fn Kernel.turbo_infinity(mut k: Kernel) -> V { k.turbo_bits(0x7f800000) }
+
+fn Kernel.turbo_none(mut k: Kernel) -> V { k.turbo_bits(0xff800000) }
+
+fn Kernel.turbo_leave_unless(mut k: Kernel, live: Ptr) -> () {
+    let n = k.at(live, k.i(0))
+    k.leave_if(k.eq(n, k.i(0)))
+}
+
+fn Kernel.turbo_choose(mut k: Kernel, all: [V], n: V) -> V {
+    let v = all[0]
+    for i in 1..all.len() { v = k.pick(k.eq(n, k.i(i.to_i32())), all[i], v) }
+    v
+}
+
+@derive(Copy)
+struct TurboCache { size: TurboSize, voice: Ptr, kv: Ptr, voice_cap: V, cap: V, shared: V }
+
+fn Kernel.turbo_block(mut k: Kernel, c: TurboCache, row: V, h: V, block: V, values: bool) -> Ptr {
+    let common = k.either(k.lt(row, k.i(0)), k.lt(block, c.shared))
+    let cap = k.pick(common, c.voice_cap, c.cap)
+    let whose = k.pick(common, h, k.add(k.times(row, c.size.heads()), h))
+    let own = k.pick(common, block, k.sub(block, c.shared))
+    let blocks = k.shr(cap, k.i(5))
+    let at = k.add(k.mul(whose, k.times(blocks, 2)), if values { k.add(own, blocks) } else { own })
+    let base = k.pick_at(common, c.voice, c.kv)
+    k.skip(base, k.times(at, 2048))
+}

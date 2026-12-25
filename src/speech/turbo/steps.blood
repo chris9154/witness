@@ -1,0 +1,279 @@
+namespace witness.speech.turbo.t3
+
+@derive(Copy)
+pub struct Settings {
+    pub temperature: f64 = 0.8,
+    pub top_k: i64 = 1000,
+    pub top_p: f64 = 0.95,
+    pub repetition_penalty: f64 = 1.2,
+}
+
+priv fn pointers(ps: [witness.device.DevPtr]) -> witness.device.Args {
+    let a = witness.device.Args.with_capacity(128)
+    for p in ps { a.ptr(p) }
+    a
+}
+
+priv fn cache(mut a: witness.device.Args, j: Job) -> () {
+    a.int(j.voice_cap)
+    a.int(j.capacity)
+    a.int(j.shared)
+}
+
+@derive(Copy)
+struct Desk {
+    x: witness.device.DevPtr,
+    normed: witness.device.DevPtr,
+    q: witness.device.DevPtr,
+    a: witness.device.DevPtr,
+    h: witness.device.DevPtr,
+    row_and_position: witness.device.DevPtr,
+    list: witness.device.DevPtr,
+    live: witness.device.DevPtr,
+    blocks: u64,
+}
+
+fn Job.of_step(j: Job) -> Desk {
+    Desk {
+        x: j.step_x,
+        normed: j.step_xb,
+        q: j.step_q,
+        a: j.step_a,
+        h: j.step_h,
+        row_and_position: j.step_where,
+        list: j.step_list,
+        live: j.live,
+        blocks: j.places / 16,
+    }
+}
+
+fn Job.of_check(j: Job, tokens: u64) -> Desk {
+    Desk {
+        x: j.x,
+        normed: j.normed,
+        q: j.q,
+        a: j.a,
+        h: j.h,
+        row_and_position: j.row_and_position,
+        list: j.list,
+        live: j.check_live,
+        blocks: witness.device.round_up(tokens, 16) / 16,
+    }
+}
+
+priv fn sit(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    j: Job,
+    lines: Vec<Line>,
+    seats: Vec<Seat>,
+    last: Vec<u64>,
+    o: Settings,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let a = witness.device.Args.with_capacity(j.places * 24)
+    let mask: u32 = 0
+    for p in 0..j.places {
+        let at = -1i32
+        let pos: u64 = 0
+        let seed: u64 = 0
+        for i in 0..seats.len() {
+            if seats[i].row != p { continue }
+            at = last[i].to_i32()
+            pos = j.prefix + lines[seats[i].line].ids.len()
+            seed = lines[seats[i].line].seed
+            mask = mask | (1u32 << p.to_u32())
+        }
+        a.i32(at)
+        a.int(p)
+        a.int(pos)
+        a.i32(0)
+        a.u64(seed)
+    }
+    gpu.upload(j.seats, a.bytes())?
+    pack.wait_through(gpu, "t3.tail")?
+    cut_head(gpu, t, j)?
+    gpu.launch_grid(
+        t.seat,
+        j.places,
+        1,
+        256,
+        pointers([j.step_x, j.step_where, j.state, j.seen, j.live, j.seats, j.x]),
+    )?
+    draw(gpu, t, j, o, mask)?
+}
+
+priv fn draw(gpu: witness.device.Device, t: T3, j: Job, o: Settings, mask: u32) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let blocks = j.places / 16
+    gpu.launch_grid(
+        t.norm, 2 * blocks, 1, 256, pointers([j.step_xb, j.step_x, t.tail, j.step_list, j.live])
+    )?
+    gpu.launch_grid(
+        t.head,
+        blocks,
+        (LOGITS / 32 + 3) / 4,
+        128,
+        pointers([t.tail, j.step_xb, j.z, j.step_list, j.live]),
+    )?
+    gpu.launch_grid(t.sample, j.places, 1, 512, sampling(t, j, o, mask))?
+}
+
+priv fn sampling(t: T3, j: Job, o: Settings, mask: u32) -> witness.device.Args {
+    let a = pointers([
+        j.z, t.speech_emb, t.positions, j.step_x, j.step_where, j.state, j.seen, j.tokens, j.live,
+    ])
+    a.u32(mask)
+    knobs(mut a, o)
+    a.ptr(witness.device.DevPtr.null())
+    a
+}
+
+priv fn knobs(mut a: witness.device.Args, o: Settings) -> () {
+    a.f32(if o.temperature > 0.0 { 1.0 / o.temperature.to_f32() } else { 1.0 })
+    a.i32(std.num.min(std.num.max(o.top_k, 0), VOCAB.to_i64()).to_i32())
+    a.f32((1.0 - o.top_p).to_f32())
+    a.i32(if o.top_p < 1.0 { 1 } else { 0 })
+    a.f32(o.repetition_penalty.to_f32())
+    a.f32(1.0 / o.repetition_penalty.to_f32())
+}
+
+priv fn hand_over(
+    gpu: witness.device.Device,
+    few: SmallWeights,
+    j: Job,
+    rows: Vec<(u64, u64, u64)>,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let who: Vec<i32> = []
+    for (row, many, from) in rows {
+        who.push(row.to_i32())
+        who.push(many.to_i32())
+        who.push(from.to_i32())
+    }
+    gpu.upload_i32(j.who, who.view_of())?
+    let a = pointers([j.voice_kv, j.kv, j.past, j.who])
+    cache(mut a, j)
+    a.int(j.rows)
+    a.int(j.most_kept)
+    a.int(0)
+    a.ptr(few.weights)
+    for w in few.map { a.u32(w) }
+    gpu.launch_grid(few.keep, j.size.layers, rows.len(), 1, a)?
+    gpu.checkpoint()?
+}
+
+priv fn small_args(mut a: witness.device.Args, few: SmallWeights, j: Job) -> () {
+    a.ptr(few.weights)
+    a.ptr(j.past)
+    a.ptr(j.desks)
+    a.int(j.most_kept)
+    a.int(0)
+    for w in few.map { a.u32(w) }
+}
+
+priv fn small_step(gpu: witness.device.Device, t: T3, few: SmallWeights, j: Job, o: Settings) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = sampling(t, j, o, 4294967295)
+    small_args(mut a, few, j)
+    gpu.launch_grid(few.step, j.size.layers, j.places, 1, a)?
+    gpu.checkpoint()?
+}
+
+priv fn through(gpu: witness.device.Device, t: T3, j: Job, d: Desk, longest: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let (blocks, dim) = (d.blocks, j.size.dim)
+    for i in 0..j.size.layers {
+        let w = t.layers[i]
+        gpu.launch_grid(t.norm, 2 * blocks, 1, 256, pointers([d.normed, d.x, w, d.list, d.live]))?
+        let a = pointers([
+            w,
+            d.normed,
+            d.q,
+            j.layer_voice(i),
+            j.layer_kv(i),
+            d.row_and_position,
+            d.list,
+            d.live,
+        ])
+        cache(mut a, j)
+        a.int(j.rows)
+        gpu.launch_grid(t.qkv, blocks, 3 * j.size.heads() / 4, 128, a)?
+        a = pointers([d.a, d.q, j.layer_voice(i), j.layer_kv(i), d.row_and_position, d.live])
+        cache(mut a, j)
+        gpu.launch_grid(
+            if longest > 2048 { t.attention_long } else { t.attention_step },
+            4 * blocks,
+            j.size.heads(),
+            256,
+            a,
+        )?
+        gpu.launch_grid(
+            t.out_step, blocks, dim / 128, 128, pointers([w, d.a, d.x, d.list, d.live])
+        )?
+        gpu.launch_grid(
+            t.norm, 2 * blocks, 1, 256, pointers([d.normed, d.x, w.add(8 * dim), d.list, d.live])
+        )?
+        gpu.launch_grid(
+            t.up_step, blocks, dim / 32, 128, pointers([w, d.normed, d.h, d.list, d.live])
+        )?
+        gpu.launch_grid(
+            t.down_step, blocks, dim / 128, 128, pointers([w, d.h, d.x, d.list, d.live])
+        )?
+    }
+}
+
+priv fn far_step(gpu: witness.device.Device, t: T3, c: CutKernels, j: Job, o: Settings) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let dim = j.size.dim
+    for i in 0..j.size.layers {
+        let (w, small) = (t.layers[i], j.cut.add(i * j.size.cut_layer()))
+        let a = pointers([
+            w,
+            j.step_x,
+            j.step_a,
+            j.layer_voice(i),
+            j.layer_kv(i),
+            j.step_where,
+            j.live,
+        ])
+        cache(mut a, j)
+        a.ptr(small)
+        gpu.launch_grid(c.attend, 1, j.size.heads(), 256, a)?
+        gpu.launch_grid(c.out, 1, dim / 64, 256, pointers([w, j.step_a, j.step_x, j.live, small]))?
+        gpu.launch_grid(c.up, 1, dim / 32, 256, pointers([w, j.step_x, j.step_h, j.live, small]))?
+        gpu.launch_grid(c.down, 1, dim / 64, 256, pointers([w, j.step_h, j.step_x, j.live, small]))?
+    }
+    gpu.launch_grid(
+        c.head,
+        1,
+        (LOGITS / 32 + 3) / 4,
+        256,
+        pointers([t.tail, j.step_x, j.z, j.live, j.cut.add(j.size.layers * j.size.cut_layer())]),
+    )?
+    gpu.launch_grid(c.sample, FEW_ROWS, 1, 512, sampling(t, j, o, 4294967295))?
+    gpu.checkpoint()?
+}
+
+priv fn step(gpu: witness.device.Device, t: T3, j: Job, o: Settings, longest: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if t.small is .Some(w) { return small_step(gpu, t, w, j, o)? }
+    through(gpu, t, j, j.of_step(), longest)?
+    draw(gpu, t, j, o, 4294967295)?
+    gpu.checkpoint()?
+}

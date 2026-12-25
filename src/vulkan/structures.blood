@@ -1,0 +1,160 @@
+namespace witness.vulkan
+
+const APPLICATION_INFO: u64 = 0
+const INSTANCE_CREATE_INFO: u64 = 1
+const DEVICE_QUEUE_CREATE_INFO: u64 = 2
+const DEVICE_CREATE_INFO: u64 = 3
+priv const SUBMIT_INFO: u64 = 4
+const MEMORY_ALLOCATE_INFO: u64 = 5
+const SEMAPHORE_CREATE_INFO: u64 = 9
+const BUFFER_CREATE_INFO: u64 = 12
+const SHADER_MODULE_CREATE_INFO: u64 = 16
+const PIPELINE_CACHE_CREATE_INFO: u64 = 17
+const PIPELINE_SHADER_STAGE_CREATE_INFO: u64 = 18
+const COMPUTE_PIPELINE_CREATE_INFO: u64 = 29
+const PIPELINE_LAYOUT_CREATE_INFO: u64 = 30
+const COMMAND_POOL_CREATE_INFO: u64 = 39
+const COMMAND_BUFFER_ALLOCATE_INFO: u64 = 40
+priv const COMMAND_BUFFER_BEGIN_INFO: u64 = 42
+priv const MEMORY_BARRIER: u64 = 46
+const VULKAN_1_1_FEATURES: u64 = 49
+const VULKAN_1_1_PROPERTIES: u64 = 50
+const VULKAN_1_2_FEATURES: u64 = 51
+const VULKAN_1_2_PROPERTIES: u64 = 52
+const FEATURES_2: u64 = 1000059000
+const PROPERTIES_2: u64 = 1000059001
+const MEMORY_PROPERTIES_2: u64 = 1000059006
+const MEMORY_ALLOCATE_FLAGS_INFO: u64 = 1000060000
+const SEMAPHORE_TYPE_CREATE_INFO: u64 = 1000207002
+priv const TIMELINE_SEMAPHORE_SUBMIT_INFO: u64 = 1000207003
+priv const SEMAPHORE_WAIT_INFO: u64 = 1000207004
+const SUBGROUP_SIZE_CONTROL_PROPERTIES: u64 = 1000225000
+const REQUIRED_SUBGROUP_SIZE_CREATE_INFO: u64 = 1000225001
+const SUBGROUP_SIZE_CONTROL_FEATURES: u64 = 1000225002
+const MEMORY_BUDGET_PROPERTIES: u64 = 1000237000
+const BUFFER_DEVICE_ADDRESS_INFO: u64 = 1000244001
+const PIPELINE_CREATION_CACHE_CONTROL_FEATURES: u64 = 1000297000
+const MAINTENANCE_4_PROPERTIES: u64 = 1000413001
+const SHADER_MODULE_IDENTIFIER_FEATURES: u64 = 1000462000
+const SHADER_MODULE_IDENTIFIER_CREATE_INFO: u64 = 1000462002
+const SHADER_MODULE_IDENTIFIER: u64 = 1000462003
+const SHADER_FMA_FEATURES: u64 = 1000579000
+
+const DEVICE_LOCAL: u32 = 1
+const HOST_VISIBLE: u32 = 2
+const HOST_COHERENT: u32 = 4
+const HOST_CACHED: u32 = 8
+const MEMORY_FLAGS_KNOWN: u32 = DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED
+
+const SHADER_STAGE_COMPUTE: u32 = 0x20
+const PIPELINE_STAGE_COMPUTE: u32 = 0x800
+const PIPELINE_STAGE_TRANSFER: u32 = 0x1000
+const PIPELINE_STAGE_HOST: u32 = 0x4000
+
+priv const SHADER_READ: u32 = 0x20
+priv const SHADER_WRITE: u32 = 0x40
+priv const TRANSFER_READ: u32 = 0x800
+priv const TRANSFER_WRITE: u32 = 0x1000
+priv const HOST_READ: u32 = 0x2000
+
+const SLOT_BYTES: u64 = 1024
+const SCRATCH_SLOTS: u64 = 32
+const SUBMIT_SLOT: u64 = 24
+const TIMELINE_SLOT: u64 = 25
+const BEGIN_SLOT: u64 = 26
+const WAIT_SLOT: u64 = 27
+const KERNEL_BARRIER_SLOT: u64 = 28
+const FULL_BARRIER_SLOT: u64 = 29
+const READ_BACK_BARRIER_SLOT: u64 = 30
+const ANSWER: u64 = 31
+
+const COMMAND_BUFFER_AT: u64 = 512
+priv const SEMAPHORE_AT: u64 = 512
+const SIGNAL_VALUE_AT: u64 = 520
+const WAIT_VALUE_AT: u64 = 512
+
+fn size(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
+
+fn pair(low: u32, high: u32) -> u64 { low.to_u64() | (high.to_u64() << 32u32) }
+
+fn write_words(at: u64, words: [u64]) -> u64 needs { witness.cpu.Memory } {
+    let _ = witness.cpu.Memory.put_u64(at, words, size(8 * words.len()))
+    at
+}
+
+fn cleared(at: u64, bytes: u64) -> u64 needs { witness.cpu.Memory } {
+    let _ = witness.cpu.Memory.set(at, 0, size(bytes))
+    at
+}
+
+fn read_u32(at: u64) -> u32 needs { witness.cpu.Memory } {
+    let v: [i32; 1] = [0; 1]
+    let _ = witness.cpu.Memory.get_i32(mut v, at, size(4))
+    v[0].cast_unsigned()
+}
+
+fn write_u32(at: u64, v: u32) -> () needs { witness.cpu.Memory } {
+    let w: [i32; 1] = [v.cast_signed()]
+    let _ = witness.cpu.Memory.put_i32(at, w, size(4))
+}
+
+fn read_u64(at: u64) -> u64 needs { witness.cpu.Memory } {
+    let v: [u64; 1] = [0; 1]
+    let _ = witness.cpu.Memory.get_u64(mut v, at, size(8))
+    v[0]
+}
+
+fn Gpu.slot(g: Gpu, n: u64) -> u64 { slot_of(g.scratch, n) }
+
+fn slot_of(scratch: u64, n: u64) -> u64 { scratch + n * SLOT_BYTES }
+
+fn Gpu.answer(g: Gpu) -> u64 needs { witness.cpu.Memory } { empty_answer(g.scratch) }
+
+fn empty_answer(scratch: u64) -> u64 needs { witness.cpu.Memory } {
+    cleared(slot_of(scratch, ANSWER), 16)
+}
+
+fn Gpu.write_lasting_structures(g: Gpu) -> () needs { witness.cpu.Memory } {
+    let (submit, timeline, wait) = (g.slot(SUBMIT_SLOT), g.slot(TIMELINE_SLOT), g.slot(WAIT_SLOT))
+    let semaphore = write_words(timeline + SEMAPHORE_AT, [g.semaphore])
+    let _ = write_words(timeline, [
+        TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        0,
+        0,
+        0,
+        1,
+        timeline + SIGNAL_VALUE_AT,
+    ])
+    let _ = write_words(submit, [
+        SUBMIT_INFO,
+        timeline,
+        0,
+        0,
+        0,
+        1,
+        submit + COMMAND_BUFFER_AT,
+        1,
+        semaphore,
+    ])
+    let one_time_submit = 1u64
+    let _ = write_words(g.slot(BEGIN_SLOT), [COMMAND_BUFFER_BEGIN_INFO, 0, one_time_submit, 0])
+    let _ = write_words(wait, [SEMAPHORE_WAIT_INFO, 0, pair(0, 1), semaphore, wait + WAIT_VALUE_AT])
+    let _ = write_words(g.slot(KERNEL_BARRIER_SLOT), [
+        MEMORY_BARRIER,
+        0,
+        pair(SHADER_WRITE, SHADER_READ | SHADER_WRITE),
+    ])
+    let _ = write_words(g.slot(FULL_BARRIER_SLOT), [
+        MEMORY_BARRIER,
+        0,
+        pair(
+            SHADER_WRITE | TRANSFER_WRITE,
+            SHADER_READ | SHADER_WRITE | TRANSFER_READ | TRANSFER_WRITE,
+        ),
+    ])
+    let _ = write_words(g.slot(READ_BACK_BARRIER_SLOT), [
+        MEMORY_BARRIER,
+        0,
+        pair(TRANSFER_WRITE, HOST_READ),
+    ])
+}

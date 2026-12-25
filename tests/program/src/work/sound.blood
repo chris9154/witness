@@ -1,0 +1,124 @@
+namespace program_tests.work
+
+fn work_of_sound(l: program_tests.tape.Launch) -> Option<Work> {
+    let made = products_of_sound(l)
+    if made is .Some(_) { return made }
+    let moves = moves_of_sound(l)
+    if moves is .Some(_) { return moves }
+    if l.kernel.contains("_parts") { parts(l) } else { frames_attention(l) }
+}
+
+fn products_of_sound(l: program_tests.tape.Launch) -> Option<Work> {
+    let (rows, out) = (l.y * LANES, l.x * 16)
+    match l.kernel {
+        "linear_res" => .Some(product(rows, l.at(40), out, 8).plus(moved(rows * out * F, 0))),
+        "linear_gelu" => .Some(product(rows, l.at(32), out, 8)),
+        "linear_act" => .Some(product(rows, l.at(32), out, 8)),
+        "qkv" => .Some(product(rows, 256, 1536, 8)),
+        "qkv_bias" => .Some(product(rows, 512, 1536, 8)),
+        "conv3" | "conv3_pair" => .Some(product(rows, 3 * l.at(32), out, 8)),
+        "conv1_res" => .Some(product(rows, l.at(40), out, 8).plus(moved(rows * out * F, 0))),
+        "lookahead" => .Some(product(rows, 2048, out, 8)),
+        "conv3_res" => .Some(product(rows, 1536, out, 8)),
+        "upsample" => .Some(product(rows, 2560, out, 8)),
+        "project_step" => .Some(product(2 * rows, 256, 80, 8)),
+        "mean_step" => .Some(product(rows, 256, 80, 8)),
+        _ => .None,
+    }
+}
+
+fn moves_of_sound(l: program_tests.tape.Launch) -> Option<Work> {
+    let (x, y, rows) = (l.x, l.y, l.y * LANES)
+    match l.kernel {
+        "norm256" | "norm256_mish" => .Some(moved(x * 8192 * F, x * 8192 * F)),
+        "norm256_mish_add" => .Some(moved(x * 8192 * F + x * 256 * F, x * 8192 * F)),
+        "norm512" | "norm512_scale" => .Some(moved(x * 16384 * F, x * 16384 * F)),
+        "normalize192" | "time_table" | "mean_times" => .Some(moved(192 * F, 640 * LANES * F)),
+        "embed" => .Some(moved(rows * 512 * F, rows * 512 * F)),
+        "estimator_input" => .Some(moved(rows * 240 * F, rows * 640 * F)),
+        "mean_input" | "mean_start" => .Some(moved(rows * 240 * F, rows * 320 * F)),
+
+        "part_input" => .Some(moved(rows * 160 * F, rows * 720 * F)),
+        "blend" => {
+            let n = l.at(120) + 2u64
+            .Some(Work { adds: rows * 80 * n, read: rows * 80 * n * F, written: rows * 160 * F })
+        },
+        "halves" => {
+            let (half, full) = (x * y * 2048 * 2, x * y * 2048 * F)
+            .Some(if l.at(32) == 0 { moved(half, full) } else { moved(full, half) })
+        },
+        "mel_out" => .Some(moved(x * y * 256 * F, x * y * 256 * F)),
+        "recall" => .Some(moved(x * y * 2048 * F, x * y * 2048 * F)),
+        "copy_tile" => .Some(moved(x * 512 * F, x * 512 * F)),
+        _ => .None,
+    }
+}
+
+fn attention_beside_kept_voice(l: program_tests.tape.Launch) -> Option<Work> {
+    let at_once = number(l.kernel.replace("attention_half", ""))
+    if at_once == 0 { return .None }
+    let (frames, kept) = (l.at(32), 32 * l.at(40))
+    let heads = l.y * l.z
+    let queries = std.num.min(l.x * at_once, frames - kept) * heads
+    let all = attention(queries, frames, 1, 2 * frames * heads)
+    let saved_by_half_precision = 2 * kept * heads * 64 * (F - 2)
+    .Some(Work { read: all.read - saved_by_half_precision, ..all })
+}
+
+fn frames_attention(l: program_tests.tape.Launch) -> Option<Work> {
+    if l.kernel.starts_with("attention_half") { return attention_beside_kept_voice(l) }
+    let relative = l.kernel.starts_with("attention_rel")
+    if !relative && !l.kernel.starts_with("attention") { return .None }
+    let at_once = number(l.kernel.replace("attention_rel", "").replace("attention", ""))
+    if at_once == 0 { return .None }
+    let frames = l.at(32)
+    let queries = std.num.min(l.x * at_once, frames) * l.y * l.z
+    .Some(attention(queries, frames, if relative { 2 } else { 1 }, 2 * frames * l.y * l.z))
+}
+
+fn parts(l: program_tests.tape.Launch) -> Option<Work> {
+    let (rows, out) = (l.y * LANES, l.x * 16)
+    match l.kernel {
+        "qkv_parts" => .Some(product(rows, 256, 1536, 8)),
+        "conv3_parts" => .Some(product(rows, 3 * l.at(32), out, 8)),
+        "conv1_res_parts" => .Some(product(rows, l.at(40), out, 8).plus(moved(rows * out * F, 0))),
+        "attention_parts16" | "attention_parts8" => {
+            let all = Work {}
+            for i in 0..8 {
+                let frames = l.at(32 + 4 * i)
+                all = all.plus(attention(frames * l.y, frames, 1, 2 * frames * l.y))
+            }
+            .Some(all)
+        },
+        _ => .None,
+    }
+}
+
+fn work_of_vocoder(l: program_tests.tape.Launch) -> Option<Work> {
+    match l.kernel {
+        "voc_down" => .Some(product(l.at(76), l.at(60) * l.at(64), l.at(56), 8)),
+        "voc_up" => .Some(moved(
+            l.at(104) * l.at(108) * l.at(120) * F,
+            4 * l.at(104) * l.at(124) * F,
+        )),
+        "voc_f0" => .Some(product(l.at(36), l.at(32), 1, 8)),
+        "voc_source" => .Some(product(l.at(56), 9, 1, 8)),
+        "voc_mel" => .Some(moved(l.at(16) * l.at(20) * F, l.at(16) * l.at(20) * F)),
+        "voc_join" => .Some(moved(3 * l.at(32) * l.at(36) * F, l.at(32) * l.at(36) * F)),
+        "voc_cumsum"
+            | "voc_cumsum_16"
+            | "voc_cumsum_32"
+            | "voc_cumsum_64"
+            | "voc_cumsum_128"
+            | "voc_cumsum_256"
+            | "voc_cumsum_512" => .Some(moved(0, 9 * l.at(16) * F)),
+        "voc_stft" => .Some(moved(l.at(24) * F, 18 * l.at(28) * F)),
+        "voc_frames" => .Some(moved(18 * l.at(24) * F, 16 * l.at(24) * F)),
+        "voc_overlap" => .Some(moved(16 * l.at(36) * F, l.at(32) * F)),
+        _ => if l.kernel.starts_with("voc_conv_") {
+            .Some(product(l.at(72), l.at(68) * number(l.kernel.split("_")[2]), l.at(64), 8))
+        } else {
+            .None
+        },
+    }
+}

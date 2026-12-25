@@ -1,0 +1,129 @@
+namespace witness.vulkan
+
+@derive(Copy)
+struct Block { buffer: u64, address: u64, mapped: u64, bytes: u64 }
+
+const NO_BLOCK: Block = Block { buffer: 0, address: 0, mapped: 0, bytes: 0 }
+
+priv const TRANSFER_SOURCE: u32 = 1
+priv const TRANSFER_TARGET: u32 = 2
+priv const STORAGE_BUFFER: u32 = 0x20
+priv const SHADER_DEVICE_ADDRESS: u32 = 0x2_0000
+priv const BUFFER_USAGE: u32 =
+    TRANSFER_SOURCE | TRANSFER_TARGET | STORAGE_BUFFER | SHADER_DEVICE_ADDRESS
+priv const ALLOCATE_DEVICE_ADDRESS: u64 = 2
+priv const WHOLE_SIZE: u64 = 0xffff_ffff_ffff_ffff
+
+fn Gpu.block(g: Gpu, bytes: u64, wants: [u32], what: str) -> Block
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let largest = g.card.largest_block
+    if bytes > largest {
+        fail not_here(
+            "The ${g.card.name} gives at most ${largest / MIB} MiB of memory at once, and ${what} need ${bytes / MIB}",
+        )
+    }
+    let buffer = g.create_buffer(bytes, what)?
+    let requirements = cleared(g.slot(2), 24)
+    Lib.inspect(g.api.buffer_memory_requirements, g.device, buffer, requirements)
+    let required_bytes = read_u64(requirements)
+    let allowed_types = read_u32(requirements + 16)
+    let types = g.fitting_memory_types(allowed_types, wants)
+    if types.is_empty() {
+        fail not_here("The ${g.card.name} has no memory of the kind that is needed for ${what}")
+    }
+    let memory = g.allocate_memory(required_bytes, types, what)?
+    check(
+        "vkBindBufferMemory(${what})",
+        Lib.bind_memory(g.api.bind_buffer_memory, g.device, buffer, memory, 0),
+    )?
+    let mapped = if wants[0] & HOST_VISIBLE != 0 { g.map(memory, what)? } else { 0 }
+    let request = write_words(g.slot(0), [BUFFER_DEVICE_ADDRESS_INFO, 0, buffer])
+    Block {
+        buffer: buffer,
+        address: Lib.address(g.api.buffer_device_address, g.device, request),
+        mapped: mapped,
+        bytes: bytes,
+    }
+}
+
+priv fn Gpu.create_buffer(g: Gpu, bytes: u64, what: str) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let info = write_words(g.slot(0), [
+        BUFFER_CREATE_INFO,
+        0,
+        0,
+        bytes,
+        pair(BUFFER_USAGE, 0),
+        0,
+        0,
+    ])
+    let rc = Lib.create(g.api.create_buffer, g.device, info, 0, g.answer())
+    if rc == VK_OUT_OF_DEVICE_MEMORY {
+        fail not_here(
+            "The ${g.card.name} has no buffers as large as ${bytes / MIB} MiB, and ${what} need one",
+        )
+    }
+    g.keep_handle("vkCreateBuffer(${what})", rc, g.api.destroy_buffer)?
+}
+
+priv fn Gpu.fitting_memory_types(g: Gpu, allowed: u32, wants: [u32]) -> Vec<u32>
+    needs { Lib, witness.cpu.Memory }
+{
+    let memory = g.memory_of(g.card.raw)
+    let types: Vec<u32> = []
+    let model_type = g.card.memory_type
+    if wants[0] == DEVICE_LOCAL && allowed >> model_type & 1 != 0 { types.push(model_type) }
+    for want in wants {
+        for t in 0..read_u32(memory + MEMORY_TYPE_COUNT) {
+            let flags = memory_type_flags(memory, t)
+            if allowed >> t & 1 != 0
+                && flags & want == want
+                && memory_flags_known(flags)
+                && !types.contains(t)
+            {
+                types.push(t)
+            }
+        }
+    }
+    types
+}
+
+priv fn Gpu.allocate_memory(g: Gpu, bytes: u64, types: Vec<u32>, what: str) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let rc = VK_OUT_OF_DEVICE_MEMORY
+    for t in types {
+        let flags = write_words(g.slot(1), [MEMORY_ALLOCATE_FLAGS_INFO, 0, ALLOCATE_DEVICE_ADDRESS])
+        let info = write_words(g.slot(0), [MEMORY_ALLOCATE_INFO, flags, bytes, t.to_u64()])
+        rc = Lib.create(g.api.allocate_memory, g.device, info, 0, g.answer())
+        if !is_out_of_memory(rc) { break }
+    }
+    if is_out_of_memory(rc) {
+        let v = g.vram()
+        fail refused(
+            "The ${g.card.name} gives no ${bytes / MIB} MiB of memory for ${what}: ${reason_of(rc)}. ${v.free / MIB} of ${v.total / MIB} MiB are free. Close a program that uses the GPU and try again. ${witness.device.guard.WITHOUT}",
+            witness.os.NO_ROOM,
+        )
+    }
+    g.keep_handle("vkAllocateMemory(${what})", rc, g.api.free_memory)?
+}
+
+fn is_out_of_memory(rc: i32) -> bool {
+    rc == VK_OUT_OF_DEVICE_MEMORY || rc == VK_OUT_OF_HOST_MEMORY
+}
+
+priv fn Gpu.map(g: Gpu, memory: u64, what: str) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    check(
+        "vkMapMemory(${what})",
+        Lib.map_memory(g.api.map_memory, g.device, memory, 0, WHOLE_SIZE, 0, g.answer()),
+    )?
+    read_u64(g.slot(ANSWER))
+}

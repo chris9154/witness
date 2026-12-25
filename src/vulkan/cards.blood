@@ -1,0 +1,161 @@
+namespace witness.vulkan
+
+priv const INTEGRATED_GPU: u32 = 1
+priv const DISCRETE_GPU: u32 = 2
+const SOFTWARE_DEVICE: u32 = 4
+
+pub struct Found {
+    raw: u64,
+    pub name: str,
+    pub kind: u32,
+    pub can: witness.kernels.Can,
+    pub lacks: str,
+    version: u32,
+    family: u32,
+    memory_type: u32,
+    heap: u32,
+    pub total: u64,
+    pub free: u64,
+    largest_block: u64,
+    groups: [u32; 3],
+    extensions: Vec<str>,
+    pub id: str,
+    pub uuid: str,
+}
+
+pub fn Found.one_block(f: Found) -> u64 { f.largest_block }
+
+priv fn Found.rank(f: Found) -> u32 {
+    match f.kind {
+        DISCRETE_GPU => 3,
+        INTEGRATED_GPU => 2,
+        SOFTWARE_DEVICE => 0,
+        _ => 1,
+    }
+}
+
+fn no_card() -> Found {
+    Found {
+        raw: 0,
+        name: "",
+        kind: 0,
+        can: witness.kernels.Can.least(),
+        lacks: "",
+        version: 0,
+        family: 0,
+        memory_type: 0,
+        heap: 0,
+        total: 0,
+        free: 0,
+        largest_block: 0,
+        groups: [0; 3],
+        extensions: [],
+        id: "",
+        uuid: "",
+    }
+}
+
+priv const MAX_CARDS: u64 = 16
+
+fn Gpu.all_cards(g: Gpu) -> Vec<Found>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let count = g.answer()
+    write_u32(count, MAX_CARDS.to_u32())
+    let list = cleared(g.slot(0), 8 * MAX_CARDS)
+    let rc = Lib.list_devices(g.root.enumerate_physical_devices, g.instance, count, list)
+    if rc != VK_INCOMPLETE { check("vkEnumeratePhysicalDevices", rc)? }
+    let handles = [read_u64(list + 8 * i) for i in 0..read_u32(count).to_u64()]
+    let out: Vec<Found> = []
+    for handle in handles { out.push(g.look_at(handle)?) }
+    out
+}
+
+const ABSENT: [str; 3] = [
+    "This computer has no Vulkan",
+    "No graphics card of this computer has a driver with Vulkan",
+    "Vulkan finds no graphics card here",
+]
+
+pub fn cards() -> Vec<Found> needs { witness.device.Drivers } fails { witness.device.Error } {
+    let g = none(witness.os.Held { before: 0, watch: 0 })
+    defer g.give_back()
+    g.load()?
+    let out = g.all_cards()?
+    for card in mut out {
+        g.card = card.clone()
+        card.free = g.vram().free
+    }
+    out
+}
+
+pub fn best(cards: Vec<Found>, asked: str) -> Found fails { witness.device.Error } {
+    let usable: Option<u64> = .None
+    let lacking: Option<u64> = .None
+    for i in 0..cards.len() {
+        let c = cards[i]
+        if !c.is_wanted(asked) { continue }
+        let before = if c.lacks.is_empty() { usable } else { lacking }
+        let better = match before {
+            .None => true,
+            .Some(b) => asked.is_empty() && c.is_better_than(cards[b]),
+        }
+        if better {
+            if c.lacks.is_empty() { usable = .Some(i) } else { lacking = .Some(i) }
+        }
+    }
+    if usable is .Some(i) { return cards[i].clone() }
+    if lacking is .Some(i) {
+        fail not_here(
+            "The ${cards[i].name} lacks something that this program needs: ${cards[i].lacks}. A newer driver may bring it",
+        )
+    }
+    if !asked.is_empty() {
+        let here = if cards.is_empty() {
+            "no graphics card with Vulkan"
+        } else {
+            std.text.join([c.name.clone() for c in cards], " and ")
+        }
+        fail refused(
+            "No graphics card here is called ${asked}: here is ${here}", witness.os.BAD_SETTING
+        )
+    }
+    fail no_vulkan(ABSENT[2])
+}
+
+pub fn with_uuid(cards: Vec<Found>, uuid: str) -> Found fails { witness.device.Error } {
+    for c in cards {
+        if c.uuid == uuid && c.lacks.is_empty() { return c.clone() }
+    }
+    fail not_here("The graphics card that was chosen is no longer here")
+}
+
+priv fn Found.is_wanted(c: Found, asked: str) -> bool {
+    if asked.is_empty() {
+        c.kind != SOFTWARE_DEVICE
+    } else {
+        std.text.ascii_lower_str(c.name).contains(std.text.ascii_lower_str(asked))
+    }
+}
+
+priv fn Found.is_better_than(c: Found, other: Found) -> bool {
+    c.rank() > other.rank() || c.rank() == other.rank() && c.total > other.total
+}
+
+fn Gpu.fitting(g: Gpu, least: u64, most: u64) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if least + witness.device.guard.HEADROOM > g.card.total {
+        fail not_here(
+            "The ${g.card.name} has ${g.card.total / MIB} MiB of memory, and ${(least + witness.device.guard.HEADROOM) / MIB} are needed",
+        )
+    }
+    try {
+        witness.device.guard.room_when(least, witness.device.guard.ROOM_WAIT_MS, g.held) { =>
+            g.vram()
+        }?
+        witness.device.guard.between_when(least, most, g.held) { => g.vram() }?
+    } catch { witness.os.Refused { why, code } => fail refused(why, code) }
+}

@@ -1,0 +1,196 @@
+namespace witness.device
+
+pub fn choose() -> Kind needs { Drivers } fails { Error } {
+    witness.device.choice.choose()?.on.kind
+}
+
+pub fn start(arena_bytes: u64) -> Device needs { Drivers } fails { Error } {
+    let held = hold()?
+    open(witness.device.choice.in_turn(held)?.on.kind, held, arena_bytes)?
+}
+
+pub fn start_if_it_fits(arena_bytes: u64) -> Option<Device>
+    needs { Drivers, std.sys.Stdio }
+    fails { Error }
+{
+    try { .Some(start(arena_bytes)?) } catch {
+        Error { op, code, msg, kind } => {
+            if kind != .DeviceCannot { fail Error { op, code, msg, kind } }
+            std.sys.Stdio.eprintln("SKIPPED: ${msg}")
+            .None
+        },
+    }
+}
+
+fn Device.shared(d: Device) -> u64 { d.cpu[0].first_lent_thread() }
+
+pub fn Lane.none() -> Lane { Lane { own: 0 } }
+
+test "the processor beside a GPU is optional" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Drivers } {
+            let held = hold()?
+            assert count(companion(held, 3)) == 0
+            let there = witness.cpu.has_matrix_unit()
+            assert count(companion(held, 4)) == if there { 1 } else { 0 }
+        }
+    }
+}
+
+priv fn count(move d: Vec<Device>) -> u64 needs { Drivers } {
+    let n = d.len()
+    while !d.is_empty() { let _ = (d.pop() ?? break).end() }
+    n
+}
+
+test "sound beside the lines needs a second thread" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Drivers } {
+            let there = witness.cpu.has_matrix_unit()
+            for crew in 1..5 {
+                assert witness.device.both.pays(.Cpu, crew, 10, 3, true) == (there && crew > 1)
+            }
+            for crew in 1..6 {
+                assert witness.device.both.pays(.Cpu, crew, 4, 1, true) == (!there && crew > 3)
+            }
+            assert !witness.device.both.pays(.Cpu, 9, 10, 1, false)
+                && !witness.device.both.pays(.Cpu, 9, 0, 1, true)
+            assert !witness.device.both.pays(.Metal, 9, 10, 3, true)
+        }
+    }
+}
+
+test "all threads make the sound after the last line" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Drivers } {
+            let held = hold()?
+            let gpu = open_processor(held, 65536)?
+            gpu.add_beside(held, 65536)?
+            for lines in [1u64, 3] {
+                for finish_first in [false, true] {
+                    let (orders, got) = (witness.device.both.orders(lines), 0u64)
+                    defer std.sync.Channel.release(move orders)
+                    for i in 1..lines {
+                        witness.device.both.came(gpu, mut got, lines, 6)
+                        assert gpu.shared() == 6
+                    }
+                    if finish_first { witness.device.both.finish(gpu, orders) }
+                    witness.device.both.came(gpu, mut got, lines, 6)
+                    if !finish_first { witness.device.both.finish(gpu, orders) }
+                    assert gpu.shared() == 1
+                }
+            }
+            let _ = (gpu.beside.pop() ?? return ()).end()
+            let _ = gpu.end()
+        }
+    }
+}
+
+test "large steps on the processor report progress" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.fake.Desk.Fake, Plain } {
+            let gpu = open_processor(hold()?, 65536)?
+            defer gpu.deinit()
+            for i in 0..30 {
+                gpu.checkpoint()?
+                if i == 5 { gpu.heard() }
+                witness.os.Machine.sleep_us(1000000)
+            }
+            assert witness.device.fake.Desk.said()
+                == ["Still at work after 10 s", "Still at work after 20 s"]
+        }
+    }
+}
+
+priv const PANELS: u64 = 64
+priv const DEPTH: u64 = 512
+priv const TILES: u64 = 16
+
+priv fn long_list(gpu: Device, last: DevPtr) -> () needs { Drivers } fails { Error } {
+    let sum = gpu.function(gpu.load_kernels("flow")?, "linear_act")?
+    let (x, w) = (gpu.alloc(TILES * DEPTH * 128)?, gpu.alloc(PANELS * DEPTH * 64)?)
+    let y = gpu.alloc(PANELS * TILES * 2048)?
+    let halves: Vec<f32> = Vec.filled(PANELS * DEPTH * 16, 0.5)
+    gpu.upload_f32(x, halves.view_of())?
+    gpu.upload_f32(w, halves.view_of())?
+    gpu.zero(last, PANELS * TILES * 2048)?
+    for i in 0..1000 {
+        let args = Args.new()
+        args.ptr(if i == 999 { last } else { y })
+        args.ptr(x)
+        args.ptr(w)
+        args.u64(0)
+        args.i32(DEPTH.to_i32())
+        args.i32(0)
+        args.i32(0)
+        let size = Dim3 { x: PANELS.to_u32(), y: TILES.to_u32(), z: 1 }
+        gpu.launch(sum, size, Dim3.d1(1), args.bytes())?
+    }
+}
+
+priv fn refusal(code: i32, msg: str) -> str { "${code} ${msg}" }
+
+priv fn after_a_stop(gpu: Device, last: DevPtr) -> str needs { Drivers } {
+    let got: Vec<f32> = Vec.filled(PANELS * TILES * 512, 1.0)
+    let first = try {
+        gpu.download_f32(mut got.items.slice_mut(0, got.len()), last)?
+        "it gives numbers of a stopped list"
+    } catch { Error { code, msg, .. } => refusal(code, msg) }
+    if got[0] != 1.0 { return "it wrote numbers of a stopped list" }
+    gpu.cpu[0].download_f32(mut got.items.slice_mut(0, got.len()), last)
+    if got[0] != 0.0 { return "it went on to the last launch" }
+    let next = try {
+        long_list(gpu, last)?
+        "it goes on after a stop"
+    } catch { Error { code, msg, .. } => refusal(code, msg) }
+    if first == next { first } else { "${first}, then ${next}" }
+}
+
+priv const US_OF_A_LOOK: u64 = 100000
+priv const LOOKS_BEFORE_THE_SIGNAL: u64 = 100
+
+priv layer TimeByLooks: witness.os.Machine needs { witness.os.Machine } {
+    fn env(name: str) -> str { witness.os.Machine.env(name) }
+    fn is_set(name: str) -> bool { witness.os.Machine.is_set(name) }
+    fn uid() -> u32 { witness.os.Machine.uid() }
+    fn pid() -> i32 { witness.os.Machine.pid() }
+    fn program() -> str { witness.os.Machine.program() }
+    fn read(path: str, limit: u64) -> Option<std.bytes.Bytes> {
+        witness.os.Machine.read(path, limit)
+    }
+    fn is_folder(path: str) -> bool { witness.os.Machine.is_folder(path) }
+    fn keep_file(path: str, content: [u8]) -> bool { witness.os.Machine.keep_file(path, content) }
+    fn free_bytes(path: str) -> Option<u64> { witness.os.Machine.free_bytes(path) }
+    fn memory() -> Option<witness.os.SystemMemory> { witness.os.Machine.memory() }
+    fn lock_open(path: str) -> i32 { witness.os.Machine.lock_open(path) }
+    fn lock_try(fd: i32) -> i32 { witness.os.Machine.lock_try(fd) }
+    fn lock_note(fd: i32, text: str) -> () { witness.os.Machine.lock_note(fd, text) }
+    fn lock_read(fd: i32) -> str { witness.os.Machine.lock_read(fd) }
+    fn close(fd: i32) -> () { witness.os.Machine.close(fd) }
+    fn now_ms() -> u64 {
+        witness.os.Machine.sleep_us(US_OF_A_LOOK)
+        witness.os.Machine.now_ms()
+    }
+    fn sleep_us(us: u64) -> () { witness.os.Machine.sleep_us(us) }
+    fn hold_signals() -> witness.os.Held fails { witness.os.Refused } {
+        witness.os.Machine.hold_signals()?
+    }
+    fn let_signals(h: witness.os.Held) -> () { witness.os.Machine.let_signals(h) }
+    fn asked_to_stop(h: witness.os.Held) -> i32 { witness.os.Machine.asked_to_stop(h) }
+    fn leave(code: i32, at_once: bool) -> () { witness.os.Machine.leave(code, at_once) }
+}
+
+test "a signal ends a long list on the processor, and nothing reads its numbers" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.fake.Desk.Fake, TimeByLooks, Plain } {
+            let gpu = open_processor(hold()?, 67108864)?
+            defer gpu.deinit()
+            let last = gpu.alloc(PANELS * TILES * 2048)?
+            witness.device.fake.Desk.stop_with(15, LOOKS_BEFORE_THE_SIGNAL * US_OF_A_LOOK)
+            long_list(gpu, last)?
+            assert witness.device.fake.Desk.now() < LOOKS_BEFORE_THE_SIGNAL * US_OF_A_LOOK
+            let told = after_a_stop(gpu, last)
+            assert told == refusal(witness.os.STOPPED - 15, "stopped by SIGTERM")
+        }
+    }
+}

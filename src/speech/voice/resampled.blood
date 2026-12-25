@@ -1,0 +1,56 @@
+namespace witness.speech.voice
+
+fn Voice.prompt_mel(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    n: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let t = n / 480
+    let f = v.floats(gpu, t * 1920)?
+    v.run(
+        gpu,
+        v.kernels.frames,
+        [t, 1, 1],
+        128,
+        args([f, x, v.w("window.1920")?], [n, 1920, 480, 720]),
+    )?
+    let z = v.floats(gpu, t * 961 * 2)?
+    v.run(gpu, v.kernels.fft1920, [t, 1, 1], 96, args([z, f, v.w1920], []))?
+    let m = v.filter(gpu, "mel.s3gen", v.spectrum(gpu, z, t * 961, 0)?, 80, 961, t, 8)?
+    v.map(gpu, m, 80 * t, LOG, 1e-5, witness.device.DevPtr.null())?
+}
+
+fn Voice.to_16k(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    n: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let t = n / 3 + 1
+    let out = v.floats(gpu, 2 * t)?
+    v.conv(
+        gpu,
+        out,
+        x,
+        v.w("sinc.24000.16000")?,
+        witness.device.DevPtr.null(),
+        Conv {
+            channels: 1,
+            width: n,
+            kernel_width: 23,
+            stride_width: 3,
+            padding_width: 10,
+            out_channels: 2,
+            out_width: t,
+        },
+        .ChannelsLast,
+    )?
+    out
+}

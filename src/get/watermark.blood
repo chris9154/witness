@@ -1,0 +1,70 @@
+namespace witness.get.watermark
+
+pub const FLOATS: u64 = 2375298
+
+fn blocked(w: [f32], out: u64, ins: u64) -> Vec<f32> {
+    let k = w.len() / out / ins
+    let r: Vec<f32> = Vec.with_capacity(w.len())
+    for a in 0..out / 16 {
+        for b in 0..ins / 8 {
+            for c in 0..k {
+                for d in 0..8 {
+                    for e in 0..16 { r.push(w[((a * 16 + e) * ins + b * 8 + d) * k + c]) }
+                }
+            }
+        }
+    }
+    r
+}
+
+fn layer(t: witness.speech.voice.conds.Tensors, mut o: witness.get.file.Out, n: str) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed, witness.speech.voice.conds.CondsError }
+{
+    let shape = t.shape("${n}.weight")?
+    if shape.len() < 2 || shape[0] == 0 || shape[1] == 0 {
+        fail witness.get.file.stop("The watermark's ${n} is no convolution")
+    }
+    let (outputs, inputs) = (shape[0], shape[1])
+    let w = t.f32("${n}.weight")?
+    let kernel = w.len() / outputs / inputs
+    let is_blocked = outputs % 16 == 0
+    if kernel * outputs * inputs != w.len() || is_blocked && inputs % 8 != 0 {
+        fail witness.get.file.stop("The watermark's ${n} is damaged")
+    }
+    if is_blocked {
+        o.put(blocked(w, outputs, inputs))?
+    } else {
+        let turned: Vec<f32> = Vec.with_capacity(inputs * outputs)
+        for i in 0..inputs {
+            for x in 0..outputs { turned.push(w[(x * inputs + i) * kernel]) }
+        }
+        o.put(turned)?
+    }
+    o.put(t.f32("${n}.bias")?)?
+}
+
+pub fn pack(t: witness.speech.voice.conds.Tensors, mut o: witness.get.file.Out) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed, witness.speech.voice.conds.CondsError }
+{
+    o.begin("perth", "f32", [FLOATS])
+    o.put(witness.speech.watermark.numbers())?
+    o.put(witness.get.file.table(witness.get.tables.TWIDDLES, 2048))?
+    o.put(t.f32("ap.spectrogram.window")?)?
+    for i in 0..7 { layer(t, mut o, "encoder.layers.${i}.conv")? }
+}
+
+pub fn detector(t: witness.speech.voice.conds.Tensors, mut o: witness.get.file.Out) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed, witness.speech.voice.conds.CondsError }
+{
+    o.begin("detector", "f32", [6985734])
+    for branch in ["slow", "normal", "fast"] {
+        let i = 0u64
+        while t.has("decoder.${branch}_layers.${i}.conv.bias") {
+            layer(t, mut o, "decoder.${branch}_layers.${i}.conv")?
+            i += 1
+        }
+    }
+}

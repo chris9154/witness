@@ -1,0 +1,84 @@
+namespace witness.kernels
+
+fn t3b_four(mut k: Kernel, table: Ptr, n: V) -> V {
+    let row = t3m_line(mut k, table, n, 1024)
+    k.to(F32.by(4), k.at_many(row, k.times(k.me(), 4), 4))
+}
+
+fn t3b_embed(can: Can, name: str, weight: Type) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (x, cond, text, text_emb, text_pos, speech_emb, speech_pos) = (
+        k.arg(F32),
+        k.table(F32),
+        k.table(I32),
+        k.table(weight),
+        k.table(weight),
+        k.table(weight),
+        k.table(weight),
+    )
+    let (n, row_len) = (k.arg_i32(), k.arg_i32())
+    let token = k.group_x()
+    let none = k.constant(F32.by(4), 0.0)
+    let v = k.var(none)
+    k.when_else(k.lt(token, k.i(T3B_VOICE_POSITIONS)), { k =>
+        k.set(v, t3b_four(mut k, cond, token))
+    }) { k =>
+        k.when(k.lt(token, n)) { k =>
+            let (row, pos) = t3b_place(mut k, token, row_len)
+            let i = k.plus(pos, -T3B_VOICE_POSITIONS)
+            k.when_else(k.ge(i, k.plus(row_len, -2)), { k =>
+                let e = t3b_four(mut k, speech_emb, k.i(T3M_BOS))
+                k.set(v, k.add(e, t3b_four(mut k, speech_pos, k.i(0))))
+            }) { k =>
+                let e = t3b_four(mut k, text_emb, k.at(text, i))
+                k.set(v, k.add(k.pick(k.eq(row, k.i(0)), e, none), t3b_four(mut k, text_pos, i)))
+            }
+        }
+    }
+    k.put(x, k.times(k.add(k.times(token, 256), k.me()), 4), k.get(v))
+    k.done()
+}
+
+fn t3b_many_embed(can: Can, name: str, form: T3mForm) -> Program {
+    let w = form.weight
+    let k = Kernel.new(can, name, 256)
+    let (x, tokens, cond, text_emb, text_pos, speech_emb, speech_pos) =
+        (k.arg(F32), k.table(I32), k.table(F32), k.table(w), k.table(w), k.table(w), k.table(w))
+    let token = k.group_x()
+    let three = k.at_many(tokens, k.times(token, 3), 3)
+    let (row, pos, what) = (k.part(three, 0), k.part(three, 1), k.part(three, 2))
+    let none = k.constant(F32.by(4), 0.0)
+    let v = k.var(none)
+    k.when(k.ge(row, k.i(0))) { k =>
+        k.when_else(k.eq(what, k.i(-3)), { k => k.set(v, t3b_four(mut k, cond, pos)) }) { k =>
+            k.when_else(k.eq(what, k.i(-1)), { k =>
+                let e = t3b_four(mut k, speech_emb, k.i(T3M_BOS))
+                k.set(v, k.add(e, t3b_four(mut k, speech_pos, k.i(0))))
+            }) { k =>
+                let e = t3b_four(mut k, text_emb, k.max(what, k.i(0)))
+                k.set(
+                    v,
+                    k.add(
+                        k.pick(k.eq(what, k.i(-2)), none, e),
+                        t3b_four(mut k, text_pos, k.plus(pos, -T3B_VOICE_POSITIONS)),
+                    ),
+                )
+            }
+        }
+    }
+    k.put(x, k.times(k.add(k.times(token, 256), k.me()), 4), k.get(v))
+    k.done()
+}
+
+fn t3b_begin(can: Can, name: str, weight: Type) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let c = t3b_job(mut k, weight, true)
+    let (rope, freq) = (k.arg(F32), k.table(F32))
+    let i = k.add(k.times(k.group_x(), 256), k.me())
+    k.when(k.lt(i, k.times(c.cap, 32))) { k => t3m_turn(mut k, rope, freq, i) }
+    k.when(k.lt(i, k.i(T3_VOCAB))) { k =>
+        k.put(c.seen, i, k.pick(k.eq(i, k.i(T3M_BOS)), k.i(1), k.i(0)))
+    }
+    k.when(k.lt(i, k.i(128))) { k => k.put(c.state, i, k.i(0)) }
+    k.done()
+}

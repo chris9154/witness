@@ -1,0 +1,207 @@
+namespace witness.kernels
+
+fn t3_group_max(mut k: Kernel, spots: Ptr, v: V) -> V {
+    let m = k.max32(v)
+    k.when(k.eq(k.lane(), k.i(0))) { k => k.put(spots, k.team(), m) }
+    k.wait()
+    let r = k.at(spots, k.i(0))
+    for i in 1i32..16 {
+        let o = k.at(spots, k.i(i))
+        r = k.max(r, o)
+    }
+    k.wait()
+    r
+}
+
+priv fn t3_group_sum(mut k: Kernel, spots: Ptr, v: V) -> V {
+    let m = k.sum32(v)
+    k.when(k.eq(k.lane(), k.i(0))) { k => k.put(spots, k.team(), m) }
+    k.wait()
+    let all = [k.at(spots, k.i(i)) for i in 0i32..16]
+    for half in [8u64, 4, 2, 1] { all = [k.add(all[i], all[i + half]) for i in 0..half] }
+    k.wait()
+    all[0]
+}
+
+fn t3_can_be_drawn(mut k: Kernel, per_sum: V) -> V {
+    k.lt(k.sub(k.same_bits(U32, per_sum), k.u(1)), k.u(0x7f7fffff))
+}
+
+fn t3_inverse(mut k: Kernel, spots: Ptr, e: [V], kept: [V]) -> V {
+    let sum = k.f(0.0)
+    for i in 0..17 { sum = k.pick(kept[i], k.add(sum, e[i]), sum) }
+    let all = t3_group_sum(mut k, spots, sum)
+    k.div(k.f(1.0), all)
+}
+
+fn t3_share(mut k: Kernel, from: Ptr) -> (Vec<V>, Vec<V>, Vec<V>) {
+    let me = k.me()
+    let two = k.lt(me, k.i(2))
+    let ids: Vec<V> = []
+    let z: Vec<V> = []
+    for m in 0i32..4 {
+        let at = k.times(k.plus(me, m * 512), 4)
+        let v = k.at_many(from, at, 4)
+        for j in 0u32..4 {
+            ids.push(k.plus(at, j.to_i32()))
+            z.push(k.part(v, j))
+        }
+    }
+    let end = k.plus(me, 8192)
+    ids.push(end)
+    let last = k.at(from, k.min(end, k.i(T3_VOCAB - 1)))
+    let least = t3_least(mut k)
+    z.push(k.pick(two, last, least))
+    let has = [k.yes() for _ in 0..16]
+    has.push(two)
+    (ids, z, has)
+}
+
+fn t3_sample(can: Can, name: str, w: Weights) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let c = t3_job(mut k, w, true)
+    let close = if w is .Words { k.arg_f32() } else { k.f(0.0) }
+    t3_draw(mut k, c, w, close)
+    k.done()
+}
+
+struct T3Softmax {
+    top: V,
+    exponentials: Vec<V>,
+    per_sum: V,
+    chances: Vec<V>,
+    cut: V,
+}
+
+@derive(Copy)
+struct T3Best {
+    score: V,
+    token: V,
+    second_score: V,
+    near_cut: V,
+}
+
+fn t3_softmax(mut k: Kernel, spots: Ptr, logits: [V], exist: [V], min_p: V) -> T3Softmax {
+    let top = t3_least(mut k)
+    for logit in logits { top = k.max(top, logit) }
+    top = t3_group_max(mut k, spots, top)
+    let exponentials = [k.exp_native(k.sub(logit, top)) for logit in logits]
+    let per_sum = t3_inverse(mut k, spots, exponentials.view_of(), exist)
+    let chances = [k.mul(e, per_sum) for e in exponentials]
+    let highest = k.f(0.0)
+    for chance in chances { highest = k.max(highest, chance) }
+    let cut = k.mul(min_p, t3_group_max(mut k, spots, highest))
+    T3Softmax { top: top, exponentials: exponentials, per_sum: per_sum, chances: chances, cut: cut }
+}
+
+fn t3_draw(mut k: Kernel, c: T3, w: Weights, close: V) -> () {
+    let spots = k.shared(F32, 16)
+    let me = k.me()
+    let counts_close = w is .Words
+    let dropped = k.var(k.u(0))
+    let stays = k.shared(U32, T3_SCAN_BLOCKS * 256)
+    let sums = k.shared(F32, 512)
+    let steps = k.shared(F32, T3_SCAN_STEPS * 64)
+    k.when(k.gt(c.tail, k.f(0.0))) { k => t3_top_p(mut k, c, spots, stays, sums, steps, dropped) }
+    let (ids, logits, exist) = t3_share(mut k, c.z)
+    let p = t3_softmax(mut k, spots, logits.view_of(), exist.view_of(), c.min_p)
+    let gone = k.get(dropped)
+    let kept = [
+        k.both(
+            k.both(exist[i], k.isnt(k.lt(p.chances[i], p.cut))),
+            k.eq(k.and(gone, k.u(1u32 << i.to_u32())), k.u(0)),
+        )
+        for i in 0..17
+    ]
+    let per_kept = t3_inverse(mut k, spots, p.exponentials.view_of(), kept.view_of())
+    let offset = k.to(U64, k.times(k.same_bits(U32, c.step), 4))
+    let scores: Vec<V> = []
+    for i in 0..17 {
+        let noise = k.exponential(c.seed, offset, k.same_bits(U32, ids[i]))
+        scores.push(k.div(k.mul(p.exponentials[i], per_kept), noise))
+    }
+    let best = t3_best_of_thread(mut k, ids.view_of(), scores.view_of(), kept.view_of())
+    if counts_close { best = t3_near_cut(mut k, best, ids, scores, exist, p, close) }
+    let winning_score = t3_group_max(mut k, spots, best.score)
+    let token = t3_first_winner(mut k, spots, best, winning_score)
+    let is_close = if counts_close {
+        t3_is_close(mut k, spots, best, winning_score, token, close)
+    } else {
+        k.no()
+    }
+    k.wait_all()
+    k.when(k.lt(me, k.i(256))) { k => t3_next_input(mut k, c, token) }
+    k.when(k.eq(me, k.i(0))) { k =>
+        k.put(c.tokens, c.step, token)
+        k.put(c.seen, token, k.i(1))
+        k.put(c.state, k.i(T3_NEXT_STEP), k.plus(c.step, 1))
+        k.when(k.eq(token, k.i(T3_EOS))) { k => k.put(c.state, k.i(T3_STOPPED), k.i(T3_HAS_ENDED)) }
+        k.when(k.isnt(t3_can_be_drawn(mut k, per_kept))) { k =>
+            k.put(c.state, k.i(T3_STOPPED), k.i(T3_HAS_FAILED))
+        }
+        if counts_close { k.when(is_close) { k => t3_note_close(mut k, c.state, c.step) } }
+    }
+}
+
+priv fn t3_best_of_thread(mut k: Kernel, tokens: [V], scores: [V], kept: [V]) -> T3Best {
+    let (best, second, token) = (k.f(-1.0), k.f(-1.0), k.i(0))
+    for i in 0..tokens.len() {
+        let better = k.both(kept[i], k.gt(scores[i], best))
+        second = k.pick(better, best, k.pick(kept[i], k.max(second, scores[i]), second))
+        best = k.pick(better, scores[i], best)
+        token = k.pick(better, tokens[i], token)
+    }
+    T3Best { score: best, token: token, second_score: second, near_cut: k.no() }
+}
+
+priv fn t3_near_cut(
+    mut k: Kernel,
+    best: T3Best,
+    tokens: Vec<V>,
+    scores: Vec<V>,
+    exist: Vec<V>,
+    p: T3Softmax,
+    close: V,
+) -> T3Best {
+    let (second, near_cut) = (best.second_score, best.near_cut)
+    for i in 0..tokens.len() {
+        let chance = p.chances[i]
+        let just_below = k.both(k.lt(chance, p.cut), k.ge(chance, k.mul(p.cut, close)))
+        second = k.pick(k.both(exist[i], just_below), k.max(second, scores[i]), second)
+        let is_best = k.both(exist[i], k.eq(tokens[i], best.token))
+        let just_above = k.both(k.ge(chance, p.cut), k.lt(k.mul(chance, close), p.cut))
+        near_cut = k.either(near_cut, k.both(is_best, just_above))
+    }
+    T3Best { second_score: second, near_cut: near_cut, ..best }
+}
+
+fn t3_first_winner(mut k: Kernel, spots: Ptr, best: T3Best, winning_score: V) -> V {
+    let wins = k.eq(best.score, winning_score)
+    let negated = k.pick(wins, k.neg(k.to(F32, best.token)), k.f(-1000000000.0))
+    k.neg(k.to(I32, t3_group_max(mut k, spots, negated)))
+}
+
+fn t3_is_close(mut k: Kernel, spots: Ptr, best: T3Best, winning_score: V, token: V, close: V) -> V {
+    let has_winner = k.both(k.eq(best.score, winning_score), k.eq(best.token, token))
+    let next_of_winner = k.pick(best.near_cut, k.f(std.f32.INFINITY), best.second_score)
+    let next_of_others = k.max(best.score, best.second_score)
+    let next = t3_group_max(mut k, spots, k.pick(has_winner, next_of_winner, next_of_others))
+    k.both(k.ne(close, k.f(0.0)), k.ge(next, k.mul(close, winning_score)))
+}
+
+fn t3_note_close(mut k: Kernel, state: Ptr, step: V) -> () {
+    let n = k.at(state, k.i(T3_CLOSE))
+    k.when(k.lt(n, k.i(T3_MOST_CLOSE))) { k => k.put(state, k.plus(n, T3_CLOSE + 1), step) }
+    k.put(state, k.i(T3_CLOSE), k.plus(n, 1))
+}
+
+priv fn t3_next_input(mut k: Kernel, c: T3, token: V) -> () {
+    let at = k.times(k.me(), 4)
+    let emb = k.skip(c.speech_emb, k.times(token, T3_DIM))
+    let pos = k.skip(c.speech_pos, k.times(k.plus(c.step, 1), T3_DIM))
+    let a = k.to(F32.by(4), k.at_many(emb, at, 4))
+    let b = k.to(F32.by(4), k.at_many(pos, at, 4))
+    let v = k.add(a, b)
+    k.put(c.x, at, v)
+    k.put(c.x, k.plus(at, T3_DIM), v)
+}

@@ -1,0 +1,211 @@
+namespace witness.speech.flow
+
+priv fn same(a: Vec<u8>, b: Vec<u8>) -> bool {
+    std.bytes.cmp(a.view_of(), b.view_of()) == std.Ordering.Equal
+}
+
+priv fn mel_bytes(gpu: witness.device.Device, mel: Mel) -> Vec<u8>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let out: Vec<u8> = Vec.filled(320 * mel.frames, 0)
+    gpu.download(mut out.items.slice_mut(0, out.len()), mel.at)?
+    out
+}
+
+struct Scene { voice: Voice, tokens: Vec<i32> }
+
+priv fn scene(gpu: witness.device.Device, m: Flow, frames: u64) -> Scene
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let count = frames / 2
+    let of_voice = count / 3
+    let ids: Vec<i32> = [(i * 2741 % 6561).to_i32() for i in 0..count]
+    let mel: Vec<f32> = [(i * 37 % 101).to_f32() / 20.0 - 6.0 for i in 0..160 * of_voice]
+    let speaker: Vec<f32> = [(i * 53 % 97).to_f32() / 50.0 - 1.0 for i in 0..192]
+    Scene {
+        voice: load_voice(gpu, m, ids.view_of()[0..of_voice], mel.view_of(), speaker.view_of())?,
+        tokens: ids.view_of()[of_voice..count].to_vec(),
+    }
+}
+
+priv fn sentence_after(gpu: witness.device.Device, m: Flow, c: Scene, stop: u64) -> Vec<u8>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = begin_aside(gpu, m, c.voice, c.tokens.view_of(), 7, 40)?
+    gpu.sync()?
+    let (given, ended) = (0u64, false)
+    while given < stop && !ended {
+        if gpu.beside[0].busy() {
+            witness.os.Machine.sleep_us(LOOK_US)
+            continue
+        }
+        ended = a.go_on(gpu, m)?
+        given = given + 1
+    }
+    if ended { return mel_bytes(gpu, a.finish(gpu, m)?)? }
+    let (r, done) = a.take_in(gpu, m)?
+    assert !gpu.beside[0].busy() && done == given / LISTS
+    for i in done..r.steps() { step(gpu, m, r, i)? }
+    mel_bytes(gpu, end(gpu, m, r)?)?
+}
+
+priv fn whole_sentences(gpu: witness.device.Device, m: Flow, frames: u64) -> Vec<str>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let mark = gpu.mark()
+    let c = scene(gpu, m, frames)?
+    let inner = gpu.mark()
+    let want = mel_bytes(gpu, run(gpu, m, c.voice, c.tokens.view_of(), 7, 40)?)?
+    let wrong: Vec<str> = []
+    for stop in [0u64, 1, 2, 3, 14, 29, 30, 31] {
+        gpu.reset(inner)
+        if !same(sentence_after(gpu, m, c, stop)?, want) {
+            wrong.push("a sentence of ${frames} frames differs after ${stop} lists")
+        }
+    }
+    gpu.reset(mark)
+    wrong
+}
+
+priv fn sentences_beside() -> Vec<str>
+    needs { witness.device.Drivers, witness.os.Io, std.tasks.Tasks, std.sys.Env, std.sys.Stdio }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let p = witness.pack.open("${witness.os.places.models()}/flow.cbw")?
+    let data = p.read_f32(TENSOR)?
+    p.close()
+    let gpu = witness.device.start(734003200)?
+    defer gpu.deinit()
+    if gpu.beside.is_empty() {
+        std.sys.Stdio.eprintln("SKIPPED: no processor works beside this device")
+        return []
+    }
+    let weights = gpu.alloc(data.len() * 4)?
+    gpu.upload_f32(weights, data.view_of())?
+    let m = prepare(gpu, weights)?
+    if !m.has_helper() { return ["the flow has no helper"] }
+    scope {
+        let crew = fork {
+            std.tasks.parallel_for(gpu.helpers(), { i =>
+                gpu.worker_loop(i, witness.pack.ahead.none())
+            })
+        }
+        let wrong: Vec<str> = []
+        try {
+            for frames in [130u64, 1000] { wrong.append_move(whole_sentences(gpu, m, frames)?) }
+        } catch { witness.device.Error { msg, .. } => wrong.push(msg.clone()) }
+        gpu.stop_workers()
+        let _ = std.tasks.Task.join(move crew)
+        wrong
+    }
+}
+
+priv fn holds(wrong: Vec<str>) -> bool needs { std.sys.Stdio } {
+    for w in wrong { std.sys.Stdio.eprintln(w) }
+    wrong.is_empty()
+}
+
+@tag("models", "gpu")
+test "flow helper: sentence handed over" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["flow.cbw"]) { return () }
+            assert holds(sentences_beside()?)
+        }
+    }
+}
+
+priv fn taken() -> Vec<str>
+    needs { witness.device.Drivers, witness.os.Io, std.tasks.Tasks, std.sys.Env, std.sys.Stdio }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let p = witness.pack.open("${witness.os.places.models()}/flow.cbw")?
+    let data = p.read_f32(TENSOR)?
+    p.close()
+    let gpu = witness.device.start(2147483648)?
+    defer gpu.deinit()
+    if gpu.beside.is_empty() {
+        std.sys.Stdio.eprintln("SKIPPED: no processor works beside this device")
+        return []
+    }
+    let weights = gpu.alloc(data.len() * 4)?
+    gpu.upload_f32(weights, data.view_of())?
+    let m = prepare(gpu, weights, fast())?
+    let of_voice = witness.device.expect.PROMPT_TOKENS
+    if !m.can_take(2 * of_voice) { return ["the flow has no company"] }
+    let ids: Vec<i32> = [(i * 2741 % 6561).to_i32() for i in 0..of_voice]
+    let mel: Vec<f32> = [(i * 37 % 101).to_f32() / 20.0 - 6.0 for i in 0..160 * of_voice]
+    let speaker: Vec<f32> = [(i * 53 % 97).to_f32() / 50.0 - 1.0 for i in 0..192]
+    let plain = load_voice(gpu, m, ids.view_of(), mel.view_of(), speaker.view_of())?
+    let want = keep(gpu, m, plain)?
+    gpu.sync()?
+    let n = m.way.stored_bytes(want.kept.tiles)
+    let right: Vec<u8> = Vec.filled(n, 0)
+    gpu.download(mut right.items.slice_mut(0, n), want.kept.at)?
+    let wrong: Vec<str> = []
+    scope {
+        let crew = fork {
+            std.tasks.parallel_for(gpu.helpers(), { i =>
+                gpu.worker_loop(i, witness.pack.ahead.none())
+            })
+        }
+        try {
+            for (steps, lists) in [(5u64, 0u64), (0, 0), (0, 2), (1, 0), (3, 3)] {
+                let mark = gpu.mark()
+                let t = begin_taking(gpu, m, plain)?
+                let took = gpu.mark() - mark
+                while t.count.steps < steps || t.count.steps == steps && t.count.lists < lists {
+                    let end = t.go_on(gpu, m)?
+                    if end { break }
+                    witness.os.Machine.sleep_us(200)
+                }
+                let (v, _) = t.end(gpu, m)?
+                gpu.sync()?
+                if gpu.beside[0].busy() {
+                    wrong.push("the processor still works after the handover")
+                }
+                let got: Vec<u8> = Vec.filled(n, 0)
+                gpu.download(mut got.items.slice_mut(0, n), v.kept.at)?
+                if took - n > m.way.voice_run_bytes(2 * of_voice, true) {
+                    wrong.push("it took more memory than it said")
+                }
+                if !same(got, right) {
+                    wrong.push(
+                        "after ${steps} steps and ${lists} lists of the processor the voice differs",
+                    )
+                }
+                gpu.reset(mark)
+            }
+        } catch { witness.device.Error { msg, .. } => wrong.push("${msg}") }
+        gpu.stop_workers()
+        let _ = std.tasks.Task.join(move crew)
+    }
+    wrong
+}
+
+@tag("models", "gpu")
+test "flow helper: voice handed over" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["flow.cbw"]) { return () }
+            assert holds(taken()?)
+        }
+    }
+}
+
+test "flow helper: finished steps" {
+    let c = ListCount {}
+    c.finish_list(LISTS)
+    assert c.steps == 0 && c.lists == 0
+    for _ in 0..5 {
+        c.running = true
+        c.finish_list(LISTS)
+    }
+    assert c.steps == 1 && c.lists == 2 && !c.running
+}

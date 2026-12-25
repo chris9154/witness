@@ -1,0 +1,289 @@
+namespace witness.cpu.voice
+
+priv const PACKED_ROWS: u64 = 131072
+priv const PACKED_COLUMNS: u64 = 1441792
+
+fn packed_fits(rows: u64, k: u64) -> bool {
+    parts(rows, 16) * k * 64 <= PACKED_COLUMNS - PACKED_ROWS
+        && k * 128 <= witness.cpu.kernels.ROOM_BYTES - PACKED_COLUMNS
+}
+
+fn rows_of(a: witness.cpu.raw.Words) -> u64 {
+    let inputs = a.int(10)
+    std.num.clamp((PACKED_COLUMNS - PACKED_ROWS) / 4 / inputs / 16 * 16, 16, 256)
+}
+
+fn columns_of(a: witness.cpu.raw.Words) -> u64 {
+    let columns = a.int(9)
+    if columns >= 2048 { COLUMNS_IN_A_UNIT } else { COLUMNS_IN_A_UNIT / 2 }
+}
+
+fn product(a: witness.cpu.raw.Words, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let output = a.ptr(0)
+    let left = a.ptr(2)
+    let right = a.ptr(4)
+    let bias = a.ptr(6)
+    let left_batch = a.int(17)
+    let right_batch = a.int(18)
+    let output_batch = a.int(19)
+    let unroll = a.int(20)
+    let (m, n, k) = (a.int(8), a.int(9), a.int(10))
+    let (wide, high) = (columns_of(a), rows_of(a))
+    let (across, down) = (parts(n, wide), parts(m, high))
+    let batch = unit / (across * down)
+    let row = unit % down * high
+    let column = unit / down % across * wide
+    let rows = std.num.min(m - row, high)
+    assert packed_fits(rows, k)
+    let (ai, ak, bk, bj, oi, oj) =
+        (a.int(11), a.int(12), a.int(13), a.int(14), a.int(15), a.int(16))
+    write(room + PACKED_ROWS, parts(rows, 16) * k * 16)
+        .read(left + (batch * left_batch + row * ai) * 4, (rows - 1) * ai + (k - 1) * ak + 1)
+        .run(witness.cpu.raw.Raw.entry(rows_body, b"\0", NOTHING), [rows, k, ai, ak])
+    for j in 0..parts(std.num.min(n - column, wide), 32) {
+        let j = column + j * 32
+        let some = std.num.min(n - j, 32)
+        write(room + PACKED_COLUMNS, k * 32)
+            .read(right + (batch * right_batch + j * bj) * 4, (k - 1) * bk + (some - 1) * bj + 1)
+            .run(witness.cpu.raw.Raw.entry(columns_body, b"\0", NOTHING), [k, some, bk, bj])
+        witness.cpu.product.product(
+            room,
+            room + PACKED_COLUMNS,
+            room + PACKED_ROWS,
+            16,
+            16 * k,
+            parts(rows, 16),
+            witness.cpu.product.order(k, j, unroll),
+        )
+        let to = output + (batch * output_batch + row * oi + j * oj) * 4
+        write(to, (rows - 1) * oi + (some - 1) * oj + 1)
+            .read(room, rows * 32)
+            .read_span(if bias == 0 { none() } else { span(bias + j * 4, some) })
+            .run(witness.cpu.raw.Raw.entry(put_body, b"\0", NOTHING), [rows, some, oi, oj, 0])
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn square(mut out: [f32], to: u64, step: u64, x: [f32], from: u64, apart: u64) -> () {
+    let v: [[f32; 4]; 4] = [[0.0; 4]; 4]
+    for r in 0..4 { v[r] = std.simd.f32x4.load_slice(x, from + r * apart).to_array() }
+    for i in 0..4 {
+        std.simd.f32x4.from_array([v[0][i], v[1][i], v[2][i], v[3][i]]).store_slice(
+            mut out, to + i * step
+        )
+    }
+}
+
+@overflow(wrap)
+fn rows_body(mut out: [f32], a: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (rows, k, ai, ak) = (p[0], p[1], p[2], p[3])
+    for g in 0..parts(rows, 4) {
+        let (first, n) = (g * 4, std.num.min(rows - g * 4, 4))
+        let to = first / 16 * 16 * k + first % 16
+        let i = 0u64
+        if n == 4 && ak == 1 {
+            while i + 4 <= k {
+                square(mut out, to + i * 16, 16, a, first * ai + i, ai)
+                i = i + 4
+            }
+        }
+        while i < k {
+            for r in 0..4 {
+                out[to + i * 16 + r] = if r < n { a[(first + r) * ai + i * ak] } else { 0.0 }
+            }
+            i = i + 1
+        }
+    }
+    for g in parts(rows, 4)..parts(rows, 16) * 4 {
+        for i in 0..k {
+            for r in 0..4 { out[g / 4 * 16 * k + g % 4 * 4 + i * 16 + r] = 0.0 }
+        }
+    }
+}
+
+@overflow(wrap)
+fn columns_body(mut out: [f32], b: [f32], a: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (n, some, bk, bj) = (p[0], p[1], p[2], p[3])
+    if some == 32 && bj == 1 {
+        for k in 0..n {
+            for l in [0u64, 8, 16, 24] { at(b, k * bk + l).store_slice(mut out, k * 32 + l) }
+        }
+        return
+    }
+    let whole = if bk == 1 { some / 4 * 4 } else { 0 }
+    let (done, l) = (n / 4 * 4, 0u64)
+    while l < whole {
+        let k = 0u64
+        while k < done {
+            square(mut out, k * 32 + l, 32, b, k + l * bj, bj)
+            k = k + 4
+        }
+        l = l + 4
+    }
+    for k in 0..n {
+        for l in (if k < done { whole } else { 0 })..32 {
+            out[k * 32 + l] = if l < some { b[k * bk + l * bj] } else { 0.0 }
+        }
+    }
+}
+
+@overflow(wrap)
+fn put_body(mut out: [f32], v: [f32], bias: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let bias_by_row = p[4]
+    let (rows, some, oi, oj) = (p[0], p[1], p[2], p[3])
+    let whole = if oj == 1 { some / 8 * 8 } else { 0 }
+    for r in 0..rows {
+        let l = 0u64
+        while l < whole {
+            let x = at(v, r * 32 + l)
+            (if bias.len() == 0 {
+                x
+            } else if bias_by_row == 0 {
+                x + at(bias, l)
+            } else {
+                x + c(bias[r])
+            }).store_slice(mut out, r * oi + l)
+            l = l + 8
+        }
+        while l < some {
+            let x = v[r * 32 + l]
+            out[r * oi + l * oj] = if bias.len() == 0 {
+                x
+            } else {
+                x + bias[if bias_by_row == 0 { l } else { r }]
+            }
+            l = l + 1
+        }
+    }
+}
+
+fn conv(a: witness.cpu.raw.Words, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let output = a.ptr(0)
+    let input = a.ptr(2)
+    let weights = a.ptr(4)
+    let bias = a.ptr(6)
+    let stride_high = a.int(13)
+    let stride_wide = a.int(14)
+    let pad_high = a.int(15)
+    let pad_wide = a.int(16)
+    let spread_wide = a.int(17)
+    let out_wide = a.int(20)
+    let row_stride = a.int(21)
+    let column_stride = a.int(22)
+    let valid_wide = a.int(23)
+    let (channels, high, wide, kh, kw) = (a.int(8), a.int(9), a.int(10), a.int(11), a.int(12))
+    let k = channels * kh * kw
+    let (outputs, n) = (a.int(18), a.int(19) * out_wide)
+    let down = parts(outputs, MOST_ROWS_IN_A_UNIT)
+    let row = unit % down * MOST_ROWS_IN_A_UNIT
+    let column = unit / down * COLUMNS_IN_A_UNIT
+    let rows = std.num.min(outputs - row, MOST_ROWS_IN_A_UNIT)
+    assert packed_fits(rows, k)
+    write(room + PACKED_ROWS, parts(rows, 16) * k * 16)
+        .read(weights + row * k * 4, rows * k)
+        .run(witness.cpu.raw.Raw.entry(rows_body, b"\0", NOTHING), [rows, k, k, 1])
+    for j in 0..parts(std.num.min(n - column, COLUMNS_IN_A_UNIT), 32) {
+        let j = column + j * 32
+        let some = std.num.min(n - j, 32)
+        write(room + PACKED_COLUMNS, k * 32)
+            .read(input, channels * high * wide)
+            .run(witness.cpu.raw.Raw.entry(taps_body, b"\0", NOTHING), [
+                channels, high, wide, kh, kw, stride_high, stride_wide, pad_high, pad_wide,
+                spread_wide, out_wide, valid_wide, j, some,
+            ])
+        witness.cpu.product.product(
+            room,
+            room + PACKED_COLUMNS,
+            room + PACKED_ROWS,
+            16,
+            16 * k,
+            parts(rows, 16),
+            witness.cpu.product.order(k, j, 8),
+        )
+        let to = output + (row * row_stride + j * column_stride) * 4
+        write(to, (rows - 1) * row_stride + (some - 1) * column_stride + 1)
+            .read(room, rows * 32)
+            .read_span(if bias == 0 { none() } else { span(bias + row * 4, rows) })
+            .run(witness.cpu.raw.Raw.entry(put_body, b"\0", NOTHING), [
+                rows, some, row_stride, column_stride, 1,
+            ])
+    }
+}
+
+@overflow(wrap)
+fn taps_body(mut out: [f32], x: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (stride_high, stride_wide, pad_high, pad_wide, spread_wide) = (p[5], p[6], p[7], p[8], p[9])
+    let (channels, high, wide, kh, kw) = (p[0], p[1], p[2], p[3], p[4])
+    let (line, valid, first, some) = (p[10], p[11], p[12], p[13])
+    let taps = kh * kw
+    let plane = high * wide
+    for t in 0..taps {
+        let where: [u64; 32] = [OUTSIDE_THE_INPUT; 32]
+        let run = true
+        for l in 0..32 {
+            let h = (first + l) / line * stride_high - pad_high + t / kw
+            let i = (first + l) % line * stride_wide - pad_wide + t % kw * spread_wide
+            if l < some && h < high && i < valid { where[l] = h * wide + i }
+            if where[l] == OUTSIDE_THE_INPUT || where[l] != where[0] + l { run = false }
+        }
+        if run {
+            for ch in 0..channels {
+                for l in [0u64, 8, 16, 24] {
+                    at(x, ch * plane + where[0] + l).store_slice(mut out, (ch * taps + t) * 32 + l)
+                }
+            }
+        } else {
+            for ch in 0..channels {
+                for l in 0..32 {
+                    out[(ch * taps + t) * 32 + l] = if where[l] != OUTSIDE_THE_INPUT {
+                        x[ch * plane + where[l]]
+                    } else {
+                        0.0
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv const OUTSIDE_THE_INPUT: u64 = std.u64.MAX
+
+@overflow(wrap)
+fn fsmn_body(mut out: [f32], x: [f32], w: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (first, valid, n) = (p[0], p[1], p[2])
+    let i = 0u64
+    while i < n {
+        let v: [f32; 256] = [0.0; 256]
+        for l in [0u64, 4] {
+            for k in 0..7 { square(mut v, k * 32 + l, 8, w, (i + l) * 31 + k * 4, 31) }
+        }
+        for l in 0..8 {
+            for k in 28..31 { v[k * 8 + l] = w[(i + l) * 31 + k] }
+        }
+        for r in 0..out.len() / n {
+            let t = first + r
+            if t >= valid {
+                c(0.0).store_slice(mut out, r * n + i)
+                continue
+            }
+            let s = c(0.0)
+            for k in 0..31 {
+                s = fma(
+                    at(v, k * 8),
+                    if t + k >= 15 && t + k - 15 < valid {
+                        at(x, (t + k - 15) * n + i)
+                    } else {
+                        c(0.0)
+                    },
+                    s,
+                )
+            }
+            (s + at(x, t * n + i)).store_slice(mut out, r * n + i)
+        }
+        i = i + 8
+    }
+}

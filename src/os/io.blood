@@ -1,0 +1,119 @@
+namespace witness.os
+
+pub shareable extern service Io {
+    @target(os: "linux", os: "macos") fn posix_open(path: std.ffi.CStr, flags: i32) -> i32 = "open"
+    @target(os: "linux", os: "macos") fn posix_close(fd: i32) -> i32 = "close"
+    @target(os: "linux", os: "macos")
+    fn posix_lseek(fd: i32, offset: i64, whence: i32) -> i64 = "lseek"
+    @target(os: "linux", os: "macos")
+    fn posix_pread(fd: i32, to: u64, bytes: std.ffi.CSize, offset: i64) -> i64 = "pread"
+
+    @target(os: "windows")
+    fn create_file(
+        @ptr path: [u16],
+        access: u32,
+        share: u32,
+        security: u64,
+        creation: u32,
+        attributes: u32,
+        template: u64,
+    ) -> u64 = "CreateFileW"
+    @target(os: "windows") fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    @target(os: "windows")
+    fn get_file_size(file: u64, @ptr mut bytes: [u64]) -> i32 = "GetFileSizeEx"
+    @target(os: "windows")
+    fn read_file(
+        file: u64,
+        to: u64,
+        bytes: u32,
+        @ptr mut count: [u32],
+        @ptr mut overlapped: [u64],
+    ) -> i32 = "ReadFile"
+    @target(os: "windows") fn get_last_error() -> u32 = "GetLastError"
+
+    fn address_of_u8(@ptr mut a: [u8], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+    fn address_of_f32(@ptr mut a: [f32], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+    fn address_of_i32(@ptr mut a: [i32], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+}
+
+priv const FROM_END: i32 = 2
+
+pub fn Io.open(path: std.ffi.CStr, flags: i32) -> i32 needs { Io } {
+    if std.os.target() is .Windows {
+        let name = witness.os.wide(path)
+        witness.os.descriptor(Io.create_file(
+            name.view_of(),
+            witness.os.access_rights(flags),
+            witness.os.SHARE_EVERYTHING,
+            0,
+            witness.os.creation(flags),
+            witness.os.FILE_ATTRIBUTE_NORMAL,
+            0,
+        ))
+    } else {
+        Io.posix_open(path, flags)
+    }
+}
+
+pub fn Io.close(fd: i32) -> i32 needs { Io } {
+    if std.os.target() is .Windows {
+        Io.close_handle(witness.os.handle(fd)) - 1
+    } else {
+        Io.posix_close(fd)
+    }
+}
+
+pub fn Io.lseek(fd: i32, offset: i64, whence: i32) -> i64 needs { Io } {
+    if std.os.target() is .Windows {
+        let size = [0u64]
+        if whence != FROM_END || Io.get_file_size(witness.os.handle(fd), mut size) == 0 {
+            -1
+        } else {
+            size[0].to_i64() + offset
+        }
+    } else {
+        Io.posix_lseek(fd, offset, whence)
+    }
+}
+
+pub fn Io.pread(fd: i32, to: u64, bytes: std.ffi.CSize, offset: i64) -> i64 needs { Io } {
+    if std.os.target() is .Windows {
+        let file = witness.os.handle(fd)
+        witness.os.read_in_pieces(
+            bytes.to_u64(),
+            offset,
+            { (done: u64, piece: u32, mut count: [u32], mut overlapped: [u64]) -> bool =>
+                read_piece(file, to + done, piece, mut count, mut overlapped)
+            },
+            { => last_error() },
+        )
+    } else {
+        Io.posix_pread(fd, to, bytes, offset)
+    }
+}
+
+pub fn Io.pread_u8(fd: i32, mut to: [u8], bytes: std.ffi.CSize, offset: i64) -> i64 needs { Io } {
+    Io.pread(fd, Io.address_of_u8(mut to, 0, std.ffi.CSize.from_u64(0)), bytes, offset)
+}
+
+pub fn Io.pread_f32(fd: i32, mut to: [f32], bytes: std.ffi.CSize, offset: i64) -> i64 needs { Io } {
+    Io.pread(fd, Io.address_of_f32(mut to, 0, std.ffi.CSize.from_u64(0)), bytes, offset)
+}
+
+pub fn Io.pread_i32(fd: i32, mut to: [i32], bytes: std.ffi.CSize, offset: i64) -> i64 needs { Io } {
+    Io.pread(fd, Io.address_of_i32(mut to, 0, std.ffi.CSize.from_u64(0)), bytes, offset)
+}
+
+priv fn read_piece(file: u64, to: u64, bytes: u32, mut count: [u32], mut overlapped: [u64]) -> bool
+    needs { Io }
+{
+    if std.os.target() is .Windows {
+        Io.read_file(file, to, bytes, mut count, mut overlapped) != 0
+    } else {
+        false
+    }
+}
+
+priv fn last_error() -> u32 needs { Io } {
+    if std.os.target() is .Windows { Io.get_last_error() } else { 0 }
+}

@@ -1,0 +1,210 @@
+namespace witness.vulkan
+
+priv const GROUPS: u32 = 5
+priv const ACCEPTANCE_VERSION: u32 = 1
+
+pub fn questions(can: witness.kernels.Can) -> str {
+    let all = std.bytes.Bytes.new()
+    for name in witness.kernels.DEVICE_CHECKS {
+        if witness.kernels.device_check_kernel(name, can) is .Some(p) {
+            for w in p.words { all.push_u32_le(w) }
+        }
+    }
+    for name in witness.kernels.MATH_CHECKS {
+        if witness.kernels.kernel("math", name, can, 0) is .Some(p) {
+            for w in p.words { all.push_u32_le(w) }
+        }
+    }
+    for w in witness.kernels.constants() { all.push_u32_le(w) }
+    for w in INPUTS { all.push_u32_le(w) }
+    for (_, want) in NUMBERS { all.push_u32_le(want) }
+    for i in 0..CHECK_THREADS { all.push_u32_le(std.f32.to_bits(number_at(i))) }
+    for checks in [witness.kernels.math_checks(), witness.kernels.math_rsqrt_checks()] {
+        for (name, first) in checks {
+            all.push_str(name)
+            all.push_u32_le(first)
+        }
+    }
+    for n in [
+        GROUPS,
+        witness.kernels.NEIGHBOUR_THREADS,
+        witness.kernels.NEIGHBOUR_ROWS,
+        witness.kernels.CHECK_GROUPS,
+        witness.kernels.CHECK_RIGHT,
+        ACCEPTANCE_VERSION,
+    ] {
+        all.push_u32_le(n)
+    }
+    witness.device.guard.sha256_hex(all.view_of())
+}
+
+pub fn note_of(asked: str, exp2: bool, rsqrt: bool) -> str {
+    "right ${asked}\nown exp2 ${if exp2 { "yes" } else { "no" }}, rsqrt ${if rsqrt { "yes" } else { "no" }}\n"
+}
+
+priv fn number_at(i: u64) -> f32 { ((i * 2654435761u64 >> 7) % 1000).to_f64().to_f32() }
+
+priv fn neighbours_wrong(got: [f32]) -> str {
+    let names = ["sums", "maxima", "the first one", "the other one", "one of 8", "one of 16"]
+    for i in 0..(witness.kernels.NEIGHBOUR_THREADS * GROUPS).to_u64() {
+        let first = i / 32 * 32
+        let (sum, most) = (0.0f32, 0.0f32)
+        for j in first..first + 32 {
+            sum = sum + number_at(j)
+            most = std.num.max(most, number_at(j))
+        }
+        let want = [
+            sum,
+            most,
+            number_at(first),
+            number_at(i ^ 4),
+            number_at(i / 8 * 8 + 3),
+            number_at(i / 16 * 16 + 5),
+        ]
+        for r in 0..want.len() {
+            let v = got[i * witness.kernels.NEIGHBOUR_ROWS.to_u64() + r]
+            if v != want[r] {
+                return "32 neighbours: ${names[r]} at thread ${i}, ${v} and not ${want[r]}"
+            }
+        }
+    }
+    ""
+}
+
+priv const NUMBERS: [(str, u32); 9] = [
+    ("1 / 3", 0x3eaaaaab),
+    ("the root of 2", 0x3fb504f3),
+    ("exp 1", 0x402df854),
+    ("sin 1", 0x3f576aa4),
+    ("log 3", 0x3f8c9f54),
+    ("a fused multiply-add", 0x33800000),
+    (SMALL_NUMBER, 0x00000400),
+    ("a half", 0x3f000000),
+    ("a tie", 0x3f800000),
+]
+
+priv const SMALL_NUMBER: str = "a small number"
+
+priv const INPUTS: [u32; 9] = [
+    0x3f800000, 0x40400000, 0x40000000, 0x3f800800, 0xbf801000, 0x00000800, 0x3f000000, 0x33800000,
+    0x00003800,
+]
+
+pub fn check_card(gpu: Gpu, can: witness.kernels.Can) -> str
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let mark = gpu.arena.mark()
+    defer gpu.arena.reset(mark)
+    let memory = CheckMemory {
+        input: gpu.arena.alloc(4 * CHECK_THREADS)?,
+        output: gpu.arena.alloc(4 * CHECK_THREADS * witness.kernels.NEIGHBOUR_ROWS.to_u64())?,
+    }
+    let own = check_neighbours_on(gpu, memory, "neighbours")?
+    if !own.is_empty() {
+        return "${own} (${if can.subgroups_of_32 { "in step" } else { "through shared memory" }})"
+    }
+    let shared = check_neighbours_on(gpu, memory, "neighbours_apart")?
+    if !shared.is_empty() { return "${shared} (through shared memory)" }
+    check_numbers_on(gpu, memory, can)?
+}
+
+priv const CHECK_THREADS: u64 = (witness.kernels.NEIGHBOUR_THREADS * GROUPS).to_u64()
+
+@derive(Copy)
+priv struct CheckMemory { input: witness.device.DevPtr, output: witness.device.DevPtr }
+
+priv fn CheckMemory.arguments(m: CheckMemory) -> witness.device.Args {
+    let args = witness.device.Args.new()
+    args.ptr(m.output)
+    args.ptr(m.input)
+    args
+}
+
+priv fn check_neighbours_on(gpu: Gpu, memory: CheckMemory, name: str) -> str
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let numbers: Vec<f32> = [number_at(i) for i in 0..CHECK_THREADS]
+    let all = CHECK_THREADS * witness.kernels.NEIGHBOUR_ROWS.to_u64()
+    let got: Vec<f32> = std.Vec.filled(all, -1.0)
+    gpu.upload_f32(memory.input, numbers.view_of())?
+    gpu.zero(memory.output, 4 * all)?
+    gpu.launch(
+        gpu.function(gpu.load_kernels("check")?, name)?,
+        witness.device.Dim3.d1(GROUPS),
+        witness.device.Dim3.d1(witness.kernels.NEIGHBOUR_THREADS),
+        memory.arguments().bytes(),
+    )?
+    gpu.download_f32(mut got.items.slice_mut(0, all), memory.output)?
+    neighbours_wrong(got.view_of())
+}
+
+priv fn check_numbers_on(gpu: Gpu, memory: CheckMemory, can: witness.kernels.Can) -> str
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let inputs: Vec<i32> = [b.cast_signed() for b in INPUTS]
+    let got: Vec<i32> = std.Vec.filled(NUMBERS.len(), 0)
+    gpu.upload_i32(memory.input, inputs.view_of())?
+    gpu.launch(
+        gpu.function(gpu.load_kernels("check")?, "numbers")?,
+        witness.device.Dim3.d1(1),
+        witness.device.Dim3.d1(1),
+        memory.arguments().bytes(),
+    )?
+    gpu.download_i32(mut got.items.slice_mut(0, NUMBERS.len()), memory.output)?
+    for i in 0..NUMBERS.len() {
+        let (name, want) = NUMBERS[i]
+        if name == SMALL_NUMBER && !can.preserves_denormals { continue }
+        let bits = got[i].cast_unsigned()
+        if bits != want {
+            let (is, should_be) = (std.f32.from_bits(bits), std.f32.from_bits(want))
+            return "${name} is ${is} (bits ${bits}) and not ${should_be} (bits ${want})"
+        }
+    }
+    ""
+}
+
+pub fn exp2_is_right(gpu: Gpu) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    all_right(gpu, witness.kernels.math_checks())?
+}
+
+pub fn rsqrt_is_right(gpu: Gpu) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    all_right(gpu, witness.kernels.math_rsqrt_checks())?
+}
+
+priv fn all_right(gpu: Gpu, checks: Vec<(str, u32)>) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let m = gpu.load_kernels("math")?
+    let mark = gpu.arena.mark()
+    defer gpu.arena.reset(mark)
+    let out = gpu.arena.alloc(witness.kernels.CHECK_BYTES)?
+    let words = witness.kernels.CHECK_BYTES / 4
+    let got: Vec<i32> = std.Vec.filled(words, 0)
+    for (name, first) in checks {
+        gpu.zero(out, witness.kernels.CHECK_BYTES)?
+        let args = witness.device.Args.new()
+        args.ptr(out)
+        args.u32(first)
+        gpu.launch(
+            gpu.function(m, name)?,
+            witness.device.Dim3.d1(witness.kernels.CHECK_GROUPS),
+            witness.device.Dim3.d1(256),
+            args.bytes(),
+        )?
+        gpu.download_i32(mut got.items.slice_mut(0, words), out)?
+        for v in got {
+            if v.cast_unsigned() != witness.kernels.CHECK_RIGHT { return false }
+        }
+    }
+    true
+}

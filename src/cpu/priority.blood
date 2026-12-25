@@ -1,0 +1,18 @@
+namespace witness.cpu
+
+priv const NICE: i32 = 10
+
+priv const QOS_DEFAULT: u32 = 21
+priv const BEHIND_THE_OTHERS: i32 = -15
+
+priv fn give_way() -> () needs { Memory } {
+    if std.os.target() is .Linux {
+        let _ = Memory.setpriority(0, 0, NICE)
+    } else {
+        windows_gives_way()
+    }
+}
+
+priv fn step_back() -> () needs { Memory } {
+    if std.os.target() is .MacOs { let _ = Memory.qos(QOS_DEFAULT, BEHIND_THE_OTHERS) }
+}

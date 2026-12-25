@@ -1,0 +1,25 @@
+namespace witness.speech.flow
+
+test "flow: progress on the processor only" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        let last = witness.os.Machine.now_ms()
+        for i in 0..10 {
+            witness.os.Machine.sleep_us(if i < 2 { 1000000 } else { 3000000 })
+            assert word(.Vulkan, i + 1, 10, 0) == 0
+            last = word(.Cpu, i + 1, 10, last)
+        }
+        assert witness.device.fake.Desk.said()
+            == [
+                "Step 3 of 10 is done", "Step 5 of 10 is done", "Step 7 of 10 is done",
+                "Step 9 of 10 is done",
+            ]
+    }
+}
+
+fn bring(gpu: witness.device.Device, mut pack: witness.pack.Pack) -> ()
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    pack.place(gpu)?
+    pack.upload(gpu)?
+}

@@ -1,0 +1,88 @@
+namespace witness.kernels
+
+const TB_DIM: u64 = 768
+
+const TB_HEADS: u64 = 12
+const TB_NO_ONE: i32 = -2
+
+fn turbo_noise(n: u64, seed: u32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let x = seed.to_u64() * 7919 + 1
+    for _ in 0..n {
+        x = (x * 48271) % 2147483647
+        out.push(x.to_f32() / 1073741824.0 - 1.0)
+    }
+    out
+}
+
+fn turbo_equal(what: str, a: [f32], b: [f32]) -> bool needs { std.sys.Stdio } {
+    if a.len() != b.len() {
+        std.sys.Stdio.eprintln("${what}: ${a.len()} numbers and not ${b.len()}")
+        return false
+    }
+    let (wrong, first) = (0u64, 0u64)
+    for i in 0..a.len() {
+        if a[i].to_bits() != b[i].to_bits() && !(a[i] == 0.0 && b[i] == 0.0) {
+            if wrong == 0 { first = i }
+            wrong = wrong + 1
+        }
+    }
+    if wrong > 0 {
+        std.sys.Stdio.eprintln(
+            "${what}: ${wrong} of ${a.len()} differ, the first at ${first}: ${a[first]} and not ${b[first]}",
+        )
+    }
+    wrong == 0
+}
+
+fn turbo_chain_of(w: [f32], x: [f32], inputs: u64, out: u64, unroll: u64) -> f32 {
+    turbo_chain_from(w, x, inputs, out, unroll, out / 128)
+}
+
+fn turbo_chain_from(w: [f32], x: [f32], inputs: u64, out: u64, unroll: u64, tile: u64) -> f32 {
+    let (stagger, main, count) =
+        (if unroll == 8 { 64u64 } else { 96 }, inputs / unroll * unroll, 32u64)
+    while count > 1 && count * stagger > main { count = count / 2 }
+    let start = tile % count * stagger
+    let a = 0.0f32
+    for i in 0..inputs {
+        let k = if i >= main { i } else { (start + i) % main }
+        a = std.f32.fma(w[(out / 32 * (inputs / 4) + k / 4) * 128 + out % 32 * 4 + k % 4], x[k], a)
+    }
+    a
+}
+
+fn turbo_in_fours(x: [f32], inputs: u64) -> Vec<f32> {
+    let out = Vec.filled(x.len(), 0.0)
+    for t in 0..x.len() / inputs {
+        for k in 0..inputs {
+            out[t / 16 * 16 * inputs + (k / 4 * 16 + t % 16) * 4 + k % 4] = x[t * inputs + k]
+        }
+    }
+    out
+}
+
+fn turbo_nano(name: str) -> Program
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    match kernel("nano", name, witness.vulkan.abilities_for_tests()?, 0) {
+        .Some(p) => p,
+        .None => Kernel.new(Can.least(), "missing", 0).done(),
+    }
+}
+
+fn turbo_with(n: u64, what: Vec<(u64, Vec<f32>)>) -> Vec<u8> {
+    let out = Vec.filled(4 * n, 0)
+    for (at, x) in what {
+        for i in 0..x.len() {
+            let b = x[i].to_bits()
+            for j in 0..4 { out[4 * (at + i) + j] = (b >> (8 * j).to_u32() & 255).to_u8() }
+        }
+    }
+    out
+}
+
+fn turbo_layer_of(matrix: u64, w: Vec<f32>, bias: u64, c: Vec<f32>) -> Vec<u8> {
+    turbo_with(matrix + w.len(), [(matrix, w.clone()), (bias, c.clone())])
+}

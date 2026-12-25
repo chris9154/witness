@@ -1,0 +1,196 @@
+namespace witness.sound.opus.celt
+
+const FROM_BLOCK_BEFORE: [f32; 4] = [0.8984375, 0.796875, 0.6484375, 0.5]
+const DECAY_OVER_BANDS: [f32; 4] = [
+    0.920013427734375, 0.67999267578125, 0.3699951171875, 0.20001220703125
+]
+const DECAY_IF_INDEPENDENT: f32 = 0.149993896484375
+const MOST_FINE_BITS: i64 = 8
+const RESOLUTION_CHANGES: [[i64; 8]; 4] = [
+    [0, -1, 0, -1, 0, -1, 0, -1], [0, -1, 0, -2, 1, 0, 1, -1], [0, -2, 0, -3, 2, 0, 1, -1],
+    [0, -2, 0, -3, 3, 0, 1, -1],
+]
+
+fn Celt.read_coarse_loudness(
+    mut c: Celt,
+    mut r: witness.sound.opus.range.Range,
+    f: witness.sound.opus.bands.Frame,
+    is_independent: bool,
+) {
+    let kept = if is_independent { 0.0 } else { FROM_BLOCK_BEFORE[f.log_blocks] }
+    let decay = if is_independent { DECAY_IF_INDEPENDENT } else { DECAY_OVER_BANDS[f.log_blocks] }
+    let from_lower_bands = [0.0f32, 0.0]
+    for band in f.start..f.end {
+        for channel in 0..f.channels {
+            let step = read_loudness_step(mut r, f, band, is_independent).to_f32()
+            let k = 21 * channel + band
+            let before = std.f32.max(-9.0, c.loudness[k])
+            c.loudness[k] = kept * before + from_lower_bands[channel] + step
+            from_lower_bands[channel] = from_lower_bands[channel] + step - decay * step
+        }
+    }
+}
+
+fn read_loudness_step(
+    mut r: witness.sound.opus.range.Range,
+    f: witness.sound.opus.bands.Frame,
+    band: u64,
+    is_independent: bool,
+) -> i64 {
+    let left = r.bits_left()
+    if left >= 15 {
+        let row = 84 * f.log_blocks + (if is_independent { 42 } else { 0 })
+        let at = row + 2 * std.num.min(band, 20)
+        return r.read_laplace(
+            witness.sound.opus.tables.LOUDNESS_MODEL[at].to_u32() << 7,
+            witness.sound.opus.tables.LOUDNESS_MODEL[at + 1].to_u32() << 6,
+        )
+    }
+    if left >= 2 { return [0i64, -1, 1][r.read_symbol([2u8, 1, 0][0..], 2)] }
+    if left >= 1 && !r.read_flag(1) { 0 } else { -1 }
+}
+
+fn Celt.read_fine_loudness(
+    mut c: Celt,
+    mut r: witness.sound.opus.range.Range,
+    f: witness.sound.opus.bands.Frame,
+    bits: witness.sound.opus.bands.BandBits,
+) {
+    for band in f.start..f.end {
+        let fine = bits.fine[band]
+        if fine <= 0 { continue }
+        for channel in 0..f.channels {
+            let q = r.read_plain(fine.to_u32())
+            c.loudness[21 * channel + band] +=
+                (q.to_f32() + 0.5) * (1i64 << (14 - fine)).to_f32() * (1.0 / 16384.0) - 0.5
+        }
+    }
+}
+
+fn Celt.read_last_loudness_bits(
+    mut c: Celt,
+    mut r: witness.sound.opus.range.Range,
+    f: witness.sound.opus.bands.Frame,
+    bits: witness.sound.opus.bands.BandBits,
+    available: i64,
+) {
+    let left = available
+    for is_late in [false, true] {
+        for band in f.start..f.end {
+            let fine = bits.fine[band]
+            let is_due = fine < MOST_FINE_BITS && bits.has_late_fine_bit[band] == is_late
+            if !is_due || left < f.channels.to_i64() { continue }
+            for channel in 0..f.channels {
+                c.loudness[21 * channel + band] += (r.read_plain(1).to_f32() - 0.5)
+                    * (1i64 << (13 - fine)).to_f32()
+                    * (1.0 / 16384.0)
+                left -= 1
+            }
+        }
+    }
+}
+
+fn Celt.remember_loudness(mut c: Celt, f: witness.sound.opus.bands.Frame) {
+    if f.channels == 1 {
+        for i in 0..21 { c.loudness[21 + i] = c.loudness[i] }
+    }
+    if f.is_transient {
+        for i in 0..42 { c.loudness_before[i] = std.f32.min(c.loudness_before[i], c.loudness[i]) }
+    } else {
+        c.loudness_two_before = c.loudness_before
+        c.loudness_before = c.loudness
+    }
+    let rise = std.num.min(160, c.lost + (1u64 << f.log_blocks)).to_f32() * 0.001
+    for i in 0..42 { c.background[i] = std.f32.min(c.background[i] + rise, c.loudness[i]) }
+    for i in 0..42 {
+        if i % 21 < f.start || i % 21 >= f.end {
+            c.loudness[i] = 0.0
+            c.loudness_before[i] = LOUDNESS_OF_SILENCE
+            c.loudness_two_before[i] = LOUDNESS_OF_SILENCE
+        }
+    }
+}
+
+fn read_resolution_changes(
+    mut r: witness.sound.opus.range.Range,
+    f: witness.sound.opus.bands.Frame,
+) -> [i64; 21] {
+    let budget = r.size.to_i64() * 8
+    let cost = if f.is_transient { 2 } else { 4 }
+    let has_choice = f.log_blocks > 0 && r.used() + cost.to_i64() + 1 <= budget
+    if has_choice { budget -= 1 }
+    let is_changed = false
+    let any_changed = 0u64
+    let changed: [u64; 21] = [0; 21]
+    for band in f.start..f.end {
+        if r.used() + cost.to_i64() <= budget {
+            if r.read_flag(cost) { is_changed = !is_changed }
+            if is_changed { any_changed = 1 }
+        }
+        changed[band] = if is_changed { 1 } else { 0 }
+        cost = if f.is_transient { 4 } else { 5 }
+    }
+    let row = RESOLUTION_CHANGES[f.log_blocks]
+    let first = if f.is_transient { 4 } else { 0 }
+    let choice_matters = row[first + any_changed] != row[first + 2 + any_changed]
+    if has_choice && choice_matters && r.read_flag(1) { first += 2 }
+    let out: [i64; 21] = [0; 21]
+    for band in f.start..f.end { out[band] = row[first + changed[band]] }
+    out
+}
+
+@overflow(wrap)
+fn Celt.refill_collapsed_blocks(
+    mut c: Celt,
+    f: witness.sound.opus.bands.Frame,
+    masks: [u32; 42],
+    shape_bits: [i64; 21],
+) {
+    let seed = c.shapes.seed
+    let blocks = 1u64 << f.log_blocks
+    for band in f.start..f.end {
+        let from = witness.sound.opus.bands.band_start(band, f.log_blocks)
+        let n = band_lines(band, f.log_blocks)
+        let depth = ((1 + shape_bits[band]) / (n >> f.log_blocks).to_i64()) >> f.log_blocks.to_i64()
+        for channel in 0..f.channels {
+            let gain = c.refill_gain(f, channel, band, depth)
+            let at = LINES * channel + from
+            let was_collapsed = false
+            for b in 0..blocks {
+                if masks[2 * band + channel] & (1u32 << b.to_u32()) != 0 { continue }
+                for j in 0..n >> f.log_blocks {
+                    seed = witness.sound.opus.bands.next_seed(seed)
+                    c.shapes.x[at + (j << f.log_blocks) + b] = if seed & 0x8000 != 0 {
+                        gain
+                    } else {
+                        -gain
+                    }
+                }
+                was_collapsed = true
+            }
+            if was_collapsed { c.shapes.normalize(at, n, 1.0) }
+        }
+    }
+}
+
+fn Celt.refill_gain(
+    c: Celt,
+    f: witness.sound.opus.bands.Frame,
+    channel: u64,
+    band: u64,
+    depth: i64,
+) -> f32 {
+    let most = 0.5 * std.f64.exp(FIXED_LOG_OF_E * (-0.125 * depth.to_f32()).to_f64()).to_f32()
+    let per_line = 1.0 / std.f32.sqrt(band_lines(band, f.log_blocks).to_f32())
+    let k = 21 * channel + band
+    let before = c.loudness_before[k]
+    let two_before = c.loudness_two_before[k]
+    if f.channels == 1 {
+        before = std.f32.max(before, c.loudness_before[21 + band])
+        two_before = std.f32.max(two_before, c.loudness_two_before[21 + band])
+    }
+    let rise = std.f32.max(0.0, c.loudness[k] - std.f32.min(before, two_before))
+    let gain = 2.0 * std.f64.exp(FIXED_LOG_OF_E * (-rise).to_f64()).to_f32()
+    if f.log_blocks == 3 { gain = gain * 1.41421356 }
+    std.f32.min(most, gain) * per_line
+}

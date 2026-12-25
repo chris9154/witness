@@ -1,0 +1,113 @@
+namespace witness.speech.draft
+
+priv fn speak_until_right(
+    gpu: witness.device.Device,
+    two: DraftAndExact,
+    pack: witness.pack.Pack,
+    mut l: Draft,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    loop {
+        speak(gpu, two, pack, mut l)?
+        if l.is_right() || judge(gpu, two, pack, mut l)? { return () }
+    }
+}
+
+priv fn falsify(
+    gpu: witness.device.Device,
+    two: DraftAndExact,
+    pack: witness.pack.Pack,
+    mut l: Draft,
+    step: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    while l.tokens.len() <= step {
+        hear(gpu, two, mut l)?
+        assert !l.ended
+        if l.tokens.len() <= step { more(gpu, two, mut l)? }
+    }
+    l.tokens.truncate(step + 1)
+    l.tokens[step] = (l.tokens[step] + 1) % witness.speech.t3.START
+    l.close_steps.clear()
+    go_on(gpu, two, pack, mut l)?
+}
+
+priv const LONGEST: u64 = 200
+
+priv fn wrong_drafts(lines: u64) -> (u64, u64, u64)
+    needs {
+        std.Unsafe,
+        std.tasks.Tasks,
+        witness.device.Drivers,
+        witness.os.Io,
+        std.sys.Env,
+        std.os.Libc,
+    }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let pack = witness.speech.t3.opened("t3-v3-split")?
+    defer pack.close()
+    let v = witness.speech.t3.default_voice()?
+    let texts = [
+        "The morning ferry leaves at seven, so we should be at the harbor by half past six.",
+        "She opened the letter slowly, read it twice, and put it back on the table.",
+    ]
+    let ids = witness.device.expect.lines(
+        pack, [t.clone() for t in texts], "en", witness.speech.t3.models()
+    )?
+    let shares_cache = !witness.device.choose()?.is_card()
+    let weights = if shares_cache { 0 } else { pack.on_card() }
+    let gpu = witness.device.start(
+        weights + witness.speech.t3.ROOM + workspace_two(LONGEST, shares_cache) + 1048576
+    )?
+    defer gpu.deinit()
+    scope {
+        let crew = fork { witness.speech.t3.lend(gpu) }
+        defer {
+            gpu.stop_workers()
+            let _ = std.tasks.Task.join(move crew)
+        }
+        pack.place(gpu)?
+        let two = prepare_two(gpu, pack, pack)?
+        pack.upload(gpu)?
+        let room = gpu.alloc(workspace_two(LONGEST, shares_cache))?
+        let how = witness.speech.settings.Settings {}
+        let (tokens, wrong, repaired) = (0u64, 0u64, 0u64)
+        for k in 0..lines {
+            let text = ids[k % ids.len()].clone()
+            let l = begin_draft(gpu, two, pack, pack, room, v, text, 100 + k, how)?
+            speak_until_right(gpu, two, pack, mut l)?
+            tokens = tokens + l.tokens.len()
+            wrong = wrong + l.corrected.len()
+            let other = begin_draft(gpu, two, pack, pack, room, v, text, 100 + k, how)?
+            falsify(gpu, two, pack, mut other, 3 + k)?
+            speak_until_right(gpu, two, pack, mut other)?
+            if other.corrected.len() + other.changed.len() > 0 && other.tokens == l.tokens {
+                repaired = repaired + 1
+            }
+        }
+        (tokens, wrong, repaired)
+    }
+}
+
+@tag("models", "gpu")
+test "draft: wrong tokens corrected" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.tasks.PoolTasks,
+            witness.device.Drivers,
+            witness.os.Io,
+            std.os.Libc,
+        } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["t3-v3-split.cbw", "voices/default.cbv"]) { return () }
+            let (tokens, wrong, repaired) = wrong_drafts(8)?
+            assert repaired == 8 && wrong * 100 < tokens
+        }
+    }
+}

@@ -1,0 +1,8 @@
+namespace witness.speech.text.philox
+
+test "random offsets after each network" {
+    assert after_t3(127) == 508
+    assert after_normal(508, 80 * 688) == 512
+    assert after_normal(512, 120480 * 9) == 536
+    assert after_normal(536, 120480) == 540
+}

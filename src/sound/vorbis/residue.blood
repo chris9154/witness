@@ -1,0 +1,195 @@
+namespace witness.sound.vorbis
+
+const INTERLEAVED_IN_PARTITION: u64 = 0
+const IN_ORDER: u64 = 1
+const CHANNELS_IN_TURNS: u64 = 2
+const MOST_STAGES: u64 = 8
+
+struct Residue {
+    kind: u64,
+    begin: u64,
+    end: u64,
+    partition_size: u64,
+    classes: u64,
+    class_book: u64,
+    class_words: u64,
+    stages_of_class: Vec<u64>,
+    books: Vec<Vec<i64>>,
+    stages: u64,
+}
+
+fn read_residue(mut r: Bits, b: [u8], kind: u64, books: [Book]) -> Residue
+    fails { witness.sound.Refused }
+{
+    let s = Residue {
+        kind: kind,
+        begin: r.need(b, 24)?,
+        end: r.need(b, 24)?,
+        partition_size: r.need(b, 24)? + 1,
+        classes: r.need(b, 6)? + 1,
+        class_book: r.need(b, 8)?,
+        class_words: 1,
+        stages_of_class: [],
+        books: [],
+        stages: 0,
+    }
+    for _ in 0..s.classes {
+        let stages = r.need(b, 3)?
+        let has_more = r.need(b, 1)? == 1
+        if has_more { stages = stages | (r.need(b, 5)? << 3) }
+        s.stages_of_class.push(stages)
+        s.stages = std.num.max(s.stages, bits_in(stages))
+    }
+    for class in 0..s.classes {
+        let books_of_class = read_stage_books(mut r, b, s.stages_of_class[class], books)?
+        s.books.push(move books_of_class)
+    }
+    if s.class_book >= books.len() || books[s.class_book].dimensions == 0 { fail damaged() }
+    for _ in 0..books[s.class_book].dimensions {
+        s.class_words = s.class_words * s.classes
+        if s.class_words > books[s.class_book].entries { fail damaged() }
+    }
+    s
+}
+
+fn read_stage_books(mut r: Bits, b: [u8], stages: u64, books: [Book]) -> Vec<i64>
+    fails { witness.sound.Refused }
+{
+    let numbers: Vec<i64> = []
+    for k in 0..MOST_STAGES {
+        let is_used = stages >> k & 1 == 1
+        if !is_used {
+            numbers.push(-1)
+            continue
+        }
+        let book = r.need(b, 8)?
+        if book >= books.len() || !books[book].has_vectors { fail damaged() }
+        numbers.push(book.to_i64())
+    }
+    numbers
+}
+
+@derive(Copy)
+struct Partition { kind: u64, from: u64, size: u64 }
+
+fn Partition.add(
+    p: Partition,
+    book: Book,
+    mut r: Bits,
+    b: [u8],
+    mut x: Vec<Vec<f32>>,
+    channels: [u64],
+) -> bool {
+    if book.codes_from_top.is_empty() { return true }
+    match p.kind {
+        INTERLEAVED_IN_PARTITION => p.add_interleaved(book, mut r, b, mut x[channels[0]]),
+        IN_ORDER => p.add_in_order(book, mut r, b, mut x[channels[0]]),
+        _ => p.add_channels_in_turns(book, mut r, b, mut x, channels),
+    }
+}
+
+fn Partition.add_interleaved(p: Partition, book: Book, mut r: Bits, b: [u8], mut x: [f32]) -> bool {
+    let step = p.size / book.dimensions
+    let codes: Vec<u64> = []
+    for _ in 0..step {
+        let code = book.next_code(mut r, b)
+        if code < 0 { return false }
+        codes.push(code.to_u64())
+    }
+    for i in 0..book.dimensions {
+        for j in 0..step { x[p.from + i * step + j] += book.values[codes[j] * book.dimensions + i] }
+    }
+    true
+}
+
+fn Partition.add_in_order(p: Partition, book: Book, mut r: Bits, b: [u8], mut x: [f32]) -> bool {
+    let i = 0u64
+    while i < p.size {
+        let code = book.next_code(mut r, b)
+        if code < 0 { return false }
+        for k in 0..std.num.min(book.dimensions, p.size - i) {
+            x[p.from + i + k] += book.values[code.to_u64() * book.dimensions + k]
+        }
+        i += book.dimensions
+    }
+    true
+}
+
+fn Partition.add_channels_in_turns(
+    p: Partition,
+    book: Book,
+    mut r: Bits,
+    b: [u8],
+    mut x: Vec<Vec<f32>>,
+    channels: [u64],
+) -> bool {
+    let i = p.from / channels.len()
+    let to = (p.from + p.size) / channels.len()
+    let c = 0u64
+    while i < to {
+        let code = book.next_code(mut r, b)
+        if code < 0 { return false }
+        for k in 0..book.dimensions {
+            if i >= to { break }
+            x[channels[c]][i] += book.values[code.to_u64() * book.dimensions + k]
+            c += 1
+            if c == channels.len() {
+                c = 0
+                i += 1
+            }
+        }
+    }
+    true
+}
+
+fn Residue.add(
+    s: Residue,
+    books: [Book],
+    mut r: Bits,
+    b: [u8],
+    mut x: Vec<Vec<f32>>,
+    channels: [u64],
+    is_heard: [bool],
+    half: u64,
+) {
+    let heard: Vec<u64> = [c for c in channels if is_heard[c]]
+    if heard.is_empty() { return }
+    let is_together = s.kind == CHANNELS_IN_TURNS
+    let vectors = if is_together { 1 } else { heard.len() }
+    let end = std.num.min(s.end, if is_together { half * channels.len() } else { half })
+    if end <= s.begin { return }
+    let partitions = (end - s.begin) / s.partition_size
+    let classes_per_word = books[s.class_book].dimensions
+    let row = partitions + classes_per_word
+    let classes = Vec.filled(vectors * row, 0u64)
+    for stage in 0..s.stages {
+        let first = 0u64
+        while first < partitions {
+            if stage == 0 {
+                for j in 0..vectors {
+                    let word = books[s.class_book].next_entry(mut r, b)
+                    if word < 0 || word.to_u64() >= s.class_words { return }
+                    let left = word.to_u64()
+                    for k in 0..classes_per_word {
+                        classes[j * row + first + classes_per_word - 1 - k] = left % s.classes
+                        left = left / s.classes
+                    }
+                }
+            }
+            for k in first..std.num.min(first + classes_per_word, partitions) {
+                let p = Partition {
+                    kind: s.kind,
+                    from: s.begin + k * s.partition_size,
+                    size: s.partition_size,
+                }
+                for j in 0..vectors {
+                    let book = s.books[classes[j * row + k]][stage]
+                    if book < 0 { continue }
+                    let coded = if is_together { channels } else { heard[j..j + 1] }
+                    if !p.add(books[book.to_u64()], mut r, b, mut x, coded) { return }
+                }
+            }
+            first += classes_per_word
+        }
+    }
+}

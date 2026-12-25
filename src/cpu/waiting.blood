@@ -1,0 +1,146 @@
+namespace witness.cpu
+
+priv const THREAD_PORT: u64 = 1
+priv const AT_WORK: u64 = 2
+priv const LOOKS_BEFORE_SLEEP: u64 = 1000000
+priv const LOOKS_BEFORE_YIELD: u64 = 100000
+priv const LOOKS_BEFORE_GIVING_CORE: u64 = 2000
+
+priv const MAC_LOOKS_BEFORE_SLEEP: u64 = 768
+priv const MAC_LOOKS_BEFORE_YIELD: u64 = 16
+priv const SLOW_CORE_LOOKS_BEFORE_SLEEP: u64 = 32
+
+@derive(Copy)
+pub struct Waiting { pub looks: u64, pub seen: u64 }
+
+pub fn waiting() -> Waiting { Waiting { looks: 0, seen: NEVER } }
+
+priv fn looks_before_yield() -> u64 {
+    if std.os.target() is .MacOs { MAC_LOOKS_BEFORE_YIELD } else { LOOKS_BEFORE_YIELD }
+}
+
+priv fn looks_before_sleep() -> u64 {
+    if std.os.target() is .MacOs { MAC_LOOKS_BEFORE_SLEEP } else { LOOKS_BEFORE_SLEEP }
+}
+
+priv fn Cpu.wake_word(c: Cpu) -> u64 { c.room(c.threads + c.slow_threads) }
+
+pub fn Cpu.notify_waiters(c: Cpu) -> () needs { Memory, witness.cpu.raw.Raw } {
+    if std.os.target() is .MacOs { witness.cpu.arm.mac.notify_waiters(c.wake_word()) }
+}
+
+pub fn Cpu.pause(c: Cpu, mut w: Waiting) -> bool needs { Memory, witness.cpu.raw.Raw } {
+    if std.os.target() is .MacOs {
+        let before = w.seen
+        w.seen = witness.cpu.arm.mac.pause(c.wake_word(), before)
+        if w.seen != before { return false }
+    }
+    w.looks = w.looks + 1
+    w.looks % looks_before_yield() == 0
+}
+
+pub fn Cpu.wait_for(c: Cpu, units: u64, j: witness.cpu.kernels.Job, mine: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels, Memory }
+{
+    let w = waiting()
+    let (pieces, more) = (0u64, true)
+    while c.units_done.value.load(std.sync.Ordering.Acquire) < units {
+        if more {
+            more = witness.cpu.kernels.read_ahead(j, next_unit(mine), pieces, room)
+            pieces = pieces + 1
+            continue
+        }
+        if c.pause(mut w) { c.yield_to_claimant(units, mine, w.looks / looks_before_yield()) }
+    }
+}
+
+pub fn Cpu.wait_for_all(c: Cpu, units: u64, number: u64) -> ()
+    needs { Memory, witness.cpu.raw.Raw }
+{
+    let w = waiting()
+    while c.units_done.value.load(std.sync.Ordering.Acquire) < units {
+        if !(std.os.target() is .MacOs) {
+            w.looks = wait(w.looks)
+        } else if c.pause(mut w) {
+            c.yield_to_claimant(units, turn_of(number, units), w.looks / looks_before_yield())
+        }
+    }
+}
+
+pub fn wait(looks: u64) -> u64 needs { Memory } {
+    if looks >= LOOKS_BEFORE_GIVING_CORE { give_core() }
+    looks + 1
+}
+
+pub fn Cpu.record_claim(c: Cpu, thread: u64, mine: u64) -> () needs { Memory } {
+    if std.os.target() is .MacOs {
+        set_word(
+            c.thread_lines[thread * CACHE_LINE_WORDS + THREAD_PORT],
+            Memory.port(Memory.this_thread()).to_u64(),
+        )
+        set_word(c.thread_lines[thread * CACHE_LINE_WORDS], mine)
+    }
+}
+
+pub fn Cpu.claimant_before(c: Cpu, units: u64, mine: u64, again: u64) -> Option<u64> {
+    let threads = c.threads + c.slow_threads
+    for i in 0..threads {
+        let thread = (mine + again + i) % threads
+        let its = word(c.thread_lines[thread * CACHE_LINE_WORDS])
+        if launch_in(its) == launch_in(mine) && next_unit(its) < units { return .Some(thread) }
+    }
+    .None
+}
+
+pub fn Cpu.yield_to_claimant(c: Cpu, units: u64, mine: u64, again: u64) -> () needs { Memory } {
+    if std.os.target() is .MacOs {
+        if c.claimant_before(units, mine, again) is .Some(thread) {
+            c.give_core_to(thread)
+            return
+        }
+    }
+    give_core()
+}
+
+pub fn Cpu.give_core_to(c: Cpu, thread: u64) -> () needs { Memory } {
+    if std.os.target() is .MacOs {
+        let _ = Memory.give_core_to(
+            word(c.thread_lines[thread * CACHE_LINE_WORDS + THREAD_PORT]).to_u32(), 0, 0
+        )
+    } else {
+        give_core()
+    }
+}
+
+pub fn Cpu.record_working(c: Cpu, thread: u64, yes: bool) -> () {
+    if std.os.target() is .MacOs {
+        set_word(c.thread_lines[thread * CACHE_LINE_WORDS + AT_WORK], if yes { 1 } else { 0 })
+    }
+}
+
+pub fn Cpu.wait_in_list(c: Cpu, thread: u64, mut w: Waiting) -> ()
+    needs { Memory, witness.cpu.raw.Raw }
+{
+    if !(std.os.target() is .MacOs) {
+        w.looks = wait(w.looks)
+        return
+    }
+    if w.looks == 0 { c.record_working(thread, false) }
+    if !c.pause(mut w) { return }
+    if c.working_thread(thread, w.looks / looks_before_yield()) is .Some(other) {
+        c.give_core_to(other)
+    } else {
+        give_core()
+    }
+}
+
+pub fn Cpu.working_thread(c: Cpu, thread: u64, again: u64) -> Option<u64> {
+    let threads = c.threads + c.slow_threads
+    for i in 0..threads {
+        let other = (thread + 1 + again + i) % threads
+        if other != thread && word(c.thread_lines[other * CACHE_LINE_WORDS + AT_WORK]) == 1 {
+            return .Some(other)
+        }
+    }
+    .None
+}

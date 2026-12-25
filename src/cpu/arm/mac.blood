@@ -1,0 +1,246 @@
+namespace witness.cpu.arm.mac
+
+fn wake_instructions(mut c: witness.cpu.arm.Code) -> () {
+    c.begin()
+    let (wake_word, one) = (0u32, 1u32)
+    c.put(witness.cpu.arm.Op.Set, one, 1)
+    c.put(witness.cpu.arm.Op.Ldadd, one, one, wake_word)
+    c.put(witness.cpu.arm.Op.Ret)
+}
+
+fn sleep_instructions(mut c: witness.cpu.arm.Code) -> () {
+    c.begin()
+    let (wake_word, seen, now) = (0u32, 1u32, 2u32)
+    let has_changed = c.place()
+    c.put(witness.cpu.arm.Op.Ldaxr, now, wake_word)
+    c.put(witness.cpu.arm.Op.Cmp, now, seen)
+    c.put(witness.cpu.arm.Op.Bne, has_changed)
+    c.put(witness.cpu.arm.Op.Wfe)
+    c.put(witness.cpu.arm.Op.Ldar, wake_word, wake_word)
+    c.put(witness.cpu.arm.Op.Ret)
+    c.put(witness.cpu.arm.Op.Here, has_changed)
+    c.put(witness.cpu.arm.Op.Clrex)
+    c.put(witness.cpu.arm.Op.Move, wake_word, now)
+    c.put(witness.cpu.arm.Op.Ret)
+}
+
+fn vector_width_instructions(mut c: witness.cpu.arm.Code) -> () {
+    c.begin()
+    c.put(witness.cpu.arm.Op.Width, 0)
+    c.put(witness.cpu.arm.Op.Ret)
+}
+
+pub fn list() -> witness.cpu.arm.Code {
+    let c = witness.cpu.arm.empty()
+    witness.cpu.arm.put_rows(mut c)
+    witness.cpu.arm.product_of(mut c)
+    witness.cpu.arm.chains_of(mut c)
+    witness.cpu.arm.sums_of(mut c)
+    witness.cpu.arm.lines_of(mut c)
+    witness.cpu.arm.blocks_of(mut c)
+    wake_instructions(mut c)
+    sleep_instructions(mut c)
+    vector_width_instructions(mut c)
+    c
+}
+
+const PRODUCT: u64 = 12
+const CHAINS: u64 = 13
+const SUMS: u64 = 14
+const LINES: u64 = 15
+const BLOCKS: u64 = 16
+const NOTIFY: u64 = 17
+const PAUSE: u64 = 18
+const WIDTH: u64 = 19
+const MADE: witness.cpu.arm.Words = witness.cpu.arm.words(list())
+pub const CODE: Vec<u32> = MADE.w.to_vec()
+const ENTRY: [u64; 24] = MADE.entry
+
+@inline(always)
+pub fn notify_waiters(wake_word: u64) -> () needs { witness.cpu.Memory, witness.cpu.raw.Raw } {
+    if std.os.target() is .MacOs {
+        let _ = witness.cpu.Memory.call(
+            witness.cpu.raw.address_of_words(CODE) + ENTRY[NOTIFY], wake_word, 0, 0, 0
+        )
+    }
+}
+
+@inline(always)
+pub fn pause(wake_word: u64, seen: u64) -> u64 needs { witness.cpu.Memory, witness.cpu.raw.Raw } {
+    if std.os.target() is .MacOs {
+        witness.cpu.Memory.call(
+            witness.cpu.raw.address_of_words(CODE) + ENTRY[PAUSE], wake_word, seen, 0, 0
+        )
+    } else {
+        0
+    }
+}
+
+pub shareable service Chip {
+    fn unit() -> bool
+    fn eights() -> bool
+}
+
+pub layer Chip.Asked: Chip needs { witness.cpu.Memory, witness.cpu.raw.Raw } {
+    let has_unit: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let has_eights: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn unit() -> bool {
+        let k = has_unit.load(std.sync.Ordering.Relaxed)
+        if k == 0 {
+            k = if asked_unit() { 1 } else { 2 }
+            has_unit.store(k, std.sync.Ordering.Relaxed)
+        }
+        k == 1
+    }
+
+    fn eights() -> bool {
+        let k = has_eights.load(std.sync.Ordering.Relaxed)
+        if k == 0 {
+            k = if witness.cpu.sysctl_number(b"hw.optional.arm.FEAT_I8MM\0") > 0 { 1 } else { 2 }
+            has_eights.store(k, std.sync.Ordering.Relaxed)
+        }
+        k == 1
+    }
+}
+
+fn asked_unit() -> bool needs { witness.cpu.Memory, witness.cpu.raw.Raw } {
+    if std.os.target() is .MacOs {
+        witness.cpu.sysctl_number(b"hw.optional.arm.FEAT_SME2\0") > 0
+            && witness.cpu.Memory.call(
+                witness.cpu.raw.address_of_words(CODE) + ENTRY[WIDTH], 0, 0, 0, 0
+            )
+                == 64
+    } else {
+        false
+    }
+}
+
+@inline(always)
+fn run(
+    f: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    g: u64,
+    h: u64,
+    i: u64,
+    j: u64,
+    k: u64,
+    l: u64,
+) -> ()
+    needs { witness.cpu.product.Matrix, witness.cpu.raw.Raw }
+{
+    if std.os.target() is .MacOs {
+        let _ = witness.cpu.product.Matrix.run(
+            witness.cpu.raw.address_of_words(CODE) + ENTRY[f], a, b, c, d, e, g, h, i, j, k, l
+        )
+    }
+}
+
+pub fn product(
+    acc: u64,
+    x: u64,
+    w: u64,
+    ws: u64,
+    panel: u64,
+    panels: u64,
+    times: u64,
+    hop: u64,
+    o: witness.cpu.product.Order,
+) -> bool
+    needs { witness.cpu.product.Matrix, Chip, witness.cpu.raw.Raw }
+{
+    if !Chip.unit() { return false }
+    run(PRODUCT, acc, x, w, ws, panel, panels, times, hop, o.k, o.start, o.main)
+    true
+}
+
+pub fn chains(
+    out: u64,
+    x: u64,
+    w: witness.cpu.t3.Lines,
+    k: u64,
+    lanes: u64,
+    first: u64,
+    hop: u64,
+) -> bool
+    needs { witness.cpu.product.Matrix, Chip, witness.cpu.raw.Raw }
+{
+    if !Chip.unit() { return false }
+    run(CHAINS, out, x, w.at, w.pitch, w.run, w.gap, k, lanes, first, hop, 0)
+    true
+}
+
+pub fn sums(out: u64, x: u64, w: witness.cpu.t3.Lines, k: u64, lanes: u64, fetched: bool) -> bool
+    needs { witness.cpu.product.Matrix, Chip, witness.cpu.raw.Raw }
+{
+    if !Chip.unit() { return false }
+    assert w.pitch <= 256
+    run(SUMS, out, x, w.at, w.pitch, w.run, w.gap, k, lanes, if fetched { 1 } else { 0 }, 0, 0)
+    true
+}
+
+pub fn lines(
+    acc: u64,
+    x: u64,
+    w: witness.cpu.t3.Lines,
+    outputs: u64,
+    blocks: u64,
+    o: witness.cpu.product.Order,
+) -> bool
+    needs { witness.cpu.product.Matrix, Chip, witness.cpu.raw.Raw }
+{
+    if !Chip.unit() { return false }
+    run(LINES, acc, x, w.at, w.pitch, w.run, w.gap, outputs, blocks, o.k, o.start, o.main)
+    true
+}
+
+pub fn blocks(sums: u64, x: u64, w: u64, panel: u64, panels: u64, k: u64) -> bool
+    needs { witness.cpu.product.Matrix, Chip, witness.cpu.raw.Raw }
+{
+    if !Chip.unit() { return false }
+    run(BLOCKS, sums, x, w, panel, panels, k, 0, 0, 0, 0, 0)
+    true
+}
+
+pub fn rows(out: u64, apart: u64, w: u64, groups: u64, bits: u64, pairs: u64, n: u64) -> ()
+    needs { witness.cpu.product.Matrix, Chip, witness.cpu.raw.Raw }
+{
+    let first = if bits == 4 {
+        0
+    } else if bits == 5 {
+        4
+    } else {
+        8
+    }
+    let (strip, at, left) = (out, pairs, n)
+    let one_row_last = n > 0 && has_no_second_row(pairs + (n - 1) * 16)
+    if one_row_last { left = left - 1 }
+    if Chip.eights() {
+        while left >= 4 {
+            run(first + 3, strip, apart, w, groups, at, 0, 0, 0, 0, 0, 0)
+            at = at + 64
+            strip = strip + 4 * apart
+            left = left - 4
+        }
+        if left >= 2 {
+            run(first + 2, strip, apart, w, groups, at, 0, 0, 0, 0, 0, 0)
+            at = at + 32
+            strip = strip + 2 * apart
+            left = left - 2
+        }
+    }
+    while left > 0 {
+        run(first + 1, strip, apart, w, groups, at, 0, 0, 0, 0, 0, 0)
+        at = at + 16
+        strip = strip + apart
+        left = left - 1
+    }
+    if one_row_last { run(first, strip, apart, w, groups, at, 0, 0, 0, 0, 0, 0) }
+}
+
+fn has_no_second_row(pair: u64) -> bool needs { witness.cpu.raw.Raw } {
+    witness.cpu.raw.read_u32(pair + 12) << 1 == 0
+}

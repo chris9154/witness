@@ -1,0 +1,60 @@
+namespace witness.get.archive
+
+priv const DATA: str = "twelve bytes"
+
+priv fn zip(method: u16, checksum: u32, packed_bytes: u32, bytes: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(ZIP_LOCAL_HEADER)
+    b.resize(26, 0)
+    b.push_u16_le(1)
+    b.push_u16_le(0)
+    b.push_str("a")
+    b.push_str(DATA)
+    let entry = b.len()
+    b.push_u32_le(ZIP_CENTRAL_HEADER)
+    b.resize(entry + 10, 0)
+    b.push_u16_le(method)
+    b.resize(entry + 16, 0)
+    b.push_u32_le(checksum)
+    b.push_u32_le(packed_bytes)
+    b.push_u32_le(bytes)
+    b.push_u16_le(1)
+    b.resize(entry + ZIP_CENTRAL_HEADER_BYTES, 0)
+    b.push_str("a")
+    let end = b.len()
+    b.push_u32_le(ZIP_END)
+    b.resize(end + 10, 0)
+    b.push_u16_le(1)
+    b.resize(end + 16, 0)
+    b.push_u32_le(entry.to_u32())
+    b.push_u16_le(0)
+    b.view_of().to_vec()
+}
+
+priv fn is_refused(b: [u8], name: str) -> bool {
+    try {
+        let _ = unzip(b, name)?
+        false
+    } catch { witness.get.file.Failed { .. } => true }
+}
+
+test "a stored entry is read back" {
+    let sum = std.hash.crc32(std.bytes.of_str(DATA))
+    assert is(unzip(zip(0, sum, 12, 12), "a")?, DATA)
+    assert is_refused(zip(0, sum, 12, 12), "b")
+}
+
+test "a damaged entry is refused" {
+    let sum = std.hash.crc32(std.bytes.of_str(DATA))
+    assert is_refused(zip(0, sum ^ 1, 12, 12), "a")
+    assert is_refused(zip(0, sum, 12, 13), "a")
+    assert is_refused(zip(0, sum, 4000000000, 4000000000), "a")
+    assert is_refused(zip(0, sum, 12, 4000000000), "a")
+    assert is_refused(zip(8, sum, 12, 12), "a")
+    assert is_refused(zip(9, sum, 12, 12), "a")
+}
+
+test "a file that ends too soon is refused" {
+    let whole = zip(0, std.hash.crc32(std.bytes.of_str(DATA)), 12, 12)
+    for bytes in 0..whole.len() { assert is_refused(whole[0..bytes], "a") }
+}

@@ -1,0 +1,74 @@
+namespace witness.os
+
+pub const NONE: u64 = 18446744073709551615
+pub const PAGES_READ: u32 = 2
+pub const VIEW_READ: u32 = 4
+pub const NEW_MEMORY: u32 = 12288
+pub const PAGES_READ_WRITE: u32 = 4
+pub const RELEASE: u32 = 32768
+
+priv const GENERIC_READ: u32 = 2147483648
+priv const GENERIC_WRITE: u32 = 1073741824
+pub const SHARE_EVERYTHING: u32 = 7
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 128
+priv const CREATE_NEW: u32 = 1
+priv const CREATE_ALWAYS: u32 = 2
+priv const OPEN_EXISTING: u32 = 3
+priv const OPEN_ALWAYS: u32 = 4
+priv const TRUNCATE_EXISTING: u32 = 5
+priv const ERROR_HANDLE_EOF: u32 = 38
+priv const BYTES_PER_CALL: u64 = 1073741824
+
+pub fn handle(fd: i32) -> u64 {
+    if fd < 0 { NONE } else { fd.to_u64() }
+}
+
+pub fn descriptor(handle: u64) -> i32 {
+    if handle > std.i32.MAX.to_u64() { -1 } else { handle.to_i32() }
+}
+
+pub fn wide(path: std.ffi.CStr) -> Vec<u16> { std.sys.to_win32_wide_path(path.to_str() ?? "") }
+
+pub fn access_rights(flags: i32) -> u32 {
+    match flags & 3 {
+        0 => GENERIC_READ,
+        1 => GENERIC_WRITE,
+        _ => GENERIC_READ | GENERIC_WRITE,
+    }
+}
+
+pub fn creation(flags: i32) -> u32 {
+    let creates = flags & std.os.O_CREAT != 0
+    let truncates = flags & std.os.O_TRUNC != 0
+    if creates && flags & std.os.O_EXCL != 0 {
+        CREATE_NEW
+    } else if creates && truncates {
+        CREATE_ALWAYS
+    } else if creates {
+        OPEN_ALWAYS
+    } else if truncates {
+        TRUNCATE_EXISTING
+    } else {
+        OPEN_EXISTING
+    }
+}
+
+pub fn read_in_pieces(
+    bytes: u64,
+    offset: i64,
+    read: |u64, u32, mut [u32], mut [u64]| -> bool,
+    last_error: || -> u32,
+) -> i64 {
+    if offset < 0 { return -1 }
+    let done = 0u64
+    while done < bytes {
+        let count = [0u32]
+        let overlapped = [0u64, 0, offset.to_u64() + done, 0]
+        let piece = std.num.min(bytes - done, BYTES_PER_CALL).to_u32()
+        let succeeded = read(done, piece, mut count, mut overlapped)
+        if !succeeded && last_error() != ERROR_HANDLE_EOF { return -1 }
+        done += count[0].to_u64()
+        if !succeeded || count[0] == 0 { break }
+    }
+    done.to_i64()
+}

@@ -1,0 +1,291 @@
+namespace witness.serve
+
+const BUILT_IN: str = "default"
+
+struct SpeechJob {
+    request: TakeRequest,
+    format: Format,
+    more_headers: str,
+}
+
+fn error_answer(status: u64, r: Refusal) -> Answer {
+    let a = json(error_body(status, r))
+    a.status = status
+    if status == 500 { a.more_headers = "x-should-retry: false\r\n" }
+    a
+}
+
+fn general_error(status: u64, why: str) -> Answer {
+    error_answer(status, Refusal { field: "", why: why.clone() })
+}
+
+fn Config.model_for(s: Config, name: str) -> Model needs { std.sys.Fs } fails { Refusal } {
+    let is_default = name.is_empty() || openai_model(name) is .Some(_)
+    let short = witness.get.list.short(if is_default { witness.get.list.DEFAULT } else { name })
+    let models = s.models_to_choose()
+    let there = [witness.get.list.short(m.id) for m in models if m.there]
+    let here = if there.is_empty() { "none" } else { std.text.join(there, ", ") }
+    for m in models {
+        if witness.get.list.short(m.id) != short { continue }
+        if m.there { return m.clone() }
+        let how = if m.get.is_empty() { "" } else { ". This brings it: ${m.get}" }
+        fail Refusal {
+            field: "model",
+            why: "The model ${short} is not here yet${how}. These are here: ${here}",
+        }
+    }
+    fail Refusal { field: "model", why: "There is no model ${name} here. These are: ${here}" }
+}
+
+fn Model.language_for(m: Model, name: str) -> str fails { Refusal } {
+    if !name.is_empty() && !m.languages.contains(name) {
+        fail Refusal {
+            field: "language",
+            why: "The model ${witness.get.list.short(m.id)} does not speak ${name}. It speaks: ${std.text.join(m.languages, ", ")}",
+        }
+    }
+    if m.languages.len() < 2 { return "" }
+    if m.lacks.contains(name) {
+        fail Refusal {
+            field: "language",
+            why: "The files for ${name} are not here yet. This brings them: ${m.get}",
+        }
+    }
+    if name.is_empty() { "en" } else { name.clone() }
+}
+
+fn Config.voice_for(s: Config, name: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    if name.is_empty() || name == BUILT_IN { return "" }
+    let voices = s.voices()
+    for v in voices {
+        if v.name == name || v.id == name { return v.id.clone() }
+    }
+    if is_openai_voice(name) { return "" }
+    let names: Vec<str> = [BUILT_IN]
+    for v in voices { names.push(v.name.clone()) }
+    fail Refusal {
+        field: "voice",
+        why: "There is no voice ${name} here. These are: ${std.text.join(names, ", ")}",
+    }
+}
+
+fn Config.check_device(s: Config, name: str) -> () fails { Refusal } {
+    if is_device(name) { return () }
+    let ids = [d.id.clone() for d in s.devices]
+    fail Refusal {
+        field: "device",
+        why: "There is no device ${name} here. These are: ${std.text.join(ids, ", ")}",
+    }
+}
+
+fn Server.speech_job(server: Server, body: std.bytes.Bytes) -> SpeechJob
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Refusal }
+{
+    let o = read(body.view_of())?
+    let format = format(o.format)?
+    let model = server.config.model_for(o.model)?
+    let short = witness.get.list.short(model.id)
+    let language = model.language_for(o.language)?
+    server.config.check_device(o.device)?
+    let voice = server.config.voice_for(o.voice)?
+    if openai_model(o.model) is .Some(name) {
+        server.say_once("${name} is a name of OpenAI's. Here it means the model ${short}")
+    }
+    if voice.is_empty() && is_openai_voice(o.voice) {
+        server.say_once("${o.voice} is a name of OpenAI's. Here it means the built-in voice")
+    }
+    let voice_header = if voice.is_empty() { "X-Witness-Voice: ${BUILT_IN}\r\n" } else { "" }
+    let request = TakeRequest {
+        kind: .Speak,
+        text: o.text.clone(),
+        model: model.id.clone(),
+        language: language,
+        voice: voice,
+        seed: o.seed.clone(),
+        settings: match o.speed {
+            .Some(speed) => [Setting { name: "pace", value: "${speed}" }],
+            .None => [],
+        },
+        source: "",
+        way: match o.exact {
+            .Some(exact) => if exact { "exact" } else { "fast" },
+            .None => "",
+        },
+        device: o.device.clone(),
+    }
+    SpeechJob {
+        request: request.with_pace(server.config.is_exact_by_default()),
+        format: move format,
+        more_headers: "X-Witness-Model: ${short}\r\n${voice_header}",
+    }
+}
+
+fn Server.say_once(server: Server, line: str) -> () needs { std.sys.Stdio } {
+    if server.takes.with({ mut l => l.is_news(line) }) { std.sys.Stdio.eprintln(line) }
+}
+
+fn Server.answer_with_speech(
+    server: Server,
+    c: Connection,
+    takes_chunks: bool,
+    body: std.bytes.Bytes,
+) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let job = try { server.speech_job(body)? } catch {
+        Refusal { field, why } => {
+            let refusal = Refusal { field, why }
+            return c.reply(error_answer(400, refusal), server.ending)
+        },
+    }
+    if !server.takes.with({ mut l => l.admit_api_request() }) {
+        let why =
+            "${MOST_API_REQUESTS} programs wait for their speech already. Ask again a little later"
+        return c.reply(general_error(429, why), server.ending)
+    }
+    server.speak_for_program(c, job, takes_chunks)
+    server.takes.with { mut l => l.api_requests -= 1 }
+}
+
+fn Server.speak_for_program(server: Server, c: Connection, job: SpeechJob, takes_chunks: bool) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    match server.enter(job.request, std.bytes.of_str(job.request.text), true) {
+        .Id { id } => {
+            server.send_speech(c, id, job, takes_chunks)
+            let _ = server.stop(id)
+            while server.state_of(id) == .Some(.Running) && !server.ending.load(.SeqCst) {
+                pause_for(FILE_POLL_NS)
+            }
+            let _ = server.discard(id)
+        },
+        .Full => c.reply(
+            general_error(429, "There are ${MOST_WAITING} waiting already"), server.ending
+        ),
+        .NotWritten => c.reply(
+            general_error(500, "Cannot write into ${server.config.folder}"), server.ending
+        ),
+    }
+}
+
+fn Server.send_speech(
+    server: Server,
+    c: Connection,
+    id: str,
+    job: SpeechJob,
+    takes_chunks: bool,
+) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    let use_growing = if !takes_chunks {
+        UseGrowing.Never
+    } else if job.format.encoding is .None {
+        UseGrowing.OfSeveralSentences
+    } else {
+        UseGrowing.Always
+    }
+    match server.wait_for_sound(c, id, use_growing) {
+        .Finished { file } => {
+            if job.format.encoding is .Some(encoding) {
+                let bytes = (std.sys.Fs.size(file) ?? 0).saturating_sub(witness.sound.wav.HEADER)
+                let out = std.bytes.Bytes.new()
+                let samples: Option<u64> = .Some(bytes / BYTES_PER_SAMPLE)
+                let encoder = witness.sound.encode.start(encoding, samples, mut out)
+                server.send_encoded(c, file, id, job, takes_chunks, move encoder, move out)
+            } else {
+                let from = if job.format.name == "wav" { 0 } else { witness.sound.wav.HEADER }
+                c.send_file(file, from, job.format.kind, job.more_headers, server.ending)
+            }
+            std.sys.Fs.close_quiet(move file)
+        },
+        .Growing { file } => {
+            if job.format.encoding is .Some(encoding) {
+                let out = std.bytes.Bytes.new()
+                let encoder = witness.sound.encode.start(encoding, .None, mut out)
+                server.send_encoded(c, file, id, job, takes_chunks, move encoder, move out)
+            } else {
+                server.send_growing_samples(c, file, id, job)
+            }
+            std.sys.Fs.close_quiet(move file)
+        },
+        .NotThere => c.reply(general_error(500, server.why_there_is_no_sound(id)), server.ending),
+        .HungUp => (),
+    }
+}
+
+fn Server.why_there_is_no_sound(server: Server, id: str) -> str {
+    let gone = "This speech is not there any more"
+    let take = server.takes.with({ mut l => l.find(id) }) ?? return gone
+    if !take.note.is_empty() { return take.note.clone() }
+    if take.state == .Stopped { "This speech was stopped on the page" } else { gone }
+}
+
+fn Server.send_growing_samples(
+    server: Server,
+    c: Connection,
+    file: std.os.Fd,
+    id: str,
+    job: SpeechJob,
+) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    let head = witness.serve.http.answer_head(200, job.format.kind, .None, job.more_headers)
+    if !c.send_text(head, server.ending) { return () }
+    if job.format.name == "wav" {
+        if !c.send_chunk(wav_header_of_unknown_length().view_of(), server.ending) { return () }
+    }
+    let start = witness.sound.wav.HEADER
+    server.stream_samples(c, file, id, start, start + BYTES_PER_SAMPLE * MOST_SAMPLES)
+}
+
+fn wav_header_of_unknown_length() -> std.bytes.Bytes {
+    let riff_size_at = 4u64
+    let data_size_at = 40u64
+    let unknown = 4294967295u32
+    let header = witness.sound.wav.header(0)
+    header.put_u32_le(riff_size_at, unknown)
+    header.put_u32_le(data_size_at, unknown)
+    header
+}
+
+fn Server.send_encoded(
+    server: Server,
+    c: Connection,
+    file: std.os.Fd,
+    id: str,
+    job: SpeechJob,
+    takes_chunks: bool,
+    move encoder: witness.sound.encode.Encoder,
+    move out: std.bytes.Bytes,
+) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    let kind = job.format.kind.clone()
+    let head = witness.serve.http.answer_head(200, kind, .None, job.more_headers)
+    if takes_chunks && !c.send_text(head, server.ending) { return () }
+    let at = witness.sound.wav.HEADER
+    let end = at + BYTES_PER_SAMPLE * MOST_SAMPLES
+    loop {
+        let w = Wanted { at: at, end: end, most: CHUNK_BYTES, multiple: BYTES_PER_SAMPLE }
+        match server.next_samples(c, file, id, w) {
+            .Samples { bytes } => {
+                at += bytes.len()
+                encoder = witness.sound.encode.Encoder.push(move encoder, bytes.view_of(), mut out)
+            },
+            .End => break,
+            .Broken => return (),
+        }
+        if takes_chunks {
+            if !c.send_chunk(out.view_of(), server.ending) { return () }
+            out.clear()
+        }
+    }
+    witness.sound.encode.Encoder.finish(move encoder, mut out)
+    if takes_chunks {
+        if c.send_chunk(out.view_of(), server.ending) { c.end_chunks(server.ending) }
+        return ()
+    }
+    let more = job.more_headers.clone()
+    c.reply(Answer { status: 200, kind: kind, body: move out, more_headers: more }, server.ending)
+}

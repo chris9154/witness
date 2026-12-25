@@ -1,0 +1,246 @@
+namespace witness.cpu.turbo
+
+priv const NO_TOKEN: u32 = 4294967295
+
+fn sample(a: witness.cpu.raw.Words, t: u64, room: u64, n: u64, z: u64, doubts: bool = false) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let (place, state) = (a.ptr(ARG_SEATS) + t * 8, a.ptr(ARG_STATES) + t * 16)
+    if a.w[ARG_WHO] >> t.to_u32() & 1 == 0
+        || witness.cpu.raw.read_u32(place) == NO_ROW
+        || witness.cpu.raw.read_u32(state + 4) != 0
+    {
+        return
+    }
+    let (drawn, pos, seen) = (
+        witness.cpu.raw.read_u32(state).to_u64(),
+        witness.cpu.raw.read_u32(place + 4),
+        a.ptr(ARG_SAID) + t * LOGITS * 4,
+    )
+    let seed = witness.cpu.raw.read_u32(state + 8).to_u64()
+        | (witness.cpu.raw.read_u32(state + 12).to_u64() << 32u32)
+    write(room, 1 + LOGITS)
+        .read(z, VOCAB)
+        .read(seen, VOCAB)
+        .run(witness.cpu.raw.Raw.entry(draw_body, b"\0", NOTHING), [
+            seed,
+            drawn,
+            a.int(ARG_INVERSE_TEMPERATURE),
+            a.int(ARG_TOP_K),
+            a.int(ARG_TAIL),
+            a.int(ARG_HAS_TOP_P),
+            a.int(ARG_PENALTY),
+            a.int(ARG_INVERSE_PENALTY),
+            if doubts { 1 } else { 0 },
+        ])
+    if doubts {
+        witness.cpu.raw.write_u32(
+            seen + VOCAB * 4, witness.cpu.raw.read_u32(room + (1 + VOCAB) * 4)
+        )
+    }
+    if a.ptr(ARG_SHARES) != 0 {
+        witness.cpu.raw.copy(a.ptr(ARG_SHARES) + t * LOGITS * 4, room + 4, VOCAB)
+    }
+    let lost = witness.cpu.raw.read_u32(room) == NO_TOKEN
+    let token = if lost { 0 } else { witness.cpu.raw.read_u32(room).to_u64() }
+    let ends = lost || (drawn > 0 && token == STOP) || drawn + 1 == MOST_TOKENS
+    record_token(a, t, n, Draw {
+        token: token,
+        drawn: drawn,
+        position: pos,
+        lost: lost,
+        ends: ends,
+    })
+}
+
+@derive(Copy)
+struct Draw { token: u64, drawn: u64, position: u32, lost: bool, ends: bool }
+
+fn record_token(a: witness.cpu.raw.Words, t: u64, n: u64, d: Draw) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let (place, state) = (a.ptr(ARG_SEATS) + t * 8, a.ptr(ARG_STATES) + t * 16)
+    let seen = a.ptr(ARG_SAID) + t * LOGITS * 4
+    let (token, drawn, pos) = (d.token, d.drawn, d.position)
+    let (lost, ends) = (d.lost, d.ends)
+    if !ends {
+        witness.cpu.raw.sum(
+            a.ptr(ARG_INPUT) + t * n * 4,
+            a.ptr(ARG_TOKEN_VECTORS) + token * n * 4,
+            a.ptr(ARG_PLACE_VECTORS) + (pos.to_u64() + 1) * n * 4,
+            n,
+        )
+    }
+    witness.cpu.raw.write_u32(a.ptr(ARG_TOKENS) + (t * 1024 + drawn) * 4, token.to_u32())
+    if drawn == 0 { witness.cpu.raw.write_u32(seen + START * 4, 0) }
+    witness.cpu.raw.write_u32(seen + token * 4, 1)
+    witness.cpu.raw.write_u32(state, drawn.to_u32() + 1)
+    witness.cpu.raw.write_u32(
+        state + 4,
+        if lost {
+            2
+        } else if ends {
+            1
+        } else {
+            0
+        },
+    )
+    if ends {
+        witness.cpu.raw.write_u32(place, NO_ROW)
+    } else {
+        witness.cpu.raw.write_u32(place + 4, pos + 1)
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn sortable_bits(x: f32) -> u32 {
+    let i = std.f32.to_bits(x)
+    if i >= 2147483648 { ~i } else { i | 2147483648 }
+}
+
+fn sum_of_groups(s: [f32]) -> f32 {
+    let groups: [f32; 32] = [0.0; 32]
+    for w in 0..16 {
+        let v: [f32; 32] = [0.0; 32]
+        for l in 0..32 { v[l] = s[w * 32 + l] }
+        groups[w] = witness.cpu.math.attention.lanes_down(v)
+    }
+    witness.cpu.math.attention.lanes_down(groups)
+}
+
+@overflow(wrap)
+fn softmax(mut v: [f32], from: u64, top: f32) -> () {
+    let i = 0u64
+    while i < v.len() {
+        witness.cpu.math.exp_native(at(v, i) - c(top)).store_slice(mut v, i)
+        i = i + 8
+    }
+    for i in 0..from { v[i] = 0.0 }
+    for i in VOCAB..v.len() { v[i] = 0.0 }
+    let s: [f32; 512] = [0.0; 512]
+    for m in 0..3 {
+        for t in 0..512 {
+            for j in 0..4 { s[t] = s[t] + v[(m * 512 + t) * 4 + j] }
+        }
+    }
+    for t in 0..VOCAB - 6144 { s[t] = s[t] + v[6144 + t] }
+    let by = 1.0 / sum_of_groups(s)
+    for i in 0..VOCAB { v[i] = v[i] * by }
+}
+
+@overflow(wrap)
+fn draw_body(mut out: [f32], z: [f32], said: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (seed, drawn, top_k, has_top_p, wants_doubt) = (p[0], p[1], p[3], p[5], p[8])
+    let settings = [float_of(v.to_u32()) for v in p]
+    let (warm, cut, penalty, less) = (settings[2], settings[4], settings[6], settings[7])
+    let v: [f32; 6568] = [std.f32.NEG_INFINITY; 6568]
+    for i in 0..VOCAB { v[i] = z[i] * warm }
+    if top_k > 0 && top_k < VOCAB {
+        let least = 0u32
+        for bit in 0u32..32 {
+            let next = least | (2147483648u32 >> bit)
+            let n = 0u64
+            for i in 0..VOCAB {
+                if sortable_bits(v[i]) >= next { n = n + 1 }
+            }
+            if n >= top_k { least = next }
+        }
+        for i in 0..VOCAB {
+            if sortable_bits(v[i]) < least { v[i] = std.f32.NEG_INFINITY }
+        }
+    }
+    if has_top_p != 0 { nucleus(mut v, cut) }
+    let top = std.f32.NEG_INFINITY
+    for i in 0..VOCAB {
+        if std.f32.to_bits(said[i]) != 0 {
+            v[i] = if v[i] < 0.0 { v[i] * penalty } else { v[i] * less }
+        }
+        if v[i] > top { top = v[i] }
+    }
+    out[0] = float_of(NO_TOKEN)
+    if top == std.f32.NEG_INFINITY { return }
+    softmax(mut v, 0, top)
+    let best = 0.0f32
+    for i in 0..VOCAB {
+        out[1 + i] = v[i]
+        if !(v[i] > 0.0) { continue }
+        let q = v[i] / witness.cpu.math.attention.sampling_noise(seed, drawn, i)
+        v[i] = q
+        if q > best {
+            best = q
+            out[0] = float_of(i.to_u32())
+        }
+    }
+    if wants_doubt == 0 { return }
+    let (s, by) = (c(0.0), c(1.0 / best))
+    for i in 0..v.len() / 8 {
+        let r = at(v, i * 8) * by
+        for _ in 0..5 { r = r * r }
+        s = s + r
+    }
+    out[1 + VOCAB] = s.reduce_add()
+}
+
+@overflow(wrap)
+fn nucleus(mut v: [f32], cut: f32) -> () {
+    let (who, other): ([u32; 6568], [u32; 6568]) = ([0; 6568], [0; 6568])
+    let n = 0u64
+    for i in 0..VOCAB {
+        if v[i] > std.f32.NEG_INFINITY {
+            who[n] = i.to_u32()
+            n = n + 1
+        }
+    }
+    for byte in 0u32..4 {
+        let from: [u64; 257] = [0; 257]
+        for i in 0..n {
+            let b = (sortable_bits(v[who[i].to_u64()] + 0.0) >> (byte * 8) & 255).to_u64()
+            from[b + 1] = from[b + 1] + 1
+        }
+        for b in 0..256 { from[b + 1] = from[b + 1] + from[b] }
+        for i in 0..n {
+            let b = (sortable_bits(v[who[i].to_u64()] + 0.0) >> (byte * 8) & 255).to_u64()
+            other[from[b]] = who[i]
+            from[b] = from[b] + 1
+        }
+        for i in 0..n { who[i] = other[i] }
+    }
+    let base = VOCAB - n
+    let s: [f32; 7168] = [std.f32.NEG_INFINITY; 7168]
+    for i in 0..n { s[base + i] = v[who[i].to_u64()] }
+    let top = s[VOCAB - 1]
+    softmax(mut s[0..6568], base, top)
+    for i in VOCAB..7168 { s[i] = 0.0 }
+    let before = 0.0f32
+    for block in 0..2 {
+        let sums = running_sums(s[block * 3584..block * 3584 + 3584])
+        for t in 0..256 {
+            let from = block * 3584 + t * 14
+            let first = if t > 0 { sums[t - 1] + s[from] } else { s[from] }
+            let sum = if block > 0 { before + first } else { first }
+            let last = first
+            for i in 0..14 {
+                if i > 0 {
+                    sum = sum + s[from + i]
+                    last = last + s[from + i]
+                }
+                let at = from + i
+                if at >= base && at < VOCAB - 1 && sum <= cut {
+                    v[who[at - base].to_u64()] = std.f32.NEG_INFINITY
+                }
+            }
+            if block == 0 && t == 255 { before = last }
+        }
+    }
+}
+
+@overflow(wrap)
+fn running_sums(s: [f32]) -> [f32; 256] {
+    let own: [f32; 256] = [0.0; 256]
+    for t in 0..256 {
+        let v = s[t * 14]
+        for i in 1..14 { v = v + s[t * 14 + i] }
+        own[t] = v
+    }
+    witness.cpu.math.attention.running_sums(own)
+}

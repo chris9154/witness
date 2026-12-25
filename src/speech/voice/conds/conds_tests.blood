@@ -1,0 +1,137 @@
+namespace witness.speech.voice.conds
+
+fn a_voice() -> witness.speech.voice.Conditioning {
+    witness.speech.voice.Conditioning {
+        speaker: [i.to_f32() * 0.25 for i in 0..256],
+        speech_tokens: [6560, 0, 7],
+        prompt_tokens: [1, 2],
+        mel: [0.0 - i.to_f32() for i in 0..400],
+        embedding: [i.to_f32() for i in 0..192],
+    }
+}
+
+fn refusal(b: [u8]) -> str {
+    try {
+        let _ = read(b)?
+        ""
+    } catch { CondsError { msg } => msg }
+}
+
+fn pickle_refusal(code: [u8]) -> str {
+    try {
+        let _ = unpickle(code)?
+        ""
+    } catch { CondsError { msg } => msg }
+}
+
+fn file_of_words(words: [u32]) -> File {
+    let b = std.bytes.Bytes.new()
+    for w in words { b.push_u32_le(w) }
+    let f = File {
+        bytes: b.view_of().to_vec(),
+        parts: Map.new(),
+        pickle: Pickle { dicts: [[]], top: 0 },
+    }
+    f.parts.insert("data/0", Part { from: 0, bytes: b.len() })
+    f
+}
+
+test "a written voice file reads back as the same voice" {
+    let b = write(a_voice(), 0.7)
+    assert is_archive(b)
+    let f = read(b)?
+    assert std.bytes.cmp(f.voice.pack(), a_voice().pack()) == std.Ordering.Equal
+    assert f.embedded.is_empty() && f.exaggeration == 0.7
+}
+
+test "tensors with any stride" {
+    let f = file_of_words([0, 1, 2, 3, 4, 5, 6, 7])
+    let t = Tensor { kind: .Int, part: "data/0", offset: 1, size: [2, 3], stride: [1, 2] }
+    assert f.row_major_elements(t, "x")? == [1, 3, 5, 2, 4, 6]
+    t.offset = 3
+    assert try {
+        let _ = f.row_major_elements(t, "x")?
+        false
+    } catch { CondsError { msg } => msg == "damaged" }
+}
+
+test "tokens saved as float32" {
+    let saved: Vec<u32> = [std.f32.to_bits(x) for x in [0.0f32, 6560.0, 2.5, -1.0]]
+    let f = file_of_words(saved)
+    for (name, offset, count) in [("good", 0u64, 2u64), ("half", 1, 2), ("below", 3, 1)] {
+        f.pickle.dicts[0].push((
+            name.clone(),
+            .Tensor(Tensor {
+                kind: .Float,
+                part: "data/0",
+                offset: offset,
+                size: [1, count],
+                stride: [count, 1],
+            }),
+        ))
+    }
+    assert f.whole_numbers(0, "good")? == [0, 6560]
+    for name in ["half", "below"] {
+        assert try {
+            let _ = f.whole_numbers(0, name)?
+            false
+        } catch { CondsError { msg } => msg.contains("${name} has the number") }
+    }
+}
+
+test "damaged voice files" {
+    let b = write(a_voice(), 0.5)
+    for n in 0..b.len() / 7 { assert !refusal(b.view_of()[0..7 * n]).is_empty() }
+    let p = parts(b)?.get_cloned_str("data.pkl") ?? Part { from: 0, bytes: 0 }
+    assert p.from == DATA_ALIGNMENT
+    let pickle = b.view_of()[p.from..p.from + p.bytes]
+    for i in 0..p.bytes {
+        for v in [0u8, 40, 82, 116, 255] {
+            let changed = pickle.to_vec()
+            changed[i] = v
+            let _ = pickle_refusal(changed)
+        }
+    }
+    let changed = b.view_of().to_vec()
+    changed[p.from + 10] = changed[p.from + 10] ^ 1
+    assert refusal(changed) == "damaged"
+}
+
+test "archives whose entries share bytes or a name" {
+    let once = Archive { files: std.bytes.Bytes.new(), directory: std.bytes.Bytes.new(), count: 0 }
+    once.put("a", b"1")
+    let entry = once.directory.view_of().to_vec()
+    once.directory.push_bytes(entry)
+    once.count = 2
+    let twice = Archive { files: std.bytes.Bytes.new(), directory: std.bytes.Bytes.new(), count: 0 }
+    twice.put("a", b"1")
+    twice.put("a", b"2")
+    for archive in [once.finish(), twice.finish()] {
+        assert try {
+            let _ = parts(archive)?
+            false
+        } catch { CondsError { msg } => msg == "damaged" }
+    }
+}
+
+test "nested tuples that double at each step stay small" {
+    let code = std.bytes.Bytes.new()
+    code.push_byte(EMPTY_TUPLE)
+    for _ in 0..200 {
+        for op in [BINPUT, 0, BINGET, 0, TUPLE2] { code.push_byte(op) }
+    }
+    code.push_byte(STOP)
+    assert pickle_refusal(code) == "not a voice of Chatterbox"
+}
+
+test "a pickle that calls another function" {
+    let calls_system = b"\x80\x02cos\nsystem\nX\x02\x00\x00\x00ls\x85R."
+    assert pickle_refusal(calls_system) == "not a voice of Chatterbox: it wants to call os system"
+}
+
+test "a pickle larger than a voice's is not decoded" {
+    let code: Vec<u8> = Vec.filled(MOST_PICKLE_BYTES + 1, NONE)
+    let a = Archive { files: std.bytes.Bytes.new(), directory: std.bytes.Bytes.new(), count: 0 }
+    a.put("data.pkl", code)
+    assert refusal(a.finish()) == "larger than a voice can be"
+}

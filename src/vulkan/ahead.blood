@@ -1,0 +1,147 @@
+namespace witness.vulkan
+
+priv const NOT_QUEUED: u64 = 0
+priv const QUEUED: u64 = 1
+priv const COMPILING: u64 = 2
+priv const COMPILED: u64 = 3
+priv const COMPILE_FAILED: u64 = 4
+priv const CLAIMED_BY_LAUNCH: u64 = 5
+
+priv const LIKELY: u64 = 0
+priv const UNLIKELY: u64 = 1
+priv const PRIORITIES: u64 = 2
+
+priv const MAX_COMPILERS: u64 = 12
+priv const MODELS_PREPARED_MS: u64 = 300
+priv const QUEUE_POLL_US: u64 = 1000
+
+fn load_shared(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Acquire) }
+
+fn store_shared(a: std.sync.Atomic<u64>, v: u64) -> () { a.store(v, std.sync.Ordering.Release) }
+
+fn exchange(a: std.sync.Atomic<u64>, from: u64, to: u64) -> bool {
+    let (_, done) = a.compare_exchange(
+        from, to, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire
+    )
+    done
+}
+
+fn Gpu.prepare_compile_queue(mut g: Gpu) -> () needs { witness.device.Drivers } {
+    g.compile_queue = std.Vec.zeroed_atomic_u64(PRIORITIES * MAX_NAMES)
+    g.queued_count = std.Vec.zeroed_atomic_u64(PRIORITIES)
+    g.dequeued_count = std.Vec.zeroed_atomic_u64(PRIORITIES)
+    g.compile_states = std.Vec.zeroed_atomic_u64(MAX_NAMES)
+    g.compiled_ahead = std.Vec.zeroed_atomic_u64(MAX_NAMES * ENTRY_WORDS)
+    g.compilers = std.num.clamp(
+        g.cores.saturating_sub(witness.device.feed.READERS + 1), 1, MAX_COMPILERS
+    )
+}
+
+fn Gpu.queue_kernel(g: Gpu, f: u64, module: str, name: str) -> () {
+    if get(g.compile_states[f]) != NOT_QUEUED { return () }
+    let priority = match witness.kernels.beforehand(module, name) {
+        .Never => return (),
+        .Soon { .. } => LIKELY,
+        .Later => UNLIKELY,
+    }
+    let n = get(g.queued_count[priority])
+    put(g.compile_states[f], QUEUED)
+    put(g.compile_queue[priority * MAX_NAMES + n], f)
+    store_shared(g.queued_count[priority], n + 1)
+}
+
+fn Gpu.adopt_compiled(g: Gpu, f: u64, threads: u64) -> Option<PipelineEntry>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if exchange(g.compile_states[f], QUEUED, CLAIMED_BY_LAUNCH) {
+        let _ = g.finished_count.fetch_add(1, std.sync.Ordering.AcqRel)
+        return .None
+    }
+    if load_shared(g.compile_states[f]) == COMPILING { g.submit()? }
+    while load_shared(g.compile_states[f]) == COMPILING {
+        witness.device.go_on(g.held)?
+        if !g.feed_step()? { witness.os.Machine.sleep_us(witness.device.feed.POLL_US) }
+    }
+    if load_shared(g.compile_states[f]) != COMPILED { return .None }
+    put(g.compile_states[f], CLAIMED_BY_LAUNCH)
+    let entry = read_entry(g.compiled_ahead, ENTRY_WORDS * f)
+    g.keep_pipeline(entry.pipeline)?
+    if entry.threads == threads { .Some(entry) } else { .None }
+}
+
+fn Gpu.destroy_unclaimed_pipelines(g: Gpu) -> () needs { witness.device.Drivers } {
+    if g.compiled_ahead.is_empty() { return () }
+    for f in 0..get(g.name_count) {
+        if load_shared(g.compile_states[f]) != COMPILED { continue }
+        let pipeline = read_entry(g.compiled_ahead, ENTRY_WORDS * f).pipeline
+        Lib.destroy(g.api.destroy_pipeline, g.device, pipeline, 0)
+    }
+}
+
+pub fn Gpu.compile_ahead(g: Gpu) -> () needs { witness.device.Drivers } {
+    if g.compiled_ahead.is_empty() { return () }
+    let scratch = witness.os.map(SCRATCH_SLOTS * SLOT_BYTES)
+    if scratch == 0 { return () }
+    defer witness.os.unmap(scratch, SCRATCH_SLOTS * SLOT_BYTES)
+    let last_compiled_ms = witness.os.Machine.now_ms()
+    while !g.compile_stopped.load(std.sync.Ordering.Acquire) {
+        if g.next_queued() is .Some(f) {
+            g.compile_queued(scratch, f)
+            last_compiled_ms = witness.os.Machine.now_ms()
+            continue
+        }
+        let idle_ms = witness.os.Machine.now_ms() - last_compiled_ms
+        if idle_ms >= MODELS_PREPARED_MS && g.queue_is_finished() {
+            if !g.cache_saving.swap(true, std.sync.Ordering.AcqRel) {
+                g.save_cache(scratch)
+                g.save_identifiers()
+            }
+            return ()
+        }
+        witness.os.Machine.sleep_us(QUEUE_POLL_US)
+    }
+}
+
+pub fn Gpu.compile_no_more(g: Gpu) -> () {
+    g.compile_stopped.store(true, std.sync.Ordering.Release)
+}
+
+pub fn Gpu.reader_may_compile(g: Gpu, i: u64) -> bool {
+    let launching_threads = 1u64
+    i + g.compilers + launching_threads < g.cores
+}
+
+pub fn Gpu.compilers(g: Gpu) -> u64 { g.compilers }
+
+priv fn Gpu.queue_is_finished(g: Gpu) -> bool {
+    let queued = load_shared(g.queued_count[LIKELY]) + load_shared(g.queued_count[UNLIKELY])
+    queued > 0 && load_shared(g.finished_count) >= queued
+}
+
+priv fn Gpu.next_queued(g: Gpu) -> Option<u64> {
+    for priority in 0..PRIORITIES {
+        loop {
+            let i = load_shared(g.dequeued_count[priority])
+            if i >= load_shared(g.queued_count[priority]) { break }
+            if !exchange(g.dequeued_count[priority], i, i + 1) { continue }
+            let f = get(g.compile_queue[priority * MAX_NAMES + i])
+            if exchange(g.compile_states[f], QUEUED, COMPILING) { return .Some(f) }
+        }
+    }
+    .None
+}
+
+priv fn Gpu.compile_queued(g: Gpu, scratch: u64, f: u64) -> () needs { witness.device.Drivers } {
+    let name = g.kernel_name(f)
+    let threads = match witness.kernels.beforehand(name.module, name.kernel) {
+        .Soon { threads } => threads.to_u64(),
+        _ => 0,
+    }
+    let state = try {
+        write_entry(g.compiled_ahead, ENTRY_WORDS * f, g.compiled_kernel(scratch, f, threads)?)
+        COMPILED
+    } catch { witness.device.Error { .. } => COMPILE_FAILED }
+    store_shared(g.compile_states[f], state)
+    let _ = g.finished_count.fetch_add(1, std.sync.Ordering.AcqRel)
+}

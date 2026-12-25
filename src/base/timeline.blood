@@ -1,0 +1,167 @@
+namespace witness.base.timeline
+
+pub const ARGS: u64 = 0
+pub const FILES: u64 = 1
+pub const DEVICE: u64 = 2
+pub const PREPARE: u64 = 3
+pub const T3: u64 = 4
+pub const REST: u64 = 5
+pub const FLOW: u64 = 6
+pub const VOCODER: u64 = 7
+pub const WATERMARK: u64 = 8
+pub const WAV: u64 = 9
+pub const CLOSE: u64 = 10
+pub const T3_READ: u64 = 11
+pub const FLOW_READ: u64 = 12
+pub const VOCODER_READ: u64 = 13
+pub const EXACT_READ: u64 = 14
+pub const JUDGED: u64 = 15
+pub const VOICE: u64 = 16
+pub const HELPER: u64 = 17
+priv const STAGES: u64 = 18
+priv const MOST_TOKENS: u64 = 1024
+
+priv const NAMES: [str; 18] = [
+    "arguments", "files tested", "device started", "code objects", "t3", "weights awaited",
+    "sound enqueued", "flow+vocoder", "watermark", "wav", "GPU given back", "t3 in memory",
+    "flow in memory", "vocoder in memory", "exact t3 in memory", "draft judged", "new voice",
+    "processor helped",
+]
+
+priv struct Counter { value: std.sync.Atomic<u64> }
+
+priv fn counter() -> Counter { Counter { value: std.sync.Atomic.new(0) } }
+
+pub fn Counter.get(c: Counter) -> u64 { c.value.load(std.sync.Ordering.Relaxed) }
+
+pub fn Counter.set(c: Counter, n: u64) -> () { c.value.store(n, std.sync.Ordering.Relaxed) }
+
+pub fn Counter.add(c: Counter, n: u64) -> () {
+    let _ = c.value.fetch_add(n, std.sync.Ordering.Relaxed)
+}
+
+pub fn Counter.raise(c: Counter, n: u64) -> () {
+    if n > c.get() { c.set(n) }
+}
+
+priv struct Stage { first_start: Counter, last_end: Counter, spent: Counter }
+
+priv fn stage() -> Stage { Stage { first_start: counter(), last_end: counter(), spent: counter() } }
+
+pub struct Timeline {
+    pub start: u64,
+    priv stages: Vec<Stage>,
+    priv drafted: Counter,
+    priv changed_by_second_look: Counter,
+    priv changed_by_exact: Counter,
+    priv second_looks: Counter,
+    priv second_look_ms: Counter,
+    priv lines_together: Counter,
+    priv lines_sounded: Counter,
+    priv voice_steps_taken: Counter,
+    priv voice_steps: Counter,
+    priv token_count: Counter,
+    priv tokens: Vec<Counter>,
+}
+
+pub fn Timeline.new() -> Timeline {
+    Timeline {
+        start: std.perf.now_ns(),
+        stages: [stage() for _ in 0..STAGES],
+        drafted: counter(),
+        changed_by_second_look: counter(),
+        changed_by_exact: counter(),
+        second_looks: counter(),
+        second_look_ms: counter(),
+        lines_together: counter(),
+        lines_sounded: counter(),
+        voice_steps_taken: counter(),
+        voice_steps: counter(),
+        token_count: counter(),
+        tokens: [counter() for _ in 0..MOST_TOKENS],
+    }
+}
+
+pub fn Timeline.now(t: Timeline) -> u64 { std.perf.now_ns() - t.start + 1 }
+
+pub fn Timeline.add(t: Timeline, stage: u64, from: u64) -> () {
+    let end = t.now()
+    let s: view Stage = t.stages[stage]
+    if s.first_start.get() == 0 { s.first_start.set(from) }
+    s.last_end.set(end)
+    s.spent.add(end - from)
+}
+
+pub fn Timeline.drafted(
+    t: Timeline,
+    tokens: u64,
+    looked: u64,
+    exact: u64,
+    looks: u64,
+    took: u64,
+) -> () {
+    t.drafted.add(tokens)
+    t.changed_by_second_look.add(looked)
+    t.changed_by_exact.add(exact)
+    t.second_looks.add(looks)
+    t.second_look_ms.add(took)
+}
+
+pub fn Timeline.spoken(t: Timeline, tokens: [i32]) -> () {
+    let n = std.num.min(tokens.len(), MOST_TOKENS)
+    for i in 0..n { t.tokens[i].set(tokens[i].to_u64()) }
+    t.token_count.set(n)
+}
+
+pub fn Timeline.together(t: Timeline, lines: u64) -> () { t.lines_together.raise(lines) }
+
+pub fn Timeline.sounded(t: Timeline, lines: u64) -> () { t.lines_sounded.raise(lines) }
+
+pub fn Timeline.took_in(t: Timeline, steps: u64, of: u64) -> () {
+    t.voice_steps_taken.set(steps)
+    t.voice_steps.set(of)
+}
+
+priv fn ms(ns: u64) -> str {
+    let tenths = (ns + 50000) / 100000
+    let whole = ""
+    std.text.push_u64_pad_start(mut whole, tenths / 10, 6, std.text.Char(32))
+    "${whole}.${tenths % 10}"
+}
+
+pub fn Timeline.report(t: Timeline) -> str {
+    let out = "   start      end     time  stage (ms since main)\n"
+    for i in 0..STAGES {
+        let s: view Stage = t.stages[i]
+        if s.last_end.get() == 0 { continue }
+        out.push(
+            "${ms(s.first_start.get())} ${ms(s.last_end.get())} ${ms(s.spent.get())}  ${NAMES[i]}\n",
+        )
+    }
+    out.push("${ms(t.now())}                   total\n")
+    if t.drafted.get() > 0 {
+        out.push(
+            "drafted ${t.drafted.get()} tokens, corrected ${t.changed_by_second_look.get()} at a second look and ${t.changed_by_exact.get()} by the exact t3. ${t.second_looks.get()} second looks took ${t.second_look_ms.get()} ms\n",
+        )
+    }
+    let together = t.lines_together.get()
+    if together == 1 {
+        out.push("t3 spoke one line after the other\n")
+    } else if together > 1 {
+        out.push("t3 spoke up to ${together} lines at once\n")
+    }
+    if t.lines_sounded.get() > 1 {
+        out.push("the sound model took up to ${t.lines_sounded.get()} lines in one pass\n")
+    }
+    if t.voice_steps.get() > 0 {
+        out.push(
+            "the processor took in the voice beside t3: ${t.voice_steps_taken.get()} of ${t.voice_steps.get()} steps\n",
+        )
+    }
+    let count = t.token_count.get()
+    if count > 0 {
+        let tokens = ["${t.tokens[i].get()}" for i in 0..count]
+        out.push("speech tokens: ${std.text.join(tokens, " ")}\n")
+    }
+    out
+}

@@ -1,0 +1,153 @@
+namespace program_tests.draft
+
+test "draft: the fast way needs less memory" {
+    provide { program_tests.stage.Host } {
+        let d = models("alone-room", program_tests.packs.FORM)?
+        std.os.symlink("${program_tests.stage.dir()}/models/flow_turbo.cbw", "${d}/flow_turbo.cbw")?
+        let room: Vec<u64> = []
+        for (name, mode, exact) in [("exact", "1", false), ("fast", "0", false), (
+            "fast-exact",
+            "0",
+            true,
+        )] {
+            let args: Vec<str> = ["--check", "--sound", "original", "--pace", "1"]
+            if exact { args.push("--exact") }
+            let r = run_with_models("alone-room-${name}", d, args, [
+                program_tests.stage.card_with(ALL),
+                ("WITNESS_EXACT", mode.clone()),
+            ])?
+            assert r.code == 0
+            room.push(needed(r))
+        }
+        assert room[1] + 2200 < room[0] && room[2] == room[0]
+    }
+}
+
+test "draft: with too little memory lines are spoken one by one" {
+    provide { program_tests.stage.Host } {
+        let d = models("short", program_tests.packs.FORM)?
+        let text = "One is here now. Two are here, and it is longer. Three are here."
+        for (name, model, files, end) in [
+            (
+                "short-fast",
+                [
+                    "--model", "v3", "--language", "en", "--sound", "original", "--pace", "1"
+                ].to_vec(),
+                4u64,
+                "The sound is the same",
+            ),
+            ("short-english", ["--model", "english"].to_vec(), 3, "The sound is the same"),
+        ] {
+            let free = ALL
+            for less in [false, true] {
+                let args = model.clone()
+                for a in [
+                    "--timeline",
+                    "--seed",
+                    "1",
+                    "-o",
+                    program_tests.stage.out("${name}-${less}"),
+                    text.clone(),
+                ] {
+                    args.push(a.clone())
+                }
+                let env: Vec<(str, str)> = [program_tests.stage.card_with(free), (
+                    "STANDIN_TOKENS",
+                    "30",
+                )]
+                if name == "short-fast" {
+                    env.push(("WITNESS_MODELS", d.clone()))
+                    env.push(("WITNESS_EXACT", "0"))
+                }
+                let r = program_tests.program.run("${name}-${less}", args, env)?
+                assert r.code == 0 && r.err.contains("Speaking 3/3")
+                assert r.fault() == ""
+                assert r.err.contains(
+                    "Too little memory is free to speak several lines at once, so it speaks one after the other, which takes longer. ${end}",
+                )
+                    == less
+                assert r.err.contains("t3 spoke up to 3 lines at once") == !less
+                free = taken(r) - BESIDE - 100
+            }
+        }
+    }
+}
+
+test "draft: a finished sentence does not wait for later lines" {
+    provide { program_tests.stage.Host } {
+        let d = models("waits", program_tests.packs.FORM)?
+        let text = std.text.join(["This is sentence number ${i} of them." for i in 0..100], " ")
+        let r = run_with_models(
+            "draft-waits",
+            d,
+            [text, "-o", program_tests.stage.out("draft-waits")],
+            [
+                program_tests.stage.card_with(ALL),
+                ("STANDIN_TOKENS", "20"),
+                ("STANDIN_LAUNCH_US", "0"),
+                ("STANDIN_READ_AHEAD_US", "0"),
+                program_tests.long.tape("draft-waits"),
+            ],
+        )?
+        assert r.code == 0
+        let (solved, voiced, late, together) = (0u64, 0u64, 0u64, 0u64)
+        for l in program_tests.long.launched("draft-waits") {
+            if l.kernel == "estimator_input" { solved = solved + 1 }
+            if l.kernel == "voc_mel" { voiced = voiced + 1 }
+            if l.kernel == "conv3_parts" { together = together + 1 }
+            if l.kernel.ends_with("sample") && voiced > 0 {
+                late = late + 1
+                assert solved == voiced
+            }
+        }
+        assert solved == 100 && voiced == 100 && late > 0 && together > 0
+    }
+}
+
+test "draft: alone it reads only its part of the pack" {
+    provide { program_tests.stage.Host } {
+        let d = models("alone", program_tests.packs.FORM)?
+        let text = "One is here now. Two are here, and it is longer. Three are here."
+        let read: u64 = 0
+        for (how, end) in [("", ""), ("fast", "t3.rest.0")] {
+            let runs: Vec<(str, program_tests.program.Run)> = []
+            let cases: Vec<(str, Vec<(str, str)>)> = [
+                ("one", []),
+                ("three", []),
+                ("slow", slowly([])),
+                ("wrong", [("STANDIN_DRAFT_MISTAKES", "some")]),
+            ]
+            for (name, more) in cases {
+                let env: Vec<(str, str)> = [(
+                    "WITNESS_EXACT",
+                    if how.is_empty() { "1" } else { "0" },
+                )]
+                for (key, value) in more { env.push((key.clone(), value.clone())) }
+                runs.push((
+                    name.clone(),
+                    start_with_models(
+                        "alone-${how}-${name}",
+                        d,
+                        if name == "one" { "One is here now." } else { text },
+                        ALL,
+                        env,
+                        ["--sound", "original", "--pace", "1"],
+                    )?,
+                ))
+            }
+            for (name, r) in move runs {
+                let r = program_tests.program.Run.end(move r)?
+                assert r.code == 0 && !r.err.contains("takes longer") && r.fault() == ""
+                let sent = r.sum("to-card")
+                if how == "" {
+                    read = sent
+                } else {
+                    assert sent + behind(end) < read + SMALL && sent + behind(end) + SMALL > read
+                }
+                let same = "alone--${if name == "one" { "one" } else { "three" }}"
+                assert std.sys.Fs.read(program_tests.stage.out("alone-${how}-${name}"))?
+                    == std.sys.Fs.read(program_tests.stage.out(same))?
+            }
+        }
+    }
+}

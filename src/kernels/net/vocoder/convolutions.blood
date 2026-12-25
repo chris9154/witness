@@ -1,0 +1,247 @@
+namespace witness.kernels
+
+fn voc_snake(mut k: Kernel, x: V, alpha: V, inv: V) -> V {
+    let s = k.sin(k.mul(x, alpha))
+    k.add(x, k.mul(inv, k.mul(s, s)))
+}
+
+fn voc_leaky(mut k: Kernel, x: V, slope: V) -> V { k.pick(k.gt(x, k.f(0.0)), x, k.mul(x, slope)) }
+
+priv fn voc_sixteen(mut k: Kernel, p: Ptr) -> V { k.at_many(p, k.i(0), 16) }
+
+const VOC_RAW: i32 = 0
+
+const VOC_PLAIN: i32 = 1
+const VOC_ELU: i32 = 2
+const VOC_LEAKY: i32 = 3
+const VOC_SNAKE: i32 = 4
+const VOC_RESIDUAL: i32 = 5
+
+@derive(Copy)
+priv struct VocTaps { x: Ptr, w: Ptr, xs: V, width: i32, apart: i32, sums: Var }
+
+priv fn voc_sums(mut k: Kernel) -> Var { k.var(k.fill(F32.by(16), k.f(0.0))) }
+
+priv fn voc_tap(mut k: Kernel, sums: Var, v: V, w: V) -> () {
+    k.set(sums, k.fma(k.fill(F32.by(16), v), w, k.get(sums)))
+}
+
+priv fn voc_channels(mut k: Kernel, l: VocTaps, from: V, to: V) -> () {
+    let xs = k.walk(k.skip(l.x, k.mul(from, l.xs)))
+    let ws = k.walk(k.skip(l.w, k.times(from, l.width * 16)))
+    let next = k.times(k.to(U64, l.xs), 4)
+    k.loop_to(from, to, 1) { k, _channel =>
+        let (x, w) = (k.walked(l.x, xs), k.walked(l.w, ws))
+        let v = [k.at(x, k.plus(k.lane(), i * l.apart)) for i in 0..l.width]
+        for i in 0..l.width { voc_tap(mut k, l.sums, v[i.to_u64()], k.at_many(w, k.i(i * 16), 16)) }
+        k.set(xs, k.add(k.get(xs), next))
+        k.set(ws, k.plus(k.get(ws), l.width * 64))
+    }
+}
+
+priv fn voc_some_taps(mut k: Kernel, l: VocTaps, channel: V, from: V, to: V) -> () {
+    let x = k.skip(l.x, k.mul(channel, l.xs))
+    let w = k.skip(l.w, k.times(channel, l.width * 16))
+    k.loop_to(from, to, 1) { k, i =>
+        let v = k.at(k.skip(x, k.times(i, l.apart)), k.lane())
+        let ww = voc_sixteen(mut k, k.skip(w, k.times(i, 16)))
+        voc_tap(mut k, l.sums, v, ww)
+    }
+}
+
+@derive(Copy)
+priv struct VocRows { p: Ptr, m0: V, os: V, t0: V }
+
+priv fn voc_row(mut k: Kernel, r: VocRows, i: u32) -> Ptr {
+    k.skip(r.p, k.add(k.mul(k.plus(r.m0, i.to_i32()), r.os), r.t0))
+}
+
+priv fn voc_load(mut k: Kernel, r: VocRows) -> V {
+    let all = [k.at(voc_row(mut k, r, i), k.lane()) for i in 0u32..16]
+    k.vec(all)
+}
+
+priv fn voc_store(mut k: Kernel, r: VocRows, i: u32, v: V) -> () {
+    k.put(voc_row(mut k, r, i), k.lane(), v)
+}
+
+priv fn voc_store_snakes(mut k: Kernel, to: VocRows, v: V, alpha: Ptr, inv: Ptr) -> () {
+    let al = voc_sixteen(mut k, k.skip(alpha, to.m0))
+    let by = voc_sixteen(mut k, k.skip(inv, to.m0))
+    for i in 0u32..16 {
+        voc_store(mut k, to, i, voc_snake(mut k, k.part(v, i), k.part(al, i), k.part(by, i)))
+    }
+}
+
+fn voc_conv(can: Can, name: str, width: i32, apart: i32) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let out = k.arg(F32)
+    let x = k.table(F32)
+    let w = k.table(F32)
+    let bias = k.table(F32)
+    let alpha = k.table(F32)
+    let inv = k.table(F32)
+    let res = k.arg(F32)
+    let act = k.arg(F32)
+    let m = k.arg_i32()
+    let c = k.arg_i32()
+    let t = k.arg_i32()
+    let xs = k.arg_i32()
+    let os = k.arg_i32()
+    let slope = k.arg_f32()
+    let post = k.arg_i32()
+
+    let team = k.team()
+    let t0 = k.add(k.times(k.group_x(), 128), k.times(k.and(team, k.i(3)), 32))
+    let m0 = k.times(k.add(k.times(k.group_y(), 2), k.shr(team, k.i(2))), 16)
+    k.leave_if(k.either(k.ge(t0, t), k.ge(m0, m)))
+    let taps = k.times(c, width)
+    let start = product_start(mut k, k.group_x(), taps, k.i(64))
+    let c0 = k.div(start, k.i(width))
+    let tap0 = k.rem(start, k.i(width))
+    let l = VocTaps {
+        x: k.skip(x, k.plus(t0, 0 - (width - 1) * apart / 2)),
+        w: k.skip(w, k.mul(m0, taps)),
+        xs: xs,
+        width: width,
+        apart: apart,
+        sums: voc_sums(mut k),
+    }
+    let nothing = k.i(0)
+    if width == 1 {
+        voc_channels(mut k, l, c0, c)
+        voc_channels(mut k, l, nothing, c0)
+    } else {
+        let within = k.ne(tap0, nothing)
+        let next = k.pick(within, k.plus(c0, 1), c0)
+        k.when(within) { k => voc_some_taps(mut k, l, c0, tap0, k.i(width)) }
+        voc_channels(mut k, l, next, c)
+        voc_channels(mut k, l, nothing, c0)
+        voc_some_taps(mut k, l, c0, nothing, tap0)
+    }
+
+    k.leave_if(k.ge(k.add(t0, k.lane()), t))
+    let to = VocRows { p: out, m0: m0, os: os, t0: t0 }
+    let sum = k.get(l.sums)
+    k.when(k.eq(post, k.i(VOC_RAW))) { k =>
+        for i in 0u32..16 { voc_store(mut k, to, i, k.part(sum, i)) }
+    }
+    k.when(k.ne(post, k.i(VOC_RAW))) { k =>
+        let y = k.add(sum, voc_sixteen(mut k, k.skip(bias, m0)))
+        k.when(k.eq(post, k.i(VOC_PLAIN))) { k =>
+            for i in 0u32..16 {
+                k.when(k.lt(k.plus(m0, i.to_i32()), m)) { k =>
+                    voc_store(mut k, to, i, k.part(y, i))
+                }
+            }
+        }
+        k.when(k.eq(post, k.i(VOC_ELU))) { k =>
+            for i in 0u32..16 {
+                let v = k.part(y, i)
+                voc_store(mut k, to, i, k.pick(k.gt(v, k.f(0.0)), v, k.expm1(v)))
+            }
+        }
+        k.when(k.eq(post, k.i(VOC_LEAKY))) { k =>
+            for i in 0u32..16 { voc_store(mut k, to, i, voc_leaky(mut k, k.part(y, i), slope)) }
+        }
+        k.when(k.eq(post, k.i(VOC_SNAKE))) { k => voc_store_snakes(mut k, to, y, alpha, inv) }
+        k.when(k.eq(post, k.i(VOC_RESIDUAL))) { k =>
+            let v = k.add(y, voc_load(mut k, VocRows { p: res, ..to }))
+            for i in 0u32..16 { voc_store(mut k, to, i, k.part(v, i)) }
+            k.when(k.is_there(act)) { k =>
+                voc_store_snakes(mut k, VocRows { p: act, ..to }, v, alpha, inv)
+            }
+        }
+    }
+    k.done()
+}
+
+fn voc_down(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let out = k.arg(F32)
+    let act = k.arg(F32)
+    let x = k.table(F32)
+    let w = k.table(F32)
+    let bias = k.table(F32)
+    let alpha = k.table(F32)
+    let inv = k.table(F32)
+    let m = k.arg_i32()
+    let c = k.arg_i32()
+    let width = k.arg_i32()
+    let stride = k.arg_i32()
+    let pad = k.arg_i32()
+    let t = k.arg_i32()
+    let xs = k.arg_i32()
+    let os = k.arg_i32()
+
+    let team = k.team()
+    let t0 = k.add(k.times(k.group_x(), 128), k.times(k.and(team, k.i(3)), 32))
+    let m0 = k.times(k.add(k.times(k.group_y(), 2), k.shr(team, k.i(2))), 16)
+    k.leave_if(k.either(k.ge(k.add(t0, k.lane()), t), k.ge(m0, m)))
+    let taps = k.mul(c, width)
+    let main = k.and(taps, k.i(-8))
+    let start = product_start(mut k, k.group_x(), main, k.i(64))
+    let xb = k.skip(x, k.sub(k.mul(t0, stride), pad))
+    let wb = k.skip(w, k.mul(m0, taps))
+    let step = k.mul(k.lane(), stride)
+    let sums = voc_sums(mut k)
+    for (from, to) in [(start, main), (k.i(0), start), (main, taps)] {
+        k.loop_to(from, to, 1) { k, j =>
+            let channel = k.div(j, width)
+            let v = k.at(
+                k.skip(xb, k.add(k.mul(channel, xs), k.sub(j, k.mul(channel, width)))), step
+            )
+            let ww = voc_sixteen(mut k, k.skip(wb, k.times(j, 16)))
+            voc_tap(mut k, sums, v, ww)
+        }
+    }
+    let y = k.add(k.get(sums), voc_sixteen(mut k, k.skip(bias, m0)))
+    let to = VocRows { p: out, m0: m0, os: os, t0: t0 }
+    for i in 0u32..16 { voc_store(mut k, to, i, k.part(y, i)) }
+    voc_store_snakes(mut k, VocRows { p: act, ..to }, y, alpha, inv)
+    k.done()
+}
+
+fn voc_up(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let out = k.arg(F32)
+    let acts = [k.arg(F32), k.arg(F32), k.arg(F32)]
+    let col = k.table(F32)
+    let src = k.table(F32)
+    let bias = k.table(F32)
+    let snakes = [k.table(F32) for _ in 0..6]
+    let _m = k.arg_i32()
+    let width = k.arg_i32()
+    let stride = k.arg_i32()
+    let pad = k.arg_i32()
+    let tin = k.arg_i32()
+    let t_all = k.arg_i32()
+    let cs = k.arg_i32()
+    let os = k.arg_i32()
+    let reflect = k.arg_i32()
+
+    let t0 = k.times(k.group_x(), 256)
+    let t = k.add(t0, k.me())
+    let m = k.group_y()
+    k.leave_if(k.ge(t, t_all))
+    let mirrored = k.pick(k.eq(t, k.i(0)), k.i(1), k.plus(t, -1))
+    let j = k.add(k.pick(k.ne(reflect, k.i(0)), mirrored, t), pad)
+    let lo = k.pick(k.lt(j, width), k.i(0), k.plus(k.div(k.sub(j, width), stride), 1))
+    let hi = k.min(k.plus(k.div(j, stride), 1), tin)
+    let cb = k.skip(col, k.mul(k.mul(m, width), cs))
+    let sum = k.var(k.f(0.0))
+    k.loop_to(lo, hi, 1) { k, c =>
+        k.set(sum, k.add(k.get(sum), k.at(cb, k.add(k.mul(k.sub(j, k.mul(c, stride)), cs), c))))
+    }
+    let at = k.add(k.mul(m, os), t0)
+    let v = k.add(k.add(k.get(sum), k.at(bias, m)), k.at(k.skip(src, at), k.me()))
+    k.put(k.skip(out, at), k.me(), v)
+    for i in 0..3 {
+        k.put(
+            k.skip(acts[i], at),
+            k.me(),
+            voc_snake(mut k, v, k.at(snakes[2 * i], m), k.at(snakes[2 * i + 1], m)),
+        )
+    }
+    k.done()
+}

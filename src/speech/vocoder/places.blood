@@ -1,0 +1,107 @@
+namespace witness.speech.vocoder
+
+priv const MARGIN: u64 = 32
+
+@derive(Copy)
+struct Shape { m: u64, up: u64, by: u64, down: u64, every: u64, pad: u64, source: u64 }
+
+priv const SHAPES: [Shape; 3] = [
+    Shape { m: 256, up: 16, by: 8, down: 30, every: 15, pad: 7, source: 7 },
+    Shape { m: 128, up: 11, by: 5, down: 6, every: 3, pad: 1, source: 7 },
+    Shape { m: 64, up: 7, by: 3, down: 1, every: 1, pad: 0, source: 11 },
+]
+
+priv fn stride(t: u64) -> u64 { (t + 2 * MARGIN + 31) / 32 * 32 + 32 }
+
+priv fn row_bytes(rows: u64, t: u64) -> u64 { (rows * stride(t) * 4 + 255) / 256 * 256 }
+
+priv fn stage_steps(i: u64, frames: u64) -> u64 {
+    if i == 0 {
+        frames * 8
+    } else if i == 1 {
+        frames * 40
+    } else {
+        frames * 120 + 1
+    }
+}
+
+fn rows_in(mut s: witness.device.Space, rows: u64, t: u64) -> witness.device.DevPtr {
+    s.take(row_bytes(rows, t)).add(MARGIN * 4)
+}
+
+priv fn columns_bytes(frames: u64) -> u64 {
+    let n = row_bytes(9, frames * SAMPLES_PER_FRAME)
+    for i in 0..3 {
+        let s = SHAPES[i]
+        n = std.num.max(
+            n, row_bytes(s.m * s.up, if i == 0 { frames } else { stage_steps(i - 1, frames) })
+        )
+    }
+    n
+}
+
+priv fn stage_bytes(frames: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..3 { n = std.num.max(n, 8 * row_bytes(SHAPES[i].m, stage_steps(i, frames))) }
+    n
+}
+
+priv fn sources_fit(frames: u64) -> bool {
+    let r = [row_bytes(SHAPES[j].m, stage_steps(j, frames)) for j in 0..3]
+    7 * r[2] >= 10 * r[1] && 7 * r[1] >= 8 * r[0] + 2 * r[2]
+}
+
+pub fn workspace(frames: u64) -> u64 {
+    let s = witness.device.Space.counting()
+    let _ = places_in(mut s, frames)
+    s.used
+}
+
+@derive(Copy)
+struct Places {
+    frames: u64,
+    mel: witness.device.DevPtr,
+    hidden: witness.device.DevPtr,
+    other: witness.device.DevPtr,
+    spectrum: witness.device.DevPtr,
+    f0: witness.device.DevPtr,
+    excitation: witness.device.DevPtr,
+    polar: witness.device.DevPtr,
+    pieces: witness.device.DevPtr,
+    wav: witness.device.DevPtr,
+    columns: witness.device.DevPtr,
+    stages: witness.device.DevPtr,
+}
+
+fn Places.samples(p: Places) -> u64 { p.frames * SAMPLES_PER_FRAME }
+
+fn Places.steps(p: Places) -> u64 { stage_steps(2, p.frames) }
+
+fn laid_out(gpu: witness.device.Device, frames: u64) -> Places
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let base = gpu.alloc(workspace(frames))?
+    let s = witness.device.Space.at(base)
+    let p = places_in(mut s, frames)
+    gpu.zero(base, p.f0.less(MARGIN * 4).raw - base.raw)?
+    p
+}
+
+priv fn places_in(mut s: witness.device.Space, frames: u64) -> Places {
+    let (samples, steps) = (frames * SAMPLES_PER_FRAME, stage_steps(2, frames))
+    Places {
+        frames: frames,
+        mel: rows_in(mut s, 80, frames),
+        hidden: rows_in(mut s, 512, frames),
+        other: rows_in(mut s, 512, frames),
+        spectrum: rows_in(mut s, 18, steps),
+        f0: rows_in(mut s, 1, frames),
+        excitation: rows_in(mut s, 1, samples),
+        polar: rows_in(mut s, 18, steps),
+        pieces: rows_in(mut s, 16, steps),
+        wav: rows_in(mut s, 1, samples),
+        columns: s.take(columns_bytes(frames)).add(MARGIN * 4),
+        stages: s.take(stage_bytes(frames)),
+    }
+}

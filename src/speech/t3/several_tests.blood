@@ -1,0 +1,72 @@
+namespace witness.speech.t3
+
+@tag("models") @timeout(secs: 3600)
+test "several lines: same tokens as alone" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            std.tasks.PoolTasks,
+            witness.device.Drivers,
+            witness.os.Io,
+        } {
+            if !witness.device.has_weights(["t3-v3.cbw", "voices/default.cbv"]) { return () }
+            let home = witness.os.places.models()
+            let exact = witness.pack.open("${home}/t3-v3.cbw")?
+            defer exact.close()
+            let own = witness.pack.open("${home}/voices/default.cbv")?
+            defer own.close()
+            let ids = witness.device.expect.lines(
+                exact, ["Hi there.", "Yes, of course.", "No."], "en", home
+            )?
+            let most = std.num.max(ids[0].len(), ids[1].len())
+            let gpu = witness.device.open_processor(
+                witness.device.hold()?,
+                std.num.max(workspace_alone(most, 2, true), workspace(most)) + 1048576,
+            )?
+            defer gpu.deinit()
+            scope {
+                let crew = fork {
+                    std.tasks.parallel_for(gpu.helpers(), { i =>
+                        gpu.worker_loop(i, witness.pack.ahead.none())
+                    })
+                }
+                defer {
+                    gpu.stop_workers()
+                    let _ = std.tasks.Task.join(move crew)
+                }
+                exact.place(gpu)?
+                let voice = voice_of(
+                    own.read_f32("t3.speaker_emb")?,
+                    own.read_i32("t3.cond_prompt_speech_tokens")?,
+                    "default",
+                )?
+                let mark = gpu.mark()
+                let m = prepare_several(gpu, exact)?
+                let a = alone(gpu, m, voice, ids, 8, witness.speech.settings.Settings {}, 2)?
+                let all: Vec<Finished> = []
+                while a.busy() { all.append_move(a.go_on(gpu, m, exact)?) }
+                gpu.reset(mark)
+                assert all.len() == 3
+                let t = prepare(gpu, exact)?
+                for s in all {
+                    gpu.reset(mark)
+                    let one = finish(
+                        gpu,
+                        t,
+                        start(
+                            gpu,
+                            t,
+                            exact,
+                            voice,
+                            ids[s.index].clone(),
+                            8 + s.index,
+                            witness.speech.settings.Settings {},
+                        )?,
+                    )?
+                    assert one.tokens.len() > 5 && one.tokens == s.speech.tokens
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,104 @@
+namespace witness.speech.draft
+
+pub struct DraftAndExact {
+    draft: witness.speech.t3.T3,
+    near: Option<witness.speech.t3.T3>,
+    exact: witness.speech.t3.T3,
+    same_pack: bool,
+    one_cache: bool,
+    priv embed: witness.device.Function,
+    priv normalise: witness.device.Function,
+    priv qkv: witness.device.Function,
+    priv attention: witness.device.Function,
+    priv project: witness.device.Function,
+    priv expand: witness.device.Function,
+    priv contract: witness.device.Function,
+    priv logits: witness.device.Function,
+    priv sample: witness.device.Function,
+    priv resume: witness.device.Function,
+    priv at_once: Option<CheckAtOnce>,
+}
+
+@derive(Copy)
+struct CheckAtOnce { kernel: witness.device.Function, room: witness.device.DevPtr }
+
+pub fn prepare_two(
+    gpu: witness.device.Device,
+    draft: witness.pack.Pack,
+    exact: witness.pack.Pack,
+    same_pack: bool = false,
+) -> DraftAndExact
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let m = gpu.load_kernels("draft")?
+    let shares_cache = one_cache(gpu.kind, same_pack)
+    let split = witness.speech.t3.is_split(exact)
+    let room = if split { gpu.alloc(witness.speech.t3.ROOM)? } else { witness.device.DevPtr.null() }
+    let first = if split {
+        let limit = if same_pack || gpu.kind.is_card() {
+            witness.speech.t3.CLOSE_RATIO
+        } else {
+            witness.speech.t3.CLOSEST_RATIO
+        }
+        let layers = witness.speech.t3.restored_layers(gpu, draft, m, ["draft"], room)?
+        witness.speech.t3.prepare_with(gpu, draft, m, move layers, .Draft { limit: limit })?
+    } else if witness.speech.t3.is_small(draft) {
+        witness.speech.t3.prepare_small(
+            gpu, draft, exact, gpu.alloc(witness.speech.t3.SMALL_ROOM)?
+        )?
+    } else {
+        witness.speech.t3.prepare(gpu, draft)?
+    }
+    let near: Option<witness.speech.t3.T3> = if split && !shares_cache {
+        let layers = witness.speech.t3.restored_layers(gpu, exact, m, ["draft", "more"], room)?
+        .Some(witness.speech.t3.prepare_with(gpu, exact, m, move layers, .Plain)?)
+    } else {
+        .None
+    }
+    let last = if split || same_pack {
+        let names: Vec<str> = if same_pack {
+            ["draft", "more"]
+        } else {
+            witness.speech.t3.joined_parts(exact, false)
+        }
+        let layers = witness.speech.t3.restored_layers(gpu, exact, m, names, room)?
+        witness.speech.t3.prepare_with(gpu, exact, m, move layers, .Plain)?
+    } else {
+        let own = if witness.speech.t3.is_small(draft) || witness.speech.t3.unit(exact)? == 2 {
+            gpu.load_kernels(witness.speech.t3.kernels(witness.speech.t3.unit(exact)?))?
+        } else {
+            m
+        }
+        witness.speech.t3.prepare_with(
+            gpu, exact, own, witness.speech.t3.whole_layers(exact)?, .Plain
+        )?
+    }
+    let at_once: Option<CheckAtOnce> = if first.step is .Small { small } {
+        .Some(CheckAtOnce { kernel: gpu.function(m, "small_check")?, room: small.room })
+    } else {
+        .None
+    }
+    DraftAndExact {
+        draft: move first,
+        near: move near,
+        exact: move last,
+        same_pack: same_pack,
+        one_cache: shares_cache,
+        embed: gpu.function(m, "check_embed")?,
+        normalise: gpu.function(m, "check_norm")?,
+        qkv: gpu.function(m, "check_qkv")?,
+        attention: gpu.function(m, "check_attention")?,
+        project: gpu.function(m, "check_project")?,
+        expand: gpu.function(m, "check_expand")?,
+        contract: gpu.function(m, "check_contract")?,
+        logits: gpu.function(m, "check_logits")?,
+        sample: gpu.function(m, "check_sample")?,
+        resume: gpu.function(m, "draft_resume")?,
+        at_once: at_once,
+    }
+}
+
+pub fn one_cache(kind: witness.device.Kind, same_pack: bool) -> bool {
+    same_pack || !kind.is_card()
+}

@@ -1,0 +1,147 @@
+namespace witness.sound.aac
+
+struct Tables {
+    spectrum_books: Vec<Vec<i32>>,
+    scale_book: Vec<i32>,
+    four_third_powers: Vec<f64>,
+    long: witness.sound.aac.transform.Rotations,
+    short: witness.sound.aac.transform.Rotations,
+    long_windows: Vec<Vec<f64>>,
+    short_windows: Vec<Vec<f64>>,
+}
+
+fn tables() -> Tables {
+    let powers: Vec<f64> = Vec.with_capacity(LARGEST_QUANTIZED + 1)
+    for i in 0..LARGEST_QUANTIZED + 1 { powers.push(i.to_f64() * std.f64.cbrt(i.to_f64())) }
+    Tables {
+        spectrum_books: [
+            tree(witness.sound.aac.tables.BOOK_1),
+            tree(witness.sound.aac.tables.BOOK_2),
+            tree(witness.sound.aac.tables.BOOK_3),
+            tree(witness.sound.aac.tables.BOOK_4),
+            tree(witness.sound.aac.tables.BOOK_5),
+            tree(witness.sound.aac.tables.BOOK_6),
+            tree(witness.sound.aac.tables.BOOK_7),
+            tree(witness.sound.aac.tables.BOOK_8),
+            tree(witness.sound.aac.tables.BOOK_9),
+            tree(witness.sound.aac.tables.BOOK_10),
+            tree(witness.sound.aac.tables.BOOK_11),
+        ],
+        scale_book: tree(witness.sound.aac.tables.SCALE_STEPS),
+        four_third_powers: move powers,
+        long: witness.sound.aac.transform.rotations(LONG_BLOCK),
+        short: witness.sound.aac.transform.rotations(SHORT_BLOCK),
+        long_windows: [
+            witness.sound.aac.transform.sine(LONG_BLOCK),
+            witness.sound.aac.transform.kaiser_bessel_derived(LONG_BLOCK, 4.0),
+        ],
+        short_windows: [
+            witness.sound.aac.transform.sine(SHORT_BLOCK),
+            witness.sound.aac.transform.kaiser_bessel_derived(SHORT_BLOCK, 6.0),
+        ],
+    }
+}
+
+@derive(Copy, std.Eq)
+enum Windows { Long, Start, Short, Stop }
+
+fn windows_of_code(code: u64) -> Windows {
+    match code {
+        0 => .Long,
+        1 => .Start,
+        2 => .Short,
+        _ => .Stop,
+    }
+}
+
+struct Overlap { second_half: Vec<f64>, shape: u64 }
+
+struct Scratch { re: Vec<f64>, im: Vec<f64> }
+
+const LONG_BLOCK: u64 = 1024
+const SHORT_BLOCK: u64 = 128
+const SHORT_WINDOWS: u64 = 8
+const FLAT: u64 = (LONG_BLOCK - SHORT_BLOCK) / 2
+
+fn synthesize(
+    t: Tables,
+    windows: Windows,
+    shape: u64,
+    mut x: [f64],
+    mut last: Overlap,
+    mut scratch: Scratch,
+) {
+    let out = if windows == .Short {
+        short_blocks(t, shape, last.shape, mut x, mut scratch)
+    } else {
+        long_block(t, windows, shape, last.shape, mut x, mut scratch)
+    }
+    for k in 0..LONG_BLOCK {
+        x[k] = out[k] + last.second_half[k]
+        last.second_half[k] = out[LONG_BLOCK + k]
+    }
+    last.shape = shape
+}
+
+fn long_block(
+    t: Tables,
+    windows: Windows,
+    shape: u64,
+    last_shape: u64,
+    mut x: [f64],
+    mut scratch: Scratch,
+) -> Vec<f64> {
+    witness.sound.aac.transform.dct_4(t.long, mut x[0..], mut scratch.re, mut scratch.im)
+    let out = [
+        witness.sound.aac.transform.unfolded(x, LONG_BLOCK, k) / LONG_BLOCK.to_f64()
+        for k in 0..2 * LONG_BLOCK
+    ]
+    if windows == .Stop {
+        for k in 0..FLAT { out[k] = 0.0 }
+        for k in 0..SHORT_BLOCK { out[FLAT + k] = out[FLAT + k] * t.short_windows[last_shape][k] }
+    } else {
+        for k in 0..LONG_BLOCK { out[k] = out[k] * t.long_windows[last_shape][k] }
+    }
+    if windows == .Start {
+        let slope = LONG_BLOCK + FLAT
+        for k in 0..SHORT_BLOCK {
+            out[slope + k] = out[slope + k] * t.short_windows[shape][SHORT_BLOCK - 1 - k]
+        }
+        for k in slope + SHORT_BLOCK..2 * LONG_BLOCK { out[k] = 0.0 }
+    } else {
+        for k in 0..LONG_BLOCK {
+            out[LONG_BLOCK + k] = out[LONG_BLOCK + k] * t.long_windows[shape][LONG_BLOCK - 1 - k]
+        }
+    }
+    out
+}
+
+fn short_blocks(
+    t: Tables,
+    shape: u64,
+    last_shape: u64,
+    mut x: [f64],
+    mut scratch: Scratch,
+) -> Vec<f64> {
+    let out = Vec.filled(2 * LONG_BLOCK, 0.0f64)
+    let n = SHORT_BLOCK
+    for w in 0..SHORT_WINDOWS {
+        witness.sound.aac.transform.dct_4(
+            t.short, mut x[n * w..n * (w + 1)], mut scratch.re, mut scratch.im
+        )
+        let block: [f64] = x[n * w..n * (w + 1)]
+        let rising = if w == 0 { last_shape } else { shape }
+        let from = FLAT + n * w
+        for k in 0..n {
+            out[from + k] += witness.sound.aac.transform.unfolded(block, n, k)
+                / n.to_f64()
+                * t.short_windows[rising][k]
+        }
+        for k in 0..n {
+            out[from + n + k] += witness.sound.aac.transform.unfolded(block, n, n + k)
+                / n.to_f64()
+                * t.short_windows[shape][n - 1 - k]
+        }
+    }
+    out
+}

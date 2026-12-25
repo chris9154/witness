@@ -1,0 +1,32 @@
+namespace witness.cli
+
+priv fn run_devices(args: Vec<str>) -> ()
+    needs { witness.device.Drivers, std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { Stop, witness.device.Error }
+{
+    let line = command_line(args)?
+    if !line.texts.is_empty() {
+        fail usage("devices takes --device and --card, not ${line.texts[0]}")
+    }
+    let r = Request { command: .Devices, models: usual_models() }
+    set_options(mut r, line.options, mut [])?
+    r = with_hardware(r)?
+    let _ = say_result(
+        if r.sends_events {
+            let on = witness.device.choice.choose(r.device, r.card)?.on
+            "${std.json.encode(witness.base.Event { event: "device", kind: on.kind.name(), title: on.title() })}"
+        } else {
+            "witness ${witness.cli.version.NUMBER} on ${system_name()}\n${witness.device.choice.report(r.device, r.card, r.threads).trim()}"
+        },
+    )
+}
+
+priv fn system_name() -> str {
+    if std.os.macos() {
+        "macOS"
+    } else if std.os.target() is .Windows {
+        "Windows"
+    } else {
+        "Linux"
+    }
+}

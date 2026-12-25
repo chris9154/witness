@@ -1,0 +1,113 @@
+namespace witness.sound.mp3
+
+const FIRST_LOOKUP_BITS: u64 = 5
+const ESCAPE: u64 = 15
+
+@derive(Copy)
+struct BandCursor { band: u64, end: u64, gain: f64 }
+
+fn BandCursor.advance(mut c: BandCursor, g: Granule, rate_row: u64, gains: [f64; 40]) {
+    c.gain = gains[c.band]
+    c.end += g.band_width(rate_row, c.band)
+    c.band += 1
+}
+
+fn read_spectrum(
+    g: Granule,
+    rate_row: u64,
+    mut r: witness.sound.Bits,
+    limit: u64,
+    b: [u8],
+    gains: [f64; 40],
+    powers: [f64],
+    mut x: [f64],
+) {
+    let cursor = BandCursor { band: 0, end: 0, gain: 0.0 }
+    let part = 0u64
+    let bands_left = g.region_bands[0]
+    let at = 0u64
+    while at < 2 * g.pairs && r.at <= limit {
+        if at == cursor.end {
+            if bands_left == 0 {
+                part += 1
+                bands_left = g.region_bands[part]
+            }
+            bands_left -= 1
+            cursor.advance(g, rate_row, gains)
+        }
+        read_pair(g.pair_tables[part], mut r, b, cursor.gain, powers, mut x[at..at + 2])
+        at += 2
+    }
+    read_quads(g, rate_row, mut r, b, gains, move cursor, limit, mut x)
+}
+
+fn read_pair(
+    table: u64,
+    mut r: witness.sound.Bits,
+    b: [u8],
+    gain: f64,
+    powers: [f64],
+    mut x: [f64],
+) {
+    let start = PAIR_CODE_STARTS[table]
+    let lookup_bits = FIRST_LOOKUP_BITS
+    let leaf = PAIR_CODES[start + r.look(b, lookup_bits)].to_i64()
+    while leaf < 0 {
+        r.skip(lookup_bits)
+        lookup_bits = (leaf & 7).to_u64()
+        let branch = start + (-(leaf >> 3)).to_u64()
+        leaf = PAIR_CODES[branch + r.look(b, lookup_bits)].to_i64()
+    }
+    r.skip((leaf >> 8).to_u64())
+    let values = [(leaf & 15).to_u64(), (leaf >> 4 & 15).to_u64()]
+    for k in 0..2 {
+        let v = values[k]
+        if v == ESCAPE && EXTRA_BITS[table] > 0 { v += r.read(b, EXTRA_BITS[table]) }
+        if v > 0 {
+            x[k] = if r.flag(b) { -(powers[v] * gain) } else { powers[v] * gain }
+        }
+    }
+}
+
+fn read_quads(
+    g: Granule,
+    rate_row: u64,
+    mut r: witness.sound.Bits,
+    b: [u8],
+    gains: [f64; 40],
+    move cursor: BandCursor,
+    limit: u64,
+    mut x: [f64],
+) {
+    let at = 2 * g.pairs
+    while at < GRANULE {
+        let leaf = read_quad(g, mut r, b)
+        if r.at > limit { return }
+        for k in 0..4 {
+            if at + k == cursor.end {
+                if cursor.end >= GRANULE { return }
+                cursor.advance(g, rate_row, gains)
+            }
+            if leaf & (128 >> k) != 0 {
+                x[at + k] = if r.flag(b) { -cursor.gain } else { cursor.gain }
+            }
+        }
+        at += 4
+    }
+}
+
+fn read_quad(g: Granule, mut r: witness.sound.Bits, b: [u8]) -> u64 {
+    if g.has_fixed_length_quads {
+        let leaf = FIXED_LENGTH_QUAD_CODES[r.look(b, 4)]
+        r.skip(leaf & 7)
+        return leaf
+    }
+    let leaf = QUAD_CODES[r.look(b, 4)]
+    if leaf & 8 == 0 {
+        let more = leaf & 3
+        let next = r.look(b, 4 + more) & ((1u64 << more) - 1)
+        leaf = QUAD_CODES[(leaf >> 3) + next]
+    }
+    r.skip(leaf & 7)
+    leaf
+}

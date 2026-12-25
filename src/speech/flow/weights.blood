@@ -1,0 +1,203 @@
+namespace witness.speech.flow
+
+pub const TENSOR: str = "flow"
+
+pub const POSITIONS: str = "positions"
+priv const POSITION_TILES: u64 = 80
+priv const FAR_TILES: u64 = 252
+pub const FAR_FLOATS: u64 = 2 * FAR_TILES * 32 * 512
+pub const FAR_TOKENS: u64 = FAR_TILES * 16
+
+@derive(Copy)
+struct Layer { w: witness.device.DevPtr, b: witness.device.DevPtr }
+
+@derive(Copy)
+struct Conformer {
+    norm1: Layer,
+    qkv: Layer,
+    pos: witness.device.DevPtr,
+    u: witness.device.DevPtr,
+    v: witness.device.DevPtr,
+    out: Layer,
+    norm2: Layer,
+    up: Layer,
+    down: Layer,
+}
+
+@derive(Copy)
+struct Block {
+    norm1: Layer,
+    qkv: witness.device.DevPtr,
+    out: Layer,
+    norm2: Layer,
+    up: Layer,
+    down: Layer,
+}
+
+@derive(Copy)
+struct Resnet {
+    conv1: Layer,
+    norm1: Layer,
+    time: Layer,
+    conv2: Layer,
+    norm2: Layer,
+    res: Layer,
+}
+
+struct Weights {
+    table: witness.device.DevPtr,
+    speaker: Layer,
+    embed: Layer,
+    embed_norm: Layer,
+    look1: Layer,
+    look2: Layer,
+    positions: witness.device.DevPtr,
+    encoders: Vec<Conformer>,
+    up_conv: Layer,
+    up_embed: Layer,
+    up_norm: Layer,
+    after_norm: Layer,
+    to_mu: Layer,
+    time1: Layer,
+    time2: Layer,
+    resnets: Vec<Resnet>,
+    blocks: Vec<Block>,
+    down_conv: Layer,
+    up_block_conv: Layer,
+    final_conv: Layer,
+    final_norm: Layer,
+    project: Layer,
+    mixer: witness.device.DevPtr,
+}
+
+struct Cursor { space: witness.device.Space }
+
+fn Cursor.take(mut c: Cursor, floats: u64) -> witness.device.DevPtr { c.space.take(4 * floats) }
+
+fn Cursor.layer(mut c: Cursor, m: u64, k: u64) -> Layer {
+    let w = c.take((m + 15) / 16 * 16 * k)
+    Layer { w: w, b: c.take(m) }
+}
+
+fn Cursor.norm(mut c: Cursor, m: u64) -> Layer {
+    let w = c.take(m)
+    Layer { w: w, b: c.take(m) }
+}
+
+fn Cursor.conformer(mut c: Cursor) -> Conformer {
+    let norm1 = c.norm(512)
+    let qkv_w = c.take(3 * 512 * 512)
+    let qkv = Layer { w: qkv_w, b: c.take(3 * 512) }
+    let pos = c.take(512 * 512)
+    let u = c.take(512)
+    let v = c.take(512)
+    let out = c.layer(512, 512)
+    let norm2 = c.norm(512)
+    let up = c.layer(2048, 512)
+    Conformer {
+        norm1: norm1,
+        qkv: qkv,
+        pos: pos,
+        u: u,
+        v: v,
+        out: out,
+        norm2: norm2,
+        up: up,
+        down: c.layer(512, 2048),
+    }
+}
+
+fn Cursor.resnet(mut c: Cursor, channels: u64) -> Resnet {
+    let conv1 = c.layer(256, channels * 3)
+    let norm1 = c.norm(256)
+    let time = c.layer(256, 1024)
+    let conv2 = c.layer(256, 768)
+    let norm2 = c.norm(256)
+    Resnet {
+        conv1: conv1,
+        norm1: norm1,
+        time: time,
+        conv2: conv2,
+        norm2: norm2,
+        res: c.layer(256, channels),
+    }
+}
+
+fn Cursor.blocks(mut c: Cursor, mut out: Vec<Block>) -> () {
+    for _ in 0..4 {
+        let norm1 = c.norm(256)
+        let qkv = c.take(3 * 512 * 256)
+        let to_out = c.layer(256, 512)
+        let norm2 = c.norm(256)
+        let up = c.layer(1024, 256)
+        out.push(Block {
+            norm1: norm1,
+            qkv: qkv,
+            out: to_out,
+            norm2: norm2,
+            up: up,
+            down: c.layer(256, 1024),
+        })
+    }
+}
+
+priv fn weights_at(at: witness.device.DevPtr, mean: bool) -> Weights {
+    let c = Cursor { space: witness.device.Space.at(at) }
+    let table = c.take(6561 * 512)
+    let speaker = c.layer(80, 192)
+    let embed = c.layer(512, 512)
+    let embed_norm = c.norm(512)
+    let look1 = c.layer(512, 2048)
+    let look2 = c.layer(512, 1536)
+    let positions = c.take(2 * POSITION_TILES * 32 * 512)
+    let encoders: Vec<Conformer> = Vec.with_capacity(10)
+    for _ in 0..6 { encoders.push(c.conformer()) }
+    let up_conv = c.layer(512, 2560)
+    let up_embed = c.layer(512, 512)
+    let up_norm = c.norm(512)
+    for _ in 0..4 { encoders.push(c.conformer()) }
+    let after_norm = c.norm(512)
+    let to_mu = c.layer(80, 512)
+    let time1 = c.layer(1024, 320)
+    let time2 = c.layer(1024, 1024)
+    let resnets: Vec<Resnet> = Vec.with_capacity(14)
+    let blocks: Vec<Block> = Vec.with_capacity(56)
+    resnets.push(c.resnet(320))
+    c.blocks(mut blocks)
+    let down_conv = c.layer(256, 768)
+    for _ in 0..12 {
+        resnets.push(c.resnet(256))
+        c.blocks(mut blocks)
+    }
+    resnets.push(c.resnet(512))
+    c.blocks(mut blocks)
+    let up_block_conv = c.layer(256, 768)
+    let final_conv = c.layer(256, 768)
+    let final_norm = c.norm(256)
+    let project = c.layer(80, 256)
+    Weights {
+        table: table,
+        speaker: speaker,
+        embed: embed,
+        embed_norm: embed_norm,
+        look1: look1,
+        look2: look2,
+        positions: positions,
+        encoders: move encoders,
+        up_conv: up_conv,
+        up_embed: up_embed,
+        up_norm: up_norm,
+        after_norm: after_norm,
+        to_mu: to_mu,
+        time1: time1,
+        time2: time2,
+        resnets: move resnets,
+        blocks: move blocks,
+        down_conv: down_conv,
+        up_block_conv: up_block_conv,
+        final_conv: final_conv,
+        final_norm: final_norm,
+        project: project,
+        mixer: if mean { c.take(1024 * 2048) } else { witness.device.DevPtr.null() },
+    }
+}

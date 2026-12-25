@@ -1,0 +1,21 @@
+namespace witness.speech.t3
+
+const MAX_PROMPT: u64 = 256
+
+pub struct Voice { speaker: Vec<f32>, prompt: Vec<i32> }
+
+pub fn voice_of(speaker: Vec<f32>, prompt: Vec<i32>, path: str) -> Voice
+    fails { witness.pack.PackError }
+{
+    if !is_voice(speaker, prompt) {
+        fail witness.pack.PackError { path: path.clone(), msg: "not a T3 voice" }
+    }
+    Voice { speaker: speaker.clone(), prompt: prompt.clone() }
+}
+
+priv fn is_voice(speaker: Vec<f32>, prompt: Vec<i32>) -> bool {
+    speaker.len() == 256
+        && !prompt.is_empty()
+        && prompt.len() <= MAX_PROMPT
+        && inside(prompt.view_of(), VOCAB)
+}

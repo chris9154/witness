@@ -1,0 +1,60 @@
+namespace vulkan_standin
+
+const INCOMPLETE: i32 = 5
+const TIMEOUT: i32 = 2
+const OUT_OF_DEVICE_MEMORY: i32 = -2
+const DEVICE_LOST: i32 = -4
+const MEMORY_MAP_FAILED: i32 = -5
+const EXTENSION_NOT_PRESENT: i32 = -7
+const FEATURE_NOT_PRESENT: i32 = -8
+const ERROR_UNKNOWN: i32 = -13
+
+const SIGTERM: i32 = 15
+
+const ALL_LIBRARIES: u64 = if std.os.linux() { 0 } else { 18446744073709551614 }
+
+fn started() -> () needs { Host } {
+    let f = Sys.find(ALL_LIBRARIES, c"standin_started")
+    if f != 0 { Sys.starts(f) }
+}
+
+fn not_yet() -> () needs { Host } {
+    if add(NOT_YET, 1) != 10 || setting(c"STANDIN_ASLEEP") != "card" { return () }
+    let f = Sys.find(ALL_LIBRARIES, c"standin_sleeps")
+    if f != 0 { Sys.sleeps(f, 300) }
+}
+
+priv fn notices_a_lost_card(name: str) -> bool {
+    name == "vkQueueSubmit" || name == "vkGetSemaphoreCounterValue" || name == "vkWaitSemaphores"
+}
+
+fn call(name: str, n: u64) -> i32 needs { Host } {
+    note(name[2..name.len()], n)
+    if setting(c"STANDIN_SIGTERM_IN") == name { let _ = Sys.kill(Sys.getpid(), SIGTERM) }
+    if get(LOST) != 0 && notices_a_lost_card(name) { return DEVICE_LOST }
+    if get(LAUNCHED) < get(FAIL_AFTER) || setting(c"STANDIN_FAIL").split(":")[0] != name {
+        return 0
+    }
+    if add(FAIL_SEEN, 1) != get(FAIL_NTH) { return 0 }
+    let code = 0 - get(FAIL_CODE).to_i32()
+    if code == DEVICE_LOST { set(LOST, 1) }
+    code
+}
+
+fn new(name: str, to: u64, bytes: u64) -> i32 needs { Host } {
+    let r = call(name, 0)
+    if r != 0 { return r }
+    w64(to, made(bytes))
+    0
+}
+
+fn gone(name: str, what: u64) -> () needs { Host } {
+    let _ = call(name, 0)
+    if what != 0 { only_idle() }
+}
+
+fn only_idle() -> () needs { Host } {
+    if pending() { wrong(FREED_IN_USE) }
+}
+
+fn pending() -> bool needs { std.Unsafe } { get(OLDEST_SUBMIT) != 0 }

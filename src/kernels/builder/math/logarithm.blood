@@ -1,0 +1,199 @@
+namespace witness.kernels
+
+pub fn Kernel.chip_log2(mut k: Kernel, x: V) -> V {
+    let b = math_bits(mut k, x)
+    let m = math_and(mut k, b, MANTISSA_BITS)
+    let (from, to) = (k.var(k.f(0.0)), k.var(k.f(0.0)))
+    let near_one = k.lt(k.sub(b, k.u(0x3f7c_0000)), k.u(0x8_0000))
+    k.when_else(near_one, { k =>
+        let (low, high) = math_log2_near_one(mut k, b, m)
+        k.set(from, low)
+        k.set(to, high)
+    }) { k =>
+        let (low, high) = math_log2_elsewhere(mut k, b, m)
+        k.set(from, low)
+        k.set(to, high)
+    }
+    let (low, high) = (k.get(from), k.get(to))
+    let v = math_table_choice(
+        mut k, low, high, AT_BITS_LOG, witness.cpu.reference.tables.THIRD_LOG, b
+    )
+    math_exceptions(mut k, AT_EXCEPTIONS_LOG, 8, ODD_LOG_HASH, b, low, v)
+}
+
+priv fn math_log2_near_one(mut k: Kernel, b: V, m: V) -> (V, V) {
+    let below = k.lt(b, k.u(BITS_OF_ONE))
+    let n = k.pick(below, k.sub(k.u(MANTISSA_UNIT), m), math_left(mut k, m, 1))
+    let at = math_right(mut k, k.sub(n, k.pick(below, k.u(1), k.u(0))), 14)
+    let closest = k.eq(at, k.u(0))
+    let row = k.pick(
+        k.lt(at, k.u(16)),
+        k.add(math_right(mut k, at, 2), k.u(1)),
+        k.pick(k.lt(at, k.u(24)), k.u(5), k.u(6)),
+    )
+    row = k.add(k.pick(closest, k.u(0), row), k.pick(below, k.u(7), k.u(0)))
+    let table = k.known(I64, AT_NEAR_1)
+    let six = k.times(math_int(mut k, row), 6)
+    let (first, second) = (k.at_many(table, six, 4), k.at_many(table, k.plus(six, 4), 2))
+    let (c0, c1, c2, c3, c4, c5) = (
+        k.part(first, 0),
+        k.part(first, 1),
+        k.part(first, 2),
+        k.part(first, 3),
+        k.part(second, 0),
+        k.part(second, 1),
+    )
+    let j = k.to(I64, n)
+    let w = k.add(c1, math_right64(mut k, k.mul(c2, j), 18))
+    let j2 = k.mul(j, j)
+    let q = k.pick(
+        closest,
+        math_right64(mut k, k.mul(w, j2), 22),
+        math_right64(mut k, k.mul(w, math_right64(mut k, j2, 10)), 12),
+    )
+    let t = k.add(k.add(k.mul(c0, j), q), math_left64(mut k, c3, 20))
+    let s = k.to(I64, math_digits_beyond(mut k, t))
+    let z = math_right64(
+        mut k,
+        k.mul(
+            k.add(
+                k.shl(k.whole(I64, 1), s),
+                k.pick(closest, math_right64(mut k, k.mul(c5, j), 14), c5),
+            ),
+            c4,
+        ),
+        10,
+    )
+    let (low, high) = (math_cut(mut k, k.sub(t, z), -60), math_cut(mut k, k.add(t, z), -60))
+    let is_one = k.eq(n, k.u(0))
+    (k.pick(is_one, k.f(0.0), low), k.pick(is_one, k.f(0.0), high))
+}
+
+priv fn math_log2_elsewhere(mut k: Kernel, b: V, m: V) -> (V, V) {
+    let piece = math_right(mut k, m, 18)
+    let row = k.pick(k.eq(math_right(mut k, m, 17), k.u(3)), k.u(32), piece)
+    let table = k.known(I32, AT_LOG)
+    let c = k.at_many(table, math_int(mut k, math_left(mut k, row, 2)), 4)
+    let r = math_and(mut k, math_left(mut k, m, 6), LOW_24_BITS)
+    let h = k.to(I64, math_right(mut k, r, 6))
+    let w = math_right64(
+        mut k,
+        k.add(
+            math_left64(mut k, k.to(I64, k.part(c, 2)), 20),
+            k.mul(k.to(I64, k.part(c, 3)), k.to(I64, math_right(mut k, r, 4))),
+        ),
+        16,
+    )
+    let p = k.mul(k.to(I64, k.part(c, 1)), k.to(I64, r))
+    let e = k.to(I64, k.plus(math_int(mut k, math_right(mut k, b, 23)), -127))
+    let line = k.add(k.to(I64, k.part(c, 0)), math_right64(mut k, p, 24))
+    let t = k.add(
+        k.add(
+            math_left64(mut k, line, 10),
+            math_right64(mut k, k.mul(w, math_right64(mut k, k.mul(h, h), 6)), 28),
+        ),
+        math_left64(mut k, e, 40),
+    )
+    let tie = k.eq(k.and(k.to(U32, k.same_bits(U64, p)), k.u(LOW_24_BITS)), k.u(0))
+    let low = math_cut(mut k, k.sub(t, k.pick(tie, k.whole(I64, 1044), k.whole(I64, 20))), -40)
+    let high = math_cut(mut k, k.add(t, k.whole(I64, 112)), -40)
+    (low, high)
+}
+
+priv fn math_log_by(mut k: Kernel, x: V, high: f32, low: f32) -> V {
+    let l = k.chip_log2(x)
+    let p = k.mul(l, k.f(high))
+    k.add(p, k.fma(l, k.f(low), k.fma(l, k.f(high), k.neg(p))))
+}
+
+pub fn Kernel.log(mut k: Kernel, x: V) -> V { math_log_by(mut k, x, 0.6931471, 0.00000005769999) }
+
+pub fn Kernel.log10(mut k: Kernel, x: V) -> V {
+    math_log_by(mut k, x, 0.30102998, 0.000000015481332)
+}
+
+pub fn Kernel.log1p(mut k: Kernel, x: V) -> V { math_log1p(mut k, x) }
+
+priv const LN_2: f32 = 0.6931472
+priv const LN_2_REST: f32 = -0.0000000019046542
+priv const LOG1P_IS_IDENTITY_BELOW: f32 = 0.000000059604645
+
+fn math_log1p(mut k: Kernel, x: V) -> V {
+    let one = k.f(1.0)
+    let sum = k.add(x, one)
+    let back = k.sub(sum, one)
+    let rest = k.add(k.sub(x, back), k.add(k.sub(back, sum), one))
+    let n = math_right(mut k, k.sub(math_bits(mut k, sum), k.u(0x3f2a_aaab)), 23)
+    let scale = math_float(mut k, k.sub(k.u(BITS_OF_ONE), math_left(mut k, n, 23)))
+    let (m, m_rest) = (k.mul(sum, scale), k.mul(rest, scale))
+    let less_one = k.sub(m, one)
+    let less_one_rest = k.add(m_rest, k.sub(m, k.add(less_one, one)))
+    let a = math_renormalized(mut k, less_one, less_one_rest)
+    let plus_one = k.add(m, one)
+    let plus_one_rest = k.add(m_rest, k.sub(m, k.sub(plus_one, one)))
+    let b = math_renormalized(mut k, plus_one, plus_one_rest)
+    let z = math_quotient_of_sums(mut k, a, b)
+    let y = math_two_atanh_plus_log(mut k, z, n)
+    k.pick(k.lt(x, k.f(LOG1P_IS_IDENTITY_BELOW)), x, y)
+}
+
+@derive(Copy)
+priv struct SumOfTwo { high: V, low: V }
+
+priv fn math_renormalized(mut k: Kernel, a: V, b: V) -> SumOfTwo {
+    let high = k.add(a, b)
+    SumOfTwo { high: high, low: k.add(b, k.sub(a, high)) }
+}
+
+priv fn math_fast_two_sum(mut k: Kernel, a: V, b: V) -> SumOfTwo {
+    let high = k.add(a, b)
+    SumOfTwo { high: high, low: k.sub(b, k.sub(high, a)) }
+}
+
+priv fn math_two_sum(mut k: Kernel, a: V, b: V) -> SumOfTwo {
+    let high = k.add(a, b)
+    let b_part = k.sub(high, a)
+    let low = k.add(k.sub(b, b_part), k.sub(a, k.sub(high, b_part)))
+    SumOfTwo { high: high, low: low }
+}
+
+priv fn math_remainder(mut k: Kernel, a: SumOfTwo, b: SumOfTwo, q: V) -> SumOfTwo {
+    let product = k.mul(b.high, q)
+    let error = k.fma(q, b.low, k.fma(q, b.high, k.neg(product)))
+    let taken = k.add(product, error)
+    let high = k.sub(a.high, taken)
+    let low = k.add(
+        k.sub(k.sub(taken, product), error), k.add(a.low, k.sub(k.sub(a.high, high), taken))
+    )
+    SumOfTwo { high: high, low: low }
+}
+
+priv fn math_quotient_of_sums(mut k: Kernel, a: SumOfTwo, b: SumOfTwo) -> SumOfTwo {
+    let r = k.chip_rcp(b.high)
+    let q1 = k.mul(a.high, r)
+    let left = math_remainder(mut k, a, b, q1)
+    let left_once = math_renormalized(mut k, left.high, left.low)
+    let q2 = k.mul(r, left_once.high)
+    let left_twice = math_remainder(mut k, left_once, b, q2)
+    let q3 = k.mul(r, k.add(left_twice.high, left_twice.low))
+    let q = math_fast_two_sum(mut k, q1, q2)
+    math_fast_two_sum(mut k, q.high, k.add(q.low, q3))
+}
+
+priv fn math_two_atanh_plus_log(mut k: Kernel, z: SumOfTwo, n: V) -> V {
+    let square = k.mul(z.high, z.high)
+    let series = math_poly(mut k, square, [0.6666695, 0.39957914, 0.3035711])
+    let e = k.to(F32, math_int(mut k, n))
+    let e_ln2 = k.mul(e, k.f(LN_2))
+    let e_ln2_rest = k.fma(e, k.f(LN_2_REST), k.fma(e, k.f(LN_2), k.neg(e_ln2)))
+    let log = math_fast_two_sum(mut k, e_ln2, e_ln2_rest)
+    let twice = k.mul(z.high, k.f(2.0))
+    let cubic = k.mul(k.mul(z.high, square), series)
+    let first = math_fast_two_sum(mut k, twice, cubic)
+    let first_low = k.add(k.mul(z.low, k.f(2.0)), first.low)
+    let atanh = math_fast_two_sum(mut k, first.high, first_low)
+    let high = math_two_sum(mut k, log.high, atanh.high)
+    let low = math_two_sum(mut k, log.low, atanh.low)
+    let total = math_fast_two_sum(mut k, high.high, k.add(low.high, high.low))
+    k.add(total.high, k.add(low.low, total.low))
+}

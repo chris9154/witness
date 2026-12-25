@@ -1,0 +1,156 @@
+namespace witness.kernels
+
+@tag("gpu")
+test "first pass: voice projections, norm and attention" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let w = t3m_random(1048576, 81, 0.1)
+            let bias = t3m_random(1024, 82, 1.0)
+            let x = t3m_random(16384, 83, 0.5)
+            let add = t3m_random(16384, 84, 1.0)
+            let out = launched(
+                t3b_program("t3", "cond_linear", witness.vulkan.abilities_for_tests()?),
+                [1, 2, 1],
+                [
+                    Given.In(t3m_halves(w)),
+                    Given.In(t3m_halves(bias)),
+                    Given.In(floats(x)),
+                    Given.InOut(floats(add)),
+                    Given.Ref(3, 0),
+                    Given.I32(12),
+                ],
+            )?
+            let got = as_floats(out[0])
+            let (bad, of) = (0u64, 0u64)
+            let o = 0u64
+            while o < 1024 {
+                for t in [0u64, 6, 15] {
+                    let s = t3b_chained(1024, o / 128 % 8 * 96, 1020, x.view_of(), t) { k =>
+                        w[o / 256 * 262144 + k * 256 + o % 256]
+                    }
+                    of = of + 1
+                    if got[t * 1024 + o].to_bits()
+                        != (add[t * 1024 + o] + (s + bias[o])).to_bits()
+                    {
+                        bad = bad + 1
+                    }
+                }
+                o = o + 7
+            }
+            assert t3b_ids("cond_linear", bad, of)
+
+            let speaker = t3m_random(256, 85, 0.2)
+            let small = launched(
+                t3b_program("t3", "cond_small", witness.vulkan.abilities_for_tests()?),
+                [4, 1, 1],
+                [
+                    Given.InOut(floats(t3m_zeros(34 * 1024))),
+                    Given.In(floats(speaker)),
+                    Given.F32(0.7),
+                    Given.In(t3m_halves(w.slice(0, 262144))),
+                    Given.In(t3m_halves(bias)),
+                    Given.In(t3m_halves(add.slice(0, 1024))),
+                    Given.I32(12),
+                ],
+            )?
+            let cond = as_floats(small[0])
+            let wide = t3m_zeros(4096)
+            for i in 0..256 { wide[i * 16] = speaker[i] }
+            let wrong = 0u64
+            for o in 0..1024 {
+                let s = t3b_chained(256, o / 128 % 2 * 96, 252, wide.view_of(), 0) { k =>
+                    w[o * 256 + k]
+                }
+                if cond[o].to_bits() != (s + bias[o]).to_bits()
+                    || cond[33 * 1024 + o].to_bits() != (add[o] * 0.7).to_bits()
+                {
+                    wrong = wrong + 1
+                }
+            }
+            assert t3b_ids("cond_small", wrong, 1024)
+
+            let scale = w.slice(0, 1024)
+            let normed = launched(
+                t3b_program("t3", "cond_norm", witness.vulkan.abilities_for_tests()?),
+                [16, 1, 1],
+                [
+                    Given.InOut(floats(t3m_zeros(16384))),
+                    Given.In(floats(add)),
+                    Given.In(t3m_halves(scale)),
+                    Given.In(t3m_halves(bias)),
+                ],
+            )?
+            let y = as_floats(normed[0])
+            wrong = 0
+            for t in 0..16 {
+                let (mean, square) = (0.0f64, 0.0f64)
+                for i in 0..1024 {
+                    let v = add[t * 1024 + i].to_f64()
+                    mean = mean + v / 1024.0
+                    square = square + v * v / 1024.0
+                }
+                let r = 1.0 / std.f64.sqrt(square - mean * mean + 0.00001)
+                for i in 0..1024 {
+                    if !t3b_close(
+                        y[i * 16 + t],
+                        scale[i].to_f64() * r * (add[t * 1024 + i].to_f64() - mean)
+                            + bias[i].to_f64(),
+                        0.000001,
+                        0.000001,
+                    ) {
+                        wrong = wrong + 1
+                    }
+                }
+            }
+            assert t3b_ids("cond_norm", wrong, 16384)
+
+            let n = 50u64
+            let (q, keys, values) = (
+                t3m_random(2 * 1024, 86, 1.0),
+                t3m_random(256 * 1024, 87, 1.0),
+                t3m_random(n * 1024, 88, 1.0),
+            )
+            let heads = launched(
+                t3b_program("t3", "cond_attention", witness.vulkan.abilities_for_tests()?),
+                [2, 4, 1],
+                [
+                    Given.InOut(floats(t3m_zeros(16384))),
+                    Given.In(floats(q)),
+                    Given.In(floats(keys)),
+                    Given.In(floats(values)),
+                    Given.I32(50),
+                ],
+            )?
+            let a = as_floats(heads[0])
+            wrong = 0
+            for t in 0..2 {
+                for h in 0..4 {
+                    let e: Vec<f64> = []
+                    let sum = 0.0f64
+                    for p in 0..n {
+                        let s = 0.0f64
+                        for d in 0..256 {
+                            s = s
+                                + q[t * 1024 + h * 256 + d].to_f64()
+                                    * keys[p * 1024 + h * 256 + d].to_f64()
+                                    / 16.0
+                        }
+                        e.push(std.f64.exp(s))
+                        sum = sum + std.f64.exp(s)
+                    }
+                    for d in 0..256 {
+                        let v = 0.0f64
+                        for p in 0..n {
+                            v = v + e[p] / sum * values[p * 1024 + h * 256 + d].to_f64()
+                        }
+                        if !t3b_close(a[(h * 256 + d) * 16 + t], v, 0.000003, 0.000001) {
+                            wrong = wrong + 1
+                        }
+                    }
+                }
+            }
+            assert t3b_ids("cond_attention", wrong, 2048)
+        }
+    }
+}

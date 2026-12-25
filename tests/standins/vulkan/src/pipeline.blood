@@ -1,0 +1,187 @@
+namespace vulkan_standin
+
+const SPIRV_MAGIC: u32 = 0x07230203
+priv const SPIRV_HEADER: u64 = 20
+priv const OP_EXECUTION_MODE: u32 = 16
+priv const LOCAL_SIZE: u32 = 17
+priv const LOCAL_SIZE_BYTES: u64 = 24
+
+const REQUIRED_SUBGROUP_SIZE: u32 = 1000225001
+priv const ALLOW_VARYING_SUBGROUPS: u32 = 1
+priv const REQUIRE_FULL_SUBGROUPS: u32 = 2
+
+const PIPELINE_NAME: u64 = 32
+
+fn shader(info: u64, to: u64) -> i32 needs { Host } {
+    let n = r64(info + 24)
+    let r = call("vkCreateShaderModule", 0)
+    if r != 0 { return r }
+    let code = r64(info + 32)
+    if n < SPIRV_HEADER || n % 4 != 0 || r32(code) != SPIRV_MAGIC {
+        wrong(MALFORMED)
+        return ERROR_UNKNOWN
+    }
+    let threads = [0u64; 3]
+    let at = SPIRV_HEADER
+    while at < n {
+        let word = r32(code + at)
+        let bytes = 4 * (word >> 16).to_u64()
+        if bytes == 0 || bytes > n - at {
+            wrong(MALFORMED)
+            return ERROR_UNKNOWN
+        }
+        let is_mode = word & 65535 == OP_EXECUTION_MODE
+        if is_mode && bytes >= LOCAL_SIZE_BYTES && r32(code + at + 8) == LOCAL_SIZE {
+            for i in 0..3 { threads[i] = r32(code + at + 12 + 4 * i).to_u64() }
+        }
+        at = at + bytes
+    }
+    let module = made_on_any_thread()
+    for i in 0..3 { w64(module + 8 * i, threads[i]) }
+    w64(to, module)
+    0
+}
+
+@export("vkCreateShaderModule")
+pub fn vk_shader(d: u64, info: u64, how: u64, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { shader(info, to) }
+    }
+}
+
+@export("vkDestroyShaderModule")
+pub fn vk_no_shader(d: u64, m: u64, how: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            let _ = call("vkDestroyShaderModule", 0)
+            give_back(m)
+        }
+    }
+}
+
+@export("vkCreatePipelineLayout")
+pub fn vk_layout(d: u64, info: u64, how: u64, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { new("vkCreatePipelineLayout", to, 16) }
+    }
+}
+
+@export("vkDestroyPipelineLayout")
+pub fn vk_no_layout(d: u64, l: u64, how: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { gone("vkDestroyPipelineLayout", l) }
+    }
+}
+
+@export("vkCreatePipelineCache")
+pub fn vk_cache(d: u64, info: u64, how: u64, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { new("vkCreatePipelineCache", to, 16) }
+    }
+}
+
+@export("vkDestroyPipelineCache")
+pub fn vk_no_cache(d: u64, c: u64, how: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { let _ = call("vkDestroyPipelineCache", 0) }
+    }
+}
+
+priv const CACHE_HEADER: u64 = 32
+
+fn cache_data(n: u64, to: u64) -> i32 needs { Host } {
+    let r = call("vkGetPipelineCacheData", 0)
+    if r != 0 { return r }
+    if to != 0 && r64(n) < CACHE_HEADER {
+        w64(n, 0)
+        return INCOMPLETE
+    }
+    if to != 0 {
+        w32(to, CACHE_HEADER.to_u32())
+        w32(to + 4, 1)
+        w32(to + 8, NO_VENDOR)
+        w32(to + 12, 1)
+        put_cache_identity(to + 16)
+    }
+    w64(n, CACHE_HEADER)
+    0
+}
+
+@export("vkGetPipelineCacheData")
+pub fn vk_cache_data(d: u64, c: u64, n: u64, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { cache_data(n, to) }
+    }
+}
+
+fn side_by_side(stage: u64, threads: u64) -> () needs { Host } {
+    let flags = r32(stage + 16)
+    let more = r64(stage + 8)
+    while more != 0 && r32(more) != REQUIRED_SUBGROUP_SIZE {
+        note("unknown-structure", r32(more).to_u64())
+        more = r64(more + 8)
+    }
+    let asked = if more == 0 { 0 } else { r32(more + 16) }
+    let (named, chosen, full) =
+        (more != 0, flags & ALLOW_VARYING_SUBGROUPS != 0, flags & REQUIRE_FULL_SUBGROUPS != 0)
+    note("subgroup-size", asked.to_u64())
+    if full { note("full-subgroups", threads) }
+    if (named || chosen) && !enabled(SUBGROUP_SIZES) || full && !enabled(FULL_SUBGROUPS) {
+        wrong(NOT_ENABLED)
+    }
+    if named
+        && (asked < LEAST_SUBGROUP || asked > MOST_SUBGROUP || asked & asked - 1 != 0 || chosen)
+    {
+        wrong(SUBGROUP_SIZE)
+        return ()
+    }
+    let size = if named {
+        asked
+    } else if chosen {
+        MOST_SUBGROUP
+    } else {
+        USUAL_SUBGROUP
+    }
+    if full && (threads == 0 || threads % size.to_u64() != 0) { wrong(SUBGROUP_SIZE) }
+}
+
+fn pipelines(n: u32, infos: u64, to: u64) -> i32 needs { Host } {
+    let r = call("vkCreateComputePipelines", n.to_u64())
+    if r != 0 { return r }
+    for i in 0..n.to_u64() {
+        let info = infos + 96 * i
+        let (module, name) = (r64(info + 48), text_at(r64(info + 56)))
+        side_by_side(info + 24, r64(module))
+        let p = made_on_any_thread()
+        for k in 0..3 { w64(p + 8 * k, r64(module + 8 * k)) }
+        let parts = name.split(".")
+        let (file, kernel) = if parts.len() == 2 {
+            (parts[0].clone(), parts[1].clone())
+        } else {
+            ("vulkan", name)
+        }
+        put_text(p + PIPELINE_NAME, kernel, 128)
+        if kernel.starts_with("draft_") { set(HAS_DRAFT, 1) }
+        if kernel.starts_with("voice_") || file == "voice" { set(MAKES_VOICE, 1) }
+        if taped() { tape("function ${p} ${kernel} ${file}\n") }
+        w64(to + 8 * i, p)
+    }
+    0
+}
+
+@export("vkCreateComputePipelines")
+pub fn vk_pipelines(d: u64, cache: u64, n: u32, infos: u64, how: u64, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { pipelines(n, infos, to) }
+    }
+}
+
+@export("vkDestroyPipeline")
+pub fn vk_no_pipeline(d: u64, p: u64, how: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            gone("vkDestroyPipeline", p)
+            give_back(p)
+        }
+    }
+}

@@ -1,0 +1,161 @@
+namespace witness.speech.vocoder
+
+@derive(Copy)
+struct Then {
+    kind: i32,
+    snake: Snake = Snake {
+        alpha: witness.device.DevPtr { raw: 0 },
+        inv: witness.device.DevPtr { raw: 0 },
+    },
+    residual: witness.device.DevPtr = witness.device.DevPtr { raw: 0 },
+    active: witness.device.DevPtr = witness.device.DevPtr { raw: 0 },
+    slope: f32 = 0.0,
+}
+
+priv const RAW: i32 = 0
+priv const PLAIN: i32 = 1
+priv const ELU: i32 = 2
+priv const LEAKY: i32 = 3
+priv const SNAKE: i32 = 4
+priv const RESIDUAL: i32 = 5
+
+priv fn over(
+    gpu: witness.device.Device,
+    f: witness.device.Function,
+    n: u64,
+    rows: u64,
+    a: witness.device.Args,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    gpu.launch(
+        f,
+        witness.device.Dim3.d2(((n + 255) / 256).to_u32(), rows.to_u32()),
+        witness.device.Dim3.d1(256),
+        a.bytes(),
+    )?
+}
+
+priv fn tiles(
+    gpu: witness.device.Device,
+    f: witness.device.Function,
+    t: u64,
+    m: u64,
+    a: witness.device.Args,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let groups = witness.device.Dim3.d2(((t + 127) / 128).to_u32(), ((m + 31) / 32).to_u32())
+    gpu.launch(f, groups, witness.device.Dim3.d1(256), a.bytes())?
+}
+
+priv fn convolve(
+    gpu: witness.device.Device,
+    v: Vocoder,
+    width: u64,
+    dilation: u64,
+    l: Layer,
+    out: witness.device.DevPtr,
+    x: witness.device.DevPtr,
+    m: u64,
+    c: u64,
+    t: u64,
+    xs: u64,
+    os: u64,
+    then: Then,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(128)
+    a.ptr(out)
+    a.ptr(x)
+    a.ptr(l.w)
+    a.ptr(l.b)
+    a.ptr(then.snake.alpha)
+    a.ptr(then.snake.inv)
+    a.ptr(then.residual)
+    a.ptr(then.active)
+    a.int(m)
+    a.int(c)
+    a.int(t)
+    a.int(xs)
+    a.int(os)
+    a.f32(then.slope)
+    a.i32(then.kind)
+    tiles(gpu, v.conv[kernel_index(width, dilation)], t, m, a)?
+}
+
+priv fn residual_block(
+    gpu: witness.device.Device,
+    v: Vocoder,
+    units: [Unit],
+    width: u64,
+    m: u64,
+    t: u64,
+    x: witness.device.DevPtr,
+    act: witness.device.DevPtr,
+    tmp: witness.device.DevPtr,
+    out: witness.device.DevPtr,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let s = stride(t)
+    for i in 0..3 {
+        let u = units[i]
+        convolve(gpu, v, width, 2 * i + 1, u.c1, tmp, act, m, m, t, s, s, Then {
+            kind: SNAKE,
+            snake: u.a2,
+        })?
+        let then = Then { kind: RESIDUAL, residual: if i == 0 { x } else { out } }
+        if i < 2 {
+            then.snake = units[i + 1].a1
+            then.active = act
+        }
+        convolve(gpu, v, width, 1, u.c2, out, tmp, m, m, t, s, s, then)?
+    }
+}
+
+priv fn source_block(
+    gpu: witness.device.Device,
+    v: Vocoder,
+    i: u64,
+    frames: u64,
+    spectrum: witness.device.DevPtr,
+    out: witness.device.DevPtr,
+    act: witness.device.DevPtr,
+    tmp: witness.device.DevPtr,
+    down: bool,
+    mut g: witness.device.Args,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let (s, t) = (SHAPES[i], stage_steps(i, frames))
+    if !down {
+        return residual_block(
+            gpu, v, v.stages[i].source.view_of(), s.source, s.m, t, out, act, tmp, out
+        )?
+    }
+    let first = v.stages[i].source[0].a1
+    g.clear()
+    g.ptr(out)
+    g.ptr(act)
+    g.ptr(spectrum)
+    g.ptr(v.stages[i].down.w)
+    g.ptr(v.stages[i].down.b)
+    g.ptr(first.alpha)
+    g.ptr(first.inv)
+    g.int(s.m)
+    g.int(18)
+    g.int(s.down)
+    g.int(s.every)
+    g.int(s.pad)
+    g.int(t)
+    g.int(stride(stage_steps(2, frames)))
+    g.int(stride(t))
+    tiles(gpu, v.down, t, s.m, g)?
+}

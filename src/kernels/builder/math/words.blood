@@ -1,0 +1,77 @@
+namespace witness.kernels
+
+const SIGN_BIT: u32 = 0x8000_0000
+const MAGNITUDE_BITS: u32 = 0x7fff_ffff
+const EXPONENT_BITS: u32 = 0x7f80_0000
+const MANTISSA_BITS: u32 = 0x007f_ffff
+const MANTISSA_UNIT: u32 = 0x0080_0000
+const LOW_24_BITS: u32 = 0x00ff_ffff
+const BITS_OF_ONE: u32 = 0x3f80_0000
+
+const ROUNDING_SHIFT: f32 = 12582912.0
+const ROUNDING_SHIFT_BIASED: f32 = 12583038.0
+const TWO_TO_64: f32 = 18446744073709551616.0
+const TWO_TO_MINUS_32: f32 = 0.00000000023283064365386963
+const TWO_TO_MINUS_64: f32 = 0.000000000000000000054210108624275222
+
+fn math_int(mut k: Kernel, v: V) -> V { k.same_bits(I32, v) }
+
+fn math_bits(mut k: Kernel, v: V) -> V { k.same_bits(U32, v) }
+
+fn math_float(mut k: Kernel, v: V) -> V { k.same_bits(F32, v) }
+
+fn math_and(mut k: Kernel, v: V, mask: u32) -> V { k.and(v, k.u(mask)) }
+
+fn math_right(mut k: Kernel, v: V, n: u32) -> V { k.shr(v, k.u(n)) }
+
+fn math_left(mut k: Kernel, v: V, n: u32) -> V { k.shl(v, k.u(n)) }
+
+fn math_signed(mut k: Kernel, v: V, sign: V) -> V {
+    math_float(mut k, k.or(math_bits(mut k, v), math_and(mut k, math_bits(mut k, sign), SIGN_BIT)))
+}
+
+fn math_poly(mut k: Kernel, t: V, a: [f32]) -> V {
+    let y = k.f(a[a.len() - 1])
+    for i in 1..a.len() { y = k.fma(t, y, k.f(a[a.len() - 1 - i])) }
+    y
+}
+
+fn math_right64(mut k: Kernel, v: V, n: i32) -> V { k.shr(v, k.whole(v.t, n)) }
+
+fn math_left64(mut k: Kernel, v: V, n: i32) -> V { k.shl(v, k.whole(v.t, n)) }
+
+fn math_product(mut k: Kernel, a: V, b: V) -> V { k.mul(k.to(U64, a), k.to(U64, b)) }
+
+fn math_upper(mut k: Kernel, v: V) -> V { k.to(U32, math_right64(mut k, v, 32)) }
+
+fn math_high(mut k: Kernel, a: V, b: V) -> V { math_upper(mut k, math_product(mut k, a, b)) }
+
+fn math_digits(mut k: Kernel, b: V) -> V {
+    math_float(mut k, k.or(math_and(mut k, b, 0x807f_ffff), k.u(BITS_OF_ONE)))
+}
+
+fn math_exponent(mut k: Kernel, b: V) -> V {
+    math_int(mut k, math_and(mut k, math_right(mut k, b, 23), 255))
+}
+
+fn math_two_to(mut k: Kernel, n: V) -> V { math_float(mut k, k.shl(k.plus(n, 127), k.i(23))) }
+
+fn math_special(mut k: Kernel, b: V) -> V {
+    let e = math_exponent(mut k, b)
+    k.either(k.eq(e, k.i(0)), k.eq(e, k.i(255)))
+}
+
+fn math_cut(mut k: Kernel, t: V, e: i32) -> V {
+    let s = math_digits_beyond(mut k, t)
+    k.mul(k.to(F32, k.to(I32, k.shr(t, k.to(I64, s)))), math_two_to(mut k, k.plus(s, e)))
+}
+
+fn math_digits_beyond(mut k: Kernel, t: V) -> V {
+    let m = k.same_bits(U64, k.abs(t))
+    let (up, low) = (math_upper(mut k, m), k.to(U32, m))
+    let big = k.ne(up, k.u(0))
+    let top = k.pick(big, up, low)
+    let f = k.to(F32, k.and(top, k.not(math_right(mut k, top, 1))))
+    let exponent = math_int(mut k, math_right(mut k, math_bits(mut k, f), 23))
+    k.max(k.add(exponent, k.pick(big, k.i(-118), k.i(-150))), k.i(0))
+}

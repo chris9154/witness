@@ -1,0 +1,75 @@
+namespace witness.os.files
+
+priv const OWNER_ONLY: u32 = 384
+priv const EVERYBODY_READS: u32 = 420
+priv const BYTES_PER_READ: u64 = 65536
+
+pub fn open(path: str, how: std.sys.OpenHow, mode: u32 = EVERYBODY_READS) -> std.os.Fd
+    needs { std.os.Libc }
+    fails { std.os.Errno }
+{
+    std.os.open_bytes(std.bytes.of_str(path), std.sys.open_flags(how), mode)?
+}
+
+pub fn close(move file: std.os.Fd) -> () needs { std.os.Libc } { std.os.close(move file) ?? () }
+
+pub fn read(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { std.os.Libc } {
+    let file = open(path, .ReadNonBlock) ?? return .None
+    defer close(move file)
+    let content = std.bytes.Bytes.new()
+    loop {
+        let most = std.num.min(limit - content.len() + 1, BYTES_PER_READ)
+        let count = content.read_from_fd_upto(file, most) ?? return .None
+        if content.len() > limit { return .None }
+        if count == 0 { return .Some(move content) }
+    }
+}
+
+pub fn is_folder(path: str) -> bool needs { std.os.Libc } {
+    let status = std.os.stat_bytes(std.bytes.of_str(path)) ?? return false
+    std.sys.stat_meta(status).kind == .Dir
+}
+
+pub fn replace(path: str, content: [u8]) -> bool needs { std.os.Libc } {
+    try {
+        std.os.mkdir_all(std.path.parent(path) ?? ".")?
+        std.os.save_atomic_bytes(std.bytes.of_str(path), content)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+pub fn open_lock(path: str) -> i32 needs { std.os.Libc } {
+    try {
+        std.os.into_raw(open(path, .ReadWriteCreateNoFollow, OWNER_ONLY)?)
+    } catch {
+        std.os.Errno { code } => -code,
+    }
+}
+
+pub fn try_lock(fd: i32) -> i32 needs { std.os.Libc } {
+    let file = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move file) }
+    try {
+        std.os.flock(file, .ExclusiveNonBlocking)?
+        witness.os.LOCK_IS_FREE
+    } catch {
+        std.os.Errno { code } => if code == std.os.EAGAIN {
+            witness.os.LOCK_IS_TAKEN
+        } else {
+            -code
+        },
+    }
+}
+
+pub fn write_note(fd: i32, text: str) -> () needs { std.os.Libc } {
+    let file = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move file) }
+    std.os.ftruncate(mut file, 0) ?? return
+    let _ = file.pwrite(std.bytes.of_str(text), 0) ?? return
+}
+
+pub fn read_note(fd: i32, limit: u64) -> str needs { std.os.Libc } {
+    let note = std.bytes.Bytes.new()
+    let _ = note.read_at(fd, 0, limit) ?? return ""
+    note.into_str_lossy().trim()
+}

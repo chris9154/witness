@@ -1,0 +1,88 @@
+namespace witness.cli
+
+pub struct Models { pub folder: str }
+
+priv fn usual_models() -> Models needs { std.sys.Env } {
+    Models { folder: witness.os.places.models() }
+}
+
+pub fn Models.pack(m: Models, name: str) -> str { "${m.folder}/${name}.cbw" }
+
+pub fn Models.flow(m: Models) -> str { m.pack(witness.speech.flow.fast().pack) }
+
+pub fn Models.are_fine_tuned(m: Models) -> bool needs { std.sys.Fs } {
+    exists("${m.folder}/${witness.get.OWN}")
+}
+
+pub fn Models.published(m: Models) -> str needs { std.sys.Fs } {
+    if m.are_fine_tuned() { "${m.folder}/../.." } else { m.folder.clone() }
+}
+
+pub fn Models.have_own_flow(m: Models) -> bool needs { std.sys.Fs } {
+    m.are_fine_tuned()
+        && !witness.get.is_link(
+            m.flow(), "${m.folder}/../../${witness.speech.flow.fast().pack}.cbw"
+        )
+}
+
+pub fn Models.command_for(m: Models, model: str) -> str needs { std.sys.Fs } {
+    let published = "witness get ${model}"
+    let own = try { std.sys.Fs.read_text("${m.folder}/${witness.get.OWN}")? } catch {
+        std.sys.IoError { .. } => return published,
+        std.Malformed { .. } => return published,
+    }
+    if own.is_empty() { published } else { own.lines()[0].clone() }
+}
+
+pub fn Models.t3_of(m: Models, model: str) -> Option<str> needs { std.sys.Fs } {
+    let files = model_files(model)
+    for name in [files.t3.clone(), files.split.clone(), sixteen_bits_of(files.t3)] {
+        if !name.is_empty() && exists(m.pack(name)) { return .Some(m.pack(name)) }
+    }
+    .None
+}
+
+pub fn Models.has(m: Models, model: str) -> bool needs { std.sys.Fs } { m.t3_of(model) is .Some(_) }
+
+pub fn Models.require(m: Models, name: str) -> ()
+    needs { witness.os.Io, std.sys.Fs }
+    fails { witness.pack.PackError }
+{
+    require_file(m.pack(name))?
+}
+
+priv fn require_file(path: str) -> ()
+    needs { witness.os.Io, std.sys.Fs }
+    fails { witness.pack.PackError }
+{
+    if !exists(path) { witness.pack.open(path)?.close() }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn is_small_model(model: str) -> bool { witness.speech.turbo.t3.size(model) is .Some(_) }
+
+priv fn model_files(model: str) -> witness.speech.text.multilingual.Model {
+    if is_small_model(model) {
+        return witness.speech.text.multilingual.Model {
+            t3: model.clone(),
+            vocoder: "vocoder",
+            small: "${model}-small",
+        }
+    }
+    witness.speech.text.multilingual.model(model) ?? witness.speech.text.multilingual.Model {
+        t3: "t3",
+        vocoder: "vocoder",
+        small: "t3-small",
+    }
+}
+
+priv fn sixteen_bits_of(t3: str) -> str {
+    witness.get.list.sixteen("${t3}.cbw").replace(".cbw", "")
+}
+
+priv fn is_split_pack(path: str) -> bool { path.ends_with("-split.cbw") }
+
+priv fn is_sixteen_bit_pack(path: str) -> bool { path.ends_with("-16.cbw") }

@@ -1,0 +1,394 @@
+namespace witness.kernels
+
+fn mac_many(name: str, can: Can, form: T3mForm) -> Option<Program> {
+    for (end, eights) in [("8", 1u64), ("16", 2), ("", 4)] {
+        let way = MacWay {
+            rows: eights,
+            outputs: if eights == 4 { 4 } else { 8 },
+            ahead: if eights == 1 { 1 } else { 2 },
+        }
+        if name == "batch_qkv${end}" { return .Some(mac_many_qkv(can, name, form, way)) }
+        if name == "batch_project${end}" {
+            return .Some(mac_many_add(can, name, form, way, 1024, 64, T3_NORMS + T3_QKV))
+        }
+        if name == "batch_contract${end}" {
+            return .Some(mac_many_add(
+                can,
+                name,
+                form,
+                way,
+                4096,
+                128,
+                T3_NORMS + T3_QKV + T3_OUT + T3_GATE_UP,
+            ))
+        }
+        if name == "batch_expand${end}" { return .Some(mac_many_expand(can, name, form, way)) }
+        if name == "batch_head${end}" { return .Some(mac_many_head(can, name, form, way)) }
+    }
+    match name {
+        "batch_norm" => .Some(mac_many_norm(can, name, form)),
+        "batch_attention" => .Some(mac_many_attention(can, name, form)),
+        "batch_pre_qkv" => .Some(mac_many_pre_qkv(can, name, form)),
+        "batch_pre_attention" => .Some(mac_many_pre_attention(can, name, form)),
+        _ => .None,
+    }
+}
+
+const MAC_SET: i32 = 32
+
+@derive(Copy)
+struct MacWay { rows: u64, outputs: u64, ahead: u64 }
+
+fn MacWay.wide(w: MacWay) -> i32 { w.outputs.to_i32() * 8 }
+
+fn mac_many_spot(mut k: Kernel, inputs: i32, input: V, row: V) -> V {
+    let chain = k.and(k.shr(input, k.i(2)), k.i(15))
+    let place = k.add(
+        k.times(chain, inputs / 16), k.add(k.times(k.shr(input, k.i(6)), 4), k.and(input, k.i(3)))
+    )
+    k.add(
+        k.add(k.times(k.shr(row, k.i(5)), inputs * MAC_SET), k.times(place, MAC_SET)),
+        k.and(row, k.i(31)),
+    )
+}
+
+fn mac_many_input(mut k: Kernel, chain: V, i: V) -> V {
+    k.add(k.times(k.shr(i, k.i(2)), 64), k.add(k.times(chain, 4), k.and(i, k.i(3))))
+}
+
+fn mac_many_times(
+    mut k: Kernel,
+    way: MacWay,
+    inputs: i32,
+    apart: i32,
+    x: Ptr,
+    box: Ptr,
+    line: (mut Kernel, V) -> Ptr,
+    put: (mut Kernel, V, V, V) -> (),
+) -> () {
+    let (at, team, lane, none) = (mac_at(mut k), k.team(), k.lane(), k.i(0))
+    let (c8, c32) = (k.i(8), k.i(32))
+    let given = k.skip(x, k.times(team, inputs / 16 * MAC_SET))
+    let a = [k.square_zeros() for _ in 0..way.rows * way.outputs]
+    k.loop_to(none, k.i(inputs / 16), 8 * way.ahead.to_i32()) { k, i =>
+        let from = k.skip(given, k.times(i, MAC_SET))
+        let v: Vec<Square> = []
+        let w: Vec<Square> = []
+        for u in 0..way.ahead {
+            for t in 0..way.rows {
+                v.push(k.square_at(k.skip_bytes(from, u * 1024 + t * 32), none, c32, true))
+            }
+            let p = line(
+                mut k, mac_many_input(mut k, team, k.plus(k.add(i, at.row), u.to_i32() * 8))
+            )
+            for o in 0..way.outputs {
+                let m = k.square_empty()
+                let two = k.to(
+                    F32.by(2),
+                    k.at_many(k.skip_bytes(p, o * 8 * p.t.bytes().to_u64()), at.column, 2),
+                )
+                mac_fill(mut k, m, two)
+                w.push(m)
+            }
+        }
+        for u in 0..way.ahead {
+            for t in 0..way.rows {
+                for o in 0..way.outputs {
+                    k.square_add(
+                        a[t * way.outputs + o], v[u * way.rows + t], w[u * way.outputs + o]
+                    )
+                }
+            }
+        }
+    }
+    let own = k.skip(box, k.times(team, 256))
+    let row = k.shr(lane, k.i(2))
+    let e = if apart == 1 { k.times(k.and(lane, k.i(3)), 2) } else { k.and(lane, k.i(3)) }
+    for t in 0..way.rows {
+        for part in 0..way.outputs / 4 {
+            for o in 0..4 {
+                k.square_store(
+                    a[t * way.outputs + part * 4 + o], k.skip(own, k.i(o.to_i32() * 64)), none, c8
+                )
+            }
+            k.wait()
+            k.when(k.lt(team, k.i(4))) { k =>
+                let from = k.skip(box, k.add(k.times(team, 64), k.add(k.times(row, 8), e)))
+                let two = [k.at(from, none), k.at(from, k.i(apart))]
+                for c in 1i32..16 {
+                    two = [
+                        k.add(two[0], k.at(from, k.i(c * 256))),
+                        k.add(two[1], k.at(from, k.i(c * 256 + apart))),
+                    ]
+                }
+                put(
+                    mut k,
+                    k.plus(row, t.to_i32() * 8),
+                    k.add(k.times(k.plus(team, part.to_i32() * 4), 8), e),
+                    k.vec(two),
+                )
+            }
+            k.wait()
+        }
+    }
+}
+
+fn mac_many_layer(mut k: Kernel, c: T3mBatch, layer: V) -> Ptr {
+    k.skip(c.w, k.mul(k.to(I64, layer), k.to(I64, k.i(T3_LAYER))))
+}
+
+priv fn mac_many_norm(can: Can, name: str, form: T3mForm) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let c = t3m_batch(mut k, form, [.Input])
+    let weight = k.table(form.weight)
+    let box = k.shared(F32, 256)
+    let (me, r) = (k.me(), k.group_x())
+    let (pos, slot) = t3m_row(mut k, c, r)
+    k.leave_if(t3m_idle(mut k, c, pos, slot))
+    let own = k.times(me, 4)
+    let v = k.at_many(k.skip(c.x, k.times(r, T3_DIM)), own, 4)
+    let w = k.to(F32.by(4), k.at_many(weight, own, 4))
+    let q = k.mul(v, v)
+    k.put(box, me, k.add(k.add(k.add(k.part(q, 0), k.part(q, 1)), k.part(q, 2)), k.part(q, 3)))
+    k.wait()
+    let p = [k.at(box, k.plus(k.lane(), i * 32)) for i in 0i32..8]
+    let far = [k.add(p[i], p[i + 4]) for i in 0..4]
+    let sum = t3m_sum_up(mut k, k.add(k.add(far[0], far[2]), k.add(far[1], far[3])))
+    let y = k.mul(w, k.mul(v, k.fill(F32.by(4), t3m_rms(mut k, sum))))
+    let to = mac_many_spot(mut k, T3_DIM, own, r)
+    for j in 0i32..4 { k.put(c.input, k.plus(to, j * MAC_SET), k.part(y, j.to_u32())) }
+    k.done()
+}
+
+priv fn mac_many_qkv(can: Can, name: str, form: T3mForm, way: MacWay) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let c = t3m_batch(mut k, form, [.Pool, .Q])
+    let (tick, layer) = (k.arg_i32(), k.arg_i32())
+    let box = k.shared(F32, 4096)
+    let (set, h) = (k.group_x(), k.group_y())
+    let weights = k.skip(mac_many_layer(mut k, c, layer), k.plus(k.times(h, 196608), T3_NORMS))
+    let x = k.skip(c.input, k.times(set, T3_DIM * MAC_SET))
+    let wide = way.wide()
+    k.loop_to(k.i(0), k.i(192), wide) { k, first =>
+        let w = k.skip(weights, first)
+        mac_many_times(mut k, way, 1024, 1, x, box, { k, n =>
+            k.skip(w, k.times(n, 192))
+        }) { k, in_set, o, two =>
+            let r = k.add(k.times(set, MAC_SET), in_set)
+            let pair = k.shr(k.add(first, o), k.i(1))
+            let i = k.div(pair, k.i(3))
+            let kind = k.sub(pair, k.times(i, 3))
+            let (at, slot) = t3m_row(mut k, c, r)
+            k.when(k.isnt(t3m_idle(mut k, c, at, slot))) { k =>
+                let pos = k.add(at, tick)
+                let (v, u) = (k.part(two, 0), k.part(two, 1))
+                let turned = mac_t3_rotated(
+                    mut k, v, u, k.at_many(c.rope, k.times(k.add(k.times(pos, 32), i), 2), 2)
+                )
+                k.when_else(k.eq(kind, k.i(0)), { k =>
+                    let to = k.add(k.times(k.add(k.times(r, T3_HEADS), h), 64), i)
+                    k.put(c.q, to, turned.0)
+                    k.put(c.q, k.plus(to, 32), turned.1)
+                }) { k =>
+                    let is_key = k.eq(kind, k.i(1))
+                    let page = t3m_page(mut k, c, r, k.shr(pos, k.i(5)), layer, h)
+                    let to = k.add(
+                        k.pick(is_key, k.i(0), k.i(2048)),
+                        k.add(k.times(k.and(pos, k.i(31)), 64), i),
+                    )
+                    k.put(page, to, k.pick(is_key, turned.0, v))
+                    k.put(page, k.plus(to, 32), k.pick(is_key, turned.1, u))
+                }
+            }
+        }
+    }
+    k.done()
+}
+
+priv fn mac_many_attention(can: Can, name: str, form: T3mForm) -> Program {
+    let k = Kernel.new(can, name, 64)
+    let all = k.shared_by_launch(F32)
+    let small = k.shared(F32, 4)
+    let c = t3m_batch(mut k, form, [.Att])
+    let (tick, layer) = (k.arg_i32(), k.arg_i32())
+    let (r, h, team, lane, none) = (k.group_x(), k.group_y(), k.team(), k.lane(), k.i(0))
+    let (first, slot) = t3m_row(mut k, c, r)
+    k.leave_if(t3m_idle(mut k, c, first, slot))
+    let pos = k.add(first, tick)
+    let last = k.shr(pos, k.i(5))
+    let end = k.plus(last, 1)
+    let q = k.skip(c.q, k.times(k.add(k.times(r, T3_HEADS), h), 64))
+    let high = k.var(t3_least(mut k))
+    k.loop_to(team, end, 2) { k, b =>
+        let page = t3m_page(mut k, c, r, b, layer, h)
+        let l64 = k.times(lane, 64)
+        let key = [k.at_many(k.skip_bytes(page, d * 16), l64, 4) for d in 0..16]
+        let s = k.f(0.0)
+        for d in 0i32..16 {
+            let x = k.at_many(q, k.i(d * 4), 4)
+            for j in 0u32..4 { s = k.fma(k.part(key[d.to_u64()], j), k.part(x, j), s) }
+        }
+        let at = k.add(k.times(b, 32), lane)
+        let v = k.pick(k.gt(at, pos), t3_least(mut k), s)
+        k.put(all, at, v)
+        k.set(high, k.max(k.get(high), v))
+    }
+    let mine = k.max_at_ease(k.get(high))
+    k.when(k.eq(lane, none)) { k => k.put(small, team, mine) }
+    k.wait()
+    let top = k.max(k.at(small, none), k.at(small, k.i(1)))
+    k.loop_to(team, end, 2) { k, b =>
+        let at = k.add(k.times(b, 32), lane)
+        let e = mac_exps(mut k, [k.sub(k.at(all, at), top)])
+        k.put(all, at, e[0])
+    }
+    k.wait()
+    k.when(k.eq(team, none)) { k =>
+        let s = k.var(k.f(0.0))
+        k.loop_to(none, end, 1) { k, b =>
+            k.set(s, k.add(k.get(s), k.at(all, k.add(k.times(b, 32), lane))))
+        }
+        let sum = k.sum32(k.get(s))
+        k.when(k.eq(lane, none)) { k => k.put(small, k.i(2), sum) }
+    }
+    k.wait()
+    let sum = k.at(small, k.i(2))
+    k.loop_to(team, end, 2) { k, b =>
+        let at = k.add(k.times(b, 32), lane)
+        k.put(all, at, k.own_div(k.at(all, at), sum))
+    }
+    k.wait()
+    let d = k.me()
+    let a = k.var(k.f(0.0))
+    k.loop_to(none, end, 1) { k, b =>
+        let values = k.skip(k.skip_bytes(t3m_page(mut k, c, r, b, layer, h), 8192), d)
+        let e = k.skip(all, k.times(b, 32))
+        let n = k.pick(k.lt(b, last), k.i(32), k.plus(k.and(pos, k.i(31)), 1))
+        mac_add_values(mut k, a, e, values, n)
+    }
+    k.put(c.att, mac_many_spot(mut k, T3_DIM, k.add(k.times(h, 64), d), r), k.get(a))
+    k.done()
+}
+
+priv fn mac_many_add(
+    can: Can,
+    name: str,
+    form: T3mForm,
+    way: MacWay,
+    inputs: i32,
+    inner: i32,
+    from: i32,
+) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let c = t3m_batch(mut k, form, [.X])
+    let layer = k.arg_i32()
+    let box = k.shared(F32, 4096)
+    let set = k.group_x()
+    let first = k.times(k.group_y(), way.wide())
+    let w = k.skip(mac_many_layer(mut k, c, layer), k.plus(k.and(first, k.i(255)), from))
+    let tile = k.times(k.shr(first, k.i(8)), inner)
+    let bits = if inner == 64 { 6 } else { 7 }
+    let given = k.skip(
+        if inputs == 1024 { c.att } else { c.hidden }, k.times(set, inputs * MAC_SET)
+    )
+    mac_many_times(mut k, way, inputs, 1, given, box, { k, n =>
+        k.skip(
+            w,
+            k.times(
+                k.add(
+                    k.add(k.times(k.shr(n, k.i(bits)), 4 * inner), tile), k.and(n, k.i(inner - 1))
+                ),
+                256,
+            ),
+        )
+    }) { k, r, o, two =>
+        let to = k.add(k.times(k.add(k.times(set, MAC_SET), r), T3_DIM), k.add(first, o))
+        k.put(c.x, to, k.add(k.at_many(c.x, to, 2), two))
+    }
+    k.done()
+}
+
+priv fn mac_many_expand(can: Can, name: str, form: T3mForm, way: MacWay) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let c = t3m_batch(mut k, form, [.Hidden])
+    let layer = k.arg_i32()
+    let box = k.shared(F32, 4096)
+    let set = k.group_x()
+    let first = k.times(k.group_y(), way.wide())
+    let w = k.skip(
+        k.skip(mac_many_layer(mut k, c, layer), k.i(T3_NORMS + T3_QKV + T3_OUT)),
+        k.add(k.times(k.shr(first, k.i(8)), 262144), k.and(first, k.i(255))),
+    )
+    mac_many_times(
+        mut k,
+        way,
+        1024,
+        4,
+        k.skip(c.input, k.times(set, T3_DIM * MAC_SET)),
+        box,
+        { k, n => k.skip(w, k.times(n, 256)) },
+    ) { k, r, o, two =>
+        let unit = k.add(
+            k.shr(first, k.i(1)), k.add(k.times(k.shr(o, k.i(3)), 4), k.and(o, k.i(3)))
+        )
+        k.put(
+            c.hidden,
+            mac_many_spot(mut k, 4096, unit, k.add(k.times(set, MAC_SET), r)),
+            k.mul(k.silu(k.part(two, 0)), k.part(two, 1)),
+        )
+    }
+    k.done()
+}
+
+priv fn mac_many_head(can: Can, name: str, form: T3mForm, way: MacWay) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let c = t3m_batch(mut k, form, [.Logits])
+    let box = k.shared(F32, 4096)
+    let (set, team, lane, none) = (k.group_x(), k.team(), k.lane(), k.i(0))
+    let first = k.times(k.group_y(), way.wide())
+    let given = k.skip(c.input, k.times(set, T3_DIM * MAC_SET))
+    let head = k.skip(c.w, k.i(T3M_HEAD))
+    k.when_else(k.lt(first, k.i(8192)), { k =>
+        let w = k.skip(
+            k.skip(head, k.i(T3M_HEAD_TILES)),
+            k.add(k.times(k.shr(first, k.i(8)), 262144), k.and(first, k.i(255))),
+        )
+        mac_many_times(mut k, way, 1024, 1, given, box, { k, n =>
+            k.skip(w, k.times(n, 256))
+        }) { k, r, o, two =>
+            k.put(
+                c.logits,
+                k.add(k.times(k.add(k.times(set, MAC_SET), r), T3_VOCAB), k.add(first, o)),
+                two,
+            )
+        }
+    }) { k =>
+        k.loop_to(team, k.i(way.rows.to_i32() * 8), 16) { k, row =>
+            let (chain, o) = (k.and(lane, k.i(15)), k.shr(lane, k.i(4)))
+            let w = k.skip(k.skip(head, k.i(T3M_HEAD_TAIL)), o)
+            let a = k.var(k.f(0.0))
+            k.loop_to(none, k.i(64), 1) { k, i =>
+                let v = k.to(F32, k.at(w, k.times(mac_many_input(mut k, chain, i), 2)))
+                k.set(
+                    a,
+                    k.fma(
+                        v,
+                        k.at(given, k.add(k.times(k.add(k.times(chain, 64), i), MAC_SET), row)),
+                        k.get(a),
+                    ),
+                )
+            }
+            let mine = k.skip(box, k.add(k.times(row, 32), k.times(o, 16)))
+            k.put(mine, chain, k.get(a))
+            k.wait_team()
+            k.when(k.eq(chain, none)) { k =>
+                k.put(
+                    c.logits,
+                    k.add(k.times(k.add(k.times(set, MAC_SET), row), T3_VOCAB), k.plus(o, 8192)),
+                    t3_sum16(mut k, mine, 1),
+                )
+            }
+        }
+    }
+    k.done()
+}

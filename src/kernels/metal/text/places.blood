@@ -1,0 +1,170 @@
+namespace witness.kernels
+
+priv fn Msl.divided(m: Msl, id: u32, by: u32) -> Option<str> {
+    if m.known(id) is .Some(n) {
+        return if n % by == 0 { .Some("${n / by}u") } else { .None }
+    }
+    match m.made_by(id) {
+        OP_I_MUL => {
+            let .Some(n) = m.known(m.of(id, 4)) else { return .None }
+            if n % by != 0 { return .None }
+            let x = m.v(m.of(id, 3))
+            .Some(if n == by { x } else { "${x} * ${n / by}u" })
+        },
+        OP_I_ADD => {
+            let .Some(a) = m.divided(m.of(id, 3), by) else { return .None }
+            let .Some(b) = m.divided(m.of(id, 4), by) else { return .None }
+            .Some("${a} + ${b}")
+        },
+        _ => if by == 1 { .Some(m.v(id)) } else { .None },
+    }
+}
+
+priv fn Msl.bytes_on(m: Msl, id: u32) -> Option<u32> {
+    let n = match m.made_by(id) {
+        OP_CONSTANT => if m.type_at(id).bytes() == 8 && m.of(id, 4) != 0 {
+            return .None
+        } else {
+            m.of(id, 3)
+        },
+        OP_U_CONVERT | OP_S_CONVERT => {
+            let .Some(n) = m.bytes_on(m.of(id, 3)) else { return .None }
+            n
+        },
+        OP_I_MUL => {
+            let .Some(a) = m.bytes_on(m.of(id, 3)) else { return .None }
+            let .Some(b) = m.bytes_on(m.of(id, 4)) else { return .None }
+            if a.to_u64() * b.to_u64() >= 268435456 { return .None }
+            a * b
+        },
+        _ => { return .None },
+    }
+    if n < 268435456 { .Some(n) } else { .None }
+}
+
+fn Msl.place(mut m: Msl, p: u32) -> str {
+    match m.made_by(p) {
+        OP_VARIABLE => "x${p}",
+        OP_ACCESS_CHAIN => {
+            let base = m.of(p, 3)
+            if m.made_by(base) == OP_VARIABLE && m.of(base, 3) == STORAGE_CLASS_FUNCTION {
+                return "x${base}.thread_elements()[${m.v(m.of(p, 4))}]"
+            }
+            if m.made_by(base) == OP_VARIABLE { return "x${base}[${m.v(m.of(p, 4))}]" }
+            m.place(base)
+        },
+        OP_CONVERT_U_TO_PTR => {
+            let whole = m.of(m.of(p, 1), 3)
+            let t = m.type_of(whole)
+            let from = m.of(p, 3)
+            let read = if m.made_by(whole) == OP_TYPE_STRUCT && m.fixed[whole.to_u64()] {
+                "const "
+            } else {
+                ""
+            }
+            let one = t.by(1)
+            if m.made_by(from) == OP_I_ADD && m.made_by(m.of(from, 4)) == OP_U_CONVERT {
+                let (base, offset) = (m.of(from, 3), m.of(m.of(from, 4), 3))
+                if m.push[base.to_u64()] == 1 {
+                    return "*(constant ${msl_stored(t)}*)(args + ${m.v(offset)})"
+                }
+                let more = 0u32
+                while m.made_by(base) == OP_I_ADD {
+                    let .Some(n) = m.bytes_on(m.of(base, 4)) else { break }
+                    if n % one.bytes() != 0 || more > 268435456 { break }
+                    more = more + n
+                    base = m.of(base, 3)
+                }
+                let start = if m.push[base.to_u64()] == 2 { "known" } else { m.v(base) }
+                if m.divided(offset, one.bytes()) is .Some(i) {
+                    if more > 0 {
+                        i = if (m.known(offset) ?? 1) == 0 {
+                            "${more / one.bytes()}u"
+                        } else {
+                            "${i} + ${more / one.bytes()}u"
+                        }
+                    }
+                    return "*(${read}device ${msl_stored(msl_words(t))}*)((${read}device ${msl_type(one)}*)(${start}) + (${i}))"
+                }
+                return "*(${read}device ${msl_stored(msl_words(t))}*)((${read}device uchar*)(${start}) + ${m.v(offset)} + ${more}u)"
+            }
+            "*(${read}device ${msl_stored(msl_words(t))}*)(${m.v(from)})"
+        },
+        _ => {
+            m.fail_with("a pointer made by operation ${m.made_by(p)}")
+            ""
+        },
+    }
+}
+
+priv fn Msl.cell(m: Msl, id: u32) -> Option<(u32, u32, u32)> {
+    if m.made_by(id) != OP_LOAD { return .None }
+    m.cell_of(m.of(id, 3))
+}
+
+priv fn Msl.cell_of(m: Msl, p: u32) -> Option<(u32, u32, u32)> {
+    if m.made_by(p) != OP_ACCESS_CHAIN { return .None }
+    let array = m.of(p, 3)
+    if m.made_by(array) != OP_VARIABLE || m.of(array, 3) != STORAGE_CLASS_WORKGROUP { return .None }
+    let (r, k) = m.root(m.of(p, 4))
+    .Some((array, r, k))
+}
+
+priv fn Msl.under_bits(m: Msl, id: u32) -> u32 {
+    if m.made_by(id) == OP_BITCAST { m.of(id, 3) } else { id }
+}
+
+fn Msl.neighbours(m: Msl, at: u32, n: u32) -> Option<str> {
+    let first = m.under_bits(m.word(at, 3))
+    let .Some((array, r, k)) = m.cell(first) else { return .None }
+    for j in 1..n {
+        let .Some((a, s, l)) = m.cell(m.under_bits(m.word(at, 3 + j))) else { return .None }
+        if a != array || s != r || l != msl_sum(k, j) { return .None }
+    }
+    let i = m.def[first.to_u64()]
+    while i < at {
+        if m.op(i) is OP_STORE | OP_BARRIER | OP_LABEL | OP_ATOMIC_ADD { return .None }
+        i = i + m.size(i)
+    }
+    let own = m.type_at(first).by(n)
+    let t = m.type_of(m.word(at, 1))
+    let read = "${msl_type(own)}(*(const threadgroup ${msl_stored(own)}*)(x${array} + ${m.v(m.of(m.of(first, 3), 4))}))"
+    .Some(if own == t { read } else { "as_type<${msl_type(t)}>(${read})" })
+}
+
+fn Msl.stores(mut m: Msl, at: u32) -> Option<str> {
+    let .Some((array, r, k)) = m.cell_of(m.word(at, 1)) else { return .None }
+    let part = m.under_bits(m.word(at, 2))
+    if m.made_by(part) != OP_COMPOSITE_EXTRACT || m.of(part, 4) != 0 { return .None }
+    let all = m.of(part, 3)
+    let t = m.type_at(all)
+    let others: Vec<u32> = []
+    let i = at + m.size(at)
+    while others.len() + 1 < t.n.to_u64() {
+        let op = m.op(i)
+        if op == OP_STORE {
+            let .Some((a, s, l)) = m.cell_of(m.word(i, 1)) else { return .None }
+            let next = m.under_bits(m.word(i, 2))
+            let j = others.len().to_u32() + 1
+            if a != array
+                || s != r
+                || l != msl_sum(k, j)
+                || m.made_by(next) != OP_COMPOSITE_EXTRACT
+                || m.of(next, 3) != all
+                || m.of(next, 4) != j
+            {
+                return .None
+            }
+            others.push(i)
+        } else if !(op is OP_COMPOSITE_EXTRACT | OP_BITCAST | OP_I_ADD | OP_ACCESS_CHAIN) {
+            return .None
+        }
+        i = i + m.size(i)
+    }
+    for o in others { m.skip[o.to_u64()] = true }
+    let own = m.type_of(m.of(m.of(array, 1), 3)).by(t.n)
+    let value = if own == t { m.v(all) } else { "as_type<${msl_type(own)}>(${m.v(all)})" }
+    .Some(
+        "*(threadgroup ${msl_stored(own)}*)(x${array} + ${m.v(m.of(m.word(at, 1), 4))}) = ${msl_stored(own)}(${value})",
+    )
+}

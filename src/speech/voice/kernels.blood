@@ -1,0 +1,69 @@
+namespace witness.speech.voice
+
+struct Kernels {
+    frames: witness.device.Function,
+    kaldi_frames: witness.device.Function,
+    fft1920: witness.device.Function,
+    fft512: witness.device.Function,
+    fft400: witness.device.Function,
+    fft_tables: witness.device.Function,
+    spectrum: witness.device.Function,
+    product: witness.device.Function,
+    conv: witness.device.Function,
+    fsmn: witness.device.Function,
+    mean_rows: witness.device.Function,
+    norm_rows: witness.device.Function,
+    std_rows: witness.device.Function,
+    center_columns: witness.device.Function,
+    maximum: witness.device.Function,
+    map: witness.device.Function,
+    add: witness.device.Function,
+    batch_norm: witness.device.Function,
+    context: witness.device.Function,
+    gate: witness.device.Function,
+    divide_rows: witness.device.Function,
+    layer_norm: witness.device.Function,
+    rotary: witness.device.Function,
+    scale: witness.device.Function,
+    softmax: witness.device.Function,
+    quantize: witness.device.Function,
+    lstm: witness.device.Function,
+    transpose: witness.device.Function,
+}
+
+fn load_kernels(gpu: witness.device.Device) -> Kernels
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let m = gpu.load_kernels("voice")?
+    Kernels {
+        frames: gpu.function(m, "frames")?,
+        kaldi_frames: gpu.function(m, "kaldi_frames")?,
+        fft1920: gpu.function(m, "fft1920")?,
+        fft512: gpu.function(m, "fft512")?,
+        fft400: gpu.function(m, "fft400")?,
+        fft_tables: gpu.function(m, "fft_tables")?,
+        spectrum: gpu.function(m, "spectrum")?,
+        product: gpu.function(m, "product")?,
+        conv: gpu.function(m, "conv")?,
+        fsmn: gpu.function(m, "fsmn")?,
+        mean_rows: gpu.function(m, "mean_rows")?,
+        norm_rows: gpu.function(m, "norm_rows")?,
+        std_rows: gpu.function(m, "std_rows")?,
+        center_columns: gpu.function(m, "center_columns")?,
+        maximum: gpu.function(m, "maximum")?,
+        map: gpu.function(m, "map")?,
+        add: gpu.function(m, "add")?,
+        batch_norm: gpu.function(m, "batch_norm")?,
+        context: gpu.function(m, "context")?,
+        gate: gpu.function(m, "gate")?,
+        divide_rows: gpu.function(m, "divide_rows")?,
+        layer_norm: gpu.function(m, "layer_norm")?,
+        rotary: gpu.function(m, "rotary")?,
+        scale: gpu.function(m, "scale")?,
+        softmax: gpu.function(m, "softmax")?,
+        quantize: gpu.function(m, "quantize")?,
+        lstm: gpu.function(m, "lstm")?,
+        transpose: gpu.function(m, "transpose")?,
+    }
+}

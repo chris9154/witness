@@ -1,0 +1,48 @@
+namespace witness.speech.text.multilingual
+
+pub struct Model {
+    pub t3: str,
+    pub vocoder: str,
+    pub language: str = "",
+    pub split: str = "",
+    pub draft: str = "",
+    pub small: str = "",
+    pub voice: str = "default",
+}
+
+pub fn model(name: str) -> Option<Model> {
+    match name {
+        "v2" | "multilingual-v2" | "multilingual" => .Some(Model {
+            t3: "t3-v2",
+            vocoder: "vocoder",
+        }),
+        "v3" | "multilingual-v3" => .Some(Model {
+            t3: "t3-v3",
+            vocoder: "vocoder",
+            split: "t3-v3-split",
+            draft: "t3-v3-f16",
+            small: "t3-v3-small",
+        }),
+        "zh-cmn" => .Some(Model {
+            t3: "t3-zh-cmn",
+            vocoder: "vocoder-v3",
+            language: "zh",
+            voice: "zh-cmn",
+        }),
+        "hi" => .Some(Model { t3: "t3-hi", vocoder: "vocoder-v3", language: "hi" }),
+        "es-es" | "es-mx-latam" => .Some(Model {
+            t3: "t3-${name}",
+            vocoder: "vocoder-v3",
+            language: "es",
+        }),
+        "pt-br" | "pt-pt" => .Some(Model {
+            t3: "t3-${name}",
+            vocoder: "vocoder-v3",
+            language: "pt",
+        }),
+        _ => .None,
+    }
+}
+
+pub const MODELS: str = "v3, v2, zh-cmn, hi, es-es, es-mx-latam, pt-br, pt-pt"
+pub const ALL: str = "v3 english v2 zh-cmn hi es-es es-mx-latam pt-br pt-pt"

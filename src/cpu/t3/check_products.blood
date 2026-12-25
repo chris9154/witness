@@ -1,0 +1,415 @@
+namespace witness.cpu.t3
+
+@overflow(wrap)
+fn lines_of_inputs(w: Lines, k: u64) -> u64 { k - 1 + (k - 1) / w.run * w.gap + 1 }
+
+fn widened(s: Steps, w: Lines, k: u64, first: u64, room: u64) -> Lines
+    needs { witness.cpu.kernels.Kernels }
+{
+    let is_scaled = w.scales != 0
+    if s.size != 2 && !(is_scaled && witness.cpu.product.unit()) { return w }
+    let there = Lines { at: room + WIDENED_AT, pitch: w.pitch, run: 64, gap: BACK_48_LINES }
+    let settings = [k / 64, w.pitch, w.run, w.gap, first]
+    let values = lines_of_inputs(w, k) * w.pitch
+    let to = write(there.at, (k / 4 + 48) * w.pitch)
+    if is_scaled {
+        to.read(w.at, values / 2)
+            .read(w.scales, w.scale_words(k))
+            .run(witness.cpu.raw.Raw.entry(widen_sixteen_body, b"\0", NOTHING), settings)
+    } else {
+        to.read(w.at, values).run(
+            witness.cpu.raw.Raw.entry_half(widen_lines_body, b"\0", NOTHING), settings
+        )
+    }
+    there
+}
+
+fn four_chains(
+    s: Steps,
+    to: u64,
+    apart: bool,
+    weights: Lines,
+    x: u64,
+    k: u64,
+    first: u64,
+    room: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let w = widened(s, weights, k, first, room)
+    let sixteen = w.scales != 0
+    let lines = lines_of_inputs(w, k)
+    let from = 0u64
+    while from < s.lanes {
+        let n = std.num.min(s.wide, s.lanes - from)
+        let out = to + from * w.pitch * 4
+        let in = x + from * k * 4
+        from = from + n
+        if witness.cpu.native.is_arm() {
+            if apart && witness.cpu.arm.mac.chains(out, in, w, k, n, first, s.lanes * w.pitch) {
+                continue
+            }
+        }
+        let f = if sixteen {
+            if w.pitch == 256 {
+                witness.cpu.raw.Raw.entry(sixteen_256, b"\0", NOTHING)
+            } else {
+                witness.cpu.raw.Raw.entry(sixteen_192, b"\0", NOTHING)
+            }
+        } else if w.pitch == 256 {
+            witness.cpu.raw.Raw.entry(chains_256, b"\0", NOTHING)
+        } else {
+            witness.cpu.raw.Raw.entry(chains_192, b"\0", NOTHING)
+        }
+        let acc = room + FOUR_CHAINS_AT
+        write(acc, 4 * n * w.pitch)
+            .read(w.at, if sixteen { lines * w.pitch / 2 } else { lines * w.pitch })
+            .read(in, k * s.wide)
+            .read_span(if sixteen { span(w.scales, w.scale_words(k)) } else { none() })
+            .run(f, [k, n, s.wide, w.run, w.gap, first])
+        if apart {
+            for t in 0..4 {
+                witness.cpu.raw.copy(
+                    out + t * s.lanes * w.pitch * 4, acc + t * n * w.pitch * 4, n * w.pitch
+                )
+            }
+        } else {
+            write(out, n * w.pitch)
+                .read(acc, 4 * n * w.pitch)
+                .run(witness.cpu.raw.Raw.entry(add_four_body, b"\0", NOTHING), [first])
+        }
+    }
+}
+
+@overflow(wrap)
+fn widen_lines_body(mut out: [f32], w: [f16], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (blocks, pitch, run, gap, first_chain) = (p[0], p[1], p[2], p[3], p[4])
+    for j in 0..blocks {
+        let i = j * 64 + first_chain * 4
+        let from = w[(i + i / run * gap) * pitch..(i + i / run * gap + 16) * pitch]
+        let to = (j * 16 + first_chain * 4) * pitch
+        for n in 0..2 * pitch { half(from, n * 8).store_slice(mut out, to + n * 8) }
+    }
+}
+
+@overflow(wrap)
+fn widen_sixteen_body(mut out: [f32], w: [f32], by: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (blocks, pitch, run, gap, first_chain) = (p[0], p[1], p[2], p[3], p[4])
+    for j in 0..blocks {
+        sixteen_lines(
+            mut out[(j * 16 + first_chain * 4) * pitch..],
+            w,
+            by,
+            j * 64 + first_chain * 4,
+            16,
+            run,
+            gap,
+            pitch,
+        )
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn sixteen_lines(
+    mut out: [f32],
+    w: [f32],
+    by: [f32],
+    i: u64,
+    n: u64,
+    run: u64,
+    gap: u64,
+    outs: u64,
+) -> () {
+    let from = w[(i + i / run * gap) * outs / 2..]
+    for l in 0..n {
+        let s = by[scale_row(i + l) * outs / 2..]
+        for q in 0..outs / 16 {
+            let (a, b) = two_wide(from, l * outs / 2 + q * 8, s, q * 8)
+            a.store_slice(mut out, l * outs + q * 16)
+            b.store_slice(mut out, l * outs + q * 16 + 8)
+        }
+    }
+}
+
+@overflow(wrap)
+fn add_four_body(mut out: [f32], acc: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let first_chain = p[0]
+    let n = out.len()
+    let (chain0, chain1, chain2, chain3) =
+        (acc[0..n], acc[n..2 * n], acc[2 * n..3 * n], acc[3 * n..4 * n])
+    let i = 0u64
+    while i < n {
+        let s = if first_chain == 0 { at(chain0, i) } else { at(out, i) + at(chain0, i) }
+        (((s + at(chain1, i)) + at(chain2, i)) + at(chain3, i)).store_slice(mut out, i)
+        i = i + 8
+    }
+}
+
+@overflow(wrap)
+fn chains_192(mut acc: [f32], w: [f32], x: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    chains_in_order(mut acc, w, x, p, 192)
+}
+
+@overflow(wrap)
+fn chains_256(mut acc: [f32], w: [f32], x: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    chains_in_order(mut acc, w, x, p, 256)
+}
+
+@overflow(wrap)
+fn sixteen_192(mut acc: [f32], w: [f32], x: [f32], by: [f32], d: [f32], p: [u64]) -> () {
+    sixteen_in_order(mut acc, w, x, by, p, 192)
+}
+
+@overflow(wrap)
+fn sixteen_256(mut acc: [f32], w: [f32], x: [f32], by: [f32], d: [f32], p: [u64]) -> () {
+    sixteen_in_order(mut acc, w, x, by, p, 256)
+}
+
+@inline(always) @overflow(wrap)
+fn sixteen_in_order(mut acc: [f32], w: [f32], x: [f32], by: [f32], p: [u64], outs: u64) -> () {
+    let (inputs, run, gap, first_chain) = (p[0], p[3], p[4], p[5])
+    let (n, wide) = (p[1], p[2])
+    for v in mut acc { v = 0.0 }
+    let v: [f32; 4096] = [0.0; 4096]
+    let block = 0u64
+    while block < inputs / 64 {
+        for t in 0..4 {
+            let i = block * 64 + (first_chain + t) * 4
+            for b in 0..4 {
+                sixteen_lines(
+                    mut v[b * 4 * outs..(b + 1) * 4 * outs], w, by, i + b * 64, 4, run, gap, outs
+                )
+            }
+            let (w0, w1, w2, w3) = (
+                v[0..4 * outs],
+                v[4 * outs..8 * outs],
+                v[8 * outs..12 * outs],
+                v[12 * outs..16 * outs],
+            )
+            all_lanes(
+                mut acc[t * n * outs..(t + 1) * n * outs], w0, w1, w2, w3, x, i, wide, n, outs
+            )
+        }
+        block = block + 4
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn line_at(i: u64, p: [u64], outs: u64) -> u64 { (i + i / p[3] * p[4]) * outs }
+
+@inline(always) @overflow(wrap)
+fn chains_in_order(mut acc: [f32], w: [f32], x: [f32], p: [u64], outs: u64) -> () {
+    let (inputs, first_chain) = (p[0], p[5])
+    let (n, wide) = (p[1], p[2])
+    for v in mut acc { v = 0.0 }
+    let block = 0u64
+    while block < inputs / 64 {
+        for t in 0..4 {
+            let i = block * 64 + (first_chain + t) * 4
+            let lines = [
+                line_at(i, p, outs),
+                line_at(i + 64, p, outs),
+                line_at(i + 128, p, outs),
+                line_at(i + 192, p, outs),
+            ]
+            let (w0, w1, w2, w3) = (
+                w[lines[0]..lines[0] + 4 * outs],
+                w[lines[1]..lines[1] + 4 * outs],
+                w[lines[2]..lines[2] + 4 * outs],
+                w[lines[3]..lines[3] + 4 * outs],
+            )
+            all_lanes(
+                mut acc[t * n * outs..(t + 1) * n * outs], w0, w1, w2, w3, x, i, wide, n, outs
+            )
+        }
+        block = block + 4
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn all_lanes(
+    mut acc: [f32],
+    w0: [f32],
+    w1: [f32],
+    w2: [f32],
+    w3: [f32],
+    x: [f32],
+    i: u64,
+    wide: u64,
+    n: u64,
+    outs: u64,
+) -> () {
+    let l = 0u64
+    while l + 6 <= n {
+        sixteen_steps(mut acc[l * outs..(l + 6) * outs], w0, w1, w2, w3, x, i, wide, l, 6, outs)
+        l = l + 6
+    }
+    if l + 4 <= n {
+        sixteen_steps(mut acc[l * outs..(l + 4) * outs], w0, w1, w2, w3, x, i, wide, l, 4, outs)
+        l = l + 4
+    }
+    if l + 2 <= n {
+        sixteen_steps(mut acc[l * outs..(l + 2) * outs], w0, w1, w2, w3, x, i, wide, l, 2, outs)
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn sixteen_steps(
+    mut s: [f32],
+    w0: [f32],
+    w1: [f32],
+    w2: [f32],
+    w3: [f32],
+    x: [f32],
+    i: u64,
+    wide: u64,
+    l: u64,
+    m: u64,
+    outs: u64,
+) -> () {
+    let f: [f32; 96] = [0.0; 96]
+    for b in 0..4 {
+        for u in 0..4 {
+            let from = (i + b * 64 + u) * wide + l
+            let r = x[from..from + m]
+            for q in 0..m { f[(b * 4 + u) * 6 + q] = r[q] }
+        }
+    }
+    for o in 0..outs / 16 {
+        let a: [simd<f32, 8>; 12] = [c(0.0); 12]
+        for q in 0..m {
+            a[2 * q] = at(s, q * outs + o * 16)
+            a[2 * q + 1] = at(s, q * outs + o * 16 + 8)
+        }
+        add_four_lines(mut a, w0, f[0..24], m, o, outs)
+        add_four_lines(mut a, w1, f[24..48], m, o, outs)
+        add_four_lines(mut a, w2, f[48..72], m, o, outs)
+        add_four_lines(mut a, w3, f[72..96], m, o, outs)
+        for q in 0..m {
+            a[2 * q].store_slice(mut s, q * outs + o * 16)
+            a[2 * q + 1].store_slice(mut s, q * outs + o * 16 + 8)
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn add_four_lines(
+    mut a: [simd<f32, 8>; 12],
+    w: [f32],
+    inputs: [f32],
+    m: u64,
+    o: u64,
+    outs: u64,
+) -> () {
+    for u in 0..4 {
+        let (v, y) = (at(w, u * outs + o * 16), at(w, u * outs + o * 16 + 8))
+        for q in 0..m {
+            let z = c(inputs[u * 6 + q])
+            a[2 * q] = fma(v, z, a[2 * q])
+            a[2 * q + 1] = fma(y, z, a[2 * q + 1])
+        }
+    }
+}
+
+fn multiply_on_matrix_unit(s: Steps, w: Lines, x: u64, room: u64) -> bool
+    needs { witness.cpu.kernels.Kernels }
+{
+    if witness.cpu.native.is_arm() {
+        let from = 0u64
+        let outs = w.pitch
+        let at = if w.scales == 0 {
+            floats(w.at, DIM * outs, room + WIDENED_AT, s.size)
+        } else {
+            write(room + WIDENED_AT, DIM * outs)
+                .read(w.at, DIM * outs / 2)
+                .read(w.scales, w.scale_words(DIM))
+                .run(witness.cpu.raw.Raw.entry(whole_slice_body, b"\0", NOTHING), [outs])
+            room + WIDENED_AT
+        }
+        while from < s.lanes {
+            if !witness.cpu.arm.mac.sums(
+                room + from * outs * 4,
+                x + from * 4096,
+                Lines { at: at, pitch: outs, run: DIM, gap: 0 },
+                DIM,
+                std.num.min(32, s.lanes - from),
+                from > 0 || s.size != 4,
+            ) {
+                return false
+            }
+            from = from + 32
+        }
+        return true
+    }
+    false
+}
+
+fn whole_slice_body(mut out: [f32], w: [f32], by: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let outputs = p[0]
+    sixteen_lines(mut out, w, by, 0, 1024, 1024, 0, outputs)
+}
+
+fn slice_of(s: Steps, w: Lines, x: u64, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    if witness.cpu.product.unit() {
+        if multiply_on_matrix_unit(s, w, x, room) { return }
+    }
+    for q in 0..4 { four_chains(s, room, false, w, x, DIM, q * 4, room) }
+}
+
+fn chains_apart(s: Steps, w: Lines, x: u64, k: u64, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    four_chains(s, s.sums + unit * 4 * s.lanes * 1024, true, w, x, k, unit % 4 * 4, room)
+}
+
+fn whole_tiles(s: Steps) -> bool needs { witness.cpu.kernels.Kernels } {
+    s.size == 4 && witness.cpu.product.unit()
+}
+
+fn whole_tile(s: Steps, w: u64, run: u64, x: u64, k: u64, tile: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    if witness.cpu.native.is_arm() {
+        let from = 0u64
+        while from < s.lanes {
+            let n = std.num.min(32, s.lanes - from)
+            let _ = witness.cpu.arm.mac.sums(
+                room,
+                x + from * k * 4,
+                Lines { at: w, pitch: 256, run: run, gap: 3 * run },
+                k,
+                n,
+                from > 0,
+            )
+            for l in 0..n {
+                write(s.x + (from + l) * 4096 + tile * 1024, 256)
+                    .read(room + l * 1024, 256)
+                    .run(witness.cpu.raw.Raw.entry(add_tile_body, b"\0", NOTHING), [])
+            }
+            from = from + 32
+        }
+    }
+}
+
+@overflow(wrap)
+fn add_tile_body(mut out: [f32], v: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for o in 0..32 { (at(out, o * 8) + at(v, o * 8)).store_slice(mut out, o * 8) }
+}
+
+fn add_chains_to(s: Steps, lane: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    for tile in 0..4 {
+        write(s.x + lane * 4096 + tile * 1024, 256)
+            .read(s.sums + (tile * 16 * s.lanes + lane) * 1024, (15 * s.lanes + 1) * 256)
+            .run(witness.cpu.raw.Raw.entry(add_16_body, b"\0", NOTHING), [s.lanes * 256])
+    }
+}
+
+@overflow(wrap)
+fn add_16_body(mut out: [f32], v: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let chain_values = p[0]
+    for o in 0..32 {
+        let s = at(v, o * 8)
+        for t in 1..16 { s = s + at(v, t * chain_values + o * 8) }
+        (at(out, o * 8) + s).store_slice(mut out, o * 8)
+    }
+}

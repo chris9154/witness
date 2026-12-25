@@ -1,0 +1,64 @@
+namespace witness.cpu.math.approximate
+
+@inline(always)
+fn c(x: f32) -> simd<f32, 8> { witness.cpu.math.c(x) }
+
+@inline(always)
+fn fma(a: simd<f32, 8>, b: simd<f32, 8>, d: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.fma(a, b, d)
+}
+
+@inline(always) @overflow(wrap)
+pub fn exp(x: simd<f32, 8>) -> simd<f32, 8> {
+    let bounded = witness.cpu.math.larger(x, c(-87.0))
+    let whole = c(12582912.0)
+    let t = fma(bounded, c(1.442695), whole)
+    let r = fma(t - whole, c(-0.6931472), bounded)
+    let p = fma(
+        fma(
+            fma(
+                fma(
+                    fma(fma(c(0.0013843607), r, c(0.0083741955)), r, c(0.041668005)),
+                    r,
+                    c(0.1666643),
+                ),
+                r,
+                c(0.49999994),
+            ),
+            r,
+            c(1.0),
+        ),
+        r,
+        c(1.0),
+    )
+    witness.cpu.math.float(witness.cpu.math.bits(p) + (witness.cpu.math.bits(t) << 23))
+}
+
+@inline(always) @overflow(wrap)
+pub fn gelu(x: simd<f32, 8>) -> simd<f32, 8> {
+    let m = witness.cpu.math.magnitude(x)
+    let t = c(1.0) / fma(m, c(0.4), c(1.0))
+    let p = fma(
+        fma(
+            fma(fma(fma(c(0.057015173), t, c(-0.2569667)), t, c(0.34294736)), t, c(0.010914442)),
+            t,
+            c(0.18949084),
+        ),
+        t,
+        c(0.15659907),
+    )
+        * t
+    witness.cpu.math.larger(x, c(0.0)) - m * (exp(m * m * c(-0.5)) * p)
+}
+
+@inline(always) @overflow(wrap)
+pub fn mish(x: simd<f32, 8>) -> simd<f32, 8> {
+    let e = exp(witness.cpu.math.smaller(x, c(40.0)))
+    let u = e * (e + c(2.0))
+    x * (u / (u + c(2.0)))
+}
+
+@inline(always) @overflow(wrap)
+pub fn silu(x: simd<f32, 8>) -> simd<f32, 8> {
+    x / (c(1.0) + exp(witness.cpu.math.smaller(c(0.0) - x, c(88.0))))
+}

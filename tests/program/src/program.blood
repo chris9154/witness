@@ -1,0 +1,359 @@
+namespace program_tests.program
+
+priv const LIMIT_MS: u64 = 240000
+
+pub const PROGRAM_CHOOSES: str = ""
+
+pub struct Options {
+    pub args: Vec<str>,
+    pub env: Vec<(str, str)> = [],
+    pub cwd: str = "",
+    pub runtime_dir: str = "",
+    pub nohup: bool = false,
+    pub shell: str = "",
+    pub model: str = "english",
+    pub unchecked_card: bool = false,
+    pub unknown_answers: bool = false,
+}
+
+pub struct Run { pub child: program_tests.proc.Child, pub log: str, pub dir: str }
+
+pub struct Call { at: f64, pid: i32, what: str, n: u64 }
+
+pub struct Outcome {
+    pub code: i32,
+    pub out: str,
+    pub err: str,
+    pub ms: f64,
+    pub lines: Vec<Call>,
+    pub calls: Vec<str>,
+}
+
+priv const WITHOUT_MODEL: [str; 4] = ["convert", "watermark", "get", "devices"]
+
+priv fn is_about_a_model(args: Vec<str>) -> bool {
+    if args.is_empty() || WITHOUT_MODEL.to_vec().contains(args[0]) { return false }
+    for a in args {
+        if a.starts_with("--model") || a == "--help" || a == "-h" || a == "--version" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn with_model(args: Vec<str>, model: str) -> Vec<str> {
+    if model.is_empty() || !is_about_a_model(args) { return args.clone() }
+    let at: u64 = if args[0] == "voice" { 1 } else { 0 }
+    let out = [a.clone() for a in args.slice(0, at)]
+    out.push("--model")
+    out.push(model.clone())
+    for a in args.slice(at, args.len()) { out.push(a.clone()) }
+    out
+}
+
+priv fn command(s: str, options: Options) -> Vec<str> {
+    let (program, preload) = ("${s}/bin/witness", program_tests.stage.standins(s))
+    let name = program_tests.stage.PRELOAD
+    let out: Vec<str> = if options.nohup {
+        ["/usr/bin/env", "nohup", "/usr/bin/env", "${name}=${preload}", program]
+    } else if !options.shell.is_empty() {
+        [
+            "/bin/sh",
+            "-c",
+            "${options.shell}; exec /usr/bin/env \"$$0\" \"$$@\"",
+            "${name}=${preload}",
+            program,
+        ]
+    } else {
+        [program]
+    }
+    for a in with_model(options.args, options.model) { out.push(a.clone()) }
+    out
+}
+
+pub fn start(name: str, options: Options) -> Run
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    let s = program_tests.stage.dir()
+    let log = "${s}/${name}.log"
+    program_tests.stage.write(log, "")?
+    let runtime_dir =
+        "${s}/run-${if options.runtime_dir.is_empty() { name } else { options.runtime_dir }}"
+    std.sys.Fs.make_dir_all(runtime_dir)?
+    let env = program_tests.stage.around(s, runtime_dir, log)
+    for (k, v) in options.env { env.push((k.clone(), v.clone())) }
+    env = if options.unknown_answers {
+        program_tests.stage.with(env, "XDG_CACHE_HOME", "${s}/cache-${name}")
+    } else {
+        program_tests.stage.with_known_answers(env)?
+    }
+    if !options.unchecked_card { program_tests.stage.vouch_vulkan(env)? }
+    if options.args.contains("--check") { program_tests.stage.vouch_packs(env)? }
+    let child = program_tests.proc.start(program_tests.proc.Start {
+        argv: command(s, options),
+        env: env,
+        dir: if options.cwd.is_empty() { s.clone() } else { options.cwd.clone() },
+        out: "${s}/${name}.out",
+        err: "${s}/${name}.err",
+    })?
+    Run { child: move child, log: log, dir: runtime_dir }
+}
+
+pub fn run(name: str, args: Vec<str>, env: Vec<(str, str)>) -> Outcome
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    Run.end(start(name, Options { args: args.clone(), env: env.clone() })?)?
+}
+
+pub fn start_loading(name: str, env: Vec<(str, str)>) -> Run
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    start(name, Options { args: ["--load-only"], env: env.clone() })?
+}
+
+pub fn load(name: str, env: Vec<(str, str)>) -> Outcome
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    Run.end(start_loading(name, env)?)?
+}
+
+pub fn start_speaking(name: str, text: str, env: Vec<(str, str)>) -> Run
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    start(name, Options {
+        args: [text.clone(), "--seed", "1", "-o", program_tests.stage.out(name)],
+        env: env.clone(),
+    })?
+}
+
+pub fn speak(name: str, text: str, env: Vec<(str, str)>) -> Outcome
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    Run.end(start_speaking(name, text, env)?)?
+}
+
+pub fn slow_card() -> Vec<(str, str)> {
+    [("STANDIN_TOKENS", "100"), ("STANDIN_LAUNCH_US", "30"), ("STANDIN_READ_AHEAD_US", "300")]
+}
+
+pub fn short_speech() -> Vec<(str, str)> { [("STANDIN_TOKENS", "24")] }
+
+priv fn Run.wait_until_in(mut r: Run, path: str, what: str, times: u64) -> bool
+    needs { std.sys.Fs, std.sys.ProcSys, program_tests.proc.C }
+{
+    let began = program_tests.proc.now_ms()
+    loop {
+        let over = r.child.poll()
+        if program_tests.proc.text(path).split(what).len() > times { return true }
+        if over || program_tests.proc.now_ms() - began > LIMIT_MS { return false }
+        program_tests.proc.sleep_ms(2)
+    }
+}
+
+pub fn Run.wait_for_call(mut r: Run, call: str, times: u64) -> bool
+    needs { std.sys.Fs, std.sys.ProcSys, program_tests.proc.C }
+{
+    let log = r.log.clone()
+    r.wait_until_in(log, " ${call} ", times)
+}
+
+pub fn Run.wait_for_message(mut r: Run, message: str) -> bool
+    needs { std.sys.Fs, std.sys.ProcSys, program_tests.proc.C }
+{
+    let err = r.child.err.clone()
+    r.wait_until_in(err, message, 1)
+}
+
+pub fn Run.end(move r: Run) -> Outcome
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, program_tests.proc.C }
+    fails { program_tests.proc.Failed }
+{
+    try { r.child.end(LIMIT_MS)? } catch {
+        program_tests.proc.Failed { why } => {
+            std.sys.Stdio.eprintln("${program_tests.proc.text(r.child.err).trim()}\n${why}")
+            fail program_tests.proc.Failed { why }
+        },
+    }
+    Outcome.of(
+        r.child.code(),
+        program_tests.proc.text(r.child.out),
+        program_tests.proc.text(r.child.err),
+        r.child.ms(),
+        calls_in(program_tests.proc.text(r.log)),
+    )
+}
+
+priv fn number(s: str) -> u64 {
+    try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => std.u64.MAX,
+    }
+}
+
+priv fn calls_in(log: str) -> Vec<Call> {
+    let out: Vec<Call> = []
+    for line in log.lines() {
+        let f = line.split(" ")
+        if f.len() != 4 { continue }
+        out.push(Call {
+            at: try { std.num.parse_f64(f[0])? } catch { std.Malformed { .. } => 0.0 },
+            pid: number(f[1]).to_i32(),
+            what: f[2].clone(),
+            n: number(f[3]),
+        })
+    }
+    out
+}
+
+priv const REMARKS: [str; 7] = [
+    "subgroup-size", "full-subgroups", "sampler-setting", "sound", "heard", "wrong",
+    "wait-without-limit",
+]
+
+priv fn Outcome.of(code: i32, out: str, err: str, ms: f64, move lines: Vec<Call>) -> Outcome {
+    let remarks = REMARKS.to_vec()
+    let calls = [l.what.clone() for l in lines if !remarks.contains(l.what)]
+    Outcome {
+        code: code,
+        out: out.clone(),
+        err: err.clone(),
+        ms: ms,
+        lines: move lines,
+        calls: move calls,
+    }
+}
+
+pub fn Outcome.started_no_device(s: Outcome) -> bool { !s.calls.contains("CreateDevice") }
+
+pub fn Outcome.count(s: Outcome, what: str) -> u64 {
+    [l.n for l in s.lines if l.what == what].len()
+}
+
+pub fn Outcome.sum(s: Outcome, what: str) -> u64 {
+    let n: u64 = 0
+    for l in s.lines {
+        if l.what == what { n = n + l.n }
+    }
+    n
+}
+
+pub fn Outcome.tokens_heard(s: Outcome) -> Vec<u64> {
+    let out = [l.n for l in s.lines if l.what == "heard"]
+    out.sort()
+    out
+}
+
+pub fn Outcome.first(s: Outcome, what: str) -> u64 {
+    for i in 0..s.calls.len() {
+        if s.calls[i] == what { return i }
+    }
+    s.calls.len()
+}
+
+pub fn Outcome.last_line(s: Outcome) -> str {
+    let l = s.err.lines()
+    if l.is_empty() { "" } else { l[l.len() - 1].clone() }
+}
+
+pub fn Outcome.last_calls(s: Outcome, n: u64) -> str {
+    std.text.join(s.calls.slice(s.calls.len() - std.num.min(n, s.calls.len()), s.calls.len()), " ")
+}
+
+pub fn Outcome.span(s: Outcome) -> (f64, f64) {
+    if s.lines.is_empty() { return (0.0, 0.0) }
+    (s.lines[0].at, s.lines[s.lines.len() - 1].at)
+}
+
+pub fn Outcome.by_process(s: Outcome) -> Vec<Outcome> {
+    let pids: Vec<i32> = []
+    for l in s.lines {
+        if !pids.contains(l.pid) { pids.push(l.pid) }
+    }
+    [
+        Outcome.of(s.code, s.out, s.err, s.ms, [l.clone() for l in s.lines if l.pid == pid])
+        for pid in pids
+    ]
+}
+
+priv const PAIRS: [(str, str); 4] = [
+    ("AllocateMemory", "FreeMemory"),
+    ("CreateBuffer", "DestroyBuffer"),
+    ("CreateDevice", "DestroyDevice"),
+    ("CreateInstance", "DestroyInstance"),
+]
+
+pub fn Outcome.fault(s: Outcome) -> str {
+    if s.last_calls(1) != "DestroyInstance" {
+        return "the end was: ${s.last_calls(9)}. It said: ${s.err}"
+    }
+    for remark in ["wrong", "wait-without-limit"] {
+        if s.count(remark) != 0 { return "the stand-in calls something ${remark}" }
+    }
+    for (made, gone) in PAIRS {
+        if s.count(made) != s.count(gone) {
+            return "${s.count(made)} x ${made}, ${s.count(gone)} x ${gone}"
+        }
+    }
+    ""
+}
+
+priv const HEX_OF_A_WORD: u64 = 16
+
+priv fn is_card_address(word: str) -> bool {
+    let highest_bytes = word[10..HEX_OF_A_WORD]
+    highest_bytes == "400000"
+}
+
+priv fn without_addresses(arguments: str) -> str {
+    let out = ""
+    let at = 0u64
+    while at < arguments.len() {
+        let end = std.num.min(at + HEX_OF_A_WORD, arguments.len())
+        let word = arguments[at..end].clone()
+        let is_address = word.len() == HEX_OF_A_WORD && is_card_address(word)
+        out.push(if is_address { "address" } else { word })
+        at = end
+    }
+    out
+}
+
+pub fn launches(name: str, kernel: str) -> str needs { program_tests.stage.Machine } {
+    let tape = program_tests.proc.text("${program_tests.stage.dir()}/${name}.tape")
+    let all = [
+        "${l.kernel} ${l.x} ${l.y} ${l.z} ${without_addresses(l.args)}"
+        for l in program_tests.tape.launched(tape)
+        if kernel.is_empty() || l.kernel == kernel
+    ]
+    if all.is_empty() {
+        ""
+    } else {
+        program_tests.stage.sha256(std.bytes.of_str(std.text.join(all, "\n")).view_of())
+    }
+}
+
+pub fn take_turns(spans: Vec<(f64, f64)>) -> bool {
+    let s = spans.clone()
+    s.sort_by { (a: (f64, f64), b: (f64, f64)) -> std.Ordering =>
+        if a.0 < b.0 { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+    for i in 1..s.len() {
+        if s[i - 1].1 >= s[i].0 { return false }
+    }
+    true
+}
+
+pub fn bytes_of_weights() -> u64 needs { program_tests.stage.Machine } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for f in ["t3", "flow", "vocoder"] {
+        n = n
+            + program_tests.stage.length("${program_tests.stage.dir()}/models/${f}.cbw")?
+            - program_tests.packs.FIRST_TENSOR
+    }
+    n
+}

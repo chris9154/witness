@@ -1,0 +1,235 @@
+namespace program_tests.files
+
+test "output: stdout has the full path, and folders are made" {
+    provide { program_tests.stage.Host } {
+        let d = std.sys.Fs.resolve(program_tests.stage.dir())?
+        let r = program_tests.program.Run.end(
+            program_tests.program.start("paths", program_tests.program.Options {
+                args: ["Hello.", "-o", "./some where//new/ä.WAV"],
+                env: program_tests.program.short_speech(),
+                cwd: d.clone(),
+            })?,
+        )?
+        assert r.code == 0
+        assert r.out == "${d}/some where/new/ä.WAV\n"
+        assert program_tests.wav.fault(std.sys.Fs.read("${d}/some where/new/ä.WAV")?.view_of())
+            == ""
+    }
+}
+
+test "output: WAV header and pause between sentences" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.speak(
+            "wav", "The first one. The second one.", program_tests.program.short_speech()
+        )?
+        assert r.code == 0
+        let w = std.sys.Fs.read(program_tests.stage.out("wav"))?
+        assert program_tests.wav.fault(w.view_of()) == ""
+        let each = 24 * program_tests.wav.SAMPLES_A_TOKEN
+        assert program_tests.wav.samples(w.view_of()) == 2 * each + program_tests.wav.SENTENCE_PAUSE
+        for i in each..each + program_tests.wav.SENTENCE_PAUSE {
+            assert program_tests.wav.sample_at(w.view_of(), i) == 0
+        }
+        let loud: i64 = 0
+        for i in 0..each { loud = std.num.max(loud, program_tests.wav.sample_at(w.view_of(), i)) }
+        assert loud > 100
+    }
+}
+
+test "output: a longer pause after a paragraph" {
+    provide { program_tests.stage.Host } {
+        let text = "The first chapter\n\nThe first one. The second one.\nThe third one.\n\n\nThe fourth one."
+        let r = program_tests.program.speak(
+            "paragraphs", text, program_tests.program.short_speech()
+        )?
+        assert r.code == 0
+        let w = std.sys.Fs.read(program_tests.stage.out("paragraphs"))?
+        assert program_tests.wav.fault(w.view_of()) == ""
+        let each = 24 * program_tests.wav.SAMPLES_A_TOKEN
+        let at: u64 = each
+        for quiet in [
+            program_tests.wav.PARAGRAPH_PAUSE,
+            program_tests.wav.SENTENCE_PAUSE,
+            program_tests.wav.SENTENCE_PAUSE,
+            program_tests.wav.PARAGRAPH_PAUSE,
+        ] {
+            for i in at..at + quiet { assert program_tests.wav.sample_at(w.view_of(), i) == 0 }
+            at = at + quiet + each
+        }
+        assert program_tests.wav.samples(w.view_of()) == at
+        let raw = "${program_tests.stage.dir()}/paragraphs.f32"
+        assert program_tests.program.run(
+            "paragraphs-raw",
+            [text.clone(), "--seed", "5", "-o", raw.clone()],
+            program_tests.program.short_speech(),
+        )?.code
+            == 0
+        assert std.sys.Fs.read(raw)?.len() == 4 * at
+    }
+}
+
+test "output: .f32 has the samples before rounding" {
+    provide { program_tests.stage.Host } {
+        let raw = "${program_tests.stage.dir()}/raw.F32"
+        assert program_tests.program.run(
+            "raw",
+            ["The first one. The second one.", "--seed", "5", "-o", raw.clone()],
+            program_tests.program.short_speech(),
+        )?.code
+            == 0
+        assert program_tests.program.run(
+            "raw-wav",
+            [
+                "The first one. The second one.",
+                "--seed",
+                "5",
+                "-o",
+                program_tests.stage.out("raw-wav"),
+            ],
+            program_tests.program.short_speech(),
+        )?.code
+            == 0
+        let f = std.sys.Fs.read(raw)?
+        let w = std.sys.Fs.read(program_tests.stage.out("raw-wav"))?
+        let n = program_tests.wav.samples(w.view_of())
+        assert f.len() == 4 * n && n > 48000
+        let wrong: u64 = 0
+        let finer: u64 = 0
+        for i in 0..n {
+            let x =
+                std.f32.from_bits(program_tests.wav.u32_at(f.view_of(), 4 * i).to_u32()).to_f64()
+            let whole = std.num.clamp(
+                (x * 2147483648.0).round_ties_even(), -2147483648.0, 2147483647.0
+            ).to_i64()
+            if whole >> 16 != program_tests.wav.sample_at(w.view_of(), i) { wrong = wrong + 1 }
+            if whole % 65536 != 0 { finer = finer + 1 }
+        }
+        assert wrong == 0 && finer > n / 2
+    }
+}
+
+@target(os: "macos")
+test "output: the Mac's own afinfo reads the file" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.speak(
+            "open", "The first one. The second one.", program_tests.program.short_speech()
+        )?
+        assert r.code == 0
+        let told = program_tests.proc.run(
+            ["afinfo", program_tests.stage.out("open")], [], "", program_tests.stage.dir(), 30000
+        )?
+        assert told.code == 0
+            && told.out.contains("1 ch,  24000 Hz, Int16")
+            && told.out.contains("estimated duration: 2.110000 sec")
+    }
+}
+
+priv fn mode(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode.to_u64() % 512
+}
+
+test "output: file mode follows the umask" {
+    provide { program_tests.stage.Host } {
+        for (umask, want) in [("022", 420u64), ("077", 384)] {
+            let how = program_tests.program.start("umask-${umask}", program_tests.program.Options {
+                args: ["Hello.", "-o", program_tests.stage.out("umask-${umask}")],
+                env: program_tests.program.short_speech(),
+                shell: "umask ${umask}",
+            })?
+            assert program_tests.program.Run.end(move how)?.code == 0
+            assert mode(program_tests.stage.out("umask-${umask}"))? == want
+        }
+    }
+}
+
+test "output: an existing file is never replaced" {
+    provide { program_tests.stage.Host } {
+        let f = program_tests.stage.out("mine")
+        program_tests.stage.write(f, "mine")?
+        let r = program_tests.program.speak("mine", "Hello.", [])?
+        assert r.code == 1
+            && r.lines.is_empty()
+            && r.err == "Already exists: ${f}. Choose a new output name.\n"
+        let f = program_tests.stage.out("late")
+        let r = program_tests.program.start_speaking(
+            "late", "Hello.", program_tests.program.slow_card()
+        )?
+        assert r.wait_for_call("launch", 1)
+        program_tests.stage.write(f, "mine")?
+        let r = program_tests.program.Run.end(move r)?
+        assert r.code == 1
+            && r.out.is_empty()
+            && r.last_line() == "Already exists: ${f}. Choose a new output name."
+        for name in ["mine", "late"] {
+            assert program_tests.proc.text(program_tests.stage.out(name)) == "mine"
+        }
+        for n in program_tests.stage.names_in(program_tests.stage.dir()) {
+            assert !n.contains(".part") || !n.starts_with("late.wav")
+        }
+    }
+}
+
+test "output: unknown endings are refused" {
+    provide { program_tests.stage.Host } {
+        let d = program_tests.stage.dir()
+        for name in ["x.mp3", "x", ".wav", "folder/.wav", "models"] {
+            let r = program_tests.program.run("name", ["Hello.", "-o", "${d}/${name}"], [])?
+            assert r.code == 1 && r.lines.is_empty() && r.err == "Output must end in .wav or .f32\n"
+        }
+        assert !program_tests.stage.exists("${d}/folder")
+    }
+}
+
+test "output: an unwritable folder is noticed before speaking" {
+    provide { program_tests.stage.Host } {
+        let d = "${program_tests.stage.dir()}/read-only"
+        std.sys.Fs.make_dir_all(d)?
+        program_tests.stage.write("${program_tests.stage.dir()}/a-file", "")?
+        program_tests.proc.chmod(d, 365)
+        for (out, said) in [
+            ("${d}/x.wav", "Cannot write in the folder ${d}"),
+            ("${d}/new/x.wav", "Cannot create the folder ${d}/new"),
+            (
+                "${program_tests.stage.dir()}/a-file/x.wav",
+                "Cannot create the folder ${program_tests.stage.dir()}/a-file",
+            ),
+        ] {
+            let r = program_tests.program.run(
+                "read-only", ["Hello.", "-o", out.clone()], program_tests.program.short_speech()
+            )?
+            program_tests.proc.remove("${program_tests.stage.dir()}/read-only.log")
+            assert r.code == 1
+            assert r.last_line() == said
+            assert r.lines.is_empty()
+        }
+        program_tests.proc.chmod(d, 493)
+    }
+}
+
+test "output: a full disk leaves no file" {
+    provide { program_tests.stage.Host } {
+        let d = program_tests.stage.dir()
+        std.sys.Fs.make_dir_all("${d}/full")?
+        let r = program_tests.program.Run.end(
+            program_tests.program.start("full-disk", program_tests.program.Options {
+                args: ["Hello.", "-o", "${d}/full/x.wav"],
+                env: program_tests.stage.with(
+                    program_tests.program.short_speech(), "STANDIN_LOG", "/dev/null"
+                ),
+                shell: "ulimit -f 16",
+            })?,
+        )?
+        assert r.code == 1 && r.out.is_empty()
+        assert r.last_line() == "Cannot write ${d}/full/x.wav. Is there room on the disk?"
+        let v = program_tests.program.Run.end(
+            program_tests.program.start("full-disk-voice", program_tests.program.Options {
+                args: ["voice", "SpeakerB", "-o", "${d}/full/x.pt"],
+                shell: "trap '' XFSZ; ulimit -f 16",
+            })?,
+        )?
+        assert v.code == 1
+            && v.out.is_empty()
+            && v.last_line() == "Cannot write ${d}/full/x.pt. Is there room on the disk?"
+        assert program_tests.stage.names_in("${d}/full").is_empty()
+    }
+}

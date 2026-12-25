@@ -1,0 +1,357 @@
+namespace witness.kernels
+
+priv struct TapeRoom { a: Vec<u32>, w: Vec<u64>, input: Vec<u32>, output: Vec<u32> }
+
+fn Tape.room(k: Tape) -> TapeRoom {
+    let r = TapeRoom {
+        a: std.Vec.filled(k.small * AT_ONCE, 0),
+        w: std.Vec.filled(k.big * AT_ONCE, 0),
+        input: std.Vec.filled(2 * AT_ONCE, 0),
+        output: std.Vec.filled(2 * AT_ONCE, 0),
+    }
+    for s in k.consts {
+        if s.op == TapeOp.At {
+            for i in 0..AT_ONCE { r.a[s.y * AT_ONCE + i] = i.to_u32() }
+            continue
+        }
+        if tape_wide(s.t) {
+            for i in 0..AT_ONCE { r.w[s.y * AT_ONCE + i] = s.n }
+        } else {
+            for i in 0..AT_ONCE { r.a[s.y * AT_ONCE + i] = s.n.to_u32() }
+        }
+    }
+    r
+}
+
+priv fn tape_flat(x: f32, flush: bool) -> f32 {
+    if flush && std.f32.abs(x) < 0.000000000000000000000000000000000000011754944 {
+        x * 0.0
+    } else {
+        x
+    }
+}
+
+@inline(always)
+priv fn tape_f(b: u32) -> f32 { std.f32.from_bits(b) }
+
+@inline(always)
+priv fn tape_b(x: f32) -> u32 { std.f32.to_bits(x) }
+
+@inline(always)
+priv fn tape_i(x: u32) -> i32 { x.to_i32() }
+
+@inline(always)
+priv fn tape_l(x: u64) -> i64 { x.to_i64() }
+
+@inline(always)
+priv fn tape_truth(q: bool) -> u32 {
+    if q { 1 } else { 0 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn tape_row(mut all: [u32], y: u64, x: [u32; 128], z: [u32; 128], g: (u32, u32) -> u32) -> () {
+    for j in 0..AT_ONCE { all[y * AT_ONCE + j] = g(x[j], z[j]) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn tape_rowf(
+    mut all: [u32],
+    y: u64,
+    x: [u32; 128],
+    z: [u32; 128],
+    flush: bool,
+    g: (f32, f32) -> f32,
+) -> () {
+    for j in 0..AT_ONCE {
+        all[y * AT_ONCE + j] = tape_b(tape_flat(
+            g(tape_flat(tape_f(x[j]), flush), tape_flat(tape_f(z[j]), flush)),
+            flush,
+        ))
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn tape_rowl(
+    mut all: [u64],
+    y: u64,
+    x: [u64; 128],
+    z: [u64; 128],
+    g: (u64, u64) -> u64,
+) -> () {
+    for j in 0..AT_ONCE { all[y * AT_ONCE + j] = g(x[j], z[j]) }
+}
+
+priv fn tape_take(r: [u32], a: u64) -> [u32; 128] {
+    let v = [0u32; 128]
+    let s = r[a * AT_ONCE..a * AT_ONCE + AT_ONCE]
+    for j in 0..AT_ONCE { v[j] = s[j] }
+    v
+}
+
+priv fn tape_take_wide(r: [u64], a: u64) -> [u64; 128] {
+    let v = [0u64; 128]
+    let s = r[a * AT_ONCE..a * AT_ONCE + AT_ONCE]
+    for j in 0..AT_ONCE { v[j] = s[j] }
+    v
+}
+
+@overflow(wrap)
+priv fn tape_wrong(x: f32, off: u32) -> f32 {
+    if x == 0.0 || !(std.f32.abs(x) < std.f32.INFINITY) { x } else { tape_f(tape_b(x) + off) }
+}
+
+@overflow(wrap)
+fn Tape.go(k: Tape, mut r: TapeRoom) -> () {
+    for s in k.steps {
+        let reads_wide = tape_wide(s.from) || (tape_wide(s.t) && s.op != TapeOp.To)
+        if s.op == TapeOp.At {
+            tape_load(k, mut r, s)
+        } else if s.op == TapeOp.Put {
+            let (at, x) = (tape_take_wide(r.w, s.a), tape_take(r.a, s.b))
+            for j in 0..AT_ONCE { r.output[((at[j] - PLACE_OUTPUT) / 4)] = x[j] }
+        } else if reads_wide {
+            tape_wide_step(mut r, s)
+        } else if s.op == TapeOp.To && tape_wide(s.t) {
+            tape_widen(mut r, s)
+        } else if s.from == TapeKind.F32 && s.op != TapeOp.Same && s.op != TapeOp.Pick {
+            tape_float_step(k, mut r, s)
+        } else {
+            tape_whole_step(mut r, s)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn tape_load(k: Tape, mut r: TapeRoom, s: TapeStep) -> () {
+    let at = tape_take_wide(r.w, s.a)
+    if tape_wide(s.t) {
+        for m in 0..s.n {
+            let o = r.w.items.slice_mut((s.y + m) * AT_ONCE, (s.y + m) * AT_ONCE + AT_ONCE)
+            for j in 0..AT_ONCE {
+                let i = (at[j] - PLACE_KNOWN) / 4 + 2 * m
+                o[j] = k.known[i].to_u64() | (k.known[i + 1].to_u64() << 32u32)
+            }
+        }
+        return ()
+    }
+    if at[0] >= PLACE_INPUT {
+        for m in 0..s.n {
+            let o = r.a.items.slice_mut((s.y + m) * AT_ONCE, (s.y + m) * AT_ONCE + AT_ONCE)
+            for j in 0..AT_ONCE { o[j] = r.input[((at[j] - PLACE_INPUT) / 4 + m)] }
+        }
+    } else {
+        for m in 0..s.n {
+            let o = r.a.items.slice_mut((s.y + m) * AT_ONCE, (s.y + m) * AT_ONCE + AT_ONCE)
+            for j in 0..AT_ONCE { o[j] = k.known[((at[j] - PLACE_KNOWN) / 4 + m)] }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn tape_wide_step(mut r: TapeRoom, s: TapeStep) -> () {
+    let (x, v) = (tape_take_wide(r.w, s.a), tape_take_wide(r.w, s.b))
+    let y = s.y
+    let signed = s.from == TapeKind.I64
+    match s.op {
+        .Add => tape_rowl(mut r.w, y, x, v, { p, q => p + q }),
+        .Sub => tape_rowl(mut r.w, y, x, v, { p, q => p - q }),
+        .Mul => tape_rowl(mut r.w, y, x, v, { p, q => p * q }),
+        .And => tape_rowl(mut r.w, y, x, v, { p, q => p & q }),
+        .Or => tape_rowl(mut r.w, y, x, v, { p, q => p | q }),
+        .Xor => tape_rowl(mut r.w, y, x, v, { p, q => p ^ q }),
+        .Shl => tape_rowl(mut r.w, y, x, v, { p, q => p << (q & 63).to_u32() }),
+        .Shr => if signed {
+            tape_rowl(mut r.w, y, x, v, { p, q => (tape_l(p) >> (q & 63).to_i64()).to_u64() })
+        } else {
+            tape_rowl(mut r.w, y, x, v, { p, q => p >> (q & 63).to_u32() })
+        },
+        .Abs => tape_rowl(mut r.w, y, x, v, { p, _ =>
+            if signed && p >= 9223372036854775808 { 0 - p } else { p }
+        }),
+        .Neg => tape_rowl(mut r.w, y, x, v, { p, _ => 0 - p }),
+        .Same => tape_rowl(mut r.w, y, x, v, { p, _ => p }),
+        .Pick => {
+            let c = tape_take(r.a, s.c)
+            let o = r.w.items.slice_mut(y * AT_ONCE, y * AT_ONCE + AT_ONCE)
+            for j in 0..AT_ONCE {
+                o[j] = if c[j] != 0 { x[j] } else { v[j] }
+            }
+        },
+        .To => {
+            let o = r.a.items.slice_mut(y * AT_ONCE, y * AT_ONCE + AT_ONCE)
+            if s.t == TapeKind.F32 {
+                for j in 0..AT_ONCE {
+                    o[j] = tape_b(if signed { tape_l(x[j]).to_f32() } else { x[j].to_f32() })
+                }
+            } else {
+                for j in 0..AT_ONCE { o[j] = (x[j] & 4294967295).to_u32() }
+            }
+        },
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            let o = r.a.items.slice_mut(y * AT_ONCE, y * AT_ONCE + AT_ONCE)
+            for j in 0..AT_ONCE {
+                let (p, q) = if signed {
+                    (x[j] ^ 9223372036854775808, v[j] ^ 9223372036854775808)
+                } else {
+                    (x[j], v[j])
+                }
+                o[j] = tape_truth(match s.op {
+                    .Eq => p == q,
+                    .Ne => p != q,
+                    .Lt => p < q,
+                    .Le => p <= q,
+                    .Gt => p > q,
+                    _ => p >= q,
+                })
+            }
+        },
+        _ => tape_stop("no such step for 64 bits"),
+    }
+}
+
+@overflow(wrap)
+priv fn tape_widen(mut r: TapeRoom, s: TapeStep) -> () {
+    let (x, y) = (tape_take(r.a, s.a), s.y)
+    let o = r.w.items.slice_mut(y * AT_ONCE, y * AT_ONCE + AT_ONCE)
+    if s.from == TapeKind.F32 {
+        for j in 0..AT_ONCE { o[j] = std.f32.to_i64(tape_f(x[j])).to_u64() }
+    } else if s.from == TapeKind.I32 {
+        for j in 0..AT_ONCE { o[j] = tape_i(x[j]).to_i64().to_u64() }
+    } else {
+        for j in 0..AT_ONCE { o[j] = x[j].to_u64() }
+    }
+}
+
+@overflow(wrap)
+priv fn tape_float_step(k: Tape, mut r: TapeRoom, s: TapeStep) -> () {
+    let (x, v, y) = (tape_take(r.a, s.a), tape_take(r.a, s.b), s.y)
+    let (z, g) = (k.flush, k.guess)
+    match s.op {
+        .Add => tape_rowf(mut r.a, y, x, v, z, { p, q => p + q }),
+        .Sub => tape_rowf(mut r.a, y, x, v, z, { p, q => p - q }),
+        .Mul => tape_rowf(mut r.a, y, x, v, z, { p, q => p * q }),
+        .Div => tape_rowf(mut r.a, y, x, v, z, { p, q => tape_wrong(p / q, g) }),
+        .Rsqrt => tape_rowf(mut r.a, y, x, v, z, { p, _ => tape_wrong(1.0 / std.f32.sqrt(p), g) }),
+        .Sqrt => tape_rowf(mut r.a, y, x, v, z, { p, _ => tape_wrong(std.f32.sqrt(p), g) }),
+        .Min => tape_rowf(mut r.a, y, x, v, z, { p, q =>
+            if p < q { p } else { q }
+        }),
+        .Max => tape_rowf(mut r.a, y, x, v, z, { p, q =>
+            if p > q { p } else { q }
+        }),
+        .Round => tape_rowf(mut r.a, y, x, v, false, { p, _ => std.f32.round_ties_even(p) }),
+        .Floor => tape_rowf(mut r.a, y, x, v, false, { p, _ => std.f32.floor(p) }),
+        .Ceil => tape_rowf(mut r.a, y, x, v, false, { p, _ => std.f32.ceil(p) }),
+        .Neg => tape_row(mut r.a, y, x, v, { p, _ => p ^ 2147483648 }),
+        .Abs => tape_row(mut r.a, y, x, v, { p, _ => p & 2147483647 }),
+        .Fma => {
+            let c = tape_take(r.a, s.c)
+            let o = r.a.items.slice_mut(y * AT_ONCE, y * AT_ONCE + AT_ONCE)
+            if z || !k.fused {
+                for j in 0..AT_ONCE {
+                    let (p, q, w) = (
+                        tape_flat(tape_f(x[j]), z),
+                        tape_flat(tape_f(v[j]), z),
+                        tape_flat(tape_f(c[j]), z),
+                    )
+                    o[j] = tape_b(tape_flat(
+                        if k.fused { std.f32.fma(p, q, w) } else { p * q + w },
+                        z,
+                    ))
+                }
+            } else {
+                for m in 0..AT_ONCE / 8 {
+                    let j = m * 8
+                    witness.cpu.math.bits(std.simd.f32x8.fma(
+                        tape_eight(x, j),
+                        tape_eight(v, j),
+                        tape_eight(c, j),
+                    ))
+                        .store_slice(mut o, j)
+                }
+            }
+        },
+        .To => {
+            let o = r.a.items.slice_mut(y * AT_ONCE, y * AT_ONCE + AT_ONCE)
+            if s.t == TapeKind.I32 {
+                for j in 0..AT_ONCE { o[j] = std.f32.to_i32(tape_f(x[j])).to_u32() }
+            } else {
+                for j in 0..AT_ONCE { o[j] = std.f32.to_u32(tape_f(x[j])) }
+            }
+        },
+        .Lt => tape_row(mut r.a, y, x, v, { p, q => tape_truth(tape_f(p) < tape_f(q)) }),
+        .Le => tape_row(mut r.a, y, x, v, { p, q => tape_truth(tape_f(p) <= tape_f(q)) }),
+        .Gt => tape_row(mut r.a, y, x, v, { p, q => tape_truth(tape_f(p) > tape_f(q)) }),
+        .Ge => tape_row(mut r.a, y, x, v, { p, q => tape_truth(tape_f(p) >= tape_f(q)) }),
+        .Eq => tape_row(mut r.a, y, x, v, { p, q => tape_truth(tape_f(p) == tape_f(q)) }),
+        .Ne => tape_row(mut r.a, y, x, v, { p, q => tape_truth(tape_f(p) != tape_f(q)) }),
+        _ => tape_stop("no such step for floats"),
+    }
+}
+
+@overflow(wrap)
+priv fn tape_whole_step(mut r: TapeRoom, s: TapeStep) -> () {
+    let (x, v, y) = (tape_take(r.a, s.a), tape_take(r.a, s.b), s.y)
+    let signed = s.from == TapeKind.I32
+    let flip = if signed { 2147483648 } else { 0 }
+    match s.op {
+        .Add => tape_row(mut r.a, y, x, v, { p, q => p + q }),
+        .Sub => tape_row(mut r.a, y, x, v, { p, q => p - q }),
+        .Mul => tape_row(mut r.a, y, x, v, { p, q => p * q }),
+        .And => tape_row(mut r.a, y, x, v, { p, q => p & q }),
+        .Or => tape_row(mut r.a, y, x, v, { p, q => p | q }),
+        .Xor => tape_row(mut r.a, y, x, v, { p, q => p ^ q }),
+        .Not => if s.t == TapeKind.BOOL {
+            tape_row(mut r.a, y, x, v, { p, _ => p ^ 1 })
+        } else {
+            tape_row(mut r.a, y, x, v, { p, _ => p ^ 4294967295 })
+        },
+        .Neg => tape_row(mut r.a, y, x, v, { p, _ => 0 - p }),
+        .Min => tape_row(mut r.a, y, x, v, { p, q =>
+            if (p ^ flip) < (q ^ flip) { p } else { q }
+        }),
+        .Max => tape_row(mut r.a, y, x, v, { p, q =>
+            if (p ^ flip) > (q ^ flip) { p } else { q }
+        }),
+        .Div => tape_row(mut r.a, y, x, v, { p, q => p / q }),
+        .Rem => tape_row(mut r.a, y, x, v, { p, q => p % q }),
+        .Shl => tape_row(mut r.a, y, x, v, { p, q => p << (q & 31) }),
+        .Shr => if signed {
+            tape_row(mut r.a, y, x, v, { p, q => (tape_i(p) >> tape_i(q & 31)).to_u32() })
+        } else {
+            tape_row(mut r.a, y, x, v, { p, q => p >> (q & 31) })
+        },
+        .Same => tape_row(mut r.a, y, x, v, { p, _ => p }),
+        .Lt => tape_row(mut r.a, y, x, v, { p, q => tape_truth((p ^ flip) < (q ^ flip)) }),
+        .Le => tape_row(mut r.a, y, x, v, { p, q => tape_truth((p ^ flip) <= (q ^ flip)) }),
+        .Gt => tape_row(mut r.a, y, x, v, { p, q => tape_truth((p ^ flip) > (q ^ flip)) }),
+        .Ge => tape_row(mut r.a, y, x, v, { p, q => tape_truth((p ^ flip) >= (q ^ flip)) }),
+        .Eq => tape_row(mut r.a, y, x, v, { p, q => tape_truth(p == q) }),
+        .Ne => tape_row(mut r.a, y, x, v, { p, q => tape_truth(p != q) }),
+        .Pick => {
+            let c = tape_take(r.a, s.c)
+            let o = r.a.items.slice_mut(y * AT_ONCE, y * AT_ONCE + AT_ONCE)
+            for j in 0..AT_ONCE {
+                o[j] = if c[j] != 0 { x[j] } else { v[j] }
+            }
+        },
+        .To => {
+            let o = r.a.items.slice_mut(y * AT_ONCE, y * AT_ONCE + AT_ONCE)
+            if s.t == TapeKind.F32 {
+                if signed {
+                    for j in 0..AT_ONCE { o[j] = tape_b(tape_i(x[j]).to_f32()) }
+                } else {
+                    for j in 0..AT_ONCE { o[j] = tape_b(x[j].to_f32()) }
+                }
+            } else {
+                for j in 0..AT_ONCE { o[j] = x[j] }
+            }
+        },
+        _ => tape_stop("no such step for whole numbers"),
+    }
+}
+
+@inline(always)
+priv fn tape_eight(x: [u32; 128], j: u64) -> simd<f32, 8> {
+    witness.cpu.math.float(std.simd.u32x8.load_slice(x, j))
+}

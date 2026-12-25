@@ -1,0 +1,124 @@
+namespace witness.get.vocoder
+
+pub const FLOATS: u64 = 20824832
+
+fn put(mut o: witness.get.file.Out, x: [f32]) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    o.put(x)?
+    o.fill(256)
+}
+
+fn with_norm(move directions: Vec<f32>, lengths: Vec<f32>) -> Vec<f32> {
+    let n = directions.len() / lengths.len()
+    let r = move directions
+    let s: [f32; 256] = [0.0; 256]
+    for m in 0..lengths.len() {
+        for i in 0..256 { s[i] = 0.0 }
+        for i in 0..n {
+            let x = r[m * n + i].to_f64()
+            s[i % 256] = (s[i % 256].to_f64() + x * x).to_f32()
+        }
+        let h = 128u64
+        while h > 0 {
+            for i in 0..h { s[i] = s[i] + s[h + i] }
+            h = h / 2
+        }
+        let one = 1.0 / std.f32.sqrt(s[0])
+        for i in 0..n { r[m * n + i] = (lengths[m] * r[m * n + i]) * one }
+    }
+    r
+}
+
+struct Weight { values: Vec<f32>, rows: u64 }
+
+fn weight(s: witness.get.file.Safe, n: str) -> Weight
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let parts = "mel2wav.${n}.parametrizations.weight.original"
+    let is_parametrized = s.has("${parts}1")
+    let key = if is_parametrized { "${parts}1" } else { "mel2wav.${n}.weight" }
+    let shape = s.shape(key)?
+    if shape.len() < 2 || shape.contains(0) {
+        fail witness.get.file.stop("${key} of ${s.path} has no rows and columns")
+    }
+    let rows = shape[0]
+    let values = if is_parametrized {
+        with_norm(s.f32(key)?, s.values("${parts}0", rows)?)
+    } else {
+        s.f32(key)?
+    }
+    Weight { values, rows }
+}
+
+fn conv(s: witness.get.file.Safe, mut o: witness.get.file.Out, n: str) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let w = weight(s, n)?
+    let bias = s.values("mel2wav.${n}.bias", w.rows)?
+    put(mut o, witness.get.flow.blocks(w.values, w.rows))?
+    put(mut o, bias)?
+}
+
+fn activation(s: witness.get.file.Safe, mut o: witness.get.file.Out, n: str) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let alpha = s.f32("mel2wav.${n}.alpha")?
+    put(mut o, alpha)?
+    let inverse: Vec<f32> = [1.0 / (x + 0.000000001) for x in alpha]
+    put(mut o, inverse)?
+}
+
+fn residual_block(s: witness.get.file.Safe, mut o: witness.get.file.Out, n: str) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    for i in 0..3 {
+        activation(s, mut o, "${n}.activations1.${i}")?
+        conv(s, mut o, "${n}.convs1.${i}")?
+        activation(s, mut o, "${n}.activations2.${i}")?
+        conv(s, mut o, "${n}.convs2.${i}")?
+    }
+}
+
+fn upsampling(s: witness.get.file.Safe, mut o: witness.get.file.Out, n: str) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let w = weight(s, n)?
+    let columns = w.values.len() / w.rows
+    let turned: Vec<f32> = std.Vec.filled(w.values.len(), 0.0)
+    for a in 0..w.rows {
+        for b in 0..columns { turned[b * w.rows + a] = w.values[a * columns + b] }
+    }
+    put(mut o, witness.get.flow.blocks(turned, columns))?
+    put(mut o, s.f32("mel2wav.${n}.bias")?)?
+}
+
+pub fn pack(s: witness.get.file.Safe, mut o: witness.get.file.Out) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    o.begin("vocoder", "f32", [])
+    put(mut o, witness.get.file.table(witness.get.tables.HANN_16, 16))?
+    put(mut o, witness.get.file.table(witness.get.tables.FADE, 960))?
+    for i in 0..5 { conv(s, mut o, "f0_predictor.condnet.${2 * i}")? }
+    for n in ["f0_predictor.classifier", "m_source.l_linear"] {
+        put(mut o, s.f32("mel2wav.${n}.weight")?)?
+        put(mut o, s.f32("mel2wav.${n}.bias")?)?
+    }
+    conv(s, mut o, "conv_pre")?
+    for i in 0..3 {
+        upsampling(s, mut o, "ups.${i}")?
+        conv(s, mut o, "source_downs.${i}")?
+        residual_block(s, mut o, "source_resblocks.${i}")?
+        for j in 0..3 { residual_block(s, mut o, "resblocks.${3 * i + j}")? }
+    }
+    conv(s, mut o, "conv_post")?
+    o.need_floats(FLOATS)?
+    o.count(4)
+}

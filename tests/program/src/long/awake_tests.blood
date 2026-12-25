@@ -1,0 +1,37 @@
+namespace program_tests.long
+
+@target(os: "macos") @tag("slow")
+test "long text: a Mac stays awake" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.start_speaking(
+            "awake", book(), lines("awake", 7000, "60", [("STANDIN_LAUNCH_US", "30")])
+        )?
+        let pid = r.child.pid
+        assert r.wait_for_call("sound", 2)
+        assert promises(pid)?.len() == 1
+        assert program_tests.program.Run.end(move r)?.code == 0
+        assert promises(pid)?.is_empty()
+    }
+}
+
+@target(os: "linux") @tag("slow")
+test "long text: logind keeps the computer awake" {
+    provide { program_tests.stage.Host } {
+        for needed in ["/run/dbus/system_bus_socket", "/run/systemd/inhibit"] {
+            if !program_tests.stage.exists(needed) {
+                std.sys.Stdio.eprintln(
+                    "SKIPPED: this computer has no logind (${needed} is missing)"
+                )
+                return ()
+            }
+        }
+        let r = program_tests.program.start_speaking(
+            "awake-linux", book(), lines("awake-linux", 7000, "60", [("STANDIN_LAUNCH_US", "30")])
+        )?
+        let pid = r.child.pid
+        assert r.wait_for_call("sound", 2)
+        assert awake_for(pid)?.len() == 1
+        assert program_tests.program.Run.end(move r)?.code == 0
+        assert awake_for(pid)?.is_empty()
+    }
+}

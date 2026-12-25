@@ -1,0 +1,220 @@
+namespace witness.get.fit
+
+@derive(Copy)
+pub struct Line { pub block: u64, pub n: u64, pub after: u64 }
+
+pub const NONE: u64 = 18446744073709551615
+
+pub fn Line.blocks(l: Line) -> u64 { (l.n + LANES - 1) / LANES }
+
+fn front(lines: [Line], l: Line) -> Line {
+    if l.after == NONE { Line { block: 0, n: 0, after: NONE } } else { lines[l.after] }
+}
+
+pub fn rms(mut y: Field, x: Field, w: [f32]) -> () needs { std.tasks.Tasks } {
+    let by = spreads(x, [], 0.00001)
+    scaled(mut y, x, [], by, w, [])
+}
+
+pub fn layer_norm(mut y: Field, x: Field, w: [f32], bias: [f32]) -> () needs { std.tasks.Tasks } {
+    let mean = means(x)
+    let by = spreads(x, mean, 0.00001)
+    scaled(mut y, x, mean, by, w, bias)
+}
+
+fn means(x: Field) -> Vec<f32> needs { std.tasks.Tasks } {
+    let r: Vec<f32> = std.Vec.filled(x.blocks * LANES, 0.0)
+    std.tasks.par_for_chunks_mut(mut r, LANES) { b, mut out =>
+        let s = [c(0.0); 2]
+        for g in 0..x.dims / STRIP {
+            let tile = x.v[(g * x.blocks + b) * TILE..(g * x.blocks + b) * TILE + TILE]
+            for d in 0..STRIP {
+                s[0] = s[0] + at(tile, d * 16)
+                s[1] = s[1] + at(tile, d * 16 + 8)
+            }
+        }
+        for l in 0..2 { (s[l] / c(x.dims.to_f32())).store_slice(mut out, l * 8) }
+    }
+    r
+}
+
+fn spreads(x: Field, mean: [f32], eps: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+    let r: Vec<f32> = std.Vec.filled(x.blocks * LANES, 0.0)
+    std.tasks.par_for_chunks_mut(mut r, LANES) { b, mut out =>
+        let (s, m) = (
+            [c(0.0); 2],
+            if mean.len() > 0 { [at(mean, b * 16), at(mean, b * 16 + 8)] } else { [c(0.0); 2] },
+        )
+        for g in 0..x.dims / STRIP {
+            let tile = x.v[(g * x.blocks + b) * TILE..(g * x.blocks + b) * TILE + TILE]
+            for d in 0..STRIP {
+                for l in 0..2 {
+                    let v = at(tile, d * 16 + l * 8) - m[l]
+                    s[l] = fma(v, v, s[l])
+                }
+            }
+        }
+        for l in 0..2 {
+            (c(1.0) / witness.cpu.math.root(s[l] / c(x.dims.to_f32()) + c(eps))).store_slice(
+                mut out, l * 8
+            )
+        }
+    }
+    r
+}
+
+fn scaled(mut y: Field, x: Field, mean: [f32], by: [f32], w: [f32], bias: [f32]) -> ()
+    needs { std.tasks.Tasks }
+{
+    std.tasks.par_for_chunks_mut(mut y.v, x.blocks * TILE) { g, mut out =>
+        for b in 0..x.blocks {
+            for l in 0..2 {
+                let (m, f) = (
+                    if mean.len() > 0 { at(mean, b * 16 + l * 8) } else { c(0.0) },
+                    at(by, b * 16 + l * 8),
+                )
+                for d in 0..STRIP {
+                    let v = (at(x.v, (g * x.blocks + b) * TILE + d * 16 + l * 8) - m)
+                        * f
+                        * c(w[g * STRIP + d])
+                    (if bias.len() > 0 { v + c(bias[g * STRIP + d]) } else { v }).store_slice(
+                        mut out, b * TILE + d * 16 + l * 8
+                    )
+                }
+            }
+        }
+    }
+}
+
+pub fn turn(mut x: Field, lines: [Line], freq: [f32]) -> () needs { std.tasks.Tasks } {
+    let most = 0u64
+    for l in lines { most = std.num.max(most, front(lines, l).n + l.n) }
+    let angles: Vec<f32> = std.Vec.filled(most * 64, 0.0)
+    for p in 0..most {
+        for g in 0..4 {
+            let a = c(p.to_f32()) * at(freq, g * 8)
+            witness.cpu.math.cos(a).store_slice(mut angles, p * 64 + g * 8)
+            witness.cpu.math.sin(a).store_slice(mut angles, p * 64 + 32 + g * 8)
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut x.v, x.blocks * TILE) { _, mut out =>
+        for l in lines {
+            for t in 0..l.n {
+                let (from, p) =
+                    ((l.block + t / LANES) * TILE + t % LANES, (front(lines, l).n + t) * 64)
+                for d in 0..32 {
+                    let (a, b, co, si) = (
+                        out[from + d * 16],
+                        out[from + (d + 32) * 16],
+                        angles[p + d],
+                        angles[p + 32 + d],
+                    )
+                    out[from + d * 16] = a * co - b * si
+                    out[from + (d + 32) * 16] = b * co + a * si
+                }
+            }
+        }
+    }
+}
+
+pub fn attend(mut y: Field, q: Field, k: Field, v: Field, lines: [Line]) -> ()
+    needs { std.tasks.Tasks }
+{
+    let size = y.blocks * TILE
+    std.tasks.par_for_chunks_mut(mut y.v, size) { h, mut out =>
+        for l in lines {
+            hear(
+                mut out,
+                q.v[h * size..(h + 1) * size],
+                k.v[h * size..(h + 1) * size],
+                v.v[h * size..(h + 1) * size],
+                front(lines, l),
+                l,
+            )
+        }
+    }
+}
+
+fn hear(mut out: [f32], q: [f32], k: [f32], v: [f32], before: Line, l: Line) -> () {
+    let first = before.blocks()
+    let e: Vec<f32> = std.Vec.filled((first + l.blocks()) * LANES, 0.0)
+    for t in 0..l.n {
+        let (here, blocks) = ((l.block + t / LANES) * TILE + t % LANES, first + t / LANES + 1)
+        let ask = [0.0f32; 64]
+        for d in 0..64 { ask[d] = q[here + d * 16] * 0.125 }
+        for b in 0..blocks {
+            let from = (if b < first { before.block + b } else { l.block + b - first }) * TILE
+            score(mut e[b * 16..b * 16 + 16], k[from..from + TILE], ask)
+        }
+        for p in before.n..first * 16 { e[p] = std.f32.NEG_INFINITY }
+        for p in first * 16 + t + 1..blocks * 16 { e[p] = std.f32.NEG_INFINITY }
+        let top = c(std.f32.NEG_INFINITY)
+        for i in 0..blocks * 2 { top = witness.cpu.math.larger(top, at(e, i * 8)) }
+        top = c(top.reduce_max())
+        let sum = c(0.0)
+        for i in 0..blocks * 2 {
+            let x = witness.cpu.math.exp_native(at(e, i * 8) - top)
+            x.store_slice(mut e, i * 8)
+            sum = sum + x
+        }
+        let by = 1.0 / sum.reduce_add()
+        for g in 0..16 {
+            let a = [c(0.0); 8]
+            for b in 0..blocks {
+                let from = (if b < first { before.block + b } else { l.block + b - first }) * TILE
+                    + g * 64
+                let tile = v[from..from + 64]
+                let (x, z) = (at(e, b * 16), at(e, b * 16 + 8))
+                for d in 0..4 {
+                    a[2 * d] = fma(x, at(tile, d * 16), a[2 * d])
+                    a[2 * d + 1] = fma(z, at(tile, d * 16 + 8), a[2 * d + 1])
+                }
+            }
+            for d in 0..4 {
+                out[here + (g * 4 + d) * 16] = (a[2 * d] + a[2 * d + 1]).reduce_add() * by
+            }
+        }
+    }
+}
+
+fn score(mut e: [f32], k: [f32], ask: [f32; 64]) -> () {
+    let (a, b) = (c(0.0), c(0.0))
+    for d in 0..64 {
+        let x = c(ask[d])
+        a = fma(at(k, d * 16), x, a)
+        b = fma(at(k, d * 16 + 8), x, b)
+    }
+    a.store_slice(mut e, 0)
+    b.store_slice(mut e, 8)
+}
+
+pub fn gated(mut y: Field, x: Field, gate: [f32], up: [f32]) -> () needs { std.tasks.Tasks } {
+    product(mut y, x, gate)
+    let k = x.dims
+    std.tasks.par_for_chunks_mut(mut y.v, x.blocks * TILE) { s, mut out =>
+        let u: Vec<f32> = std.Vec.filled(out.len(), 0.0)
+        one_strip(mut u.items.slice_mut(0, out.len()), x, up[s * STRIP * k..(s + 1) * STRIP * k])
+        for i in 0..out.len() / 8 {
+            let g = at(out, i * 8)
+            (g / (c(1.0) + witness.cpu.math.exp_native(c(0.0) - g)) * at(u, i * 8)).store_slice(
+                mut out, i * 8
+            )
+        }
+    }
+}
+
+pub fn gelu(mut y: Field) -> () needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut y.v, y.blocks * TILE) { _, mut out =>
+        for i in 0..out.len() / 8 {
+            let v = at(out, i * 8)
+            (
+                v
+                    * c(0.5)
+                    * (
+                        witness.cpu.math.tanh(c(0.7978846) * (v + c(0.044715) * (v * v * v)))
+                            + c(1.0)
+                    )
+            ).store_slice(mut out, i * 8)
+        }
+    }
+}

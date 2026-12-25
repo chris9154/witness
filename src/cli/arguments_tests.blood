@@ -1,0 +1,309 @@
+namespace witness.cli
+
+priv const NO_MODELS: Models = Models { folder: "models" }
+
+priv fn request(args: Vec<str>) -> Request needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    request_of(args, NO_MODELS)?
+}
+
+priv fn read(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let r = request(args)?
+        "${r.text}|${r.seed.value}|${r.voice}|${r.output}"
+    } catch { Stop { msg, .. } => msg.split("\n")[0].clone() }
+}
+
+priv fn speaking_with(options: str) -> Vec<str> {
+    let args: Vec<str> = ["Hi.", "-o", "x.wav"]
+    for o in options.split(" ") { args.push(o.clone()) }
+    args
+}
+
+priv fn packs_of(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let r = request(args)?
+        let packs = r.packs()
+        "${packs.t3} ${packs.flow} ${packs.vocoder} watermark|${r.language}"
+    } catch { Stop { msg, .. } => msg.split("\n")[0].clone() }
+}
+
+test "seed_of takes every seed of 64 bits" {
+    for (text, want) in [
+        ("0", 0u64),
+        ("-0", 0),
+        ("7", 7),
+        ("+7", 7),
+        ("007", 7),
+        ("4294967296", 4294967296),
+        ("18446744073709551615", 18446744073709551615),
+        ("-1", 18446744073709551615),
+        ("-9223372036854775808", 9223372036854775808),
+    ] {
+        assert seed_of(text)? == want
+    }
+    for text in [
+        "", "-", "+", "--5", "1-2", "-1-", "1.0", "1e3", "0x10", " 1", "1 ", "1_000",
+        "18446744073709551616", "-9223372036854775809", "99999999999999999999999",
+    ] {
+        assert try {
+            seed_of(text)?
+            false
+        } catch { Stop { code, .. } => code == 2 }
+    }
+}
+
+test "a text may start with a dash" {
+    provide { std.sys.Host } {
+        assert read(["-5 degrees outside", "-o", "x.wav"]) == "-5 degrees outside|0||x.wav"
+        assert read(["-o", "x.wav", "- Hello"]) == "- Hello|0||x.wav"
+        assert read(["-5", "-o", "x.wav"]) == "-5|0||x.wav"
+        assert read(["-3.5", "-o", "x.wav"]) == "-3.5|0||x.wav"
+        assert read(["--", "--voice", "-o"]).starts_with("witness: these are 2 texts")
+        assert read(["-o", "x.wav", "--", "-hello"]) == "-hello|0||x.wav"
+        assert read(["-hello", "-o", "x.wav"])
+            == "witness: unknown option -hello. If it is the text to speak, put -- before it"
+        assert read(["--sed=1", "Hi.", "-o", "x.wav"])
+            == "witness: unknown option --sed. If it is the text to speak, put -- before it"
+        assert read(["Hi.", "--seed", "-1", "--voice=a=b", "-o", "x.wav"])
+            == "Hi.|18446744073709551615|a=b|x.wav"
+        assert read(["Hi.", "--model", "English", "-o", "x.wav"]) == "Hi.|0||x.wav"
+        assert read(["Hi.", "-o"]) == "witness: -o needs a value"
+        assert read(["Hi.", "you", "-o", "x.wav"]).starts_with(
+            "witness: these are 2 texts, and it takes one. A text of several words needs quotation marks",
+        )
+        assert read(["-o", "x.wav", "--", "convert"]) == "convert|0||x.wav"
+        assert read(["-o", "x.wav", "convert"]) == "convert|0||x.wav"
+        assert read(["convert", "-o", "x.wav"]) == "witness: give one recording to convert"
+        assert read(["convert", "a.wav", "--temperature", "1", "-o", "x.wav"])
+            == "witness: convert takes --voice, --seed, --device, --card, --threads and -o, not --temperature"
+        for refused in ["--exact", "--fast", "--first-soon", "--whole"] {
+            assert read(["convert", "a.wav", refused.clone(), "-o", "x.wav"])
+                == "witness: convert takes --voice, --seed, --device, --card, --threads and -o, not ${refused}"
+        }
+        assert request(["convert", "a.wav", "--voice", "Someone", "-o", "x.wav"])?.recording
+            == "a.wav"
+        assert request(["watermark", "a.wav"])?.recording == "a.wav"
+        assert read(["convert", "a.wav", "--sound", "fast", "-o", "x.wav"])
+            == "witness: convert takes --voice, --seed, --device, --card, --threads and -o, not --sound"
+        assert read(["watermark"]) == "witness: give one recording to look for the watermark in"
+        assert read(["watermark", "a.wav", "-o", "x.wav"]) == "witness: watermark takes no -o"
+        assert read(["-o", "x.wav", "watermark"]) == "watermark|0||x.wav"
+        assert request(["Hi.", "-o", "x.F32"])?.is_raw()
+            && !request(["Hi.", "-o", "x.wav"])?.is_raw()
+    }
+}
+
+test "--pace takes a number from 0.6 to 1.5" {
+    provide { std.sys.Host } {
+        for (value, want) in [
+            ("1", 1.0f64), ("1.0", 1.0), ("0.8", 0.8), ("0.6", 0.6), (".75", 0.75), ("1.5", 1.5),
+            ("9e-1", 0.9),
+        ] {
+            for more in [
+                "", "--model turbo", "--model nano", "--model english", "--language de",
+                "--sound fast", "--sound two-steps-kept", "--exact",
+            ] {
+                let args: Vec<str> = ["Hi.", "-o", "x.wav", "--pace", value.clone()]
+                for m in more.split(" ") {
+                    if !m.is_empty() { args.push(m.clone()) }
+                }
+                let r = request(args)?
+                assert r.pace == .Some(want) && r.flow_way().pace == want
+            }
+        }
+        for value in ["0.59", "1.51", "0", "-1", "-0.8", "nan", "inf", "1e400", "-inf"] {
+            assert read(["Hi.", "--pace", value.clone(), "-o", "x.wav"])
+                == "witness: --pace has to be from 0.6 (slow) to 1.5 (fast); 1 is the original's pace"
+        }
+        for value in ["", "slow", "0,8", "80%", "0.8x"] {
+            assert read(["Hi.", "--pace=${value}", "-o", "x.wav"])
+                == "witness: --pace needs a number, not ${value}"
+        }
+        assert read(["convert", "a.wav", "--pace", "0.8", "-o", "x.wav"])
+            == "witness: convert takes --voice, --seed, --device, --card, --threads and -o, not --pace"
+        assert read(["voice", "a.wav", "--pace", "0.8", "-o", "x.pt"]).ends_with("not --pace")
+    }
+}
+
+test "models, languages and vocoders" {
+    provide { std.sys.Host } {
+        assert packs_of(["Hi.", "-o", "x.wav"]) == "t3-v3 flow vocoder watermark|en"
+        for (given, want) in [
+            ("--language EN --vocoder v3", "t3-v3 flow vocoder-v3 watermark|en"),
+            ("--language de", "t3-v3 flow vocoder watermark|de"),
+            ("--language none", "t3-v3 flow vocoder watermark|none"),
+            (
+                "--language german",
+                "witness: --language is one of ar da de el en es fi fr he hi it ja ko ms nl no pl pt ru sv sw tr zh, not german",
+            ),
+            ("--model v3", "t3-v3 flow vocoder watermark|en"),
+            ("--model v2", "t3-v2 flow vocoder watermark|en"),
+            ("--model v2 --language fr", "t3-v2 flow vocoder watermark|fr"),
+            ("--model multilingual-v2", "t3-v2 flow vocoder watermark|en"),
+            ("--model english", "t3 flow vocoder watermark|"),
+            ("--model english --language EN --vocoder v3", "t3 flow vocoder-v3 watermark|"),
+            (
+                "--model english --language de",
+                "witness: --model english speaks English only. Without --model, v3 speaks 23 languages",
+            ),
+            ("--model multilingual --language De", "t3-v2 flow vocoder watermark|de"),
+            (
+                "--model=multilingual-v3 --language=en --vocoder=v3",
+                "t3-v3 flow vocoder-v3 watermark|en",
+            ),
+            ("--model multilingual --language None", "t3-v2 flow vocoder watermark|none"),
+            (
+                "--model english --language none",
+                "witness: --model english speaks English only. Without --model, v3 speaks 23 languages",
+            ),
+            ("--model zh-cmn", "t3-zh-cmn flow vocoder-v3 watermark|zh"),
+            ("--model zh-cmn --vocoder v1", "t3-zh-cmn flow vocoder watermark|zh"),
+            ("--model pt-br --language es", "witness: --model pt-br does not speak es"),
+            (
+                "--model multilingual --language xx",
+                "witness: --language is one of ar da de el en es fi fr he hi it ja ko ms nl no pl pt ru sv sw tr zh, not xx",
+            ),
+            (
+                "--model german",
+                "witness: --model german is not one of ${witness.speech.text.multilingual.MODELS}, english, turbo, nano",
+            ),
+            (
+                "--model=",
+                "witness: --model  is not one of ${witness.speech.text.multilingual.MODELS}, english, turbo, nano",
+            ),
+            ("--model turbo", "turbo flow_turbo vocoder watermark|"),
+            ("--model nano --language EN --top-k 50", "nano flow_turbo vocoder watermark|"),
+            ("--model nano --language de", "witness: --model nano speaks English only"),
+            (
+                "--model turbo --vocoder v1",
+                "witness: --model turbo has one vocoder, so --vocoder is not for it",
+            ),
+            (
+                "--model multilingual --language de --top-k 50",
+                "witness: --top-k is a setting of --model turbo and nano",
+            ),
+            ("--vocoder 2", "witness: --vocoder is v1 or v3, not 2"),
+        ] {
+            assert packs_of(speaking_with(given)) == want
+        }
+        assert model_files("zh-cmn").voice == "zh-cmn"
+            && model_files(witness.get.list.DEFAULT).voice == "default"
+    }
+}
+
+test "ways to make the sound" {
+    provide { std.sys.Host } {
+        for (given, want) in [
+            ("--sound original", "t3-v3 flow vocoder watermark|en"),
+            ("--sound fast", "t3-v3 flow vocoder watermark|en"),
+            ("--fast", "t3-v3 flow vocoder watermark|en"),
+            ("--sound two-steps", "t3-v3 flow_turbo vocoder watermark|en"),
+            (
+                "--sound=fast --model multilingual-v3 --language ja --vocoder v3",
+                "t3-v3 flow vocoder-v3 watermark|ja",
+            ),
+            (
+                "--model zh-cmn --sound two-steps-kept",
+                "t3-zh-cmn flow_turbo vocoder-v3 watermark|zh",
+            ),
+            ("--exact --sound original", "t3-v3 flow vocoder watermark|en"),
+            (
+                "--exact --sound fast",
+                "witness: --exact is the original's sound, so --sound fast does not go with it",
+            ),
+            (
+                "--sound fast --exact",
+                "witness: --exact is the original's sound, so --sound fast does not go with it",
+            ),
+            (
+                "--exact --fast",
+                "witness: --exact and --fast are the two ways to speak, so take one of them",
+            ),
+            (
+                "--fast --exact --sound original",
+                "witness: --exact and --fast are the two ways to speak, so take one of them",
+            ),
+            (
+                "--sound kept",
+                "witness: --sound is original, fast, two-steps, two-steps-kept or turbo, not kept",
+            ),
+            (
+                "--model turbo --sound fast",
+                "witness: --model turbo has one way to make the sound, so --sound is not for it",
+            ),
+        ] {
+            assert packs_of(speaking_with(given)) == want
+        }
+    }
+}
+
+test "a wrong option is named in the error event" {
+    provide { std.sys.Host } {
+        let event = try {
+            let _ = request(["Hi.", "-o", "x.wav", "--pace", "9"])?
+            witness.base.Event { event: "" }
+        } catch { Stop { msg, code, reason, option } => Stop { msg, code, reason, option }.event() }
+        assert event.event == "error" && event.code == "option" && event.option == "pace"
+        assert event.message.starts_with("--pace has to be from ") && !event.message.contains("\n")
+    }
+}
+
+test "whoever listens asks for the first sentence, and events alone change nothing" {
+    provide { std.sys.Host } {
+        let events = request(["Hi.", "-o", "x.wav", "--events"])?
+        assert events.sends_events && !events.wants_first_soon
+        let soon = request(["Hi.", "-o", "x.wav", "--first-soon"])?
+        assert soon.wants_first_soon && !soon.sends_events
+    }
+}
+
+test "events are asked for by the option and not by a value or a text" {
+    assert wants_events(["Hi.", "--events"]) && wants_events(["get", "--events", "v3"])
+    assert !wants_events(["Hi.", "--voice", "--events"]) && !wants_events(["--", "--events"])
+    assert wants_events(["--voice", "--", "--events"]) && !wants_events(["serve", "--events"])
+}
+
+test "a check keeps its text and comes before loading, in any order" {
+    provide { std.sys.Host } {
+        for words in [["--check", "--load-only", "Hi."], ["--load-only", "Hi.", "--check"]] {
+            let r = request(words.to_vec())?
+            assert r.command == .Check && r.text == "Hi."
+        }
+    }
+}
+
+test "every command refuses the options of the others" {
+    provide { std.sys.Host } {
+        assert read(["get", "v3", "--seed", "1"])
+            == "witness: get takes --device, --from and --fast, not --seed"
+        assert read(["devices", "--voice", "x"])
+            == "witness: devices takes --device and --card, not --voice"
+        assert read(["Hi.", "--from", "x", "-o", "x.wav"]).starts_with(
+            "witness: unknown option --from"
+        )
+        assert read(["Hi.", "--exact=1", "-o", "x.wav"]) == "witness: --exact takes no value"
+    }
+}
+
+test "an event leaves out what it has nothing for" {
+    assert std.json.encode(starts(1, 48000)) == "{\"event\":\"starts\",\"line\":2,\"at\":48000}"
+    assert std.json.encode(notice(witness.base.FALLBACK, "Why"))
+        == "{\"event\":\"notice\",\"message\":\"Why\",\"code\":\"fallback\"}"
+}
+
+test "the help names every way to make the sound" {
+    for w in [
+        witness.speech.flow.original(),
+        witness.speech.flow.fast(),
+        witness.speech.flow.two_steps(),
+        witness.speech.flow.two_steps_kept(),
+        witness.speech.flow.turbo(),
+    ] {
+        assert witness.speech.flow.WAYS.contains(w.name)
+    }
+    assert USAGE.contains("--sound WAY")
+        && USAGE.contains(witness.speech.flow.WAYS)
+        && USAGE.contains("\n  --fast ")
+        && USAGE.contains("\n  --events ")
+        && USAGE.contains("\n  --first-soon ")
+}

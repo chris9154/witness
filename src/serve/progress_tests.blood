@@ -1,0 +1,72 @@
+namespace witness.serve
+
+fn take(text: str) -> Take {
+    Take {
+        id: "1766500000000",
+        wish: TakeRequest {
+            kind: .Speak,
+            text: text.clone(),
+            model: "english",
+            language: "",
+            voice: "",
+            seed: "",
+            settings: [],
+            source: "",
+        },
+        state: .Running,
+        lines: [text.clone()],
+    }
+}
+
+fn hear(mut t: Take, line: str, now_ms: u64) -> bool {
+    let e = event_of(line) ?? return false
+    note(mut t, e, now_ms)
+    true
+}
+
+test "events fill in a take" {
+    let t = take("One is here now. Two are here now.")
+    for line in [
+        "{\"event\":\"way\",\"text\":\"fast\"}",
+        "{\"event\":\"seed\",\"text\":\"123456\"}",
+        "{\"event\":\"card\",\"text\":\"python (pid 12)\"}",
+    ] {
+        assert hear(mut t, line, 2)
+    }
+    assert t.way == "fast"
+        && t.seed == "123456"
+        && t.phase == "card"
+        && t.note == "python (pid 12)"
+        && t.since == 2
+    assert hear(mut t, "{\"event\":\"parts\"}", 3) && t.lines.len() == 2
+    assert hear(mut t, "{\"event\":\"sentence\",\"line\":1}", 4)
+        && hear(mut t, "{\"event\":\"sentence\",\"line\":2}", 5)
+        && t.phase == "speaking"
+        && t.note == ""
+        && t.line == 2
+        && t.since == 4
+    assert hear(mut t, "{\"event\":\"finished\",\"text\":\"5.02\",\"took\":\"1.5\"}", 6)
+        && t.speech == "5.02"
+        && t.took == "1.5"
+}
+
+test "sentence starts are kept in order" {
+    let t = take("One. Two.")
+    for (line, at) in [(1u64, 0u64), (3, 900), (2, 500), (2, 700)] {
+        note(mut t, witness.base.Event { event: "starts", line: .Some(line), at: .Some(at) }, 1)
+    }
+    assert t.starts == [0, 500]
+}
+
+test "notices are joined" {
+    let t = take("One.")
+    note(mut t, witness.base.Event { event: "notice", code: "english-only", message: "First" }, 1)
+    note(mut t, witness.base.Event { event: "notice", code: "may-differ", message: "Second" }, 1)
+    assert t.hint == "First. Second"
+}
+
+test "unknown events and fields are ignored" {
+    let t = take("One.")
+    assert hear(mut t, "{\"event\":\"weather\",\"degrees\":3}", 1) && t.phase == ""
+    assert !hear(mut t, "Segmentation fault", 1)
+}

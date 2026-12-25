@@ -1,0 +1,449 @@
+namespace witness.cpu.x86
+
+@derive(Copy)
+pub enum Src { Y { r: u32 }, At { base: u32, by: u32 }, In { base: u32, index: u32, by: u32 } }
+
+@derive(Copy)
+pub enum Op {
+    Xor,
+    And,
+    Or,
+    AddW,
+    AddD,
+    SubW,
+    SubD,
+    MulPairs,
+    Sign,
+    Mul,
+    Fma213,
+    Fnma213,
+    Fnma231,
+    Add,
+    Sub,
+    Div,
+    Max,
+    MulWide,
+    Greater,
+    Same,
+    MaxU,
+    MinU,
+    LowHalves,
+    HighHalves,
+}
+
+@derive(Copy)
+pub enum One {
+    Load,
+    LoadAligned,
+    Spread,
+    SpreadF32,
+    Abs,
+    Bytes,
+    Real,
+    Cut,
+    Nearest,
+    OddTwice,
+    EvenTwice,
+}
+
+@derive(Copy)
+pub enum Shift { LeftW, RightW, LeftD, RightD, DownD }
+
+@derive(Copy)
+pub enum Ins {
+    None,
+    V { op: Op, to: u32, a: u32, src: Src },
+    V1 { op: One, to: u32, src: Src },
+    S { op: Shift, to: u32, a: u32, by: u32 },
+    Store { base: u32, by: u32, from: u32 },
+    StoreAny { base: u32, by: u32, from: u32 },
+    StoreIn { base: u32, index: u32, by: u32, from: u32 },
+    ToVector { to: u32, from: u32 },
+    LoadHalf { to: u32, src: Src },
+    Insert { to: u32, a: u32, src: Src },
+    Blend { to: u32, a: u32, src: Src, which: u32 },
+    Choose { to: u32, a: u32, b: u32, mask: u32 },
+    Test { r: u32 },
+    Upper,
+    Push { r: u32 },
+    Pop { r: u32 },
+    Ret,
+    Copy { to: u32, from: u32 },
+    Number { to: u32, n: u32 },
+    Read { to: u32, base: u32, by: u32 },
+    ReadIn { to: u32, base: u32, index: u32, by: u32 },
+    Lea { to: u32, base: u32, by: u32 },
+    Plus { to: u32, n: u32 },
+    Minus { to: u32, n: u32 },
+    PlusReg { to: u32, from: u32 },
+    Align { r: u32 },
+    Cmp { a: u32, b: u32 },
+    Copy32 { to: u32, from: u32 },
+    Upper32 { r: u32 },
+    Zero { r: u32 },
+    OnIfNot { to: u64 },
+    BackIfNot { to: u64 },
+}
+
+pub struct Code { pub n: u64, pub ins: [Ins; 800] }
+
+pub fn empty() -> Code { Code { n: 0, ins: [Ins.None; 800] } }
+
+pub fn Code.put(mut c: Code, i: Ins) -> () {
+    c.ins[c.n] = i
+    c.n = c.n + 1
+}
+
+const RAX: u32 = 0
+const RCX: u32 = 1
+const RDX: u32 = 2
+const RBX: u32 = 3
+const RSP: u32 = 4
+const RBP: u32 = 5
+const RSI: u32 = 6
+const RDI: u32 = 7
+const R8: u32 = 8
+const R9: u32 = 9
+const R10: u32 = 10
+const R11: u32 = 11
+
+fn y(r: u32) -> Src { Src.Y { r: r } }
+
+fn at(base: u32, by: u32) -> Src { Src.At { base: base, by: by } }
+
+fn v(mut c: Code, op: Op, to: u32, a: u32, src: Src) -> () {
+    let free = match op {
+        Op.And => true,
+        Op.Or => true,
+        Op.AddW => true,
+        Op.AddD => true,
+        Op.Mul => true,
+        Op.Add => true,
+        Op.MulWide => true,
+        Op.Same => true,
+        Op.MaxU => true,
+        Op.MinU => true,
+        _ => false,
+    }
+    if free {
+        if src is Src.Y { r } {
+            if r > 7 && a < 8 {
+                c.put(Ins.V { op: op, to: to, a: r, src: y(a) })
+                return
+            }
+        }
+    }
+    c.put(Ins.V { op: op, to: to, a: a, src: src })
+}
+
+fn one(mut c: Code, op: One, to: u32, src: Src) -> () { c.put(Ins.V1 { op: op, to: to, src: src }) }
+
+fn shift(mut c: Code, op: Shift, to: u32, a: u32, by: u32) -> () {
+    c.put(Ins.S { op: op, to: to, a: a, by: by })
+}
+
+fn store(mut c: Code, base: u32, by: u32, from: u32) -> () {
+    c.put(Ins.Store { base: base, by: by, from: from })
+}
+
+pub struct Bytes { pub n: u64, pub b: [u8; 5632] }
+
+fn Bytes.put(mut o: Bytes, x: u32) -> () {
+    o.b[o.n] = (x & 255).to_u8()
+    o.n = o.n + 1
+}
+
+fn Bytes.word(mut o: Bytes, x: u32) -> () {
+    o.put(x)
+    o.put(x >> 8)
+    o.put(x >> 16)
+    o.put(x >> 24)
+}
+
+fn Bytes.place(mut o: Bytes, reg: u32, src: Src) -> () {
+    match src {
+        Src.Y { r } => { o.put(192 | (reg & 7) << 3 | r & 7) },
+        Src.At { base, by } => {
+            o.far(reg, base & 7, if base & 7 == 4 { 36 } else { 256 }, base, by)
+        },
+        Src.In { base, index, by } => { o.far(reg, 4, (index & 7) << 3 | base & 7, base, by) },
+    }
+}
+
+fn Bytes.far(mut o: Bytes, reg: u32, low: u32, sib: u32, base: u32, by: u32) -> () {
+    let short = by < 128
+    let none = by == 0 && base & 7 != 5
+    o.put(
+        (if none {
+            0
+        } else if short {
+            64
+        } else {
+            128
+        }) | (reg & 7) << 3 | low,
+    )
+    if sib < 256 { o.put(sib) }
+    if none { return }
+    if short { o.put(by) } else { o.word(by) }
+}
+
+fn high(src: Src) -> u32 {
+    match src {
+        Src.Y { r } => r >> 3,
+        Src.At { base, by } => base >> 3,
+        Src.In { base, index, by } => base >> 3,
+    }
+}
+
+fn high_index(src: Src) -> u32 {
+    match src {
+        Src.In { base, index, by } => index >> 3,
+        _ => 0,
+    }
+}
+
+fn Bytes.vex(mut o: Bytes, pp: u32, map: u32, wide: u32, reg: u32, a: u32, src: Src) -> () {
+    let last = (15 - a) << 3 | wide << 2 | pp
+    if map == 1 && high(src) + high_index(src) == 0 {
+        o.put(197)
+        o.put((1 - (reg >> 3)) << 7 | last)
+    } else {
+        o.put(196)
+        o.put((1 - (reg >> 3)) << 7 | (1 - high_index(src)) << 6 | (1 - high(src)) << 5 | map)
+        o.put(last)
+    }
+}
+
+fn op_of(op: Op) -> (u32, u32, u32) {
+    match op {
+        Op.Xor => (1, 1, 239),
+        Op.And => (1, 1, 219),
+        Op.Or => (1, 1, 235),
+        Op.AddW => (1, 1, 253),
+        Op.AddD => (1, 1, 254),
+        Op.SubW => (1, 1, 249),
+        Op.SubD => (1, 1, 250),
+        Op.MulPairs => (1, 2, 4),
+        Op.Sign => (1, 2, 8),
+        Op.Mul => (0, 1, 89),
+        Op.Fma213 => (1, 2, 168),
+        Op.Fnma213 => (1, 2, 172),
+        Op.Fnma231 => (1, 2, 188),
+        Op.Add => (0, 1, 88),
+        Op.Sub => (0, 1, 92),
+        Op.Div => (0, 1, 94),
+        Op.Max => (0, 1, 95),
+        Op.MulWide => (1, 1, 244),
+        Op.Greater => (1, 1, 102),
+        Op.Same => (1, 1, 118),
+        Op.MaxU => (1, 2, 63),
+        Op.MinU => (1, 2, 59),
+        Op.LowHalves => (1, 1, 108),
+        Op.HighHalves => (1, 1, 109),
+    }
+}
+
+fn one_of(op: One) -> (u32, u32, u32) {
+    match op {
+        One.Load => (0, 1, 16),
+        One.LoadAligned => (0, 1, 40),
+        One.Spread => (1, 2, 88),
+        One.SpreadF32 => (1, 2, 24),
+        One.Abs => (1, 2, 28),
+        One.Bytes => (1, 2, 33),
+        One.Real => (0, 1, 91),
+        One.Cut => (2, 1, 91),
+        One.Nearest => (1, 1, 91),
+        One.OddTwice => (2, 1, 22),
+        One.EvenTwice => (2, 1, 18),
+    }
+}
+
+fn shift_of(op: Shift) -> (u32, u32) {
+    match op {
+        Shift.RightW => (113, 2),
+        Shift.LeftW => (113, 6),
+        Shift.RightD => (114, 2),
+        Shift.DownD => (114, 4),
+        Shift.LeftD => (114, 6),
+    }
+}
+
+fn Bytes.rex(mut o: Bytes, number: u32, reg: u32, src: Src) -> () {
+    o.put(72 | (reg >> 3) << 2 | high(src))
+    o.put(number)
+    o.place(reg, src)
+}
+
+fn Bytes.sum(mut o: Bytes, which: u32, to: u32, n: u32) -> () {
+    if n < 128 {
+        o.rex(131, which, Src.Y { r: to })
+        o.put(n)
+    } else if to == 0 {
+        o.put(72)
+        o.put(which << 3 | 5)
+        o.word(n)
+    } else {
+        o.rex(129, which, Src.Y { r: to })
+        o.word(n)
+    }
+}
+
+pub fn bytes_of(c: Code) -> Bytes {
+    let o = Bytes { n: 0, b: [204; 5632] }
+    let at = [0u64; 800]
+    for i in 0..c.n {
+        at[i] = o.n
+        match c.ins[i] {
+            Ins.None => {},
+            Ins.V { op, to, a, src } => {
+                let (pp, map, number) = op_of(op)
+                o.vex(pp, map, 1, to, a, src)
+                o.put(number)
+                o.place(to, src)
+            },
+            Ins.V1 { op, to, src } => {
+                let (pp, map, number) = one_of(op)
+                o.vex(pp, map, 1, to, 0, src)
+                o.put(number)
+                o.place(to, src)
+            },
+            Ins.S { op, to, a, by } => {
+                let (number, which) = shift_of(op)
+                o.vex(1, 1, 1, 0, to, Src.Y { r: a })
+                o.put(number)
+                o.place(which, Src.Y { r: a })
+                o.put(by)
+            },
+            Ins.Store { base, by, from } => {
+                let s = Src.At { base: base, by: by }
+                o.vex(0, 1, 1, from, 0, s)
+                o.put(41)
+                o.place(from, s)
+            },
+            Ins.StoreAny { base, by, from } => {
+                let s = Src.At { base: base, by: by }
+                o.vex(0, 1, 1, from, 0, s)
+                o.put(17)
+                o.place(from, s)
+            },
+            Ins.StoreIn { base, index, by, from } => {
+                let s = Src.In { base: base, index: index, by: by }
+                o.vex(0, 1, 1, from, 0, s)
+                o.put(17)
+                o.place(from, s)
+            },
+            Ins.ToVector { to, from } => {
+                let s = Src.Y { r: from }
+                o.vex(1, 1, 0, to, 0, s)
+                o.put(110)
+                o.place(to, s)
+            },
+            Ins.LoadHalf { to, src } => {
+                o.vex(0, 1, 0, to, 0, src)
+                o.put(16)
+                o.place(to, src)
+            },
+            Ins.Insert { to, a, src } => {
+                o.vex(1, 3, 1, to, a, src)
+                o.put(56)
+                o.place(to, src)
+                o.put(1)
+            },
+            Ins.Blend { to, a, src, which } => {
+                o.vex(1, 3, 1, to, a, src)
+                o.put(12)
+                o.place(to, src)
+                o.put(which)
+            },
+            Ins.Choose { to, a, b, mask } => {
+                let s = Src.Y { r: b }
+                o.vex(1, 3, 1, to, a, s)
+                o.put(74)
+                o.place(to, s)
+                o.put(mask << 4)
+            },
+            Ins.Test { r } => {
+                let s = Src.Y { r: r }
+                o.vex(1, 2, 1, r, 0, s)
+                o.put(23)
+                o.place(r, s)
+            },
+            Ins.Upper => {
+                o.put(197)
+                o.put(248)
+                o.put(119)
+            },
+            Ins.Push { r } => {
+                if r > 7 { o.put(65) }
+                o.put(80 | r & 7)
+            },
+            Ins.Pop { r } => {
+                if r > 7 { o.put(65) }
+                o.put(88 | r & 7)
+            },
+            Ins.Ret => { o.put(195) },
+            Ins.Copy { to, from } => { o.rex(137, from, Src.Y { r: to }) },
+            Ins.Number { to, n } => {
+                if to > 7 { o.put(65) }
+                o.put(184 | to & 7)
+                o.word(n)
+            },
+            Ins.Read { to, base, by } => { o.rex(139, to, Src.At { base: base, by: by }) },
+            Ins.ReadIn { to, base, index, by } => {
+                let s = Src.In { base: base, index: index, by: by }
+                o.put(72 | (to >> 3) << 2 | high_index(s) << 1 | high(s))
+                o.put(139)
+                o.place(to, s)
+            },
+            Ins.Lea { to, base, by } => { o.rex(141, to, Src.At { base: base, by: by }) },
+            Ins.Plus { to, n } => { o.sum(0, to, n) },
+            Ins.Minus { to, n } => { o.sum(5, to, n) },
+            Ins.PlusReg { to, from } => { o.rex(1, from, Src.Y { r: to }) },
+            Ins.Align { r } => {
+                o.rex(131, 4, Src.Y { r: r })
+                o.put(224)
+            },
+            Ins.Cmp { a, b } => { o.rex(57, b, Src.Y { r: a }) },
+            Ins.Copy32 { to, from } => {
+                if (to | from) > 7 { o.put(64 | (from >> 3) << 2 | to >> 3) }
+                o.put(137)
+                o.place(from, Src.Y { r: to })
+            },
+            Ins.Upper32 { r } => {
+                o.rex(193, 5, Src.Y { r: r })
+                o.put(32)
+            },
+            Ins.Zero { r } => {
+                if r > 7 { o.put(69) }
+                o.put(49)
+                o.place(r, Src.Y { r: r })
+            },
+            Ins.OnIfNot { to } => {
+                o.put(117)
+                o.put(0)
+            },
+            Ins.BackIfNot { to } => {
+                assert to <= i
+                let back = o.n - at[to]
+                if back + 2 <= 128 {
+                    o.put(117)
+                    o.put((254 - back).to_u32())
+                } else {
+                    o.put(15)
+                    o.put(133)
+                    o.word((4294967290 - back).to_u32())
+                }
+            },
+        }
+    }
+    for i in 0..c.n {
+        if c.ins[i] is Ins.OnIfNot { to } {
+            assert to > i && to < c.n
+            let way = at[to] - at[i] - 2
+            assert way < 128
+            o.b[at[i] + 1] = way.to_u8()
+        }
+    }
+    o
+}

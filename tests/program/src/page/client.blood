@@ -1,0 +1,338 @@
+namespace program_tests.page
+
+pub const MANY: str = "Welcome back to the studio. First, move the microphone closer. Next, turn off anything that hums. Finally, slow down, and give your listener time to catch up."
+
+pub struct Page {
+    run: program_tests.program.Run,
+    name: str,
+    port: u16,
+    folder: str,
+    voices: str,
+    env: Vec<(str, str)>,
+}
+
+pub struct Reply { status: u64, head: str, body: Vec<u8>, whole: bool }
+
+@derive(std.Json)
+pub struct Setting { name: str, value: str }
+
+@derive(std.Json)
+pub struct Wish {
+    kind: str,
+    text: str,
+    model: str,
+    language: str,
+    voice: str,
+    seed: str,
+    settings: Vec<Setting>,
+    source: str,
+    way: str,
+}
+
+pub fn open(name: str, more: Vec<(str, str)>) -> Page
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, program_tests.proc.Failed }
+{
+    let folder = "${program_tests.stage.dir()}/page-${name}"
+    let voices = "${folder}/saved"
+    std.sys.Fs.make_dir_all(voices)?
+    std.sys.Fs.write(
+        "${voices}/SpeakerA.wav", program_tests.stage.recording(24000, 501).view_of().to_vec()
+    )?
+    let env: Vec<(str, str)> = [
+        ("WITNESS_PAGE", "${folder}/own"),
+        ("WITNESS_VOICES", voices.clone()),
+        ("WITNESS_DEVICE", "vulkan"),
+        ("STANDIN_TOKENS", "24"),
+        ("STANDIN_READ_AHEAD_US", "0"),
+        ("STANDIN_END_WITH_PARENT", "${program_tests.proc.C.getpid()}"),
+    ]
+    for (k, v) in more { env.push((k.clone(), v.clone())) }
+    let run = program_tests.program.start("page-${name}", program_tests.program.Options {
+        args: ["serve", "--no-open", "--port=0"],
+        env: env.clone(),
+        model: program_tests.program.PROGRAM_CHOOSES,
+        runtime_dir: "page-${name}",
+    })?
+    if !run.wait_for_message("Ctrl-C ends it") {
+        fail program_tests.proc.Failed {
+            why: "The page does not open: ${program_tests.proc.text(run.child.err)}",
+        }
+    }
+    let said = program_tests.proc.text(run.child.out)
+    if !said.starts_with("http://127.0.0.1:") || !said.ends_with("/\n") {
+        fail program_tests.proc.Failed { why: "This is no address: ${said}" }
+    }
+    let port = (try { std.num.parse_u64(said[17..said.len() - 2])? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }).to_u16()
+    Page {
+        run: move run,
+        name: name.clone(),
+        port: port,
+        folder: "${folder}/own",
+        voices: voices,
+        env: move env,
+    }
+}
+
+pub fn connect(at: std.sys.Ipv4Addr, port: u16) -> std.os.Fd
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    std.sys.Net.connect(std.sys.SocketAddr.v4(at, port), .None)?
+}
+
+pub const LOCALHOST: std.sys.Ipv4Addr = std.sys.Ipv4Addr.from_bits(2130706433)
+
+pub fn read_to_end(fd: std.os.Fd, mut got: std.bytes.Bytes) -> ()
+    needs { std.os.Libc }
+    fails { std.sys.IoError }
+{
+    loop {
+        if std.sys.read_fd_within(fd.borrow().raw_fd(), "the page", mut got, 120000000000, false)?
+            == 0
+        {
+            return ()
+        }
+    }
+}
+
+pub fn raw(p: Page, head: str, body: [u8]) -> Reply
+    needs { std.sys.Net, std.os.Libc }
+    fails { std.sys.IoError }
+{
+    let fd = connect(LOCALHOST, p.port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(head).view_of())?
+    if !body.is_empty() { std.sys.Net.send(fd, body)? }
+    let got = std.bytes.Bytes.new()
+    read_to_end(fd, mut got)?
+    reply(got.view_of())
+}
+
+pub fn end_of_head(got: [u8]) -> u64 {
+    for i in 3..got.len() {
+        if got[i - 3..i + 1] == [13, 10, 13, 10] { return i + 1 }
+    }
+    got.len()
+}
+
+pub fn header(head: str, name: str) -> str {
+    for line in head.split("\r\n") {
+        if line.starts_with("${name}: ") { return line[name.len() + 2..line.len()].clone() }
+    }
+    ""
+}
+
+pub fn reply(got: [u8]) -> Reply {
+    let end = end_of_head(got)
+    let head = std.text.from_utf8_lossy(got[0..end])
+    let words = head.split(" ")
+    let status = if words.len() > 1 { std.num.parse_u64(words[1]) ?? 0 } else { 0 }
+    let (body, whole) = if header(head, "Transfer-Encoding") == "chunked" {
+        chunks(got[end..got.len()])
+    } else {
+        let length = std.num.parse_u64(header(head, "Content-Length")) ?? return Reply {
+            status: status,
+            head: head,
+            body: [],
+            whole: false,
+        }
+        (got[end..got.len()].to_vec(), got.len() - end == length)
+    }
+    Reply { status: status, head: head, body: move body, whole: whole }
+}
+
+pub fn chunks(got: [u8]) -> (Vec<u8>, bool) {
+    let body: Vec<u8> = []
+    let at = 0u64
+    loop {
+        let line = at
+        while line < got.len() && got[line] != 13 { line = line + 1 }
+        let size = std.num.parse_u64_radix(std.text.from_utf8_lossy(got[at..line]), 16) ?? return (
+            move body,
+            false,
+        )
+        let (from, to) = (line + 2, line + 2 + size)
+        if to + 2 > got.len() || got[to..to + 2] != [13, 10] { return (move body, false) }
+        if size == 0 { return (move body, to + 2 == got.len()) }
+        for b in got[from..to] { body.push(b) }
+        at = to + 2
+    }
+}
+
+pub fn ask(p: Page, method: str, path: str, body: [u8]) -> Reply
+    needs { std.sys.Net, std.os.Libc }
+    fails { std.sys.IoError }
+{
+    raw(
+        p,
+        "${method} ${path} HTTP/1.1\r\nHost: 127.0.0.1:${p.port}\r\nOrigin: http://127.0.0.1:${p.port}\r\nContent-Length: ${body.len()}\r\n\r\n",
+        body,
+    )?
+}
+
+pub fn get(p: Page, path: str) -> Reply
+    needs { std.sys.Net, std.os.Libc }
+    fails { std.sys.IoError }
+{
+    ask(p, "GET", path, [])?
+}
+
+pub fn text(r: Reply) -> str { std.text.from_utf8_lossy(r.body) }
+
+pub fn wish(text: str) -> Wish {
+    Wish {
+        kind: "speak",
+        text: text.clone(),
+        model: "english",
+        language: "",
+        voice: "",
+        seed: "7",
+        settings: [],
+        source: "",
+        way: "",
+    }
+}
+
+pub fn begin(p: Page, w: Wish) -> str needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    id(ask(p, "POST", "/api/takes", std.bytes.of_str(std.json.encode(w)).view_of())?)
+}
+
+pub fn id(r: Reply) -> str {
+    if r.status == 200 { text(r).replace("\"", "") } else { "" }
+}
+
+pub fn take(p: Page, id: str) -> std.json.Value
+    needs { std.sys.Net, std.os.Libc }
+    fails { std.sys.IoError, std.json.Bad }
+{
+    let all = std.json.Value.parse(text(get(p, "/api/takes")?))?
+    for i in 0..all.len() {
+        if all.at_view(i) is .Some(t) {
+            if field(t, "id") == id { return std.json.Value.parse(t.encode())? }
+        }
+    }
+    std.json.Value.parse("{}")?
+}
+
+pub fn field(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => s.clone(),
+            .None => x.encode(),
+        },
+        .None => "",
+    }
+}
+
+pub fn until(p: Page, id: str, states: Vec<str>) -> std.json.Value
+    needs { std.sys.Net, std.os.Libc, program_tests.proc.C }
+    fails { std.sys.IoError, std.json.Bad }
+{
+    let began = program_tests.proc.now_ms()
+    loop {
+        let t = take(p, id)?
+        if states.contains(field(t, "state")) || program_tests.proc.now_ms() - began > 240000 {
+            return t
+        }
+        program_tests.proc.sleep_ms(5)
+    }
+}
+
+pub fn ended(t: std.json.Value) -> str {
+    if field(t, "note").is_empty() {
+        field(t, "state")
+    } else {
+        "${field(t, "state")}: ${field(t, "note")}"
+    }
+}
+
+pub fn over() -> Vec<str> { ["done", "failed", "stopped"] }
+
+pub fn wav(p: Page, id: str) -> Vec<u8>
+    needs { std.sys.Net, std.os.Libc }
+    fails { std.sys.IoError }
+{
+    let r = get(p, "/api/takes/${id}.wav")?
+    if r.status == 200 { r.body.clone() } else { [] }
+}
+
+pub fn typed(p: Page, name: str, args: Vec<str>) -> Vec<u8>
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, program_tests.proc.Failed }
+{
+    typed_with(p, name, args, p.env)?
+}
+
+pub fn typed_with(p: Page, name: str, args: Vec<str>, env: Vec<(str, str)>) -> Vec<u8>
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, program_tests.proc.Failed }
+{
+    let out = program_tests.stage.out("page-${name}")
+    let all: Vec<str> = if args[0] == "convert" {
+        ["convert"]
+    } else if args[0] == "--model" {
+        []
+    } else {
+        ["--model", "english"]
+    }
+    if args[0] != "convert" { all.push("--first-soon") }
+    for a in ["-o", out.clone()] { all.push(a.clone()) }
+    for a in if args[0] == "convert" { args.slice(1, args.len()) } else { args.clone() } {
+        all.push(a.clone())
+    }
+    let r = program_tests.program.run("page-${name}", all, env)?
+    if r.code != 0 { return [] }
+    std.sys.Fs.read(out)?
+}
+
+pub fn in_takes(p: Page) -> Vec<str> needs { std.sys.Fs } {
+    let n = program_tests.stage.names_in("${p.folder}/takes")
+    n.sort()
+    n
+}
+
+pub fn close(move p: Page, signal: i32) -> program_tests.program.Outcome
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.ProcSys, program_tests.proc.C }
+    fails { program_tests.proc.Failed }
+{
+    let Page { run, .. } = move p
+    run.child.signal(signal)
+    program_tests.program.Run.end(move run)?
+}
+
+pub const KEY: str = "sk-nobody-may-write-this-down"
+
+pub fn request(p: Page, body: str, http: str = "1.1", header: str = "") -> str {
+    let host = if header.starts_with("Host: ") { "" } else { "Host: localhost:${p.port}\r\n" }
+    let more = if header.is_empty() { "" } else { "${header}\r\n" }
+    let head = "Authorization: Bearer ${KEY}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}"
+    "POST /v1/audio/speech HTTP/${http}\r\n${host}${more}${head}\r\n\r\n${body}"
+}
+
+pub fn post_speech(p: Page, body: str, http: str = "1.1", header: str = "") -> Reply
+    needs { std.sys.Net, std.os.Libc }
+    fails { std.sys.IoError }
+{
+    raw(p, request(p, body, http, header), [])?
+}
+
+pub fn order(model: str, text: str, voice: str, more: str = "") -> str {
+    "{\"model\": \"${model}\", \"input\": \"${text}\", \"voice\": \"${voice}\", \"seed\": 7${more}}"
+}
+
+pub fn keeps_nothing(p: Page) -> bool
+    needs { std.sys.Net, std.sys.Fs, std.os.Libc, program_tests.proc.C }
+    fails { std.sys.IoError }
+{
+    for _ in 0..1000 {
+        if text(get(p, "/api/takes")?) == "[]" && in_takes(p).is_empty() { return true }
+        program_tests.proc.sleep_ms(10)
+    }
+    false
+}
+
+pub fn samples(file: Vec<u8>) -> Vec<u8> { file.slice(program_tests.wav.HEADER, file.len()) }

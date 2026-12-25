@@ -1,0 +1,181 @@
+namespace witness.sound.opus.bands
+
+const COUNT_ROWS: u64 = 16
+const COUNTS_PER_ROW: u64 = 180
+const HALF_PI: f32 = 1.5707964
+const SPREAD_FACTORS: [u64; 3] = [15, 10, 5]
+
+pub fn codeword_counts() -> Vec<u32> {
+    let counts = Vec.filled(COUNT_ROWS * COUNTS_PER_ROW, 0)
+    fill_counts(mut counts)
+    counts
+}
+
+@overflow(wrap)
+fn fill_counts(mut counts: Vec<u32>) {
+    counts[0] = 1
+    for lines in 1..COUNT_ROWS {
+        let above = COUNTS_PER_ROW * (lines - 1)
+        let row = COUNTS_PER_ROW * lines
+        for k in 1..COUNTS_PER_ROW {
+            counts[row + k] = counts[above + k] + counts[row + k - 1] + counts[above + k - 1]
+        }
+    }
+}
+
+fn Shapes.nonnegative_codewords(s: Shapes, lines: u64, pulses: u64) -> u32 {
+    s.counts[COUNTS_PER_ROW * std.num.min(lines, pulses) + std.num.max(lines, pulses)]
+}
+
+fn Shapes.codewords(s: Shapes, lines: u64, pulses: u64) -> u32 {
+    s.nonnegative_codewords(lines, pulses).wrapping_add(s.nonnegative_codewords(lines, pulses + 1))
+}
+
+@overflow(wrap)
+fn Shapes.place_pulses(mut s: Shapes, lines: u64, pulses: u64, codeword: u32) -> f32 {
+    let left = pulses
+    let index = codeword
+    let energy = 0i64
+    for at in 0..lines - 2 {
+        let before = left
+        let is_negative = s.take_line(lines - at, mut left, mut index)
+        energy += s.set_pulses(at, before - left, is_negative)
+    }
+    let nonnegative = 2 * left.to_u32() + 1
+    let is_negative = index >= nonnegative
+    if is_negative { index -= nonnegative }
+    let before = left
+    left = ((index + 1) >> 1).to_u64()
+    if left > 0 { index -= 2 * left.to_u32() - 1 }
+    energy += s.set_pulses(lines - 2, before - left, is_negative)
+    energy += s.set_pulses(lines - 1, left, index != 0)
+    energy.to_f32()
+}
+
+fn Shapes.set_pulses(mut s: Shapes, at: u64, count: u64, is_negative: bool) -> i64 {
+    let v = count.to_i64()
+    s.pulses[at] = (if is_negative { -v } else { v }).to_i32()
+    v * v
+}
+
+@overflow(wrap)
+fn Shapes.take_line(s: Shapes, lines: u64, mut left: u64, mut index: u32) -> bool {
+    let nonnegative = s.nonnegative_codewords(lines, left + 1)
+    let is_negative = index >= nonnegative
+    if is_negative { index -= nonnegative }
+    while s.nonnegative_codewords(lines, left) > index { left -= 1 }
+    index -= s.nonnegative_codewords(lines, left)
+    is_negative
+}
+
+fn rotate(mut x: [f32], step: u64, c: f32, s: f32) {
+    let n = x.len()
+    for i in 0..n - step { rotate_pair(mut x, i, step, c, s) }
+    if n < 2 * step + 1 { return }
+    for j in 0..n - 2 * step { rotate_pair(mut x, n - 2 * step - 1 - j, step, c, s) }
+}
+
+@inline
+fn rotate_pair(mut x: [f32], i: u64, step: u64, c: f32, s: f32) {
+    let a = x[i]
+    let b = x[i + step]
+    x[i + step] = c * b + s * a
+    x[i] = c * a - s * b
+}
+
+fn cosine_of_quarter_turns(x: f32) -> f32 { std.f64.cos((HALF_PI * x).to_f64()).to_f32() }
+
+@derive(Copy)
+struct Rotation { cosine: f32, sine: f32, stride: u64 }
+
+fn Shapes.rotation(s: Shapes, lines: u64, blocks: u64, pulses: u64) -> Option<Rotation> {
+    if 2 * pulses >= lines || s.spread == 0 { return .None }
+    let gain = lines.to_f32() / (lines + SPREAD_FACTORS[s.spread - 1] * pulses).to_f32()
+    let angle = 0.5 * (gain * gain)
+    let stride = 0u64
+    if lines >= 8 * blocks {
+        stride = 1
+        while (stride * stride + stride) * blocks + (blocks >> 2) < lines { stride += 1 }
+    }
+    .Some(Rotation {
+        cosine: cosine_of_quarter_turns(angle),
+        sine: cosine_of_quarter_turns(1.0 - angle),
+        stride: stride,
+    })
+}
+
+fn Shapes.spread_pulses(mut s: Shapes, at: u64, lines: u64, blocks: u64, pulses: u64) {
+    if s.rotation(lines, blocks, pulses) is .Some(t) {
+        let length = lines / blocks
+        for i in 0..blocks {
+            let from = at + i * length
+            rotate(mut s.x[from..from + length], 1, t.cosine, -t.sine)
+            if t.stride > 0 { rotate(mut s.x[from..from + length], t.stride, t.sine, -t.cosine) }
+        }
+    }
+}
+
+fn Shapes.undo_spread(mut s: Shapes, at: u64, lines: u64, blocks: u64, pulses: u64) {
+    if s.rotation(lines, blocks, pulses) is .Some(t) {
+        let length = lines / blocks
+        for i in 0..blocks {
+            let from = at + i * length
+            if t.stride > 0 { rotate(mut s.x[from..from + length], t.stride, t.sine, t.cosine) }
+            rotate(mut s.x[from..from + length], 1, t.cosine, t.sine)
+        }
+    }
+}
+
+fn Shapes.read_pulses(
+    mut s: Shapes,
+    mut r: witness.sound.opus.range.Range,
+    p: Piece,
+    pulses: u64,
+) -> u32 {
+    let codeword = r.read_uniform(s.codewords(p.lines, pulses))
+    let energy = s.place_pulses(p.lines, pulses, codeword)
+    let g = 1.0 / std.f32.sqrt(energy) * p.gain
+    for i in 0..p.lines { s.x[p.at + i] = g * s.pulses[i].to_f32() }
+    s.undo_spread(p.at, p.lines, p.blocks, pulses)
+    s.filled_blocks(p.lines, p.blocks)
+}
+
+fn Shapes.filled_blocks(s: Shapes, lines: u64, blocks: u64) -> u32 {
+    if blocks <= 1 { return 1 }
+    let mask = 0u32
+    let length = lines / blocks
+    for i in 0..blocks {
+        for j in 0..length {
+            if s.pulses[i * length + j] != 0 { mask = mask | (1u32 << i.to_u32()) }
+        }
+    }
+    mask
+}
+
+fn cost_of_pulses(list: u64, code: u64) -> i64 {
+    if code == 0 { 0 } else { witness.sound.opus.tables.PULSE_COSTS[list + code].to_i64() + 1 }
+}
+
+fn Shapes.pay_for_pulses(mut s: Shapes, list: u64, budget: i64) -> u64 {
+    let bits = budget - 1
+    let low = 0u64
+    let high = witness.sound.opus.tables.PULSE_COSTS[list].to_u64()
+    for _ in 0..6 {
+        let middle = (low + high + 1) >> 1
+        if witness.sound.opus.tables.PULSE_COSTS[list + middle].to_i64() >= bits {
+            high = middle
+        } else {
+            low = middle
+        }
+    }
+    let below = if low == 0 {
+        -1
+    } else {
+        witness.sound.opus.tables.PULSE_COSTS[list + low].to_i64()
+    }
+    let above = witness.sound.opus.tables.PULSE_COSTS[list + high].to_i64()
+    let code = if bits - below <= above - bits { low } else { high }
+    while s.bits_left < cost_of_pulses(list, code) && code > 0 { code -= 1 }
+    s.bits_left -= cost_of_pulses(list, code)
+    if code < 8 { code } else { (8 + (code & 7)) << ((code >> 3) - 1) }
+}

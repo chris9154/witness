@@ -1,0 +1,73 @@
+namespace witness.cpu
+
+priv const PROT_READ: i32 = 1
+priv const MAP_SHARED: i32 = 1
+priv const WILL_NEED: i32 = 3
+priv const DONT_NEED: i32 = 4
+priv const MOST_FILES: u64 = 64
+priv const BYTES_ANNOUNCED_AT_ONCE: u64 = 1048576
+priv const MAC_PAGE: u64 = 16384
+priv const PAGE: u64 = 4096
+
+pub fn Cpu.map_file(c: Cpu, fd: i32, bytes: u64) -> witness.device.DevPtr
+    needs { Memory }
+    fails { witness.device.Error }
+{
+    let i = c.file_count.load(IN_ORDER)
+    let at = if i < MOST_FILES { file_as_memory(fd, bytes) } else { 0 }
+    if at == 0 {
+        fail witness.device.refused("Cannot map the weights into memory", witness.os.NO_ROOM)
+    }
+    set_word(c.file_spans[2 * i], at)
+    set_word(c.file_spans[2 * i + 1], bytes)
+    c.file_count.store(i + 1, IN_ORDER)
+    witness.device.DevPtr { raw: at }
+}
+
+priv fn unmap_file(at: u64, bytes: u64) -> () needs { Memory } {
+    if std.os.target() is .Windows {
+        let _ = Memory.win_unview(at)
+    } else {
+        let _ = Memory.munmap(at, size(bytes))
+    }
+}
+
+pub fn Cpu.release_file_pages(c: Cpu, p: witness.device.DevPtr) -> () needs { Memory } {
+    for i in 0..c.file_count.load(IN_ORDER) {
+        let (at, bytes) = (word(c.file_spans[2 * i]), word(c.file_spans[2 * i + 1]))
+        if p.raw >= at && p.raw < at + bytes { no_longer(at, bytes) }
+    }
+}
+
+priv fn largest_first(n: u64, large: u64) -> u64 {
+    if n == 0 {
+        large
+    } else if n <= large {
+        n - 1
+    } else {
+        n
+    }
+}
+
+pub fn Cpu.prefault_files(c: Cpu) -> () needs { Memory } {
+    if c.touching.swap(true, IN_ORDER) { return }
+    let page = if std.os.target() is .MacOs { MAC_PAGE } else { PAGE }
+    let seen: [u8; 1] = [0]
+    let files = c.file_count.load(IN_ORDER)
+    let large = 0u64
+    for i in 1..files {
+        if word(c.file_spans[2 * i + 1]) > word(c.file_spans[2 * large + 1]) { large = i }
+    }
+    for n in 0..files {
+        let i = largest_first(n, large)
+        let (at, bytes, from) = (word(c.file_spans[2 * i]), word(c.file_spans[2 * i + 1]), 0u64)
+        while from < bytes && !c.workers_stopped.load(IN_ORDER) {
+            let to = std.num.min(from + BYTES_ANNOUNCED_AT_ONCE, bytes)
+            soon(at + from, to - from)
+            while from < to {
+                let _ = Memory.get(mut seen, at + from, size(1))
+                from = from + page
+            }
+        }
+    }
+}

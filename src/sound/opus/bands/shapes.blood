@@ -1,0 +1,267 @@
+namespace witness.sound.opus.bands
+
+const LINES: u64 = 960
+const FOLDING_AT: u64 = 1920
+const FOLDING_LINES: u64 = 624
+const FOLDING_SCRATCH_AT: u64 = 3168
+const ALL_LINES: u64 = 3344
+const LONGEST_BAND: u64 = 176
+const SQRT_HALF: f32 = 0.70710678
+const HADAMARD_ORDERS: [u64; 30] = [
+    1, 0, 3, 0, 2, 1, 7, 0, 4, 3, 6, 1, 5, 2, 15, 0, 8, 7, 12, 3, 11, 4, 14, 1, 9, 6, 13, 2, 10, 5
+]
+const JOINED_BLOCKS: [u32; 16] = [0, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3]
+
+pub struct Shapes {
+    pub x: Vec<f32>,
+    counts: Vec<u32>,
+    pulses: Vec<i32>,
+    sorted: Vec<f32>,
+    bits_left: i64,
+    pub seed: u32,
+    band: u64,
+    is_last_band: bool,
+    spread: u64,
+    resolution_change: i64,
+    intensity_from: u64,
+    is_output_mono: bool,
+}
+
+struct Piece {
+    at: u64,
+    lines: u64,
+    budget: i64,
+    blocks: u64,
+    log_blocks: i64,
+    gain: f32,
+    filled: u32,
+    folded_from: Option<u64>,
+    kept_at: Option<u64>,
+}
+
+@derive(Copy)
+enum BlockOrder { Natural, Hadamard }
+
+pub fn Shapes.with_counts(channels: u64, move counts: Vec<u32>) -> Shapes {
+    Shapes {
+        x: Vec.filled(ALL_LINES, 0.0),
+        counts: move counts,
+        pulses: Vec.filled(LONGEST_BAND, 0),
+        sorted: Vec.filled(LONGEST_BAND, 0.0),
+        bits_left: 0,
+        seed: 0,
+        band: 0,
+        is_last_band: false,
+        spread: 0,
+        resolution_change: 0,
+        intensity_from: 0,
+        is_output_mono: channels == 1,
+    }
+}
+
+@overflow(wrap)
+fn next_seed(seed: u32) -> u32 { 1664525 * seed + 1013904223 }
+
+fn Shapes.random(mut s: Shapes) -> u32 {
+    s.seed = next_seed(s.seed)
+    s.seed
+}
+
+fn energy(x: [f32]) -> f32 {
+    let s = 0.0f32
+    for v in x { s += v * v }
+    s
+}
+
+pub fn Shapes.normalize(mut s: Shapes, at: u64, n: u64, gain: f32) {
+    let g = 1.0 / std.f32.sqrt(1e-15 + energy(s.x[at..at + n])) * gain
+    for i in at..at + n { s.x[i] = s.x[i] * g }
+}
+
+@overflow(wrap)
+pub fn Shapes.fill_with_noise(mut s: Shapes, at: u64, n: u64, gain: f32) {
+    for i in at..at + n { s.x[i] = (s.random().to_i32() >> 20).to_f32() }
+    s.normalize(at, n, gain)
+}
+
+@overflow(wrap)
+fn Shapes.read_piece(mut s: Shapes, mut r: witness.sound.opus.range.Range, p: Piece) -> u32 {
+    let row = ((p.log_blocks + 1) * 21).to_u64() + s.band
+    let list = witness.sound.opus.tables.PULSE_COST_STARTS[row].to_u64()
+    let most = witness.sound.opus.tables.PULSE_COSTS[list].to_u64()
+    let highest_cost = witness.sound.opus.tables.PULSE_COSTS[list + most].to_i64()
+    if p.log_blocks != -1 && p.budget > highest_cost + 12 && p.lines > 2 {
+        return s.read_halves(mut r, p)
+    }
+    let pulses = s.pay_for_pulses(list, p.budget)
+    if pulses > 0 { s.read_pulses(mut r, p, pulses) } else { s.fill_without_pulses(p) }
+}
+
+@overflow(wrap)
+fn Shapes.read_halves(mut s: Shapes, mut r: witness.sound.opus.range.Range, p: Piece) -> u32 {
+    let half = p.lines / 2
+    let filled = if p.blocks == 1 { (p.filled & 1) | (p.filled << 1) } else { p.filled }
+    let blocks = (p.blocks + 1) / 2
+    let log_blocks = p.log_blocks - 1
+    let y = s.read_split(mut r, half, p.budget, blocks, p.blocks, log_blocks, false, filled)
+    let (first_gain, second_gain) = y.gains()
+    let first = p
+    first.lines = half
+    first.blocks = blocks
+    first.log_blocks = log_blocks
+    first.budget = y.bits_of_first_half(half, p.blocks, p.log_blocks)
+    first.gain = p.gain * first_gain
+    first.filled = y.filled
+    let second = first
+    second.at = p.at + half
+    second.budget = y.bits - first.budget
+    second.gain = p.gain * second_gain
+    second.filled = y.filled >> blocks.to_u32()
+    if p.folded_from is .Some(from) { second.folded_from = .Some(from + half) }
+    s.bits_left -= y.cost
+    let start = s.bits_left
+    let first_mask = 0u32
+    let second_mask = 0u32
+    if first.budget >= second.budget {
+        first_mask = s.read_piece(mut r, first)
+        second.budget += y.spare_after_first(first.budget, start - s.bits_left)
+        second_mask = s.read_piece(mut r, second)
+    } else {
+        second_mask = s.read_piece(mut r, second)
+        first.budget += y.spare_after_second(second.budget, start - s.bits_left)
+        first_mask = s.read_piece(mut r, first)
+    }
+    first_mask | (second_mask << (p.blocks >> 1).to_u32())
+}
+
+fn Shapes.fill_without_pulses(mut s: Shapes, p: Piece) -> u32 {
+    let all_blocks = (1u32 << p.blocks.to_u32()) - 1
+    let filled = p.filled & all_blocks
+    if filled == 0 {
+        for i in p.at..p.at + p.lines { s.x[i] = 0.0 }
+        return 0
+    }
+    match p.folded_from {
+        .None => {
+            s.fill_with_noise(p.at, p.lines, p.gain)
+            all_blocks
+        },
+        .Some(from) => {
+            for i in 0..p.lines {
+                let dither = if s.random() & 0x8000 != 0 { 0.00390625 } else { -0.00390625 }
+                s.x[p.at + i] = s.x[from + i] + dither
+            }
+            s.normalize(p.at, p.lines, p.gain)
+            filled
+        },
+    }
+}
+
+fn Shapes.haar(mut s: Shapes, at: u64, n: u64, step: u64) {
+    for i in 0..step {
+        for j in 0..n / 2 {
+            let k = at + step * 2 * j + i
+            let a = SQRT_HALF * s.x[k]
+            let b = SQRT_HALF * s.x[k + step]
+            s.x[k] = a + b
+            s.x[k + step] = a - b
+        }
+    }
+}
+
+fn BlockOrder.place_of(order: BlockOrder, block: u64, blocks: u64) -> u64 {
+    if order is .Hadamard { HADAMARD_ORDERS[blocks - 2 + block] } else { block }
+}
+
+fn Shapes.sort_by_block(mut s: Shapes, at: u64, n: u64, blocks: u64, order: BlockOrder) {
+    for block in 0..blocks {
+        let place = order.place_of(block, blocks) * n
+        for j in 0..n { s.sorted[place + j] = s.x[at + j * blocks + block] }
+    }
+    for i in 0..n * blocks { s.x[at + i] = s.sorted[i] }
+}
+
+fn Shapes.sort_by_line(mut s: Shapes, at: u64, n: u64, blocks: u64, order: BlockOrder) {
+    for block in 0..blocks {
+        let place = order.place_of(block, blocks) * n
+        for j in 0..n { s.sorted[j * blocks + block] = s.x[at + place + j] }
+    }
+    for i in 0..n * blocks { s.x[at + i] = s.sorted[i] }
+}
+
+fn Shapes.read_sign(mut s: Shapes, mut r: witness.sound.opus.range.Range, at: u64) {
+    let is_negative = false
+    if s.bits_left >= 8 {
+        is_negative = r.read_plain(1) == 1
+        s.bits_left -= 8
+    }
+    s.x[at] = if is_negative { -1.0 } else { 1.0 }
+}
+
+fn Shapes.source_that_may_change(mut s: Shapes, p: Piece, changes: bool) -> Option<u64> {
+    let from = p.folded_from?
+    if s.is_last_band || !changes { return .Some(from) }
+    for i in 0..p.lines { s.x[FOLDING_SCRATCH_AT + i] = s.x[from + i] }
+    .Some(FOLDING_SCRATCH_AT)
+}
+
+@overflow(wrap)
+fn Shapes.read_band(mut s: Shapes, mut r: witness.sound.opus.range.Range, p: Piece) -> u32 {
+    if p.lines == 1 {
+        s.read_sign(mut r, p.at)
+        if p.kept_at is .Some(kept) { s.x[kept] = s.x[p.at] }
+        return 1
+    }
+    let q = p
+    let length = p.lines / p.blocks
+    let joined = std.num.max(s.resolution_change, 0).to_u64()
+    let divisions = std.num.max(-s.resolution_change, 0).to_u64()
+    let changes = joined > 0 || (length & 1 == 0 && divisions > 0) || p.blocks > 1
+    q.folded_from = s.source_that_may_change(p, changes)
+    for k in 0..joined {
+        if q.folded_from is .Some(from) { s.haar(from, p.lines >> k, 1u64 << k) }
+        q.filled = JOINED_BLOCKS[(q.filled & 15).to_u64()]
+            | (JOINED_BLOCKS[(q.filled >> 4).to_u64()] << 2)
+    }
+    q.blocks = p.blocks >> joined
+    length = length << joined
+    let divided = 0u64
+    while length & 1 == 0 && divided < divisions {
+        if q.folded_from is .Some(from) { s.haar(from, length, q.blocks) }
+        q.filled = q.filled | (q.filled << q.blocks.to_u32())
+        q.blocks = q.blocks * 2
+        length = length / 2
+        divided += 1
+    }
+    let order = if p.blocks == 1 { BlockOrder.Hadamard } else { BlockOrder.Natural }
+    if q.blocks > 1 && q.folded_from is .Some(from) {
+        s.sort_by_block(from, length >> joined, q.blocks << joined, order)
+    }
+    let mask = s.read_piece(mut r, q)
+    if q.blocks > 1 { s.sort_by_line(p.at, length >> joined, q.blocks << joined, order) }
+    for _ in 0..divided {
+        q.blocks = q.blocks / 2
+        length = length * 2
+        mask = mask | (mask >> q.blocks.to_u32())
+        s.haar(p.at, length, q.blocks)
+    }
+    for k in 0..joined {
+        mask = each_bit_twice(mask)
+        s.haar(p.at, p.lines >> k, 1u64 << k)
+    }
+    if p.kept_at is .Some(kept) { s.keep_for_folding(p, kept) }
+    mask & ((1u32 << (q.blocks << joined).to_u32()) - 1)
+}
+
+fn each_bit_twice(mask: u32) -> u32 {
+    let doubled = 0u32
+    for i in 0u32..4 {
+        if mask & (1u32 << i) != 0 { doubled = doubled | (3u32 << (2 * i)) }
+    }
+    doubled
+}
+
+fn Shapes.keep_for_folding(mut s: Shapes, p: Piece, kept: u64) {
+    let g = std.f32.sqrt(p.lines.to_f32())
+    for i in 0..p.lines { s.x[kept + i] = g * s.x[p.at + i] }
+}

@@ -1,0 +1,84 @@
+namespace metal_standin
+
+fn all_of(seed: u64) -> u64 needs { Host } {
+    let list = Sys.getenv(c"STANDIN_TOKENS_BY_SEED")
+    if list != 0 {
+        let i = 0u64
+        for v in text_at(list).split(",") {
+            i = i + 1
+            if i == seed && !v.is_empty() { return std.num.max(number(v), 0).to_u64() }
+        }
+    }
+    get(TOKENS) + seed.wrapping_mul(7) % 11 * get(EXTRA_TOKENS)
+}
+
+const STOP_TOKEN: i32 = 6562
+const STATE_BYTES: u64 = 512
+const STATE_STOPPED: u64 = 128
+const STATE_SPOKEN: u64 = 256
+const STATE_UNSURE: u64 = 384
+const WORDS_OF_A_LINE: u64 = 4000
+
+fn said(state: u64, words: u64, seed: u64, at: i32, is_checker: bool) -> () needs { Host } {
+    if r32(state + STATE_STOPPED) != 0 { return () }
+    let word = words + at.to_u64() * 4
+    if is_checker { w32(word, 0) }
+    w32(state + STATE_SPOKEN, at + 1)
+    if get(TOKENS) != 0 && at.to_u64() + 1 >= all_of(seed) {
+        w32(state + STATE_STOPPED, 1)
+        if get(HAS_DRAFT) != 0 { w32(word, STOP_TOKEN) }
+        line("ended ${state}")
+    }
+}
+
+fn begins(state: u64) -> () needs { Host } { let _ = Sys.fill(state, 0, size(STATE_BYTES)) }
+
+fn sample_one(a: u64, is_checker: bool) -> () needs { Host } {
+    said(r64(a + 88), r64(a + 80), r64(a + 104), r32(a + 152), is_checker)
+}
+
+fn sample_batch(name: str, lines: u64, a: u64) -> () needs { Host } {
+    for i in 0..lines {
+        let one = r64(a + 48) + 16 * i
+        let is_empty = r32(one + 12) < 0
+        if is_empty { continue }
+        let (seed, state) = (r64(one), r64(a + 136) + STATE_BYTES * i)
+        let is_first = r32(state + STATE_STOPPED) == 0 && r32(state + STATE_SPOKEN) == 0
+        if name == "batch_draft_sample"
+            && is_first
+            && among(c"STANDIN_UNSURE_SEEDS", seed.to_i64())
+        {
+            w32(state + STATE_UNSURE, 1)
+        }
+        let at = r32(one + 8) + r32(a + 168)
+        said(state, r64(a + 128) + WORDS_OF_A_LINE * i, seed, at, false)
+    }
+}
+
+fn wave(to: u64, n: u64) -> () needs { Host } {
+    let is_silent = among(c"STANDIN_SILENT_SOUNDS", add(SOUNDS).to_i64())
+    let loud = if is_silent { 0.0 } else { 0.1f32 }
+    for i in 0..n {
+        wf(to + 4 * i, if i / 40 % 2 == 1 { loud } else { -loud })
+    }
+}
+
+fn answer(name: str, groups: u64, a: u64) -> () needs { Host } {
+    match name {
+        "begin" => begins(r64(a + 88)),
+        "draft_resume" => {
+            begins(r64(a + 88))
+            w32(r64(a + 88) + STATE_SPOKEN, r32(a + 152))
+        },
+        "sample" | "draft_sample" => sample_one(a, false),
+        "check_sample" => {
+            let uses_top_p = rf(a + 140) > 0.0
+            let is_first_of_two_draws = r64(a + 160) != 0
+            if uses_top_p != is_first_of_two_draws { sample_one(a, true) }
+        },
+        "batch_begin" => begins(r64(a + 8)),
+        "batch_sample" | "batch_draft_sample" => sample_batch(name, groups, a),
+        "voc_overlap" => wave(r64(a), std.num.max(r32(a + 32), 0).to_u64()),
+        _ => {},
+    }
+}

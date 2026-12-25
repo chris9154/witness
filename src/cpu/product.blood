@@ -1,0 +1,329 @@
+namespace witness.cpu.product
+
+pub shareable extern service Matrix {
+    @target(os: "linux", os: "macos")
+    fn protect(at: u64, n: std.ffi.CSize, how: i32) -> i32 = "mprotect"
+    @target(os: "windows")
+    fn win_protect(at: u64, n: u64, how: u32, @ptr mut before: [u32]) -> i32 = "VirtualProtect"
+    @indirect fn strip(f: u64, out: u64, apart: u64, w: u64, groups: u64, pairs: u64) -> ()
+    @target(os: "windows")
+    fn win_strip(
+        f: u64,
+        out: u64,
+        apart: u64,
+        w: u64,
+        groups: u64,
+        pairs: u64,
+        none: u64,
+    ) -> u64 = "witness_table"
+    @indirect
+    fn run(
+        f: u64,
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
+        e: u64,
+        g: u64,
+        h: u64,
+        i: u64,
+        j: u64,
+        k: u64,
+        l: u64,
+    ) -> u64
+}
+
+@inline(always)
+pub fn unit() -> bool needs { witness.cpu.arm.mac.Chip } {
+    if witness.cpu.native.is_arm() { witness.cpu.arm.mac.Chip.unit() } else { false }
+}
+
+@derive(Copy)
+pub struct Order { pub k: u64, pub start: u64, pub main: u64 }
+
+pub fn order(k: u64, column: u64, unroll: u64) -> Order {
+    let stagger = if unroll == 8 { 64 } else { 96 }
+    let main = k / unroll * unroll
+    let count = 32u64
+    while count > 1 && count * stagger > main { count = count / 2 }
+    Order { k: k, start: (column / 128) % count * stagger, main: main }
+}
+
+@inline(always)
+fn at(v: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, i) }
+
+@inline(always)
+fn fma(a: simd<f32, 8>, b: f32, c: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.fma(a, std.simd.f32x8.splat(b), c)
+}
+
+@inline(always) @overflow(wrap)
+fn chains(x: [f32], w: [f32], n: u64, on: bool, ws: u64, count: u64, mut acc: [f32]) -> () {
+    let a = [std.simd.f32x8.splat(0.0); 12]
+    if on {
+        for c in 0..count {
+            a[2 * c] = at(acc, c * 32)
+            a[2 * c + 1] = at(acc, c * 32 + 8)
+        }
+    }
+    for i in 0..n / 8 {
+        let inputs = x[i * 256..i * 256 + 240]
+        let weights = w[i * 8 * ws..i * 8 * ws + 7 * ws + count]
+        for k in 0..8 {
+            let (va, vb) = (at(inputs, k * 32), at(inputs, k * 32 + 8))
+            for c in 0..count {
+                let b = weights[k * ws + c]
+                a[2 * c] = fma(va, b, a[2 * c])
+                a[2 * c + 1] = fma(vb, b, a[2 * c + 1])
+            }
+        }
+    }
+    for k in n / 8 * 8..n {
+        let (va, vb) = (at(x, k * 32), at(x, k * 32 + 8))
+        for c in 0..count {
+            let b = w[k * ws + c]
+            a[2 * c] = fma(va, b, a[2 * c])
+            a[2 * c + 1] = fma(vb, b, a[2 * c + 1])
+        }
+    }
+    for c in 0..count {
+        a[2 * c].store_slice(mut acc, c * 32)
+        a[2 * c + 1].store_slice(mut acc, c * 32 + 8)
+    }
+}
+
+@inline(never)
+fn five_16(x: [f32], w: [f32], n: u64, on: bool, mut acc: [f32]) -> () {
+    chains(x, w, n, on, 16, 5, mut acc[0..144])
+}
+
+@inline(never)
+fn six_16(x: [f32], w: [f32], n: u64, on: bool, mut acc: [f32]) -> () {
+    chains(x, w, n, on, 16, 6, mut acc[0..176])
+}
+
+@inline(never)
+fn five_32(x: [f32], w: [f32], n: u64, on: bool, mut acc: [f32]) -> () {
+    chains(x, w, n, on, 32, 5, mut acc[0..144])
+}
+
+@inline(never)
+fn six_32(x: [f32], w: [f32], n: u64, on: bool, mut acc: [f32]) -> () {
+    chains(x, w, n, on, 32, 6, mut acc[0..176])
+}
+
+@inline(never)
+fn five_64(x: [f32], w: [f32], n: u64, on: bool, mut acc: [f32]) -> () {
+    chains(x, w, n, on, 64, 5, mut acc[0..144])
+}
+
+@inline(never)
+fn six_64(x: [f32], w: [f32], n: u64, on: bool, mut acc: [f32]) -> () {
+    chains(x, w, n, on, 64, 6, mut acc[0..176])
+}
+
+@inline(always) @overflow(wrap)
+fn chains_wide(x: [f32], w: [f32], n: u64, on: bool, count: u64, mut acc: [f32]) -> () {
+    let a = [std.simd.f32x8.splat(0.0); 8]
+    if on {
+        for i in 0..4 * count { a[i] = at(acc, i * 8) }
+    }
+    for i in 0..n / 8 {
+        let inputs = x[i * 256..i * 256 + 256]
+        let weights = w[i * 128..i * 128 + 112 + count]
+        for k in 0..8 {
+            for c in 0..count {
+                let b = weights[k * 16 + c]
+                for l in 0..4 { a[4 * c + l] = fma(at(inputs, k * 32 + l * 8), b, a[4 * c + l]) }
+            }
+        }
+    }
+    for k in n / 8 * 8..n {
+        for c in 0..count {
+            let b = w[k * 16 + c]
+            for l in 0..4 { a[4 * c + l] = fma(at(x, k * 32 + l * 8), b, a[4 * c + l]) }
+        }
+    }
+    for i in 0..4 * count { a[i].store_slice(mut acc, i * 8) }
+}
+
+@inline(never)
+fn one_wide(x: [f32], w: [f32], n: u64, on: bool, mut acc: [f32]) -> () {
+    chains_wide(x, w, n, on, 1, mut acc[0..32])
+}
+
+@inline(never)
+fn two_wide(x: [f32], w: [f32], n: u64, on: bool, mut acc: [f32]) -> () {
+    chains_wide(x, w, n, on, 2, mut acc[0..64])
+}
+
+@inline(never)
+fn three_16(x: [f32], w: [f32], n: u64, on: bool, mut acc: [f32]) -> () {
+    chains(x, w, n, on, 16, 3, mut acc[0..80])
+}
+
+@inline(never)
+fn four_16(x: [f32], w: [f32], n: u64, on: bool, mut acc: [f32]) -> () {
+    chains(x, w, n, on, 16, 4, mut acc[0..112])
+}
+
+priv const NEAR: u64 = 256
+
+@overflow(wrap)
+fn wanted(mut acc: [f32], x: [f32], w: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let on = false
+    for (begin, end) in [(p[1], p[2]), (0, p[1]), (p[2], p[0])] {
+        let from = begin
+        while from < end {
+            let to = if p[3] > 2 { std.num.min(from + NEAR, end) } else { end }
+            let c = 0u64
+            while c < p[3] {
+                let left = p[3] - c
+                let weights = w[from * 16 + c..]
+                let y = x[from * 32..]
+                let z = x[from * 32 + 16..]
+                let o = c * 32
+                match left {
+                    1 => {
+                        one_wide(y, weights, to - from, on, mut acc[o..])
+                        c = c + 1
+                    },
+                    2 => {
+                        two_wide(y, weights, to - from, on, mut acc[o..])
+                        c = c + 2
+                    },
+                    3 => {
+                        three_16(y, weights, to - from, on, mut acc[o..])
+                        three_16(z, weights, to - from, on, mut acc[o + 16..])
+                        c = c + 3
+                    },
+                    4 => {
+                        four_16(y, weights, to - from, on, mut acc[o..])
+                        four_16(z, weights, to - from, on, mut acc[o + 16..])
+                        c = c + 4
+                    },
+                    6 => {
+                        six_16(y, weights, to - from, on, mut acc[o..])
+                        six_16(z, weights, to - from, on, mut acc[o + 16..])
+                        c = c + 6
+                    },
+                    _ => {
+                        five_16(y, weights, to - from, on, mut acc[o..])
+                        five_16(z, weights, to - from, on, mut acc[o + 16..])
+                        c = c + 5
+                    },
+                }
+            }
+            on = true
+            from = to
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn all_of(
+    mut acc: [f32],
+    x: [f32],
+    w: [f32],
+    ws: u64,
+    p: [u64],
+    five: fn([f32], [f32], u64, bool, mut [f32]) -> (),
+    six: fn([f32], [f32], u64, bool, mut [f32]) -> (),
+) -> () {
+    let panels = p[3]
+    for q in 0..p[4] * panels {
+        let on = false
+        for (from, to) in [(p[1], p[2]), (0, p[1]), (p[2], p[0])] {
+            if to == from { continue }
+            let weights = w[q / panels * p[6] + q % panels * p[5] + from * ws..]
+            for l in [0u64, 16] {
+                let inputs = x[from * 32 + l..]
+                five(inputs, weights, to - from, on, mut acc[q * 512 + l..])
+                five(inputs, weights[5..], to - from, on, mut acc[q * 512 + 160 + l..])
+                six(inputs, weights[10..], to - from, on, mut acc[q * 512 + 320 + l..])
+            }
+            on = true
+        }
+    }
+}
+
+fn all_16(mut acc: [f32], x: [f32], w: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    all_of(mut acc, x, w, 16, p, five_16, six_16)
+}
+
+fn all_32(mut acc: [f32], x: [f32], w: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    all_of(mut acc, x, w, 32, p, five_32, six_32)
+}
+
+fn all_64(mut acc: [f32], x: [f32], w: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    all_of(mut acc, x, w, 64, p, five_64, six_64)
+}
+
+pub fn products(
+    acc: u64,
+    x: u64,
+    w: u64,
+    ws: u64,
+    panel: u64,
+    panels: u64,
+    times: u64,
+    hop: u64,
+    o: Order,
+) -> ()
+    needs { witness.cpu.raw.Raw, Matrix, witness.cpu.arm.mac.Chip }
+{
+    if witness.cpu.native.is_arm() {
+        if witness.cpu.arm.mac.product(acc, x, w, ws, panel, panels, times, hop, o) { return }
+    }
+    by_vectors(acc, x, w, ws, panel, panels, times, hop, o)
+}
+
+pub fn by_vectors(
+    acc: u64,
+    x: u64,
+    w: u64,
+    ws: u64,
+    panel: u64,
+    panels: u64,
+    times: u64,
+    hop: u64,
+    o: Order,
+) -> ()
+    needs { witness.cpu.raw.Raw }
+{
+    let f = if ws == 16 {
+        witness.cpu.raw.Raw.entry(all_16, b"\0", witness.cpu.raw.NOTHING)
+    } else if ws == 32 {
+        witness.cpu.raw.Raw.entry(all_32, b"\0", witness.cpu.raw.NOTHING)
+    } else {
+        witness.cpu.raw.Raw.entry(all_64, b"\0", witness.cpu.raw.NOTHING)
+    }
+    let far = (times - 1) * hop + (panels - 1) * panel + (o.k - 1) * ws + 16
+    witness.cpu.raw.write(acc, times * panels * 512)
+        .read(x, o.k * 32)
+        .read(w, far)
+        .run(f, [o.k, o.start, o.main, panels, times, panel, hop])
+}
+
+pub fn product(acc: u64, x: u64, w: u64, ws: u64, panel: u64, panels: u64, o: Order) -> ()
+    needs { witness.cpu.raw.Raw, Matrix, witness.cpu.arm.mac.Chip }
+{
+    products(acc, x, w, ws, panel, panels, 1, 0, o)
+}
+
+pub fn columns(acc: u64, x: u64, w: u64, count: u64, o: Order) -> ()
+    needs { witness.cpu.raw.Raw, Matrix, witness.cpu.arm.mac.Chip }
+{
+    if unit() { product(acc, x, w, 16, 0, 1, o) } else { columns_by_vectors(acc, x, w, count, o) }
+}
+
+pub fn columns_by_vectors(acc: u64, x: u64, w: u64, count: u64, o: Order) -> ()
+    needs { witness.cpu.raw.Raw }
+{
+    witness.cpu.raw.write(acc, count * 32)
+        .read(x, o.k * 32)
+        .read(w, o.k * 16)
+        .run(witness.cpu.raw.Raw.entry(wanted, b"\0", witness.cpu.raw.NOTHING), [
+            o.k, o.start, o.main, count,
+        ])
+}

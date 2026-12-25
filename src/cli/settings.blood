@@ -1,0 +1,45 @@
+namespace witness.cli
+
+priv const SETTINGS: str =
+    "--exaggeration --cfg-weight --temperature --repetition-penalty --min-p --top-p"
+
+priv const LARGEST: f64 = 3.4028234663852886e38
+
+priv fn divides(x: f64) -> bool {
+    let y = x.to_f32().to_f64()
+    y.abs() <= LARGEST && y != 0.0 && (1.0 / x.to_f32()).to_f64().abs() <= LARGEST
+}
+
+priv fn wrong_setting(s: witness.speech.settings.Settings) -> str {
+    if !(s.exaggeration.to_f32().to_f64().abs() <= LARGEST) {
+        return "--exaggeration has to be a number, usually from 0.25 to 2"
+    }
+    if !(s.cfg_weight >= 0.0 && s.cfg_weight.to_f32().to_f64() <= LARGEST) {
+        return "--cfg-weight has to be 0 (no guidance) or more, usually up to 1"
+    }
+    if !divides(s.temperature) {
+        return "--temperature must not be 0, usually it is from 0.05 to 5. For the most likely token each time use --top-p 0"
+    }
+    if !(s.repetition_penalty > 0.0 && divides(s.repetition_penalty)) {
+        return "--repetition-penalty has to be above 0, usually from 1 (none) to 2"
+    }
+    if !(s.min_p >= 0.0 && s.min_p <= 1.0) { return "--min-p has to be from 0 (off) to 1" }
+    if !(s.top_p >= 0.0 && s.top_p <= 1.0) { return "--top-p has to be from 0 to 1 (off)" }
+    ""
+}
+
+priv fn take_setting(mut s: witness.speech.settings.Settings, name: str, value: str) -> bool
+    fails { std.Malformed }
+{
+    if !SETTINGS.split(" ").contains(name) { return false }
+    let x = std.num.parse_f64(value)?
+    match name {
+        "--exaggeration" => { s.exaggeration = x },
+        "--cfg-weight" => { s.cfg_weight = x },
+        "--temperature" => { s.temperature = x },
+        "--repetition-penalty" => { s.repetition_penalty = x },
+        "--min-p" => { s.min_p = x },
+        _ => { s.top_p = x },
+    }
+    true
+}

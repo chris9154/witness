@@ -1,0 +1,72 @@
+namespace metal_standin
+
+const OTHER: u64 = 1
+const DEVICE: u64 = 2
+const ALL: u64 = 3
+const BUFFER: u64 = 4
+const LIBRARY: u64 = 5
+const FUNCTION: u64 = 6
+const PIPELINE: u64 = 7
+const COMMANDS: u64 = 8
+const ENCODER: u64 = 9
+const TEXT: u64 = 10
+const KIND: u64 = 0
+const AT: u64 = 8
+const BYTES: u64 = 16
+const COUNT: u64 = 24
+const BEGAN: u64 = 32
+const ENDED: u64 = 40
+const MODULE: u64 = 48
+const FAILS: u64 = 48
+const LABEL_OF: u64 = 8
+const ENTRIES: u64 = 8
+const NAME: u64 = 56
+const LONGEST: u64 = 63
+
+fn named(kind: u64, name: u64, most: u64) -> u64 needs { Host } {
+    let t = room(NAME + LONGEST + 1)
+    w64(t, kind)
+    let n = std.num.min(most, LONGEST)
+    for i in 0..n {
+        let c = std.ffi.Ptr.read_at(std.ffi.Ptr.from_raw<u8>(name), i)
+        if c == 0 { break }
+        w8(t + NAME + i, c)
+    }
+    t
+}
+
+fn thing(kind: u64) -> u64 needs { Host } {
+    let t = room(NAME + LONGEST + 1)
+    w64(t, kind)
+    t
+}
+
+fn like(kind: u64, other: u64) -> u64 needs { Host } { named(kind, other + NAME, LONGEST) }
+
+const ENTRY_NEXT: u64 = 0
+const ENTRY_KEY: u64 = 8
+const ENTRY_VALUE: u64 = 16
+
+fn entry(dictionary: u64, key: u64) -> u64 needs { Host } {
+    let at = r64(dictionary + ENTRIES)
+    while at != 0 && Sys.strcmp(r64(at + ENTRY_KEY) + NAME, key + NAME) != 0 {
+        at = r64(at + ENTRY_NEXT)
+    }
+    at
+}
+
+fn put_entry(dictionary: u64, value: u64, key: u64) -> () needs { Host } {
+    let at = entry(dictionary, key)
+    if at == 0 {
+        at = room(24)
+        w64(at + ENTRY_NEXT, r64(dictionary + ENTRIES))
+        w64(at + ENTRY_KEY, key)
+        w64(dictionary + ENTRIES, at)
+    }
+    w64(at + ENTRY_VALUE, value)
+}
+
+fn value_for(dictionary: u64, key: u64) -> u64 needs { Host } {
+    let at = entry(dictionary, key)
+    if at == 0 { 0 } else { r64(at + ENTRY_VALUE) }
+}

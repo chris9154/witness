@@ -1,0 +1,67 @@
+namespace vulkan_standin
+
+const FREED_IN_USE: u64 = 1
+const CHANGED_IN_USE: u64 = 2
+const OUT_OF_BOUNDS: u64 = 3
+const TOKEN_OUT_OF_ORDER: u64 = 4
+const GROUP_COUNT: u64 = 5
+const MISSING_BARRIER: u64 = 6
+const MALFORMED: u64 = 7
+const NOT_ENABLED: u64 = 8
+const SUBGROUP_SIZE: u64 = 9
+const FREED_TWICE: u64 = 10
+
+fn line_to(k: u64, s: str) -> () needs { Host } {
+    let fd = get(k)
+    if fd == 0 { return () }
+    let b = std.bytes.of_str(s)
+    let _ = Sys.write(fd.to_i32() - 1, b.view_of(), size(b.len()))
+}
+
+fn note(what: str, n: u64) -> () needs { Host } {
+    let t = std.perf.now_ns()
+    let part = "${t % 1000000000 / 1000 + 1000000}"
+    line_to(LOG, "${t / 1000000000}.${part[1..7]} ${Sys.getpid()} ${what} ${n}\n")
+}
+
+fn wrong(fault: u64) -> () needs { Host } { note("wrong", fault) }
+
+fn taped() -> bool needs { std.Unsafe } { get(TAPE) != 0 }
+
+fn tape(s: str) -> () needs { Host } { line_to(TAPE, s) }
+
+const HEX: str = "0123456789abcdef"
+
+fn digits(from: u64, n: u64) -> str needs { std.Unsafe } {
+    let hex = std.bytes.of_str(HEX)
+    let b = std.bytes.Bytes.with_capacity(2 * n)
+    for i in 0..n {
+        let v = r8(from + i).to_u64()
+        b.push_byte(hex[v >> 4])
+        b.push_byte(hex[v & 15])
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+@overflow(wrap)
+fn mixed(h: u64, v: u64) -> u64 { (h ^ v) * 1099511628211 }
+
+fn hash(at: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let h: u64 = 14695981039346656037
+    let i: u64 = 0
+    while i + 8 <= n {
+        h = mixed(h, r64(at + i))
+        h = h ^ h >> 29
+        i = i + 8
+    }
+    while i < n {
+        h = mixed(h, r8(at + i).to_u64())
+        i = i + 1
+    }
+    h
+}
+
+fn mix_into_work(v: u64) -> () needs { std.Unsafe } {
+    let h = mixed(get(WORK_HASH), v)
+    set(WORK_HASH, h ^ h >> 31)
+}

@@ -1,0 +1,388 @@
+namespace witness.kernels
+
+fn mac_check_sums(
+    mut k: Kernel,
+    x: Ptr,
+    b: V,
+    blocks: V,
+    inputs: i32,
+    line: (mut Kernel, V, V) -> Ptr,
+) -> Vec<Square> {
+    let at = mac_at(mut k)
+    let rows = [
+        k.skip(x, k.times(b, inputs * 16)),
+        k.skip(x, k.times(k.add(b, blocks), inputs * 16)),
+    ]
+    let column = k.add(k.times(k.shr(at.column, k.i(2)), 64), k.and(at.column, k.i(3)))
+    let sums = [k.square_empty() for _ in 0u32..8]
+    let none = k.f(-0.0)
+    for m in sums {
+        for n in 0u32..2 { k.square_put(m, n, none) }
+    }
+    k.loop_to(k.i(0), k.i(16), 1) { k, c =>
+        let a = [k.square_zeros() for _ in 0u32..8]
+        k.loop_to(k.i(0), k.i(inputs), 256) { k, i =>
+            let v: Vec<Square> = []
+            let w: Vec<Square> = []
+            for u in 0i32..2 {
+                let first = k.plus(i, u * 128)
+                let from = k.add(k.times(k.add(k.add(first, k.times(c, 4)), column), 16), at.row)
+                for t in 0..4 {
+                    let m = k.square_empty()
+                    for e in 0u32..2 {
+                        k.square_put(
+                            m,
+                            e,
+                            k.at(k.skip_bytes(rows[t / 2], (t % 2) * 32 + e.to_u64() * 64), from),
+                        )
+                    }
+                    v.push(m)
+                }
+                let p = line(mut k, first, c)
+                for o in 0..2 {
+                    let m = k.square_empty()
+                    let two = k.to(F32.by(2), k.at_many(k.skip_bytes(p, o * 32), at.column, 2))
+                    mac_fill(mut k, m, two)
+                    w.push(m)
+                }
+            }
+            for u in 0..2 {
+                for t in 0..4 {
+                    for o in 0..2 { k.square_add(a[t * 2 + o], v[u * 4 + t], w[u * 2 + o]) }
+                }
+            }
+        }
+        for j in 0..8 {
+            for n in 0u32..2 {
+                k.square_put(sums[j], n, k.add(k.square_get(sums[j], n), k.square_get(a[j], n)))
+            }
+        }
+    }
+    sums
+}
+
+fn mac_check_input(mut k: Kernel, first: V, c: V) -> V {
+    let r = mac_at(mut k).row
+    k.add(k.add(first, k.times(k.shr(r, k.i(2)), 64)), k.add(k.times(c, 4), k.and(r, k.i(3))))
+}
+
+fn mac_check_each(mut k: Kernel, sums: Vec<Square>, then: (mut Kernel, i32, V, V, V) -> ()) -> () {
+    let at = mac_at(mut k)
+    for t in 0i32..4 {
+        for o in 0i32..2 {
+            let v = mac_two(mut k, sums[(t * 2 + o).to_u64()])
+            then(mut k, t / 2, k.plus(at.row, t % 2 * 8), k.plus(at.column, o * 8), v)
+        }
+    }
+}
+
+fn mac_check_qkv(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let (layer, x, q, kv, rope) = (k.table(F32), k.table(F32), k.arg(F32), k.arg(F32), k.table(F32))
+    let (cap, start, count, blocks) = (k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let (b, h, team) = (k.group_x(), k.group_y(), k.team())
+    k.leave_if(k.either(k.ge(b, blocks), k.ge(team, k.i(12))))
+    let w = k.skip(layer, k.plus(k.add(k.times(h, 196608), k.times(team, 16)), T3_NORMS))
+    let sums = mac_check_sums(mut k, x, b, blocks, 1024) { k, first, c =>
+        k.skip(w, k.times(mac_check_input(mut k, first, c), 192))
+    }
+    mac_check_each(mut k, sums) { k, row, t, o, two =>
+        let pair = k.shr(k.add(k.times(team, 16), o), k.i(1))
+        let d = k.div(pair, k.i(3))
+        let kind = k.sub(pair, k.times(d, 3))
+        let i = k.add(k.times(b, 16), t)
+        let there = k.lt(i, count)
+        let pos = k.add(start, i)
+        let (v, u) = (k.part(two, 0), k.part(two, 1))
+        let turn = k.at_many(rope, k.times(k.add(k.times(k.pick(there, pos, start), 32), d), 2), 2)
+        let turned = mac_t3_rotated(mut k, v, u, turn)
+        let none = k.f(0.0)
+        k.when_else(k.eq(kind, k.i(0)), { k =>
+            let to = k.skip(
+                q,
+                k.add(
+                    k.times(
+                        k.add(
+                            k.add(k.times(k.add(b, k.times(blocks, row)), 1024), k.times(h, 64)), d
+                        ),
+                        16,
+                    ),
+                    t,
+                ),
+            )
+            k.put(to, k.i(0), k.pick(there, turned.0, none))
+            k.put(to, k.i(512), k.pick(there, turned.1, none))
+        }) { k =>
+            k.when(there) { k =>
+                let is_key = k.eq(kind, k.i(1))
+                let to = k.skip(
+                    kv,
+                    k.add(
+                        mac_t3_keys(mut k, cap, h, k.i(row)),
+                        k.add(k.pick(is_key, k.i(0), k.times(cap, 64)), k.add(k.times(pos, 64), d)),
+                    ),
+                )
+                k.put(to, k.i(0), k.pick(is_key, turned.0, v))
+                k.put(to, k.i(32), k.pick(is_key, turned.1, u))
+            }
+        }
+    }
+    k.done()
+}
+
+fn mac_check_attention(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (out, q, kv) = (k.arg(F32), k.table(F32), k.table(F32))
+    let (cap, start, count, blocks) = (k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let none = k.i(0)
+    k.leave_if(k.ne(k.team(), none))
+    let (at, h) = (mac_at(mut k), k.group_y())
+    let b = k.shr(k.group_x(), k.i(1))
+    let half = k.times(k.and(k.group_x(), k.i(1)), 8)
+    let (row, i0) = dc_place(mut k, b, blocks)
+    let i = k.add(i0, half)
+    let pos = k.add(start, i)
+    let n = k.min(k.sub(count, i), k.i(8))
+    let from = k.add(k.times(k.add(k.times(b, 1024), k.times(h, 64)), 16), half)
+    let c16 = k.i(16)
+    let a = [k.square_zeros() for _ in 0u32..8]
+    k.when(k.gt(n, none)) { k =>
+        let length = k.add(pos, n)
+        let mine = k.pick(k.lt(at.row, n), k.add(pos, at.row), k.i(-1))
+        let (queries, keys, values) = (
+            k.skip(q, from),
+            k.skip(kv, mac_t3_keys(mut k, cap, h, row)),
+            k.skip(kv, mac_t3_values(mut k, cap, h, row)),
+        )
+        let x = [k.square_at(k.skip_bytes(queries, d * 512), none, c16, true) for d in 0..8]
+        let (top, total) = mac_check_top(mut k, x, keys, length, mine)
+        mac_check_values(mut k, a, x, keys, values, length, mine, top, total)
+    }
+    let to = k.skip(out, from)
+    for d in 0..8 { k.square_store(a[d], k.skip_bytes(to, d * 512), none, c16, true) }
+    k.done()
+}
+
+fn mac_check_scores(mut k: Kernel, x: Vec<Square>, keys: Ptr, t: V, mine: V) -> Vec<V> {
+    let (none, c64, column) = (k.i(0), k.i(64), mac_at(mut k).column)
+    let s = [k.square_zeros() for _ in 0u32..4]
+    let line = k.skip(keys, k.times(t, 64))
+    for d in 0..8 {
+        let y = [k.square_at(k.skip_bytes(line, j * 2048 + d * 32), none, c64, true) for j in 0..4]
+        for j in 0..4 { k.square_add(s[j], x[d], y[j]) }
+    }
+    let out: Vec<V> = []
+    for j in 0i32..4 {
+        for e in 0i32..2 {
+            out.push(k.pick(
+                k.gt(k.plus(k.add(t, column), j * 8 + e), mine),
+                t3_least(mut k),
+                k.square_get(s[j.to_u64()], e.to_u32()),
+            ))
+        }
+    }
+    out
+}
+
+fn mac_check_add(can: Can, name: str, inputs: i32, inner: i32, from: i32) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let (layer, given, x) = (k.table(F32), k.table(F32), k.arg(F32))
+    let (b, g, team) = (k.group_x(), k.group_y(), k.team())
+    let blocks = k.shr(k.groups_x(), k.i(1))
+    k.leave_if(k.either(k.ge(b, blocks), k.ge(team, k.i(8))))
+    let tile = k.shr(g, k.i(1))
+    let w = k.skip(layer, k.plus(k.add(k.times(k.and(g, k.i(1)), 128), k.times(team, 16)), from))
+    let bits = if inner == 64 { 6 } else { 7 }
+    let sums = mac_check_sums(mut k, given, b, blocks, inputs) { k, first, c =>
+        let n = mac_check_input(mut k, first, c)
+        k.skip(
+            w,
+            k.times(
+                k.add(
+                    k.times(k.add(k.times(k.shr(n, k.i(bits)), 4), tile), inner),
+                    k.and(n, k.i(inner - 1)),
+                ),
+                256,
+            ),
+        )
+    }
+    let to = k.skip(x, k.add(k.times(g, 128), k.times(team, 16)))
+    mac_check_each(mut k, sums) { k, row, t, o, v =>
+        let i = k.add(k.times(k.add(k.times(k.add(b, k.times(blocks, row)), 16), t), T3_DIM), o)
+        k.put(to, i, k.add(k.at_many(to, i, 2), v))
+    }
+    k.done()
+}
+
+fn mac_check_expand(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let (layer, x, hidden) = (k.table(F32), k.table(F32), k.arg(F32))
+    let (b, slice, team) = (k.group_x(), k.group_y(), k.team())
+    let blocks = k.shr(k.groups_x(), k.i(1))
+    k.leave_if(k.ge(b, blocks))
+    let w = k.skip(
+        layer, k.plus(k.add(k.times(slice, 262144), k.times(team, 16)), T3_NORMS + T3_QKV + T3_OUT)
+    )
+    let sums = mac_check_sums(mut k, x, b, blocks, 1024) { k, first, c =>
+        k.skip(w, k.times(mac_check_input(mut k, first, c), 256))
+    }
+    let column = mac_at(mut k).column
+    mac_check_each(mut k, sums) { k, row, t, o, two =>
+        let v = [k.part(two, e) for e in 0u32..2]
+        let up = [k.other32(e, 8) for e in v]
+        k.when(k.lt(column, k.i(4))) { k =>
+            let unit = k.add(k.times(k.shr(k.add(k.times(team, 16), o), k.i(3)), 4), column)
+            let to = k.skip(
+                hidden,
+                k.add(
+                    k.times(
+                        k.add(
+                            k.add(
+                                k.times(k.add(b, k.times(blocks, row)), 4096), k.times(slice, 128)
+                            ),
+                            unit,
+                        ),
+                        16,
+                    ),
+                    t,
+                ),
+            )
+            for e in 0..2 {
+                let y = k.mul(k.silu(v[e]), up[e])
+                k.put(to, k.i(e.to_i32() * 16), y)
+            }
+        }
+    }
+    k.done()
+}
+
+fn mac_check_logits(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let (tiles, tail, x, logits) = (k.table(F32), k.table(F32), k.table(F32), k.arg(F32))
+    let (step, count, blocks) = (k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let (b, g, team, lane) = (k.group_x(), k.group_y(), k.team(), k.lane())
+    k.when_else(k.lt(g, k.i(64)), { k =>
+        k.when(k.both(k.lt(b, blocks), k.lt(team, k.i(8)))) { k =>
+            let own = k.add(k.times(k.and(g, k.i(1)), 128), k.times(team, 16))
+            let w = k.skip(tiles, k.add(k.times(k.shr(g, k.i(1)), 262144), own))
+            let sums = mac_check_sums(mut k, x, b, blocks, 1024) { k, first, c =>
+                k.skip(w, k.times(mac_check_input(mut k, first, c), 256))
+            }
+            mac_check_each(mut k, sums) { k, row, t, o, v =>
+                let i = k.add(k.times(b, 16), t)
+                k.when(k.lt(i, count)) { k =>
+                    k.put(
+                        dc_line(mut k, logits, k.add(step, i), k.i(row)),
+                        k.add(k.add(k.times(g, 128), k.times(team, 16)), o),
+                        v,
+                    )
+                }
+            }
+        }
+    }) { k =>
+        k.when(k.eq(team, k.i(0))) { k =>
+            let (o, t) = (k.shr(lane, k.i(4)), k.and(lane, k.i(15)))
+            let (row, i0) = dc_place(mut k, b, blocks)
+            let given = k.skip(x, k.add(k.times(b, 16384), t))
+            let s = k.var(k.f(-0.0))
+            k.loop_to(k.i(0), k.i(16), 1) { k, c =>
+                let a = k.var(k.f(0.0))
+                k.loop_to(k.i(0), k.i(16), 1) { k, run =>
+                    for u in 0i32..4 {
+                        let n = k.plus(t3_input(mut k, c, run), u)
+                        k.set(
+                            a,
+                            k.fma(
+                                k.at(tail, k.add(k.times(n, 2), o)),
+                                k.at(given, k.times(n, 16)),
+                                k.get(a),
+                            ),
+                        )
+                    }
+                }
+                k.set(s, k.add(k.get(s), k.get(a)))
+            }
+            let i = k.add(i0, t)
+            k.when(k.lt(i, count)) { k =>
+                k.put(dc_line(mut k, logits, k.add(step, i), row), k.plus(o, 8192), k.get(s))
+            }
+        }
+    }
+    k.done()
+}
+
+priv fn mac_check_top(mut k: Kernel, x: Vec<Square>, keys: Ptr, length: V, mine: V) -> (V, V) {
+    let none = k.i(0)
+    let least = t3_least(mut k)
+    let high = k.var(least)
+    k.loop_to(none, length, 32) { k, t =>
+        for v in mac_check_scores(mut k, x, keys, t, mine) { k.set(high, k.max(k.get(high), v)) }
+    }
+    let top = k.get(high)
+    for bit in [1u32, 8] {
+        let o = k.other32(top, bit)
+        top = k.max(top, o)
+    }
+    let part = [k.var(k.f(0.0)) for _ in 0..8]
+    k.loop_to(none, length, 32) { k, t =>
+        let scores = mac_check_scores(mut k, x, keys, t, mine)
+        let e = mac_exps(mut k, [k.sub(v, top) for v in scores])
+        for j in 0..8 { k.set(part[j], k.add(k.get(part[j]), e[j])) }
+    }
+    let s = [
+        k.add(
+            k.add(k.get(part[e]), k.get(part[4 + e])),
+            k.add(k.get(part[2 + e]), k.get(part[6 + e])),
+        )
+        for e in 0..2
+    ]
+    for bit in [8u32, 1] {
+        for e in 0..2 {
+            let o = k.other32(s[e], bit)
+            s[e] = k.add(s[e], o)
+        }
+    }
+    (top, k.add(s[0], s[1]))
+}
+
+priv fn mac_check_values(
+    mut k: Kernel,
+    a: Vec<Square>,
+    x: Vec<Square>,
+    keys: Ptr,
+    values: Ptr,
+    length: V,
+    mine: V,
+    top: V,
+    total: V,
+) -> () {
+    let (none, c64, at) = (k.i(0), k.i(64), mac_at(mut k))
+    k.loop_to(none, length, 32) { k, t =>
+        let scores = mac_check_scores(mut k, x, keys, t, mine)
+        let e = mac_exps(mut k, [k.sub(v, top) for v in scores])
+        for j in 0i32..4 {
+            let first = k.plus(t, j * 8)
+            if j > 0 { k.quit_if(k.ge(first, length)) }
+            let w = k.square_empty()
+            for n in 0u32..2 {
+                k.square_put(
+                    w,
+                    n,
+                    k.pick(
+                        k.lt(mine, none),
+                        k.f(0.0),
+                        k.own_div(e[j.to_u64() * 2 + n.to_u64()], total),
+                    ),
+                )
+            }
+            let line = k.skip(values, k.times(first, 64))
+            let y = [k.square_at(k.skip_bytes(line, d * 32), none, c64) for d in 0..8]
+            k.when(k.ge(k.add(first, at.row), length)) { k =>
+                for m in y {
+                    for n in 0u32..2 { k.square_put(m, n, k.f(0.0)) }
+                }
+            }
+            for d in 0..8 { k.square_add(a[d], w, y[d]) }
+        }
+    }
+}

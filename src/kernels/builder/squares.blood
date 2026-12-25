@@ -1,0 +1,125 @@
+namespace witness.kernels
+
+@derive(Copy)
+pub struct Square { id: u32, t: Type }
+
+priv fn Kernel.square_type(mut k: Kernel, t: Type) -> u32 {
+    if !k.can.is_metal { k.bad("a matrix of 8 x 8, which only Apple's GPUs multiply") }
+    if !t.is_float() || t.n != 1 { k.bad("a matrix of ${t.name()}") }
+    let of = k.type_id(t)
+    let (near, eight) = (k.u(SCOPE_SUBGROUP).ids[0], k.u(8).ids[0])
+    let any = k.u(0).ids[0]
+    k.made_once("square ${of}") { k =>
+        let i = k.id()
+        put_op(mut k.words.globals, OP_TYPE_COOPERATIVE_MATRIX_KHR, [
+            i, of, near, eight, eight, any,
+        ])
+        i
+    }
+}
+
+priv fn Kernel.square(mut k: Kernel, t: Type) -> Square {
+    let of = k.square_type(t)
+    let p = k.pointer_to(STORAGE_CLASS_FUNCTION, of)
+    let i = k.id()
+    put_op(mut k.words.locals, OP_VARIABLE, [p, i, STORAGE_CLASS_FUNCTION])
+    Square { id: i, t: t }
+}
+
+priv fn Kernel.square_op(mut k: Kernel, t: Type, op: u32, args: [u32]) -> u32 {
+    let of = k.square_type(t)
+    let i = k.id()
+    k.operations = k.operations + 1
+    let all: Vec<u32> = [of, i]
+    for a in args { all.push(a) }
+    put_op(mut k.words.body, op, all)
+    i
+}
+
+pub fn Kernel.square_zeros(mut k: Kernel) -> Square {
+    let m = k.square(F32)
+    let none = k.f(0.0).ids[0]
+    let v = k.square_op(F32, OP_COMPOSITE_CONSTRUCT, [none])
+    put_op(mut k.words.body, OP_STORE, [m.id, v])
+    m
+}
+
+pub fn Kernel.square_empty(mut k: Kernel, t: Type = F32) -> Square { k.square(t) }
+
+priv fn Kernel.square_place(mut k: Kernel, p: Ptr, i: V) -> u32 {
+    if p.shared { return k.shared_pointer_at(p, k.index_u32(i), 0) }
+    let offset = k.times(k.index_u32(i), p.t.bytes().to_i32())
+    if p.fixed {
+        k.marked_pointer_at(p.id, offset.ids[0], p.t, DECORATION_NON_WRITABLE)
+    } else {
+        k.pointer_at(p.id, offset.ids[0], p.t)
+    }
+}
+
+pub fn Kernel.square_at(mut k: Kernel, p: Ptr, i: V, apart: V, turned: bool = false) -> Square {
+    let from = k.square_place(p, i)
+    let m = k.square(p.t)
+    let way = k.u(if turned { 1 } else { 0 }).ids[0]
+    let v = k.square_op(p.t, OP_COOPERATIVE_MATRIX_LOAD_KHR, [from, way, k.index_u32(apart).ids[0]])
+    put_op(mut k.words.body, OP_STORE, [m.id, v])
+    m
+}
+
+pub fn Kernel.square_store(
+    mut k: Kernel,
+    m: Square,
+    p: Ptr,
+    i: V,
+    apart: V,
+    turned: bool = false,
+) -> () {
+    if p.fixed || p.t != m.t {
+        k.bad("a matrix of ${m.t.name()} where ${p.t.name()} is, or into a table")
+        return ()
+    }
+    let to = k.square_place(p, i)
+    let way = k.u(if turned { 1 } else { 0 }).ids[0]
+    let v = k.square_op(m.t, OP_LOAD, [m.id])
+    put_op(mut k.words.body, OP_COOPERATIVE_MATRIX_STORE_KHR, [
+        to,
+        v,
+        way,
+        k.index_u32(apart).ids[0],
+    ])
+}
+
+pub fn Kernel.square_add(mut k: Kernel, acc: Square, a: Square, b: Square) -> () {
+    let (x, y, z) = (
+        k.square_op(a.t, OP_LOAD, [a.id]),
+        k.square_op(b.t, OP_LOAD, [b.id]),
+        k.square_op(acc.t, OP_LOAD, [acc.id]),
+    )
+    let v = k.square_op(acc.t, OP_COOPERATIVE_MATRIX_MUL_ADD_KHR, [x, y, z])
+    put_op(mut k.words.body, OP_STORE, [acc.id, v])
+}
+
+pub fn Kernel.square_copy(mut k: Kernel, to: Square, from: Square) -> () {
+    if to.t != from.t { k.bad("square_copy of ${from.t.name()} to ${to.t.name()}") }
+    let v = k.square_op(from.t, OP_LOAD, [from.id])
+    put_op(mut k.words.body, OP_STORE, [to.id, v])
+}
+
+priv fn Kernel.square_part(mut k: Kernel, m: Square, n: u32) -> u32 {
+    let of = k.type_id(m.t)
+    let to = k.pointer_to(STORAGE_CLASS_FUNCTION, of)
+    let which = k.u(n).ids[0]
+    let i = k.id()
+    put_op(mut k.words.body, OP_ACCESS_CHAIN, [to, i, m.id, which])
+    i
+}
+
+pub fn Kernel.square_get(mut k: Kernel, m: Square, n: u32) -> V {
+    let p = k.square_part(m, n)
+    scalar(k.emit(m.t, OP_LOAD, [p]), m.t)
+}
+
+pub fn Kernel.square_put(mut k: Kernel, m: Square, n: u32, v: V) -> () {
+    k.expect_same_type("square_put", v, V { t: m.t, ..v })
+    let p = k.square_part(m, n)
+    put_op(mut k.words.body, OP_STORE, [p, v.ids[0]])
+}

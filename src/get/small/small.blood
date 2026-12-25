@@ -1,0 +1,157 @@
+namespace witness.get.small
+
+const DAMP: f64 = 0.01
+const GUIDED: f32 = 0.03
+const FREE: f32 = 0.01
+const START: u64 = 6561
+const SPEAKER: u64 = 256
+pub const GPT: str = "gpt2 strips 64x32, head 8"
+pub const LLAMA: str = "strips 64x32, 4 bits, head 8"
+
+pub const V3: str = "4445444 4445444 4445444 4445445 4445445 4445555 4448555 5555555 4445555 4448555 4445555 5555555 5558555 5558555 5558558 5558558 5558558 5555558 5558558 5558558 5555558 5558558 5555558 5558558 5558558 5558558 5558558 5555558 4445558 5555558"
+pub const ENGLISH: str = "4445444 4448445 4445555 4445555 4445555 4445555 5558555 5558555 5558555 5558555 5555555 5558555 5558558 5558558 5558558 5558888 5558888 5558888 5558888 5558888 5558888 8888888 5558888 5558888 8888888 5558888 5558888 8888888 5555558 5555888"
+
+pub const TURBO: str = "444444 444444 444544 444544 444855 444855 555855 555555 555855 555885 555885 555888 555885 555888 555888 555888 555888 555888 555888 555588 555888 555888 555588 555588"
+pub const NANO: str =
+    "555555 555555 555555 555555 555555 555855 555885 555888 888888 888888 888888 888888"
+
+fn stop(msg: str) -> witness.get.file.Failed { witness.get.file.stop(msg) }
+
+struct Row { line: witness.get.fit.Line, x: Vec<f32>, counts: u64, by: f32 }
+
+struct Rows {
+    lines: Vec<witness.get.fit.Line>,
+    seen: Vec<witness.get.fit.Seen>,
+    x: witness.get.fit.Field,
+}
+
+fn together(rows: Vec<Row>, dims: u64) -> Rows {
+    let blocks = 0u64
+    let lines: Vec<witness.get.fit.Line> = []
+    for r in rows {
+        let l = r.line
+        l.block = blocks
+        blocks += l.blocks()
+        lines.push(l)
+    }
+    let x = witness.get.fit.field(dims, blocks)
+    let seen: Vec<witness.get.fit.Seen> = []
+    for i in 0..rows.len() {
+        for t in 0..lines[i].n {
+            x.put(lines[i].block * 16 + t, rows[i].x.view_of()[t * dims..(t + 1) * dims])
+            if t >= rows[i].counts {
+                seen.push(witness.get.fit.Seen {
+                    position: lines[i].block * 16 + t,
+                    by: rows[i].by,
+                })
+            }
+        }
+    }
+    Rows { lines: lines, seen: seen, x: x }
+}
+
+fn rows_of(s: witness.get.file.Safe, name: str, least: u64, dims: u64) -> Vec<f32>
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let (rows, columns) = s.matrix_shape(name)?
+    if rows < least || columns != dims {
+        fail stop(
+            "${name} of ${s.path} has the shape [${rows},${columns}] and should have at least [${least},${dims}]",
+        )
+    }
+    s.f32(name)?
+}
+
+fn row(n: u64, after: u64, x: Vec<f32>, counts: u64, by: f32) -> Row {
+    Row {
+        line: witness.get.fit.Line { block: 0, n: n, after: after },
+        x: x.clone(),
+        counts: counts,
+        by: by,
+    }
+}
+
+fn add(mut to: Vec<f32>, a: [f32], b: [f32]) -> () {
+    for i in 0..a.len() { to.push(a[i] + b[i]) }
+}
+
+fn of(table: Vec<f32>, dims: u64, i: u64) -> [f32] { table.view_of()[i * dims..(i + 1) * dims] }
+
+fn rounding(x: witness.get.fit.Field, seen: Vec<witness.get.fit.Seen>) -> Vec<f32>
+    needs { std.tasks.Tasks }
+{
+    let h = witness.get.fit.sums(x, seen)
+    witness.get.fit.corrections(h, x.dims / 64, DAMP)
+}
+
+fn turns(mut out: Vec<u8>, parts: Vec<Vec<u8>>, strips: u64) -> () {
+    for i in 0..strips {
+        for p in parts {
+            let n = p.len() / strips
+            for b in p.view_of()[i * n..(i + 1) * n] { out.push(b) }
+        }
+    }
+}
+
+fn bytes_of(mut out: Vec<u8>, x: [f32]) -> () {
+    for v in x {
+        let b = std.f32.to_bits(v)
+        for k in 0u32..4 { out.push((b >> (8 * k) & 255).to_u8()) }
+    }
+}
+
+fn bits_of(table: str) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for w in table.trim().split(" ") {
+        if !w.is_empty() { out.push([(b - 48).to_u64() for b in std.bytes.of_str(w)]) }
+    }
+    out
+}
+
+fn begin(mut o: witness.get.file.Out, format: str, bits: Vec<Vec<u64>>) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    o.begin("t3.small.format", "u8", [format.len()])
+    o.put_u8(std.bytes.of_str(format))?
+    let all: Vec<u8> = []
+    for l in bits {
+        for b in l { all.push(b.to_u8()) }
+    }
+    o.begin("t3.small.bits", "u8", [bits.len(), bits[0].len()])
+    o.put_u8(all)?
+}
+
+fn done(mut o: witness.get.file.Out, i: u64, all: Vec<u8>) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    o.begin("t3.small.${i}", "u8", [all.len()])
+    o.put_u8(all)?
+}
+
+pub fn told(name: str, size: str) -> str {
+    "${size} of that are ${name}: the same model with 4 to 8 bits a weight, which a processor reads faster. This computer has to calculate it, and says after the first layer how long that takes"
+}
+
+struct Watch { began: u64, said: u64, of: u64 }
+
+fn watch(layers: u64) -> Watch needs { std.sys.Clock } {
+    let t = std.sys.Clock.now()
+    Watch { began: t, said: t, of: layers }
+}
+
+fn Watch.look(mut w: Watch, made: u64) -> () needs { std.sys.Clock, std.sys.Stdio } {
+    let t = std.sys.Clock.now()
+    if made < w.of && (made == 1 || t - w.said > 10000000000) {
+        std.sys.Stdio.eprintln(
+            "  layer ${made} of ${w.of}, about ${((t - w.began) / made * (w.of - made) + 999999999) / 1000000000} seconds more",
+        )
+        w.said = t
+    }
+}
+
+fn matrix(w: [f32], k: u64, up: Vec<f32>, bits: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    witness.get.fit.strips(w, k, up, bits)
+}

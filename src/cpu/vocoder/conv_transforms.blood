@@ -1,0 +1,320 @@
+namespace witness.cpu.vocoder.conv_blocks
+
+@derive(Copy)
+struct Cf { x: simd<f32, 8>, y: simd<f32, 8> }
+
+@inline(always)
+fn sum(a: Cf, b: Cf) -> Cf { Cf { x: a.x + b.x, y: a.y + b.y } }
+
+@inline(always)
+fn less(a: Cf, b: Cf) -> Cf { Cf { x: a.x - b.x, y: a.y - b.y } }
+
+@inline(always)
+fn times_complex(a: Cf, x: f32, y: f32) -> Cf {
+    Cf { x: fma(a.x, c(x), (a.y * c(y)).neg()), y: fma(a.x, c(y), a.y * c(x)) }
+}
+
+struct Four { a: Cf, b: Cf, c: Cf, d: Cf }
+
+@inline(always)
+fn four_points(back: bool, a: Cf, b: Cf, e: Cf, d: Cf) -> Four {
+    let (s, t, u, v) = (sum(a, e), less(a, e), sum(b, d), less(b, d))
+    let w = if back { Cf { x: v.y.neg(), y: v.x } } else { Cf { x: v.y, y: v.x.neg() } }
+    Four { a: sum(s, u), b: sum(t, w), c: less(s, u), d: less(t, w) }
+}
+
+priv const COS: [f32; 9] = [
+    1.0, 0.98078528, 0.92387953, 0.83146961, 0.70710678, 0.55557023, 0.38268343, 0.19509032, 0.0
+]
+
+@inline(always) @overflow(wrap)
+fn cos(n: u64) -> f32 {
+    let m = n % 32
+    if m <= 8 {
+        COS[m]
+    } else if m <= 16 {
+        -COS[16 - m]
+    } else if m <= 24 {
+        -COS[m - 16]
+    } else {
+        COS[32 - m]
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn sin(n: u64) -> f32 { cos(n + 24) }
+
+@inline(always)
+fn times_root(back: bool, f: Four, n: u64) -> Four {
+    let (s, t, u) = (sin(2 * n), sin(4 * n), sin(6 * n))
+    Four {
+        a: f.a,
+        b: times_complex(f.b, cos(2 * n), if back { s } else { -s }),
+        c: times_complex(f.c, cos(4 * n), if back { t } else { -t }),
+        d: times_complex(f.d, cos(6 * n), if back { u } else { -u }),
+    }
+}
+
+struct Sixteen { p: Four, q: Four, r: Four, s: Four }
+
+@inline(always)
+fn sixteen_points(back: bool, z: Sixteen) -> Sixteen {
+    let p = four_points(back, z.p.a, z.p.b, z.p.c, z.p.d)
+    let q = times_root(back, four_points(back, z.q.a, z.q.b, z.q.c, z.q.d), 1)
+    let r = times_root(back, four_points(back, z.r.a, z.r.b, z.r.c, z.r.d), 2)
+    let s = times_root(back, four_points(back, z.s.a, z.s.b, z.s.c, z.s.d), 3)
+    Sixteen {
+        p: four_points(back, p.a, q.a, r.a, s.a),
+        q: four_points(back, p.b, q.b, r.b, s.b),
+        r: four_points(back, p.c, q.c, r.c, s.c),
+        s: four_points(back, p.d, q.d, r.d, s.d),
+    }
+}
+
+fn seen_3(mut out: [f32], x: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    seen_by(mut out, x, 30, p)
+}
+
+fn seen_7(mut out: [f32], x: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    seen_by(mut out, x, 26, p)
+}
+
+fn seen_11(mut out: [f32], x: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    seen_by(mut out, x, 22, p)
+}
+
+@inline(always) @overflow(wrap)
+fn seen_by(mut out: [f32], x: [f32], m: u64, p: [u64]) -> () {
+    let inputs = p[0]
+    let (xs, seen, apart) = (p[1], p[2], p[3])
+    for i in 0..inputs {
+        let row: [f32; 1024] = [0.0; 1024]
+        let from = x[i * xs..i * xs + seen]
+        let t = 0u64
+        while t + 8 <= seen {
+            at(from, t).store_slice(mut row, t)
+            t = t + 8
+        }
+        while t < seen {
+            row[t] = from[t]
+            t = t + 1
+        }
+        let v: [f32; 1032] = [0.0; 1032]
+        if apart == 1 {
+            for g in 0..8 {
+                for j in 0..8 {
+                    four_blocks(
+                        mut v[j * 128 + g * 4..j * 128 + g * 4 + 100],
+                        row[g * 4 * m + j * 4..g * 4 * m + j * 4 + 3 * m + 4],
+                        m,
+                    )
+                }
+            }
+        } else if apart == 3 {
+            for j in 0..32 { threes(mut v[j * 32..j * 32 + 40], row[j * 3..], m) }
+        } else {
+            for j in 0..32 { fives(mut v[j * 32..j * 32 + 40], row[j * 5..], m) }
+        }
+        for l in 0..4 {
+            transform_blocks(
+                mut out[i * NUMBERS_OF_AN_INPUT + l * 8..i * NUMBERS_OF_AN_INPUT + l * 8 + 1480],
+                v[l * 8..l * 8 + 1000],
+            )
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn threes(mut out: [f32], x: [f32], m: u64) -> () requires out.len() == 40 {
+    for q in 0..10 { std.simd.f32x4.load_slice(x, q * m * 3).store_slice(mut out, q * 3) }
+}
+
+@inline(always) @overflow(wrap)
+fn fives(mut out: [f32], x: [f32], m: u64) -> () requires out.len() == 40 {
+    for q in 0..6 { at(x, q * m * 5).store_slice(mut out, q * 5) }
+}
+
+@inline(always) @overflow(wrap)
+fn four_blocks(mut out: [f32], x: [f32], m: u64) -> ()
+    requires out.len() == 100 && x.len() == 3 * m + 4
+{
+    let v: [[f32; 4]; 4] = [[0.0; 4]; 4]
+    for r in 0..4 { v[r] = std.simd.f32x4.load_slice(x, r * m).to_array() }
+    for i in 0..4 {
+        std.simd.f32x4.from_array([v[0][i], v[1][i], v[2][i], v[3][i]]).store_slice(mut out, i * 32)
+    }
+}
+
+@inline(always)
+fn real_and_imaginary(v: [f32], n: u64) -> Cf requires v.len() == 1000 && n < 16 {
+    Cf { x: at(v, 64 * n), y: at(v, 64 * n + 32) }
+}
+
+@overflow(wrap)
+fn transform_blocks(mut out: [f32], v: [f32]) -> () requires out.len() == 1480 && v.len() == 1000 {
+    let z = sixteen_points(false, Sixteen {
+        p: Four {
+            a: real_and_imaginary(v, 0),
+            b: real_and_imaginary(v, 4),
+            c: real_and_imaginary(v, 8),
+            d: real_and_imaginary(v, 12),
+        },
+        q: Four {
+            a: real_and_imaginary(v, 1),
+            b: real_and_imaginary(v, 5),
+            c: real_and_imaginary(v, 9),
+            d: real_and_imaginary(v, 13),
+        },
+        r: Four {
+            a: real_and_imaginary(v, 2),
+            b: real_and_imaginary(v, 6),
+            c: real_and_imaginary(v, 10),
+            d: real_and_imaginary(v, 14),
+        },
+        s: Four {
+            a: real_and_imaginary(v, 3),
+            b: real_and_imaginary(v, 7),
+            c: real_and_imaginary(v, 11),
+            d: real_and_imaginary(v, 15),
+        },
+    })
+    let two = c(2.0)
+    (two * (z.p.a.x + z.p.a.y)).store_slice(mut out, 0)
+    (two * (z.p.a.x - z.p.a.y)).store_slice(mut out, 32)
+    split_pairs(mut out, 1, z.q.a, z.s.d)
+    split_pairs(mut out, 2, z.r.a, z.r.d)
+    split_pairs(mut out, 3, z.s.a, z.q.d)
+    split_pairs(mut out, 4, z.p.b, z.p.d)
+    split_pairs(mut out, 5, z.q.b, z.s.c)
+    split_pairs(mut out, 6, z.r.b, z.r.c)
+    split_pairs(mut out, 7, z.s.b, z.q.c)
+    store_products(mut out, 8, Cf { x: two * z.p.c.x, y: c(-2.0) * z.p.c.y })
+}
+
+@inline(always) @overflow(wrap)
+fn split_pairs(mut out: [f32], f: u64, z: Cf, y: Cf) -> ()
+    requires out.len() == 1480 && f < 8 && f > 0
+{
+    let b = Cf { x: y.x, y: y.y.neg() }
+    let (s, q) = (sum(z, b), less(z, b))
+    let t = times_complex(q, sin(f), cos(f))
+    store_products(mut out, f, less(s, t))
+    let u = sum(s, t)
+    store_products(mut out, 16 - f, Cf { x: u.x, y: u.y.neg() })
+}
+
+@inline(always) @overflow(wrap)
+fn store_products(mut out: [f32], f: u64, v: Cf) -> ()
+    requires out.len() == 1480 && f < 16 && f > 0
+{
+    let q = 96 * f - 32
+    (v.x + v.y).store_slice(mut out, q)
+    v.y.store_slice(mut out, q + 32)
+    v.x.store_slice(mut out, q + 64)
+}
+
+@inline(always) @overflow(wrap)
+fn transform_taps(mut out: [f32], w: [f32], inputs: u64, half: u64) -> () {
+    let width = 2 * half + 1
+    for i in 0..inputs {
+        for l in [0u64, 8] {
+            tap_spectrum(
+                mut out[i * NUMBERS_OF_TAPS + l..i * NUMBERS_OF_TAPS + l + 744],
+                w[i * width * 16 + l..i * width * 16 + l + width * 16 - 8],
+                half,
+            )
+        }
+    }
+}
+
+struct Six {
+    a: simd<f32, 8>,
+    b: simd<f32, 8>,
+    c: simd<f32, 8>,
+    d: simd<f32, 8>,
+    e: simd<f32, 8>,
+    f: simd<f32, 8>,
+}
+
+@inline(always) @overflow(wrap)
+fn tap_spectrum(mut out: [f32], h: [f32], half: u64) -> () requires out.len() == 744 {
+    let k = c(0.015625)
+    let none = c(0.0)
+    let far = 32 * half
+    let (a1, b1) = (at(h, 16 * half + 16), at(h, 16 * half - 16))
+    let (s2, d2, s3, d3) = if half >= 3 {
+        let (a, b, e, g) = (
+            at(h, 16 * half + 32),
+            at(h, 16 * half - 32),
+            at(h, 16 * half + 48),
+            at(h, 16 * half - 48),
+        )
+        ((a + b) * k, (a - b) * k, (e + g) * k, (e - g) * k)
+    } else {
+        (none, none, none, none)
+    }
+    let (s4, d4, s5, d5) = if half >= 5 {
+        let (a, b, e, g) = (at(h, far - 16), at(h, 16), at(h, far), at(h, 0))
+        ((a + b) * k, (a - b) * k, (e + g) * k, (e - g) * k)
+    } else {
+        (none, none, none, none)
+    }
+    let s = Six { a: at(h, 16 * half) * k, b: (a1 + b1) * k, c: s2, d: s3, e: s4, f: s5 }
+    let d = Six { a: none, b: (a1 - b1) * k, c: d2, d: d3, e: d4, f: d5 }
+    let (even, odd) = (s.a + s.c + s.e, s.b + s.d + s.f)
+    (even + odd).store_slice(mut out, 0)
+    (even - odd).store_slice(mut out, 16)
+    for f in 1..9 {
+        let w = TAP_WAVES[10 * f - 10..10 * f]
+        let (e, o, u, v) = (s.a, s.b * c(w[0]), none, d.b * c(w[5]))
+        if half >= 3 {
+            e = fma(s.c, c(w[1]), e)
+            u = d.c * c(w[6])
+            o = fma(s.d, c(w[2]), o)
+            v = fma(d.d, c(w[7]), v)
+        }
+        if half >= 5 {
+            e = fma(s.e, c(w[3]), e)
+            u = fma(d.e, c(w[8]), u)
+            o = fma(s.f, c(w[4]), o)
+            v = fma(d.f, c(w[9]), v)
+        }
+        tap_products(mut out[48 * f - 16..48 * f + 24], Cf { x: e + o, y: v + u })
+        if f < 8 { tap_products(mut out[752 - 48 * f..792 - 48 * f], Cf { x: e - o, y: v - u }) }
+    }
+}
+
+priv const TAP_WAVES: [f32; 80] = [
+    0.98078528, 0.92387953, 0.83146961, 0.70710678, 0.55557023, 0.19509032, 0.38268343, 0.55557023,
+    0.70710678, 0.83146961, 0.92387953, 0.70710678, 0.38268343, 0.0, -0.38268343, 0.38268343,
+    0.70710678, 0.92387953, 1.0, 0.92387953, 0.83146961, 0.38268343, -0.19509032, -0.70710678,
+    -0.98078528, 0.55557023, 0.92387953, 0.98078528, 0.70710678, 0.19509032, 0.70710678, 0.0,
+    -0.70710678, -1.0, -0.70710678, 0.70710678, 1.0, 0.70710678, 0.0, -0.70710678, 0.55557023,
+    -0.38268343, -0.98078528, -0.70710678, 0.19509032, 0.83146961, 0.92387953, 0.19509032,
+    -0.70710678, -0.98078528, 0.38268343, -0.70710678, -0.92387953, 0.0, 0.92387953, 0.92387953,
+    0.70710678, -0.38268343, -1.0, -0.38268343, 0.19509032, -0.92387953, -0.55557023, 0.70710678,
+    0.83146961, 0.98078528, 0.38268343, -0.83146961, -0.70710678, 0.55557023, 0.0, -1.0, 0.0, 1.0,
+    0.0, 1.0, 0.0, -1.0, 0.0, 1.0,
+]
+
+@inline(always)
+fn tap_products(mut out: [f32], v: Cf) -> () requires out.len() == 40 {
+    v.x.store_slice(mut out, 0)
+    (v.x + v.y).store_slice(mut out, 16)
+    (v.y - v.x).store_slice(mut out, 32)
+}
+
+fn taps_3(mut out: [f32], w: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let inputs = p[0]
+    transform_taps(mut out, w, inputs, 1)
+}
+
+fn taps_7(mut out: [f32], w: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let inputs = p[0]
+    transform_taps(mut out, w, inputs, 3)
+}
+
+fn taps_11(mut out: [f32], w: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let inputs = p[0]
+    transform_taps(mut out, w, inputs, 5)
+}

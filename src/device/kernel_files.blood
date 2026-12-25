@@ -1,0 +1,73 @@
+namespace witness.device.guard
+
+priv const MOST_MANIFEST_BYTES: u64 = 65536
+priv const MOST_LINKS: u64 = 32
+priv const MOST_KERNEL_BYTES: u64 = 67108864
+
+pub struct Kernels { pub dir: str, pub manifest: str }
+
+pub fn kernels_dir() -> str needs { witness.os.Machine } {
+    let named = witness.os.Machine.env("WITNESS_KERNELS")
+    let program = witness.os.Machine.program()
+    if !named.is_empty() || !witness.os.from_root(program) {
+        named
+    } else {
+        "${std.path.parent(program) ?? ""}/kernels"
+    }
+}
+
+pub fn behind_links(path: str) -> str needs { witness.os.Libc } {
+    let at = path.clone()
+    for _ in 0..MOST_LINKS {
+        let .Some(target) = witness.os.Libc.readlink(at) else { break }
+        at = if target.starts_with("/") {
+            target
+        } else {
+            "${std.path.parent(at) ?? "."}/${target}"
+        }
+    }
+    at
+}
+
+pub fn kernels_in(dir: str) -> Kernels needs { witness.os.Machine } fails { witness.os.Refused } {
+    if dir.is_empty() {
+        fail witness.os.Refused {
+            why: "Cannot tell where this program is. Name the folder of its kernels in WITNESS_KERNELS",
+            code: witness.os.WRONG_KERNELS,
+        }
+    }
+    let .Some(content) = witness.os.Machine.read("${dir}/MANIFEST", MOST_MANIFEST_BYTES) else {
+        fail witness.os.Refused {
+            why: "No finished kernels in ${dir}. Build them with tools/build.sh, or name their folder in WITNESS_KERNELS",
+            code: witness.os.NOT_HERE,
+        }
+    }
+    let manifest = content.into_str_lossy()
+    if !manifest.starts_with("witness-kernels ${witness.kernels.stamp.KERNELS}\n") {
+        fail witness.os.Refused {
+            why: "The kernels in ${dir} are not the ones this program was built with. Run tools/build.sh",
+            code: witness.os.WRONG_KERNELS,
+        }
+    }
+    Kernels { dir: dir.clone(), manifest }
+}
+
+pub fn kernel_file(k: Kernels, file: str) -> std.bytes.Bytes
+    needs { witness.os.Machine }
+    fails { witness.os.Refused }
+{
+    let path = "${k.dir}/${file}"
+    let .Some(content) = witness.os.Machine.read(path, MOST_KERNEL_BYTES) else {
+        fail witness.os.Refused {
+            why: "Cannot read ${path}. Run tools/build.sh",
+            code: witness.os.WRONG_KERNELS,
+        }
+    }
+    if !k.manifest.contains("\n${sha256_hex(content.view_of())}  ${file}\n") {
+        fail witness.os.Refused {
+            why: "${path} is not the file that was built. Run tools/build.sh",
+            code: witness.os.WRONG_KERNELS,
+        }
+    }
+    content
+}

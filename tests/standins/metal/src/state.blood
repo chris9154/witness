@@ -1,0 +1,96 @@
+namespace metal_standin
+
+const SECONDS: u64 = 0
+const TAPE: u64 = 1
+const TOKENS: u64 = 2
+const EXTRA_TOKENS: u64 = 3
+const LAUNCH_US: u64 = 4
+const HAS_DRAFT: u64 = 5
+const BUSY_UNTIL: u64 = 6
+const LAST_RESIDENT: u64 = 7
+const LOCK: u64 = 8
+const SELECTORS_COUNT: u64 = 9
+const SELECTORS: u64 = 10
+const OPEN_COMMANDS: u64 = 11
+const THE_DEVICE: u64 = 12
+const SOUNDS: u64 = 13
+const NOT_YET: u64 = 14
+const LIBRARIES_ASKED: u64 = 15
+const COMMITTED: u64 = 16
+const FAILING_COMMIT: u64 = 17
+const WORKING_SET_MIB: u64 = 18
+const TABLES: u64 = 19
+
+fn get(k: u64) -> u64 needs { Host } { r64(Sys.state() + 8 * k) }
+
+fn set(k: u64, v: u64) -> () needs { Host } { w64(Sys.state() + 8 * k, v) }
+
+fn add(k: u64) -> u64 needs { Host } {
+    let v = get(k) + 1
+    set(k, v)
+    v
+}
+
+const CLOCK_MONOTONIC: i32 = 6
+
+fn now() -> u64 needs { Host } {
+    let t = 0u64
+    if std.os.target() is .MacOs { t = Sys.clock(CLOCK_MONOTONIC) }
+    t
+}
+
+fn number(s: str) -> i64 { std.num.parse_i64(s.trim()) ?? 0 }
+
+fn setting(name: std.ffi.CStr) -> u64 needs { Host } {
+    std.num.max(number(text_at(Sys.getenv(name))), 0).to_u64()
+}
+
+fn among(name: std.ffi.CStr, step: i64) -> bool needs { Host } {
+    let list = Sys.getenv(name)
+    if list == 0 { return false }
+    for v in text_at(list).split(",") {
+        if !v.is_empty() && number(v) == step { return true }
+    }
+    false
+}
+
+fn put(fd: i32, text: [u8]) -> () needs { Host } { let _ = Sys.write(fd, text, size(text.len())) }
+
+fn taped() -> bool needs { Host } { get(TAPE) != 0 }
+
+fn tape(text: [u8]) -> () needs { Host } {
+    if taped() { put((get(TAPE) - 1).to_i32(), text) }
+}
+
+fn line(text: str) -> () needs { Host } { tape(std.bytes.of_str("${text}\n")) }
+
+const APPEND: i32 = 0x209
+const TRUNCATE: i32 = 0x601
+
+fn unknown(what: str) -> () needs { Host } {
+    let to = Sys.getenv(c"STANDIN_UNKNOWN_CALLS")
+    let fd = if to == 0 { 2 } else { Sys.open(to, APPEND, 420) }
+    put(
+        if fd < 0 { 2 } else { fd },
+        std.bytes.of_str("tests/standins/metal does not know ${what}\n"),
+    )
+    Sys.quit(97)
+}
+
+@export("standin_begin")
+pub fn on_load() -> () {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            let to = Sys.getenv(c"STANDIN_TAPE")
+            if to != 0 {
+                set(TAPE, (Sys.open(to, TRUNCATE, 420) + 1).to_u64())
+                line("device metal")
+            }
+            set(TOKENS, setting(c"STANDIN_TOKENS"))
+            set(EXTRA_TOKENS, setting(c"STANDIN_EXTRA_TOKENS"))
+            set(LAUNCH_US, setting(c"STANDIN_LAUNCH_US"))
+            set(FAILING_COMMIT, setting(c"STANDIN_FAIL_AT_COMMIT"))
+            set(WORKING_SET_MIB, setting(c"STANDIN_WORKING_SET_MIB"))
+        }
+    }
+}

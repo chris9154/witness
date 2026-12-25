@@ -1,0 +1,322 @@
+namespace witness.kernels
+
+fn mac_flow(name: str, can: Can) -> Option<Program> {
+    match name {
+        "linear_res" => .Some(mac_linear_res(can)),
+        "linear_gelu" => .Some(mac_linear_gelu(can)),
+        "linear_act" => .Some(mac_linear_act(can)),
+        "qkv" => .Some(mac_qkv(can, name, 256, false)),
+        "qkv_bias" => .Some(mac_qkv(can, name, 512, true)),
+        "conv3" => .Some(mac_conv3(can)),
+        "conv1_res" => .Some(mac_conv1_res(can)),
+        "lookahead" => .Some(mac_encoder_conv(can, name, 4, false)),
+        "conv3_res" => .Some(mac_encoder_conv(can, name, 3, false)),
+        "upsample" => .Some(mac_encoder_conv(can, name, 5, true)),
+        "project_step" => .Some(mac_project_step(can)),
+        "mean_step" => .Some(mac_mean_step(can)),
+        "attention16" => .Some(mac_attention_rows(can, name, false)),
+        "attention_rel16" => .Some(mac_attention_rows(can, name, true)),
+        "attention8" => .Some(mac_attention_stream(can, name, false, false)),
+        "attention_rel8" => .Some(mac_attention_stream(can, name, false, true)),
+        "attention4" => .Some(mac_attention_stream(can, name, true, false)),
+        "attention_rel4" => .Some(mac_attention_stream(can, name, true, true)),
+        _ => .None,
+    }
+}
+
+priv fn mac_columns(mut k: Kernel, y: Ptr, tile: V, channels: V, column: V) -> Ptr {
+    k.skip(y, k.times(k.add(k.mul(tile, channels), column), 32))
+}
+
+priv fn mac_spot(mut k: Kernel, at: MacAt) -> V { k.add(k.times(at.row, 32), at.column) }
+
+priv fn mac_on(mut k: Kernel, p: Ptr, c: i32, f: i32) -> Ptr {
+    k.skip_bytes(p, (c * 32 + f).to_u64() * 4)
+}
+
+priv fn mac_bias(mut k: Kernel, b: Ptr, at: MacAt, column: V, c: i32) -> V {
+    let v = k.at(k.skip_bytes(k.skip(b, column), c.to_u64() * 4), at.row)
+    k.vec([v, v])
+}
+
+priv fn mac_both(mut k: Kernel, x: f32) -> V {
+    let v = k.f(x)
+    k.vec([v, v])
+}
+
+priv fn mac_linear_res(can: Can) -> Program {
+    let k = Kernel.new(can, "linear_res", 32)
+    let (y, x, w, b, r) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (inputs, y_channels) = (k.arg_i32(), k.arg_i32())
+    let (column, tile, n, at) =
+        (k.times(k.group_x(), 16), k.group_y(), k.times(k.groups_x(), 16), mac_at(mut k))
+    let a = mac_linear(mut k, k.skip(x, k.times(k.mul(tile, inputs), 32)), w, inputs, column)
+    let (to, rest) =
+        (mac_columns(mut k, y, tile, y_channels, column), mac_columns(mut k, r, tile, n, column))
+    mac_each(mut k, a) { k, c, f, v =>
+        let i = mac_spot(mut k, at)
+        let o = mac_bias(mut k, b, at, column, c)
+        k.put(
+            mac_on(mut k, to, c, f),
+            i,
+            k.add(k.add(v, o), k.at_many(mac_on(mut k, rest, c, f), i, 2)),
+        )
+    }
+    k.done()
+}
+
+priv fn mac_linear_gelu(can: Can) -> Program {
+    let k = Kernel.new(can, "linear_gelu", 32)
+    let (y, x, w, b) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let inputs = k.arg_i32()
+    let (column, tile, n, at) =
+        (k.times(k.group_x(), 16), k.group_y(), k.times(k.groups_x(), 16), mac_at(mut k))
+    let a = mac_linear(mut k, k.skip(x, k.times(k.mul(tile, inputs), 32)), w, inputs, column)
+    let to = mac_columns(mut k, y, tile, n, column)
+    mac_each(mut k, a) { k, c, f, v =>
+        let s = k.add(v, mac_bias(mut k, b, at, column, c))
+        let g = mac_gelus(mut k, [k.part(s, 0), k.part(s, 1)])
+        k.put(mac_on(mut k, to, c, f), mac_spot(mut k, at), k.vec([g[0], g[1]]))
+    }
+    k.done()
+}
+
+priv fn mac_linear_act(can: Can) -> Program {
+    let k = Kernel.new(can, "linear_act", 32)
+    let (y, x, w, b) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (inputs, act, rows) = (k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let (column, tile, n, at) =
+        (k.times(k.group_x(), 16), k.group_y(), k.times(k.groups_x(), 16), mac_at(mut k))
+    let a = mac_linear(mut k, k.skip(x, k.times(k.mul(tile, inputs), 32)), w, inputs, column)
+    let to = mac_columns(mut k, y, tile, n, column)
+    mac_each(mut k, a) { k, c, f, both =>
+        for e in 0u32..2 {
+            let v = k.var(k.part(both, e))
+            k.when(k.is_there(b)) { k =>
+                k.set(v, k.add(k.get(v), k.at(k.skip(b, column), k.plus(at.row, c))))
+            }
+            k.when(k.eq(act, k.i(1))) { k => k.set(v, k.mish(k.get(v))) }
+            k.when(k.eq(act, k.i(2))) { k => k.set(v, k.silu(k.get(v))) }
+            let frame = k.plus(at.column, f + e.to_i32())
+            k.when_else(k.eq(rows, k.i(0)), { k =>
+                k.put(to, k.add(k.times(k.plus(at.row, c), 32), frame), k.get(v))
+            }) { k =>
+                let row = k.add(k.times(tile, 32), frame)
+                k.when(k.lt(row, rows)) { k =>
+                    k.put(k.skip(y, column), k.add(k.mul(row, n), k.plus(at.row, c)), k.get(v))
+                }
+            }
+        }
+    }
+    k.done()
+}
+
+priv fn mac_qkv(can: Can, name: str, inputs: i32, bias: bool) -> Program {
+    let k = Kernel.new(can, name, 32)
+    let (q, keys, v, x, w) = (k.arg(F32), k.arg(F32), k.arg(F32), k.table(F32), k.table(F32))
+    let b: Option<Ptr> = if bias { .Some(k.table(F32)) } else { .None }
+    let tiles = k.arg_i32()
+    let first = if bias { k.i(0) } else { k.arg_i32() }
+    let (which, column, row, at) = (
+        k.shr(k.group_x(), k.i(5)),
+        k.times(k.and(k.group_x(), k.i(31)), 16),
+        k.group_y(),
+        mac_at(mut k),
+    )
+    let own = k.sub(tiles, first)
+    let batch = k.div(row, own)
+    let tile = k.add(first, k.sub(row, k.mul(batch, own)))
+    let a = mac_linear(
+        mut k,
+        k.skip(x, k.times(row, inputs * 32)),
+        k.skip(w, k.times(which, 512 * inputs)),
+        k.i(inputs),
+        column,
+    )
+    let place = k.times(
+        k.add(k.mul(k.add(k.times(batch, 8), k.shr(column, k.i(6))), tiles), tile), 2048
+    )
+    let inside = k.and(column, k.i(63))
+    let looks = k.lt(which, k.i(2))
+    let turned = k.skip(k.pick_at(k.eq(which, k.i(0)), q, keys), k.add(place, k.times(inside, 32)))
+    let straight = k.skip(v, k.add(place, inside))
+    let scale = mac_both(mut k, 0.35355339059327373)
+    mac_each(mut k, a) { k, c, f, both =>
+        let s = if b is .Some(b) {
+            k.add(both, mac_bias(mut k, b, at, k.add(k.times(which, 512), column), c))
+        } else {
+            both
+        }
+        k.when_else(looks, { k =>
+            k.put(
+                mac_on(mut k, turned, c, f),
+                mac_spot(mut k, at),
+                if bias { s } else { k.mul(s, scale) },
+            )
+        }) { k =>
+            let i = k.add(k.times(at.column, 64), at.row)
+            for e in 0u32..2 {
+                k.put(
+                    k.skip_bytes(straight, ((f + e.to_i32()) * 64 + c).to_u64() * 4),
+                    i,
+                    k.part(s, e),
+                )
+            }
+        }
+    }
+    k.done()
+}
+
+priv fn mac_conv3(can: Can) -> Program {
+    let k = Kernel.new(can, "conv3", 32)
+    let (y, x, w, b) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (inputs, x_channels, y_channels, frames, tiles) =
+        (k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let before = k.table(F32)
+    let (column, row, at) = (k.times(k.group_x(), 16), k.group_y(), mac_at(mut k))
+    let second = k.pick(k.ge(row, tiles), tiles, k.i(0))
+    let a = mac_conv(
+        mut k,
+        k.skip(x, k.times(k.mul(second, x_channels), 32)),
+        x_channels,
+        w,
+        3,
+        inputs,
+        column,
+        k.sub(row, second),
+        frames,
+        2,
+        false,
+        .Some(before),
+    )
+    let to = mac_columns(mut k, y, row, y_channels, column)
+    mac_each(mut k, a) { k, c, f, v =>
+        let o = mac_bias(mut k, b, at, column, c)
+        k.put(mac_on(mut k, to, c, f), mac_spot(mut k, at), k.add(v, o))
+    }
+    k.done()
+}
+
+priv fn mac_conv1_res(can: Can) -> Program {
+    let k = Kernel.new(can, "conv1_res", 32)
+    let (y, x, w, b, h) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (inputs, frames, tiles) = (k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let (column, row, at, c256) = (k.times(k.group_x(), 16), k.group_y(), mac_at(mut k), k.i(256))
+    let second = k.pick(k.ge(row, tiles), tiles, k.i(0))
+    let a = mac_conv(
+        mut k,
+        k.skip(x, k.times(k.mul(second, inputs), 32)),
+        inputs,
+        w,
+        1,
+        inputs,
+        column,
+        k.sub(row, second),
+        frames,
+        0,
+    )
+    let (to, rest) =
+        (mac_columns(mut k, y, row, c256, column), mac_columns(mut k, h, row, c256, column))
+    mac_each(mut k, a) { k, c, f, v =>
+        let i = mac_spot(mut k, at)
+        let o = mac_bias(mut k, b, at, column, c)
+        k.put(
+            mac_on(mut k, to, c, f),
+            i,
+            k.add(k.at_many(mac_on(mut k, rest, c, f), i, 2), k.add(v, o)),
+        )
+    }
+    k.done()
+}
+
+priv fn mac_encoder_conv(can: Can, name: str, width: i32, twice: bool) -> Program {
+    let k = Kernel.new(can, name, 32)
+    let (y, x, w, b) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let r: Option<Ptr> = if width == 3 { .Some(k.table(F32)) } else { .None }
+    let frames = k.arg_i32()
+    let (column, tile, at, c512) = (k.times(k.group_x(), 16), k.group_y(), mac_at(mut k), k.i(512))
+    let a = mac_conv(
+        mut k,
+        x,
+        c512,
+        w,
+        width,
+        c512,
+        column,
+        tile,
+        frames,
+        if width == 4 { 0 } else { width - 1 },
+        twice,
+    )
+    let to = mac_columns(mut k, y, tile, c512, column)
+    mac_each(mut k, a) { k, c, f, v =>
+        let i = mac_spot(mut k, at)
+        let s = k.add(v, mac_bias(mut k, b, at, column, c))
+        if width == 4 {
+            let two = [voc_leaky(mut k, k.part(s, e), k.f(0.01)) for e in 0u32..2]
+            s = k.vec(two)
+        }
+        if r is .Some(r) {
+            s = k.add(
+                s, k.at_many(mac_on(mut k, mac_columns(mut k, r, tile, c512, column), c, f), i, 2)
+            )
+        }
+        k.put(mac_on(mut k, to, c, f), i, s)
+    }
+    k.done()
+}
+
+priv fn mac_project_step(can: Can) -> Program {
+    let k = Kernel.new(can, "project_step", 32)
+    let (x, h, w, b, dts) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (step, frames, tiles) = (k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let d = k.arg(F32)
+    let (column, tile, at, c256) = (k.times(k.group_x(), 16), k.group_y(), mac_at(mut k), k.i(256))
+    let dt = {
+        let v = k.at(dts, step)
+        k.vec([v, v])
+    }
+    let one = mac_conv(mut k, h, c256, w, 1, c256, column, tile, frames, 0)
+    let other = mac_conv(
+        mut k, k.skip(h, k.times(tiles, 256 * 32)), c256, w, 1, c256, column, tile, frames, 0
+    )
+    let to = mac_columns(mut k, x, tile, k.i(320), column)
+    let also = k.skip(to, k.times(tiles, 320 * 32))
+    let shown = mac_columns(mut k, d, tile, k.i(80), column)
+    mac_each(mut k, one) { k, c, f, v =>
+        let o = mac_bias(mut k, b, at, column, c)
+        let u = mac_two(mut k, other.m[(c / 2 + f / 8).to_u64()])
+        let g = k.sub(
+            k.mul(mac_both(mut k, 1.7), k.add(v, o)), k.mul(mac_both(mut k, 0.7), k.add(u, o))
+        )
+        let i = mac_spot(mut k, at)
+        let s = k.add(k.at_many(mac_on(mut k, to, c, f), i, 2), k.mul(dt, g))
+        k.put(mac_on(mut k, to, c, f), i, s)
+        k.put(mac_on(mut k, also, c, f), i, s)
+        k.when(k.is_there(d)) { k => k.put(mac_on(mut k, shown, c, f), i, g) }
+    }
+    k.done()
+}
+
+priv fn mac_mean_step(can: Can) -> Program {
+    let k = Kernel.new(can, "mean_step", 32)
+    let (x, h, w, b) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let dt = {
+        let v = k.arg_f32()
+        k.vec([v, v])
+    }
+    let frames = k.arg_i32()
+    let (column, tile, at, c256) = (k.times(k.group_x(), 16), k.group_y(), mac_at(mut k), k.i(256))
+    let a = mac_conv(mut k, h, c256, w, 1, c256, column, tile, frames, 0)
+    let to = mac_columns(mut k, x, tile, k.i(320), column)
+    mac_each(mut k, a) { k, c, f, v =>
+        let i = mac_spot(mut k, at)
+        let o = mac_bias(mut k, b, at, column, c)
+        k.put(
+            mac_on(mut k, to, c, f),
+            i,
+            k.add(k.at_many(mac_on(mut k, to, c, f), i, 2), k.mul(dt, k.add(v, o))),
+        )
+    }
+    k.done()
+}

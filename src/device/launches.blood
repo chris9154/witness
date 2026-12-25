@@ -1,0 +1,201 @@
+namespace witness.device
+
+pub fn Device.load_kernels(d: Device, name: str) -> Module needs { Drivers } fails { Error } {
+    match d.kind {
+        .Vulkan => d.vulkan[0].load_kernels(name)?,
+        .Metal => d.metal[0].load_kernels(name)?,
+        .Cpu => witness.cpu.load_kernels(name)?,
+    }
+}
+
+pub fn Device.quick(d: Device, m: Module) -> Module {
+    if d.kind == .Cpu { witness.cpu.quick(m) } else { m }
+}
+
+pub fn Kind.has_kernels(k: Kind, name: str) -> () needs { Drivers } fails { Error } {
+    match k {
+        .Vulkan => (),
+        .Metal => { let _ = witness.metal.code(witness.metal.kernels()?, name)? },
+        .Cpu => { let _ = witness.cpu.load_kernels(name)? },
+    }
+}
+
+pub fn Device.function(d: Device, m: Module, name: str) -> Function
+    needs { Drivers }
+    fails { Error }
+{
+    match d.kind {
+        .Vulkan => d.vulkan[0].function(m, name)?,
+        .Metal => d.metal[0].function(m, name)?,
+        .Cpu => d.cpu[0].function(m, name)?,
+    }
+}
+
+pub fn Device.launch(d: Device, f: Function, groups: Dim3, group_size: Dim3, args: [u8]) -> ()
+    needs { Drivers }
+    fails { Error }
+{
+    match d.kind {
+        .Vulkan => d.vulkan[0].launch(f, groups, group_size, args)?,
+        .Metal => d.metal[0].launch(f, groups, group_size, 0, args)?,
+        .Cpu => d.cpu[0].launch(f, groups, group_size, args)?,
+    }
+}
+
+pub fn Device.launch_with(
+    d: Device,
+    f: Function,
+    groups: Dim3,
+    group_size: Dim3,
+    shared: u64,
+    args: [u8],
+) -> ()
+    needs { Drivers }
+    fails { Error }
+{
+    match d.kind {
+        .Metal => d.metal[0].launch(f, groups, group_size, shared, args)?,
+        .Cpu | .Vulkan => d.launch(f, groups, group_size, args)?,
+    }
+}
+
+pub fn Device.slower(d: Device, times: u64) -> () {
+    match d.kind {
+        .Metal => d.metal[0].slower(times),
+        .Vulkan => d.vulkan[0].slower(times),
+        .Cpu => (),
+    }
+}
+
+pub fn Kind.pairs(k: Kind) -> bool needs { witness.cpu.arm.mac.Chip } {
+    k == .Cpu && !witness.cpu.has_matrix_unit()
+}
+
+pub fn Device.on_side(d: Device, side: u64) -> () {
+    if d.kind == .Cpu { d.cpu[0].on_side(side) }
+}
+
+pub fn Device.pace(d: Device, launches: u64) -> () {
+    match d.kind {
+        .Metal => d.metal[0].pace(
+            if launches == 0 { witness.metal.MOST_LAUNCHES } else { launches }
+        ),
+        .Vulkan => d.vulkan[0].pace(
+            if launches == 0 { witness.vulkan.MOST_LAUNCHES } else { launches }
+        ),
+        .Cpu => (),
+    }
+}
+
+pub fn Device.reads_halves(d: Device) -> bool { d.kind == .Vulkan }
+
+pub fn Device.stretches(d: Device) -> bool { d.kind == .Vulkan || d.kind == .Metal }
+
+pub fn Device.adds_in_order(d: Device) -> bool needs { Drivers } fails { Error } {
+    match d.kind {
+        .Metal => d.metal[0].adds_in_order()?,
+        .Cpu | .Vulkan => true,
+    }
+}
+
+pub fn Device.sync(d: Device) -> () needs { Drivers } fails { Error } {
+    match d.kind {
+        .Vulkan => d.vulkan[0].sync()?,
+        .Metal => d.metal[0].sync()?,
+        .Cpu => d.cpu[0].finish_whole()?,
+    }
+}
+
+pub fn Device.tick(d: Device) -> u64 needs { Drivers } {
+    match d.kind {
+        .Metal => d.metal[0].tick(),
+        .Cpu | .Vulkan => 0,
+    }
+}
+
+pub fn Device.ticks_done(d: Device) -> u64 needs { Drivers } {
+    match d.kind {
+        .Metal => d.metal[0].ticks_done(),
+        .Cpu | .Vulkan => 0,
+    }
+}
+
+pub fn Device.beside_at(d: Device, p: DevPtr) -> Option<DevPtr> {
+    match d.kind {
+        .Metal => d.metal[0].host_place(p),
+        .Cpu | .Vulkan => .None,
+    }
+}
+
+pub fn Device.start_pending(d: Device) -> () needs { Drivers } {
+    if d.kind == .Cpu { d.cpu[0].start_pending() }
+}
+
+pub fn Device.busy(d: Device) -> bool { d.kind == .Cpu && d.cpu[0].busy() }
+
+pub fn Device.drop_pending(d: Device) -> () {
+    if d.kind == .Cpu { d.cpu[0].drop_pending() }
+}
+
+pub fn Device.cancel(d: Device) -> () {
+    if d.kind == .Cpu { d.cpu[0].cancel() }
+}
+
+pub fn Device.checkpoint(d: Device) -> () needs { Drivers } fails { Error } {
+    match d.kind {
+        .Vulkan => d.vulkan[0].checkpoint()?,
+        .Metal => (),
+        .Cpu => {
+            d.cpu[0].finish_whole()?
+            d.cpu[0].silence.look()
+        },
+    }
+}
+
+pub fn Device.heard(d: Device) -> () needs { Drivers } {
+    if d.kind == .Cpu { d.cpu[0].silence.heard() }
+}
+
+pub fn Device.sync_card(d: Device) -> () needs { Drivers } fails { Error } {
+    match d.kind {
+        .Vulkan => d.vulkan[0].sync()?,
+        .Metal | .Cpu => (),
+    }
+}
+
+@derive(Copy)
+pub struct Lane { priv own: u64 }
+
+pub fn Device.default_lane(d: Device) -> Lane {
+    Lane {
+        own: match d.kind {
+            .Metal => d.metal[0].lane(),
+            .Vulkan => d.vulkan[0].lane(),
+            .Cpu => 0,
+        },
+    }
+}
+
+pub fn Device.flag(d: Device, l: Lane) -> () needs { Drivers } fails { Error } {
+    match d.kind {
+        .Vulkan => d.vulkan[0].flag(l.own)?,
+        .Metal => d.metal[0].flag(l.own),
+        .Cpu => (),
+    }
+}
+
+pub fn Device.ended(d: Device, l: Lane) -> bool needs { Drivers } fails { Error } {
+    match d.kind {
+        .Vulkan => d.vulkan[0].ended(l.own)?,
+        .Metal => d.metal[0].ended(l.own)?,
+        .Cpu => true,
+    }
+}
+
+pub fn Device.pause(d: Device, since: u64) -> () needs { Drivers } fails { Error } {
+    match d.kind {
+        .Vulkan => d.vulkan[0].pause(since)?,
+        .Metal => d.metal[0].pause(since)?,
+        .Cpu => (),
+    }
+}

@@ -1,0 +1,465 @@
+namespace witness.kernels
+
+priv fn turbo_rcp(n: i32) -> f32 {
+    let (odd_part, power) = (n, 1.0f32)
+    while odd_part > 4 {
+        odd_part = odd_part / 2
+        power = power * 2.0
+    }
+    (if odd_part == 3 { LOW_THIRD } else { 1.0 / odd_part.to_f32() }) / power
+}
+
+priv fn Kernel.turbo_paired(mut k: Kernel, a: Moments, na: i32, b: Moments, nb: i32) -> Moments {
+    let c = turbo_rcp(na + nb)
+    let (wa, wb) = (k.f(na.to_f32() * c), k.f(nb.to_f32() * c))
+    let d = k.sub(b.mean, a.mean)
+    let mean = k.fma(wa, a.mean, k.mul(wb, b.mean))
+    Moments {
+        mean: mean,
+        squares: k.fma(k.mul(k.mul(d, d), k.f(na.to_f32())), wb, k.add(a.squares, b.squares)),
+    }
+}
+
+priv fn Kernel.turbo_waves(mut k: Kernel, s: [Moments]) -> Moments {
+    let a = k.turbo_paired(s[0], 128, s[4], 128)
+    let b = k.turbo_paired(s[1], 128, s[5], 128)
+    if s.len() == 8 {
+        let c = k.turbo_paired(s[2], 128, s[6], 128)
+        let d = k.turbo_paired(s[3], 128, s[7], 128)
+        let ac = k.turbo_paired(a, 256, c, 256)
+        let bd = k.turbo_paired(b, 256, d, 256)
+        k.turbo_paired(ac, 512, bd, 512)
+    } else {
+        let ac = k.turbo_paired(a, 256, s[2], 128)
+        let bd = k.turbo_paired(b, 256, s[3], 128)
+        k.turbo_paired(ac, 384, bd, 384)
+    }
+}
+
+priv fn turbo_moments_of_lanes(mut k: Kernel, leaves: Vec<Moments>) -> Vec<Moments> {
+    if k.can.subgroups_of_32 {
+        turbo_moments_by_shuffles(mut k, leaves)
+    } else {
+        turbo_moments_by_memory(mut k, leaves)
+    }
+}
+
+priv fn turbo_moments_by_shuffles(mut k: Kernel, leaves: Vec<Moments>) -> Vec<Moments> {
+    let stats: Vec<Moments> = []
+    for leaf in leaves {
+        let a = leaf
+        let n = 4i32
+        for bit in [16u32, 8, 4, 2, 1] {
+            let o = Moments { mean: k.other32(a.mean, bit), squares: k.other32(a.squares, bit) }
+            a = k.turbo_paired(a, n, o, n)
+            n = n * 2
+        }
+        stats.push(a)
+    }
+    stats
+}
+
+priv fn turbo_moments_by_memory(mut k: Kernel, leaves: Vec<Moments>) -> Vec<Moments> {
+    let parts = leaves.len().to_i32()
+    let stats: Vec<Moments> = []
+    let all = k.shared(F32, 256 * 2 * parts.to_u32())
+    let mine = k.times(k.me(), 2 * parts)
+    for i in 0..parts {
+        k.put(all, k.plus(mine, 2 * i), leaves[i.to_u64()].mean)
+        k.put(all, k.plus(mine, 2 * i + 1), leaves[i.to_u64()].squares)
+    }
+    k.wait()
+    let first = k.times(k.sub(k.me(), k.lane()), 2 * parts)
+    for i in 0..parts {
+        let row = [
+            Moments {
+                mean: k.at(all, k.plus(first, (2 * parts) * j + 2 * i)),
+                squares: k.at(all, k.plus(first, (2 * parts) * j + 2 * i + 1)),
+            }
+            for j in 0i32..32
+        ]
+        let n = 4i32
+        for half in [16u64, 8, 4, 2, 1] {
+            row = [k.turbo_paired(row[j], n, row[j + half], n) for j in 0..half]
+            n = n * 2
+        }
+        stats.push(row[0])
+    }
+    stats
+}
+
+fn turbo_norm(can: Can, name: str, s: TurboSize) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let out = k.arg(F32)
+    let x = k.table(F32)
+    let weight = k.table(F32)
+    let list = k.table(I32)
+    let live = k.table(I32)
+    k.turbo_leave_unless(live)
+    let parts = s.dim / 128
+    let l = k.lane()
+    let l4 = k.times(l, 4)
+    let b = k.at(list, k.shr(k.group_x(), k.i(1)))
+    let t = k.add(k.times(k.and(k.group_x(), k.i(1)), 8), k.team())
+    let few = if can.is_metal { mac_turbo_few_or_leave(mut k, live, t) } else { k.no() }
+    let from = k.skip(x, k.times(k.add(k.times(b, 16), t), s.dim))
+    let v = [k.at_many(k.skip(from, k.i(i * 128)), l4, 4) for i in 0..parts]
+    let ahead = if can.is_metal {
+        [k.at_many(k.skip(weight, k.i(i * 128)), l4, 4) for i in 0..2 * parts]
+    } else {
+        Vec.new<V>()
+    }
+    let leaves: Vec<Moments> = []
+    for four in v {
+        let all = [k.part(four, i) for i in 0u32..4]
+        leaves.push(moments_of_four(mut k, all.view_of()))
+    }
+    let stats = turbo_moments_of_lanes(mut k, leaves)
+    let m = k.turbo_waves(stats.view_of())
+    let mean = if can.subgroups_of_32 { k.first32(m.mean) } else { m.mean }
+    let var = if can.subgroups_of_32 { k.first32(m.squares) } else { m.squares }
+    let r = k.rsqrt(k.add(k.div(var, k.f(s.dim.to_f32())), k.f(0.00001)))
+    let base = k.skip(out, k.add(k.times(b, s.dim * 16), k.times(t, 4)))
+    for i in 0..parts {
+        let w = if can.is_metal {
+            ahead[i.to_u64()]
+        } else {
+            k.at_many(k.skip(weight, k.i(i * 128)), l4, 4)
+        }
+        let c = if can.is_metal {
+            ahead[(parts + i).to_u64()]
+        } else {
+            k.at_many(k.skip(weight, k.i(s.dim + i * 128)), l4, 4)
+        }
+        let a = v[i.to_u64()]
+        let y = [
+            k.fma(k.part(w, j), k.mul(r, k.sub(k.part(a, j), mean)), k.part(c, j))
+            for j in 0u32..4
+        ]
+        if can.is_metal {
+            mac_turbo_leave(
+                mut k, k.skip(out, k.times(b, s.dim * 16)), few, s.dim, k.plus(l4, i * 128), t, y
+            )
+            continue
+        }
+        let four = k.vec(y)
+        k.put(k.skip(base, k.i(i * 2048)), k.times(l, 64), four)
+    }
+    k.done()
+}
+
+@derive(Copy)
+priv struct TurboOrder { count: i32, stagger: i32, main: i32 }
+
+fn turbo_order(inputs: i32, unroll: i32) -> TurboOrder {
+    let (stagger, main, count) =
+        (if unroll == 8 { 64i32 } else { 96 }, inputs / unroll * unroll, 32i32)
+    while count > 1 && count * stagger > main { count = count / 2 }
+    TurboOrder { count: count, stagger: stagger, main: main }
+}
+
+fn Kernel.turbo_four(mut k: Kernel, o: TurboOrder, inputs: i32, start: V, i: V) -> V {
+    let s = k.add(start, i)
+    let main = o.main / 4
+    let turned = k.pick(k.lt(s, k.i(main)), s, k.plus(s, -main))
+    if o.main == inputs { turned } else { k.pick(k.lt(i, k.i(main)), turned, i) }
+}
+
+fn Kernel.turbo_start(mut k: Kernel, o: TurboOrder, strip: V) -> V {
+    k.times(k.and(k.shr(strip, k.i(2)), k.i(o.count - 1)), o.stagger / 4)
+}
+
+priv struct TurboChain {
+    inputs: i32,
+    strips: i32,
+    deep: i32,
+    order: TurboOrder,
+    x: Ptr,
+    w: Ptr,
+    start: V,
+    sums: Vec<Vec<Var>>,
+    ahead: Vec<Vec<Vec<Var>>>,
+    given: Vec<Vec<Vec<Var>>>,
+    place: Vec<Vec<Var>>,
+}
+
+priv fn Kernel.turbo_load(mut k: Kernel, c: TurboChain, b: u64, i: V) -> () {
+    let l4 = k.times(k.lane(), 4)
+    let t4 = k.times(k.and(k.lane(), k.i(7)), 4)
+    let in_a_row = c.order.main == c.inputs
+    let main = c.order.main / 4
+    let first = if in_a_row {
+        k.turbo_four(c.order, c.inputs, c.start, i)
+    } else {
+        k.add(c.start, i)
+    }
+    let (lines, given) = (k.skip(c.w, k.times(first, 128)), k.skip(c.x, k.times(first, 64)))
+    let (lines_back, given_back) = if in_a_row {
+        (lines, given)
+    } else {
+        (k.skip(lines, k.i(-main * 128)), k.skip(given, k.i(-main * 64)))
+    }
+    let (lines_last, given_last) = if in_a_row {
+        (lines, given)
+    } else {
+        (k.skip(c.w, k.times(i, 128)), k.skip(c.x, k.times(i, 64)))
+    }
+    for u in 0..c.deep {
+        let back = if in_a_row { k.no() } else { k.ge(k.plus(first, u), k.i(main)) }
+        let left = !in_a_row && (main - u) % c.deep == 0
+        let last = if left { k.ge(k.plus(i, u), k.i(main)) } else { k.no() }
+        let from = if in_a_row { lines } else { k.pick_at(back, lines_back, lines) }
+        if left { from = k.pick_at(last, lines_last, from) }
+        if k.can.subgroups_of_32 {
+            let x = if in_a_row { given } else { k.pick_at(back, given_back, given) }
+            if left { x = k.pick_at(last, given_last, x) }
+            for e in 0i32..2 {
+                k.set(
+                    c.given[b][u.to_u64()][e.to_u64()],
+                    k.at_many(k.skip(x, k.i(u * 64 + e * 32)), t4, 4),
+                )
+            }
+        } else {
+            k.set(
+                c.place[b][u.to_u64()],
+                if in_a_row {
+                    k.plus(first, u)
+                } else {
+                    k.turbo_four(c.order, c.inputs, c.start, k.plus(i, u))
+                },
+            )
+        }
+        let line = k.skip(from, k.i(u * 128))
+        for n in 0..c.strips {
+            k.set(
+                c.ahead[b][u.to_u64()][n.to_u64()],
+                k.at_many(k.skip(line, k.i(n * c.inputs * 32)), l4, 4),
+            )
+        }
+    }
+}
+
+priv fn Kernel.turbo_use(mut k: Kernel, c: TurboChain, b: u64) -> () {
+    let near = k.can.subgroups_of_32
+    for u in 0..c.deep.to_u64() {
+        let all: Vec<V> = []
+        if !near {
+            let from = k.skip(c.x, k.times(k.get(c.place[b][u]), 64))
+            for g in 0i32..4 { all.push(k.at_many(from, k.i(g * 16), 16)) }
+        }
+        let mine = [k.get(g) for g in c.given[b][u]]
+        let weights = [k.get(c.ahead[b][u][n]) for n in 0..c.strips.to_u64()]
+        for j in 0u32..4 {
+            for t in 0u32..16 {
+                let s = if near {
+                    k.of8(k.part(mine[(t / 8).to_u64()], j), t % 8)
+                } else {
+                    k.part(all[(t / 4).to_u64()], t % 4 * 4 + j)
+                }
+                for n in 0..c.strips.to_u64() {
+                    let a = c.sums[t.to_u64()][n]
+                    k.set(a, k.fma(k.part(weights[n], j), s, k.get(a)))
+                }
+            }
+        }
+    }
+}
+
+priv fn Kernel.turbo_chain(
+    mut k: Kernel,
+    inputs: i32,
+    strips: i32,
+    deep: i32,
+    unroll: i32,
+    x: Ptr,
+    w: Ptr,
+    strip: V,
+) -> Vec<Vec<Var>> {
+    let order = turbo_order(inputs, unroll)
+    let rounds_deep = if k.can.subgroups_of_32 { deep } else { std.num.min(deep, 2) }
+    let zero = k.f(0.0)
+    let nothing = k.fill(F32.by(4), zero)
+    let c = TurboChain {
+        inputs: inputs,
+        strips: strips,
+        deep: rounds_deep,
+        order: order,
+        x: x,
+        w: k.skip(w, k.times(strip, inputs * 32)),
+        start: k.turbo_start(order, strip),
+        sums: [[k.var(zero) for _ in 0..strips] for _ in 0i32..16],
+        ahead: [[[k.var(nothing) for _ in 0..strips] for _ in 0..rounds_deep] for _ in 0i32..2],
+        given: [[[k.var(nothing) for _ in 0i32..2] for _ in 0..rounds_deep] for _ in 0i32..2],
+        place: [[k.var(k.i(0)) for _ in 0..rounds_deep] for _ in 0i32..2],
+    }
+    let fours = k.i(inputs / 4)
+    k.turbo_load(c, 0, k.i(0))
+    k.turbo_load(c, 1, k.i(rounds_deep))
+    k.loop_to(k.i(0), fours, 2 * rounds_deep) { k, i =>
+        let more = k.lt(k.plus(i, 2 * rounds_deep), fours)
+        k.turbo_use(c, 0)
+        k.when(more) { k => k.turbo_load(c, 0, k.plus(i, 2 * rounds_deep)) }
+        k.turbo_use(c, 1)
+        k.when(more) { k => k.turbo_load(c, 1, k.plus(i, 3 * rounds_deep)) }
+    }
+    c.sums.clone()
+}
+
+fn turbo_qkv(can: Can, name: str, s: TurboSize) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let layer = k.table(F32)
+    let x = k.table(F32)
+    let q = k.arg(F32)
+    let (voice, kv) = (k.arg(F32), k.arg(F32))
+    let (place, list, live) = (k.table(I32), k.table(I32), k.table(I32))
+    let c = TurboCache {
+        size: s,
+        voice: voice,
+        kv: kv,
+        voice_cap: k.arg_i32(),
+        cap: k.arg_i32(),
+        shared: k.arg_i32(),
+    }
+    let rows = k.arg_i32()
+    k.turbo_leave_unless(live)
+    let l = k.lane()
+    let b = k.at(list, k.group_x())
+    let part = k.add(k.times(k.group_y(), 4), k.team())
+    let kind = k.div(part, k.i(s.heads()))
+    let h = k.sub(part, k.times(kind, s.heads()))
+    let from = k.skip(x, k.times(b, s.dim * 16))
+    let weights = k.skip(layer, k.i(s.qkv()))
+    let a = k.turbo_chain(s.dim, 2, 4, 8, from, weights, k.times(part, 2))
+    let bias = k.skip(layer, k.add(k.i(4 * s.dim), k.times(part, 64)))
+    let b0 = k.at(bias, l)
+    let b1 = k.at(bias, k.plus(l, 32))
+    let scale = k.turbo_bits(TURBO_SCALE)
+    for t in 0..16 {
+        let u = k.add(k.get(a[t][0]), b0)
+        let v = k.add(k.get(a[t][1]), b1)
+        let token = k.plus(k.times(b, 16), t.to_i32())
+        k.when_else(k.eq(kind, k.i(0)), { k =>
+            let to = k.skip(q, k.add(k.times(token, s.dim), k.times(h, 64)))
+            k.put(to, l, k.mul(u, scale))
+            k.put(to, k.plus(l, 32), k.mul(v, scale))
+        }) { k =>
+            let row = k.at(place, k.times(token, 2))
+            let pos = k.at(place, k.plus(k.times(token, 2), 1))
+            let (at, block) = (k.and(pos, k.i(31)), k.shr(pos, k.i(5)))
+            let everybody = k.both(k.eq(row, k.i(TURBO_VOICE)), k.ge(block, c.shared))
+            let end = k.pick(
+                k.eq(row, k.i(TURBO_NONE)), row, k.pick(everybody, rows, k.plus(row, 1))
+            )
+            k.loop_to(row, end, 1) { k, r =>
+                k.when_else(k.eq(kind, k.i(1)), { k =>
+                    let to = k.skip(k.turbo_block(c, r, h, block, false), k.times(at, 4))
+                    let i = k.add(k.times(k.shr(l, k.i(2)), 128), k.and(l, k.i(3)))
+                    k.put(to, i, k.mul(u, scale))
+                    k.put(to, k.plus(i, 1024), k.mul(v, scale))
+                }) { k =>
+                    let to = k.skip(
+                        k.turbo_block(c, r, h, block, true),
+                        k.add(k.times(k.shr(at, k.i(2)), 256), k.and(at, k.i(3))),
+                    )
+                    k.put(to, k.times(l, 4), u)
+                    k.put(to, k.plus(k.times(l, 4), 128), v)
+                }
+            }
+        }
+    }
+    k.done()
+}
+
+fn turbo_add_product(
+    can: Can,
+    name: str,
+    s: TurboSize,
+    inputs: i32,
+    strips: i32,
+    deep: i32,
+    matrix: i32,
+    bias: i32,
+    step: bool,
+) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let layer = k.table(F32)
+    let from = k.table(F32)
+    let x = k.arg(F32)
+    let list = k.table(I32)
+    let live: Vec<Ptr> = []
+    if step { live.push(k.table(I32)) }
+    if step { k.turbo_leave_unless(live[0]) }
+    let b = k.at(list, k.group_x())
+    let l = k.lane()
+    let strip = k.times(k.add(k.times(k.group_y(), 4), k.team()), strips)
+    let given = k.skip(from, k.times(b, inputs * 16))
+    let weights = k.skip(layer, k.i(matrix))
+    let a = k.turbo_chain(inputs, strips, deep, 8, given, weights, strip)
+    let first = k.times(strip, 32)
+    let c = [k.at(k.skip(layer, k.plus(first, bias + n * 32)), l) for n in 0..strips]
+    let row = k.skip(x, k.add(k.times(b, 16 * s.dim), first))
+    for t in 0i32..16 {
+        for n in 0..strips {
+            let to = k.skip(row, k.i(t * s.dim + n * 32))
+            let sum = k.add(k.get(a[t.to_u64()][n.to_u64()]), c[n.to_u64()])
+            k.put(to, l, k.add(sum, k.at(to, l)))
+        }
+    }
+    k.done()
+}
+
+fn turbo_up(can: Can, name: str, s: TurboSize, strips: i32, deep: i32, step: bool) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let layer = k.table(F32)
+    let x = k.table(F32)
+    let hidden = k.arg(F32)
+    let list = k.table(I32)
+    let live: Vec<Ptr> = []
+    if step { live.push(k.table(I32)) }
+    if step { k.turbo_leave_unless(live[0]) }
+    let b = k.at(list, k.group_x())
+    let l = k.lane()
+    let strip = k.times(k.add(k.times(k.group_y(), 4), k.team()), strips)
+    let given = k.skip(x, k.times(b, s.dim * 16))
+    let weights = k.skip(layer, k.i(s.up()))
+    let a = k.turbo_chain(s.dim, strips, deep, 8, given, weights, strip)
+    let c = [
+        k.at(k.skip(layer, k.plus(k.times(strip, 32), 8 * s.dim + n * 32)), l)
+        for n in 0..strips
+    ]
+    let at = k.add(k.times(k.shr(l, k.i(2)), 64), k.and(l, k.i(3)))
+    let to = k.skip(hidden, k.add(k.times(b, s.dim * 64), k.times(strip, 512)))
+    for t in 0i32..16 {
+        for n in 0..strips {
+            let sum = k.add(k.get(a[t.to_u64()][n.to_u64()]), c[n.to_u64()])
+            let y = k.gelu_new(sum)
+            k.put(k.skip(to, k.i(n * 512)), k.plus(at, t * 4), y)
+        }
+    }
+    k.done()
+}
+
+fn turbo_head(can: Can, name: str, s: TurboSize) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let tail = k.table(F32)
+    let x = k.table(F32)
+    let z = k.arg(F32)
+    let list = k.table(I32)
+    let live = k.table(I32)
+    k.turbo_leave_unless(live)
+    let b = k.at(list, k.group_x())
+    let l = k.lane()
+    let strip = k.add(k.times(k.group_y(), 4), k.team())
+    k.leave_if(k.ge(strip, k.i(TURBO_STRIPS)))
+    let bias = 2 * s.dim
+    let given = k.skip(x, k.times(b, s.dim * 16))
+    let weights = k.skip(tail, k.i(bias + 32 * TURBO_STRIPS))
+    let a = k.turbo_chain(s.dim, 1, 8, 12, given, weights, strip)
+    let c = k.at(k.skip(tail, k.plus(k.times(strip, 32), bias)), l)
+    let row = k.skip(z, k.add(k.times(b, 512 * TURBO_STRIPS), k.times(strip, 32)))
+    for t in 0i32..16 {
+        let to = k.skip(row, k.i(t * 32 * TURBO_STRIPS))
+        k.put(to, l, k.add(k.get(a[t.to_u64()][0]), c))
+    }
+    k.done()
+}

@@ -1,0 +1,334 @@
+namespace witness.speech.t3
+
+const SMALL_PAST: u64 = witness.cpu.t3.POSITION_BYTES
+priv const WORDS: u64 = 256
+
+priv const CHECK_HEAD: u64 = 393216
+priv const CHECK_LANE: u64 = 65536
+priv const CHECK_NORMED: u64 = 1572864
+priv const CHECK_HIDDEN: u64 = 16384
+
+@derive(Copy)
+struct Seat { job: Job, index: u64, step: u64 }
+
+pub struct Several {
+    t: T3,
+    pub leads: bool = false,
+    priv step: witness.device.Function,
+}
+
+pub struct SeveralLines {
+    priv voice: Voice,
+    priv how: witness.speech.settings.Settings,
+    priv full: witness.device.DevPtr,
+    priv lines: Vec<Vec<i32>>,
+    priv next: u64,
+    priv seed: u64,
+    priv seats: Vec<Seat>,
+    priv pairs: witness.device.DevPtr,
+    priv speakers: witness.device.DevPtr,
+    priv words: witness.device.DevPtr,
+    priv desks: witness.device.DevPtr,
+    priv logits: witness.device.DevPtr,
+}
+
+pub fn prepare_alone(
+    gpu: witness.device.Device,
+    small: witness.pack.Pack,
+    exact: witness.pack.Pack,
+) -> Several
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let step = gpu.function(gpu.load_kernels("draft")?, "small_many")?
+    let none = witness.device.DevPtr.null()
+    Several { t: prepare_small(gpu, small, exact, none)?, step: step }
+}
+
+pub fn prepare_several(gpu: witness.device.Device, pack: witness.pack.Pack) -> Several
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let step = gpu.function(gpu.load_kernels("draft")?, "several")?
+    Several { t: prepare(gpu, pack)?, step: step }
+}
+
+pub fn Several.keeps(mut m: Several, gpu: witness.device.Device, room: witness.device.DevPtr) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if !m.uses_small_weights() { m.t.keeps(gpu, room)? }
+}
+
+pub fn Several.uses_small_weights(m: Several) -> bool { m.t.step is .Small { .. } }
+
+priv fn seated(
+    base: witness.device.DevPtr,
+    longest: u64,
+    prompt: u64,
+    at_once: u64,
+    how: witness.speech.settings.Settings,
+    large: bool = false,
+) -> (SeveralLines, u64) {
+    let s = witness.device.Space.at(base)
+    let shared = place_in(
+        mut s, .Some(witness.device.DevPtr.null()), longest, prompt, 0, how.knobs()
+    )
+    let a = SeveralLines {
+        voice: Voice { speaker: [], prompt: [] },
+        how: how,
+        full: s.take(if large { 0 } else { cache_bytes(shared.capacity) }),
+        lines: [],
+        next: 0,
+        seed: 0,
+        seats: [],
+        pairs: s.take(pairs_bytes(at_once, large)),
+        speakers: s.take(at_once * witness.cpu.t3.SENTENCE_BYTES),
+        words: s.take(at_once * WORDS),
+        desks: s.take(desks_bytes(at_once, large)),
+        logits: s.take(if large { 2 * at_once * VOCAB * 4 } else { 0 }),
+    }
+    for _ in 0..at_once {
+        let j = shared
+        j.kv = s.take(if large { cache_bytes(j.capacity) } else { j.capacity * SMALL_PAST })
+        if large { j.step_att = s.take(2 * 4096) }
+        j.step_x = s.take(2 * 4096)
+        j.z = s.take(VOCAB * 4)
+        j.seen = s.take(VOCAB * 4)
+        j.ranked = s.take(2 * VOCAB * 4)
+        j.tokens = s.take(MAX_TOKENS * 4)
+        j.state = s.take(512)
+        a.seats.push(Seat { job: j, index: 0, step: 0 })
+    }
+    (a, s.used)
+}
+
+priv fn lanes(at_once: u64) -> u64 { witness.device.round_up(2 * at_once, 32) }
+
+priv fn pairs_bytes(at_once: u64, large: bool) -> u64 {
+    if large {
+        CHECK_HEAD + CHECK_LANE * lanes(at_once)
+    } else {
+        at_once * witness.cpu.t3.PAIR_BYTES
+    }
+}
+
+priv fn desks_bytes(at_once: u64, large: bool) -> u64 {
+    if large {
+        CHECK_NORMED + CHECK_HIDDEN * lanes(at_once)
+    } else {
+        at_once * witness.cpu.t3.DESK_BYTES
+    }
+}
+
+pub fn workspace_alone(text_tokens: u64, at_once: u64, large: bool = false) -> u64 {
+    seated(
+        witness.device.DevPtr.null(),
+        text_tokens,
+        MAX_PROMPT,
+        at_once,
+        witness.speech.settings.Settings {},
+        large,
+    ).1
+}
+
+pub fn alone(
+    gpu: witness.device.Device,
+    m: Several,
+    voice: Voice,
+    lines: Vec<Vec<i32>>,
+    seed: u64,
+    how: witness.speech.settings.Settings,
+    at_once: u64,
+) -> SeveralLines
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let longest: u64 = 0
+    for l in lines {
+        fits(m.t, voice, l)?
+        longest = std.num.max(longest, l.len())
+    }
+    let n = std.num.min(at_once, lines.len())
+    let large = !m.uses_small_weights()
+    let base = gpu.alloc(
+        seated(witness.device.DevPtr.null(), longest, voice.prompt.len(), n, how, large).1
+    )?
+    let (a, _) = seated(base, longest, voice.prompt.len(), n, how, large)
+    a.voice = Voice { speaker: voice.speaker.clone(), prompt: voice.prompt.clone() }
+    a.lines = [l.clone() for l in lines]
+    a.seed = seed
+    a
+}
+
+pub fn SeveralLines.left(a: SeveralLines) -> u64 { a.speaking() + a.lines.len() - a.next }
+
+pub fn SeveralLines.busy(a: SeveralLines) -> bool { a.left() > 0 }
+
+fn SeveralLines.speaking(a: SeveralLines) -> u64 {
+    let n: u64 = 0
+    for s in a.seats {
+        if s.step > 0 { n = n + 1 }
+    }
+    n
+}
+
+pub fn SeveralLines.go_on(
+    mut a: SeveralLines,
+    gpu: witness.device.Device,
+    m: Several,
+    pack: witness.pack.Pack,
+) -> Vec<Finished>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let said: Vec<Finished> = []
+    for k in 0..a.seats.len() {
+        if a.seats[k].step == 0
+            && a.next < a.lines.len()
+            && !(m.leads && a.next == 1 && a.speaking() > 0)
+        {
+            a.take_in(gpu, m, pack, k)?
+        }
+    }
+    for i in 0..CHUNK {
+        a.look(gpu, mut said)?
+        if !said.is_empty() || a.speaking() == 0 { break }
+        a.step(gpu, m)?
+        gpu.checkpoint()?
+    }
+    said
+}
+
+fn SeveralLines.take_in(
+    mut a: SeveralLines,
+    gpu: witness.device.Device,
+    m: Several,
+    pack: witness.pack.Pack,
+    k: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let t = m.t
+    let ids = a.lines[a.next].clone()
+    let j = a.seats[k].job
+    j.row = ids.len() + 2
+    j.seed = a.seed.wrapping_add(a.next)
+    a.seats[k] = Seat { job: j, index: a.next, step: 0 }
+    a.next = a.next + 1
+    let .Small { small } = t.step else {
+        first_pass(gpu, t, pack, j, a.voice, ids, a.how)?
+        generate(gpu, t, j, 0, 1)?
+        a.seats[k].step = 1
+        return ()
+    }
+    let whole = j
+    whole.kv = a.full
+    first_pass(gpu, t, pack, whole, a.voice, ids, a.how)?
+    let own = small_context(t, small, whole)
+    own.int(COND + j.row)
+    own.int(0)
+    own.ptr(j.kv)
+    gpu.launch_grid(small.keep, LAYERS, 1, 1, own)?
+    a.speak_for(gpu, t, [(k, 0)])?
+    a.launch(gpu, m, 0, 0, 1)?
+    a.seats[k].step = 1
+}
+
+fn SeveralLines.step(mut a: SeveralLines, gpu: witness.device.Device, m: Several) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let table = witness.device.Args.with_capacity(a.seats.len() * witness.cpu.t3.PAIR_BYTES)
+    let who: Vec<(u64, u64)> = []
+    for k in 0..a.seats.len() {
+        let (j, step) = (a.seats[k].job, a.seats[k].step)
+        if step == 0 { continue }
+        if m.uses_small_weights() {
+            let pos = COND + j.row + step - 1
+            for p in [j.kv, j.step_x] { table.ptr(p) }
+            table.u64(4096)
+            table.ptr(j.rope)
+            for v in [j.capacity, pos, pos, 0, 1, 0] { table.int(v) }
+        }
+        who.push((k, who.len()))
+    }
+    if m.uses_small_weights() { gpu.upload(a.pairs, table.bytes())? }
+    a.speak_for(gpu, m.t, who)?
+    a.launch(gpu, m, LAYERS, who.len(), who.len())?
+    for (k, _) in who { a.seats[k].step = a.seats[k].step + 1 }
+}
+
+fn SeveralLines.speak_for(
+    a: SeveralLines,
+    gpu: witness.device.Device,
+    t: T3,
+    who: Vec<(u64, u64)>,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let speakers = witness.device.Args.with_capacity(who.len() * witness.cpu.t3.SENTENCE_BYTES)
+    for i in 0..who.len() {
+        let (k, pair) = who[i]
+        let job = a.seats[k].job
+        let own = match t.step {
+            .Small { small } => small_context(t, small, job),
+            .Layers { .. } => context(t, job),
+        }
+        own.int(a.seats[k].step)
+        let at = a.words.add(i * WORDS)
+        gpu.upload(at, own.bytes())?
+        speakers.ptr(at)
+        speakers.u64(pair)
+    }
+    gpu.upload(a.speakers, speakers.bytes())?
+}
+
+fn SeveralLines.launch(
+    a: SeveralLines,
+    gpu: witness.device.Device,
+    m: Several,
+    layers: u64,
+    pairs: u64,
+    speakers: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let own = witness.device.Args.new()
+    let y = match m.t.step {
+        .Layers { .. } => {
+            for p in [m.t.layers.at[0], a.speakers, a.pairs, a.desks, a.logits] { own.ptr(p) }
+            if m.t.sixteen { m.t.bits() } else { m.t.unit }
+        },
+        .Small { small } => {
+            for p in [small.weights, a.pairs, a.speakers, a.desks] { own.ptr(p) }
+            own.int(m.t.unit)
+            for v in small.map { own.u32(v) }
+            pairs
+        },
+    }
+    gpu.launch(
+        m.step,
+        witness.device.Dim3.d3(layers.to_u32(), y.to_u32(), speakers.to_u32()),
+        witness.device.Dim3.d1(1),
+        own.bytes(),
+    )?
+}
+
+fn SeveralLines.look(mut a: SeveralLines, gpu: witness.device.Device, mut said: Vec<Finished>) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    for k in 0..a.seats.len() {
+        let s = a.seats[k]
+        if s.step == 0 { continue }
+        let state: [i32; 128] = [0; 128]
+        gpu.download_i32(mut state, s.job.state)?
+        if state[STOP_FLAG] == 0 && s.step < MAX_TOKENS { continue }
+        said.push(Finished { index: s.index, speech: said_by(gpu, s.job, state, s.step)? })
+        a.seats[k].step = 0
+    }
+}

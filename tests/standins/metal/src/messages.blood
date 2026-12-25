@@ -1,0 +1,240 @@
+namespace metal_standin
+
+@export("objc_getClass")
+pub fn c_class(name: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Sys } { named(OTHER, name, LONGEST) }
+    }
+}
+
+@export("objc_autoreleasePoolPush")
+pub fn c_push() -> u64 { 1 }
+
+@export("objc_autoreleasePoolPop")
+pub fn c_pop(pool: u64) -> () {}
+
+@export("dispatch_data_create")
+pub fn c_data(bytes: u64, n: u64, queue: u64, end: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Sys } { named(LIBRARY, bytes, n) }
+    }
+}
+
+fn gpu() -> u64 needs { Host } {
+    if get(THE_DEVICE) == 0 {
+        set(THE_DEVICE, named(DEVICE, std.ffi.CStr.as_ptr(c"applegpu_stand_in"), LONGEST))
+    }
+    get(THE_DEVICE)
+}
+
+@export("MTLCreateSystemDefaultDevice")
+pub fn c_device() -> u64 {
+    provide { std.Unsafe } {
+        provide { Sys } { gpu() }
+    }
+}
+
+@export("MTLCopyAllDevices")
+pub fn c_devices() -> u64 {
+    provide { std.Unsafe } {
+        provide { Sys } { thing(ALL) }
+    }
+}
+
+fn seconds(ns: u64) -> u64 needs { Host } {
+    set(SECONDS, std.f64.to_bits(ns.to_f64() / 1000000000.0))
+    0
+}
+
+fn wait_for_weights() -> () needs { Host } {
+    if add(LIBRARIES_ASKED) > 1 { return () }
+    let wanted = setting(c"STANDIN_WARM_START_MS") * 1000000
+    if wanted == 0 { return () }
+    set(LAST_RESIDENT, now())
+    while now() < get(LAST_RESIDENT) + wanted { let _ = Sys.usleep(5000) }
+}
+
+fn new_buffer(at: u64, bytes: u64) -> u64 needs { Host } {
+    let t = thing(BUFFER)
+    w64(t + AT, at)
+    w64(t + BYTES, bytes)
+    t
+}
+
+fn new_buffer_of_its_own(bytes: u64) -> u64 needs { Host } {
+    let at = Sys.mmap(0, size(bytes), READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+    if at == std.u64.MAX { 0 } else { new_buffer(at, bytes) }
+}
+
+fn new_pipeline(function: u64) -> u64 needs { Host } {
+    let t = like(PIPELINE, function)
+    line("function ${t} ${text_at(t + NAME)} ${text_at(r64(function + MODULE))}")
+    t
+}
+
+fn new_function(library: u64, name: u64) -> u64 needs { Host } {
+    let t = like(FUNCTION, name)
+    if text_at(library + NAME) == "draft" { set(HAS_DRAFT, 1) }
+    w64(t + MODULE, library + NAME)
+    t
+}
+
+fn new_commands() -> u64 needs { Host } {
+    let t = thing(COMMANDS)
+    set(OPEN_COMMANDS, t)
+    t
+}
+
+fn new_encoder() -> u64 needs { Host } {
+    let t = thing(ENCODER)
+    w64(t + BYTES, room(MOST_ARGUMENT_BYTES))
+    t
+}
+
+const USUAL_WORKING_SET_MIB: u64 = 16384
+
+fn working_set() -> u64 needs { Host } {
+    let chosen = get(WORKING_SET_MIB)
+    (if chosen == 0 { USUAL_WORKING_SET_MIB } else { chosen }) << 20
+}
+
+fn ask_device(to: u64, what: u64, a: u64, b: u64) -> Option<u64> needs { Host } {
+    match what {
+        ARCHITECTURE => .Some(to),
+        NAME_OF => .Some(like(TEXT, to)),
+        WORKING_SET => .Some(working_set()),
+        LARGEST => .Some(12884901888),
+        ALLOCATED => .Some(0),
+        NEW_OTHER => .Some(thing(OTHER)),
+        NEW_BUFFER => .Some(new_buffer_of_its_own(a)),
+        NEW_AROUND => .Some(new_buffer(a, b)),
+        NEW_LIBRARY => {
+            wait_for_weights()
+            .Some(a)
+        },
+        NEW_PIPELINE => .Some(new_pipeline(a)),
+        _ => .None,
+    }
+}
+
+fn wait_until(end: u64) -> () needs { Host } {
+    loop {
+        let t = now()
+        if t >= end { return () }
+        let _ = Sys.usleep(((end - t) / 1000 + 1).to_u32())
+    }
+}
+
+fn ask_commands(to: u64, what: u64) -> Option<u64> needs { Host } {
+    match what {
+        NEW_ENCODER => .Some(new_encoder()),
+        STATUS => .Some(status(to)),
+        WAIT => {
+            wait_until(r64(to + ENDED))
+            .Some(0)
+        },
+        START_TIME => .Some(seconds(r64(to + BEGAN))),
+        END_TIME => .Some(seconds(r64(to + ENDED))),
+        ERROR => .Some(0),
+        _ => .None,
+    }
+}
+
+fn set_arguments(encoder: u64, from: u64, bytes: u64) -> () needs { Host } {
+    if bytes > MOST_ARGUMENT_BYTES { unknown("so many arguments: ${bytes} bytes") }
+    let _ = Sys.copy(r64(encoder + BYTES), from, size(bytes))
+    w64(encoder + COUNT, bytes)
+}
+
+fn ask_encoder(to: u64, what: u64, a: u64, b: u64, c: u64, d: u64) -> Option<u64> needs { Host } {
+    match what {
+        SET_KERNEL => w64(to + AT, a),
+        SET_BYTES => set_arguments(to, a, b),
+        SET_BUFFER => {
+            let is_table_of_the_builder = a != 0 && r64(a) == BUFFER && b == 0 && c == 1
+            if !is_table_of_the_builder { return .None }
+        },
+        LAUNCH => launch(to, a, b),
+        FILL => { let _ = Sys.fill(r64(a + AT) + b, d.to_i32(), size(c)) },
+        _ => { return .None },
+    }
+    .Some(0)
+}
+
+fn message(to: u64, s: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { Host } {
+    if to == 0 || s == 0 { return 0 }
+    let (kind, what) = (r64(to), r64(s))
+    if what == SAME { return to }
+    if what == RESIDENCY {
+        set(LAST_RESIDENT, now())
+        return to
+    }
+    if what == COMMIT {
+        if kind == COMMANDS { commit(to) }
+        return 0
+    }
+    let answered: Option<u64> = match kind {
+        DEVICE => ask_device(to, what, a, b),
+        ALL => match what {
+            HOW_MANY => .Some(1),
+            ONE_OF => .Some(gpu()),
+            _ => .None,
+        },
+        BUFFER => if what == WHERE { .Some(r64(to + AT)) } else { .None },
+        LIBRARY => match what {
+            NEW_FUNCTION => .Some(new_function(to, a)),
+            LABEL => .Some(r64(to + LABEL_OF)),
+            SET_LABEL => {
+                w64(to + LABEL_OF, a)
+                .Some(0)
+            },
+            _ => .None,
+        },
+        FUNCTION => if what == NAME_OF { .Some(like(TEXT, to)) } else { .None },
+        PIPELINE => match what {
+            WIDTH => .Some(32),
+            THREADS => .Some(1024),
+            _ => .None,
+        },
+        TEXT => if what == UTF8 { .Some(to + NAME) } else { .None },
+        OTHER => match what {
+            NEW => .Some(like(OTHER, to)),
+            STRING => .Some(named(TEXT, a, LONGEST)),
+            LOOK_UP => .Some(value_for(to, a)),
+            PUT => {
+                put_entry(to, a, b)
+                .Some(0)
+            },
+            NEW_COMMANDS => .Some(new_commands()),
+            _ => .None,
+        },
+        COMMANDS => ask_commands(to, what),
+        ENCODER => ask_encoder(to, what, a, b, c, d),
+        _ => .None,
+    }
+    if answered is .None { unknown("the message ${text_at(s + 8)}") }
+    answered ?? 0
+}
+
+@export("standin_message")
+pub fn c_message(to: u64, what: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Sys } { message(to, what, a, b, c, d) }
+    }
+}
+
+const RTLD_NOW: i32 = 2
+
+@export("standin_dlopen")
+pub fn c_open(path: u64, how: i32) -> u64 {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            let me = [0u64; 4]
+            if text_at(path).contains("/Metal.framework/") && Sys.dladdr(Sys.state(), mut me) != 0 {
+                Sys.dlopen(me[0], RTLD_NOW)
+            } else {
+                Sys.dlopen(path, how)
+            }
+        }
+    }
+}

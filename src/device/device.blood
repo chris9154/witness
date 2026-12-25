@@ -1,0 +1,178 @@
+namespace witness.device
+
+pub bundle Drivers = { witness.os.Machine.Live, witness.os.Notices.Live, Plain }
+pub bundle Plain = { ProcessorPlain, witness.metal.Lib, witness.vulkan.Lib }
+pub bundle Processor = { witness.os.Machine.Live, witness.os.Notices.Live, ProcessorPlain }
+pub bundle ProcessorPlain = {
+    witness.os.Lib,
+    witness.os.Libc,
+    witness.cpu.Memory,
+    witness.cpu.kernels.Kernels,
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Metal, Cpu, Vulkan }
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Metal => "metal",
+        .Cpu => "cpu",
+        .Vulkan => "vulkan",
+    }
+}
+
+pub fn named(name: str) -> Option<Kind> {
+    match name {
+        "metal" => .Some(.Metal),
+        "cpu" => .Some(.Cpu),
+        "vulkan" => .Some(.Vulkan),
+        _ => .None,
+    }
+}
+
+pub fn Kind.is_card(k: Kind) -> bool { k == .Vulkan }
+
+pub fn Kind.joins(k: Kind) -> bool { k == .Cpu }
+
+pub fn Kind.threads(k: Kind, asked: u64 = 0) -> str
+    needs { witness.os.Machine, witness.cpu.Memory, witness.cpu.arm.mac.Chip }
+{
+    match k {
+        .Vulkan => "",
+        .Cpu => {
+            let (n, slow) = witness.cpu.cores(asked, 1)
+            so_many(n, slow)
+        },
+        .Metal => try {
+            "${witness.cpu.beside(asked)?} beside the GPU"
+        } catch {
+            Error { msg, .. } => "none beside the GPU. ${msg}",
+        },
+    }
+}
+
+priv fn so_many(threads: u64, slow: u64) -> str {
+    "${threads}${if slow > 0 { ", and ${slow} slow cores may help" } else { "" }}"
+}
+
+pub fn asked() -> str needs { witness.os.Machine } {
+    let name = witness.os.Machine.env("WITNESS_DEVICE")
+    if name == "auto" { "" } else { name }
+}
+
+pub struct Device {
+    pub kind: Kind,
+    pub beside: Vec<Device>,
+    priv metal: Vec<witness.metal.Gpu> = [],
+    priv vulkan: Vec<witness.vulkan.Gpu> = [],
+    priv cpu: Vec<witness.cpu.Cpu> = [],
+}
+
+pub fn open(
+    kind: Kind,
+    held: witness.os.Held,
+    arena_bytes: u64,
+    card: str = "",
+    threads: u64 = 0,
+) -> Device
+    needs { Drivers }
+    fails { Error }
+{
+    open_between(kind, held, arena_bytes, arena_bytes, 0, [], false, card, threads)?
+}
+
+pub fn open_between(
+    kind: Kind,
+    held: witness.os.Held,
+    least: u64,
+    most: u64,
+    weights: u64 = 0,
+    parts: Vec<Part> = [],
+    early: bool = false,
+    card: str = "",
+    threads: u64 = 0,
+) -> Device
+    needs { Drivers }
+    fails { Error }
+{
+    match kind {
+        .Metal => {
+            let gpu = witness.metal.open_between(held, least, most, weights)?
+            Device { kind: kind, beside: companion(held, threads), metal: [move gpu] }
+        },
+        .Vulkan => {
+            let gpu = witness.vulkan.open_between(held, least, most, parts, early, card, threads)?
+            Device { kind: kind, beside: [], vulkan: [move gpu] }
+        },
+        .Cpu => open_processor(held, least, threads)?,
+    }
+}
+
+pub fn open_processor(held: witness.os.Held, arena_bytes: u64, threads: u64 = 0) -> Device
+    needs { Processor }
+    fails { Error }
+{
+    processor(witness.cpu.open(held, arena_bytes, threads)?)
+}
+
+priv fn processor(move cpu: witness.cpu.Cpu) -> Device {
+    Device { kind: .Cpu, beside: [], cpu: [move cpu] }
+}
+
+pub fn Device.add_beside(
+    mut d: Device,
+    held: witness.os.Held,
+    arena_bytes: u64,
+    threads: u64 = 0,
+) -> ()
+    needs { Drivers }
+    fails { Error }
+{
+    assert d.kind == .Cpu && d.beside.is_empty()
+    d.beside.push(open_processor(held, arena_bytes, threads)?)
+}
+
+pub fn Device.share(d: Device, own: u64) -> () needs { Drivers } {
+    d.cpu[0].lend_threads(d.beside[0].cpu[0], own)
+}
+
+pub fn Device.crew(d: Device) -> u64 {
+    if d.kind == .Cpu { d.cpu[0].thread_count() } else { 0 }
+}
+
+priv fn companion(held: witness.os.Held, threads: u64) -> Vec<Device> needs { Drivers } {
+    let cpu = try { witness.cpu.open_beside(held, threads)? } catch { Error { .. } => return [] }
+    [processor(move cpu)]
+}
+
+pub fn Device.end(move d: Device) -> End needs { Drivers } {
+    let Device { kind, beside, metal, cpu, vulkan } = move d
+    while !beside.is_empty() { let _ = (beside.pop() ?? break).end() }
+    match kind {
+        .Metal => (metal.pop() ?? return .Clean).end(),
+        .Vulkan => (vulkan.pop() ?? return .Clean).end(),
+        .Cpu => (cpu.pop() ?? return .Clean).end(),
+    }
+}
+
+pub fn Device.close(move d: Device) -> () needs { Drivers } fails { Error } {
+    match d.end() {
+        .Clean => (),
+        .Kept { first } => fail first,
+        .Lost { first } => fail first,
+    }
+}
+
+pub fn Device.deinit(move d: Device) -> () needs { Drivers } {
+    let kind = d.kind
+    let end = d.end()
+    if kind == .Cpu { return }
+    let (first, lost) = match end {
+        .Clean => return,
+        .Kept { first } => (first.format(), false),
+        .Lost { first } => (first.format(), true),
+    }
+    let advice = if kind == .Vulkan { "\n${end.advice()}" } else { "" }
+    witness.os.Notices.say("${first}${advice}")
+    witness.os.Machine.leave(1, lost && kind == .Vulkan)
+}

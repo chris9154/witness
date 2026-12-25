@@ -1,0 +1,128 @@
+namespace witness.kernels
+
+pub fn Can.most() -> Can {
+    Can {
+        subgroups_of_32: true,
+        float16: true,
+        fused: true,
+        preserves_denormals: true,
+        rounds_even: true,
+        preserves_nan: true,
+        shared_bytes: 65536,
+        threads: 1024,
+    }
+}
+
+test "builder: every function" {
+    for can in [Can.least(), Can.most()] {
+        let p = every(can)
+        assert p.wrong.is_empty() && p.argument_bytes == 40
+    }
+}
+
+test "builder: small kernels" {
+    for can in [Can.least(), Can.most()] {
+        for p in [bench_fill(can), bench_example(can)] { assert p.wrong.is_empty() }
+    }
+}
+
+test "builder: error messages" {
+    let k = Kernel.new(Can.least(), "wrong", 64)
+    let _ = k.add(k.i(1), k.f(1.0))
+    let _ = k.add(k.u(1), k.f(1.0))
+    let p = k.done()
+    assert p.wrong.contains("add of I32 and F32")
+    let k = Kernel.new(Can.least(), "misplaced", 64)
+    let box = k.shared(F32, 64)
+    let _ = k.address_after(box, k.f(1.0))
+    assert k.done().wrong.contains("address_after of F32 and F32")
+    let k = Kernel.new(Can.least(), "unmarked", 64)
+    let x = k.arg(F32)
+    k.put(x, k.me(), k.f(1.0))
+    k.wait_all()
+    assert k.done().wrong.contains("no place of seen_by_all")
+    let k = Kernel.new(Can.least(), "unordered", 64)
+    let x = k.seen_by_all(k.arg(F32))
+    k.put(x, k.me(), k.f(1.0))
+    k.wait()
+    assert k.done().wrong.contains("no wait_all")
+    assert Kernel.new(Can.least(), "large", 1024).done().wrong.contains("1024 threads")
+}
+
+test "builder: address after shared value" {
+    for can in [Can.least(), Can.most()] {
+        for t in [F16, F32, U32] {
+            let k = Kernel.new(can, "late", 64)
+            let out = k.arg(t)
+            let values = k.table(t)
+            let box = k.shared(F32, 64)
+            k.put(box, k.me(), k.f(1.0))
+            k.wait()
+            let late = k.address_after(values, k.at(box, k.i(0)))
+            assert late.fixed && late.t == t
+            k.put(out, k.me(), k.at(late, k.me()))
+            assert k.done().wrong.is_empty()
+            let k = Kernel.new(can, "late table", 64)
+            let values = k.table(t)
+            let box = k.shared(F32, 64)
+            let late = k.address_after(values, k.at(box, k.i(0)))
+            k.put(late, k.me(), k.at(late, k.me()))
+            assert k.done().wrong.contains("put into a table")
+        }
+    }
+}
+
+test "builder: SPIR-V of the smallest kernel" {
+    let p = Kernel.new(Can.least(), "none", 1).done()
+    assert p.words[0] == 0x07230203 && p.words[1] == 0x00010500
+    assert p.words[5] == 0x00020011 && p.words[6] == 1
+    assert p.words[p.words.len() - 1] == 0x00010038
+}
+
+priv fn every(can: Can) -> Program {
+    let k = Kernel.new(can, "every", 256)
+    let out = k.arg(F32)
+    let halves = k.table(F16)
+    let bytes = k.table(U8)
+    let n = k.arg_i32()
+    let a = k.arg_f32()
+    let long = k.arg_u64()
+    let box = k.shared(F32, 512)
+    let i = k.add(k.add(k.times(k.group_x(), 256), k.lane()), k.times(k.team(), 32))
+    let far = k.skip(out, k.to(I64, k.mul(k.group_y(), k.groups_x())))
+    far = k.address_after(far, k.at(box, k.lane()))
+    let h = k.to(F32.by(8), k.at_many(halves, k.times(i, 8), 8))
+    let b = k.to(F32, k.to(I32, k.at(bytes, i)))
+    k.put(k.skip(box, k.i(256)), k.me(), b)
+    k.wait()
+    let sum = k.var(k.part(h, 7))
+    let wide = k.var(h)
+    k.loop_to(k.i(0), n, 4) { k, j =>
+        k.set(sum, k.fma(k.get(sum), a, k.at(box, k.and(j, k.i(255)))))
+        k.set(wide, k.fma(k.get(wide), h, k.fill(F32.by(8), a)))
+        k.quit_if(k.gt(k.get(sum), k.constant(F32, 100.0)))
+        k.when_else(k.either(k.eq(j, k.i(8)), k.isnt(k.ne(j, n))), { k =>
+            k.set(sum, k.neg(k.get(sum)))
+        }) { k => k.when(k.both(k.yes(), k.no())) { k => k.set(sum, a) } }
+    }
+    let word = k.same_bits(U32, a)
+    let f = k.to(F32, k.field(k.or(k.shr(word, k.u(3)), k.shl(k.not(word), k.u(29))), 4, 12))
+    let s = k.shr(k.mul(k.same_bits(I64, long), k.to(I64, n)), k.to(I64, k.i(7)))
+    let d = k.div(k.sub(f, a), k.max(k.abs(f), k.f(1.0)))
+    let e = k.add(k.sum32(d), k.max32(k.floor(k.round(d))))
+    let g = k.add(k.first32(e), k.add(k.add(k.of16(d, 9), k.of8(d, 3)), k.other32(k.min(e, d), 4)))
+    let t = k.known(F32, 64)
+    let r = k.rem(k.xor(i, k.to(I32, s)), k.i(17))
+    k.leave_if(k.isnt(k.is_there(far)))
+    let own = k.add(k.own_exp2(d), k.add(k.own_sqrt(a), k.own_rsqrt(a)))
+    let last = k.vec([k.at(t, r), own, g, k.get(sum)])
+    k.put(k.skip_bytes(k.seen_as(far, F32), 16), k.times(i, 12), last)
+    k.put(far, k.plus(k.times(i, 12), 4), k.get(wide))
+    k.add_to(k.seen_as(out, I32), i, n)
+    k.put(k.pick_at(k.lt(i, n), out, far), i, a)
+    if can.float16 {
+        let q = k.at_many(halves, i, 2)
+        k.put(far, i, k.part(k.to(F32.by(2), k.mul(q, q)), 1))
+    }
+    k.done()
+}

@@ -1,0 +1,171 @@
+namespace program_tests.pace
+
+priv fn say(name: str, args: Vec<str>, mode: str = "1") -> program_tests.program.Outcome
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    let all: Vec<str> = ["--seed", "3", "-o", program_tests.stage.out(name)]
+    for a in args { all.push(a.clone()) }
+    let r = program_tests.program.run(name, all, [
+        ("STANDIN_TOKENS", "40"),
+        ("WITNESS_EXACT", mode.clone()),
+    ])?
+    if r.code != 0 { std.sys.Stdio.eprintln(r.err) }
+    assert r.code == 0 && r.fault() == ""
+    r
+}
+
+priv fn samples(name: str) -> f64 needs { program_tests.stage.Machine } fails { std.sys.IoError } {
+    let w = std.sys.Fs.read(program_tests.stage.out(name))?
+    assert program_tests.wav.fault(w.view_of()) == ""
+    (program_tests.wav.samples(w.view_of())).to_f64()
+}
+
+@timeout(secs: 300)
+test "pace: the length follows it for every model" {
+    provide { program_tests.stage.Host } {
+        let text = "Hello there, my friend."
+        for (name, model) in [
+            ("english", "--model english"),
+            ("v2", "--model v2 --language de"),
+            ("nano", "--model nano"),
+            ("turbo", "--model turbo"),
+            ("kept", "--model english --sound two-steps-kept"),
+            ("fast", "--model english --sound fast"),
+        ] {
+            for n in [1u64, 3] {
+                let args: Vec<str> = [std.text.join([text.clone() for _ in 0..n], "\n\n")]
+                for m in model.split(" ") { args.push(m.clone()) }
+                let usual = "pace-${name}-${n}"
+                let _ = say(usual, args)?
+                for pace in ["1", "0.6", "0.8", "1.5"] {
+                    let more = args.clone()
+                    more.push("--pace=${pace}")
+                    let _ = say("${usual}-${pace}", more)?
+                    if pace == "1" {
+                        assert std.sys.Fs.read(program_tests.stage.out("${usual}-1"))?
+                            == std.sys.Fs.read(program_tests.stage.out(usual))?
+                        continue
+                    }
+                    let off = samples("${usual}-${pace}")?
+                        * std.num.parse_f64(pace)?
+                        / samples(usual)?
+                        - 1.0
+                    if off.abs() >= 0.03 { std.sys.Stdio.eprintln("${usual} at ${pace}: ${off}") }
+                    assert off.abs() < 0.03
+                }
+            }
+        }
+    }
+}
+
+priv fn file(name: str, n: u64, model: str, mode: str, more: str) -> Vec<u8>
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    let args: Vec<str> = [std.text.join(["Hello there, my friend." for _ in 0..n], "\n\n")]
+    for a in "${model} ${more}".split(" ") {
+        if !a.is_empty() { args.push(a.clone()) }
+    }
+    program_tests.proc.remove(program_tests.stage.out("pace-none-${name}"))
+    let _ = say("pace-none-${name}", args, mode)?
+    std.sys.Fs.read(program_tests.stage.out("pace-none-${name}"))?
+}
+
+@timeout(secs: 300)
+test "pace: usually 0.9, and 1 with --exact" {
+    provide { program_tests.stage.Host } {
+        for (name, model) in [
+            ("v2", "--model v2 --language de"),
+            ("english", "--model english"),
+            ("nano", "--model nano"),
+            ("turbo", "--model turbo"),
+        ] {
+            for n in [1u64, 3] {
+                let (original, normal) = (
+                    file(name, n, model, "1", "--pace 1")?,
+                    file(name, n, model, "1", "--pace 0.9")?,
+                )
+                assert original.len() < normal.len()
+                    && (original.len().to_f64() / normal.len().to_f64() - 0.9).abs() < 0.03
+                for (mode, more) in [("1", ""), ("", "--exact"), ("0", "--exact"), (
+                    "",
+                    "--exact --pace 1",
+                )] {
+                    assert file(name, n, model, mode, more)? == original
+                }
+                for (mode, more) in [("1", "--exact --pace 0.9"), ("", "--exact --pace 0.9")] {
+                    assert file(name, n, model, mode, more)? == normal
+                }
+                let (fast, own) = (
+                    file(name, n, model, "0", "--pace 0.9")?,
+                    file(name, n, model, "0", "--pace 1")?,
+                )
+                assert file(name, n, model, "0", "")? == fast && own != fast
+                for mode in ["", "0", "1"] {
+                    for more in ["--fast", "--fast --pace 0.9"] {
+                        assert file(name, n, model, mode, more)?
+                            == (if name == "v2" { normal } else { fast })
+                    }
+                }
+                assert file(name, n, model, "", "--fast --pace 1")?
+                    == (if name == "v2" { original } else { own })
+                assert file(name, n, model, "", "")? == (if name == "v2" { normal } else { fast })
+                assert file(name, n, model, "", "--pace 1")?
+                    == (if name == "v2" { original } else { own })
+            }
+        }
+    }
+}
+
+test "pace: out of range is refused" {
+    provide { program_tests.stage.Host } {
+        for (i, value, said) in [
+            (
+                0u64,
+                "0.5",
+                "--pace has to be from 0.6 (slow) to 1.5 (fast); 1 is the original's pace",
+            ),
+            (1, "2", "--pace has to be from 0.6 (slow) to 1.5 (fast); 1 is the original's pace"),
+            (2, "slow", "--pace needs a number, not slow"),
+        ] {
+            let r = program_tests.program.run(
+                "pace-wrong-${i}",
+                ["Hi.", "--pace", value.clone(), "-o", program_tests.stage.out("pace-wrong")],
+                [],
+            )?
+            assert r.code == 2
+                && r.lines.is_empty()
+                && r.err.lines()[0] == "witness: ${said}"
+                && !program_tests.stage.exists(program_tests.stage.out("pace-wrong"))
+        }
+    }
+}
+
+test "pace: the slowest and longest sentence has its memory" {
+    provide { program_tests.stage.Host } {
+        for sound in ["original", "fast"] {
+            let name = "pace-long-${sound}"
+            let r = program_tests.program.run(
+                name,
+                [
+                    "Hello.",
+                    "--model",
+                    "english",
+                    "--sound",
+                    sound.clone(),
+                    "--pace",
+                    "0.6",
+                    "--seed",
+                    "3",
+                    "-o",
+                    program_tests.stage.out(name),
+                ],
+                [("STANDIN_TOKENS", "2000")],
+            )?
+            if r.code != 0 { std.sys.Stdio.eprintln(r.err) }
+            assert r.code == 0 && r.fault() == ""
+            assert (samples(name)? / 24000.0 - 66.6).abs() < 0.2
+        }
+    }
+}

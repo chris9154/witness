@@ -1,0 +1,166 @@
+namespace witness.kernels
+
+priv const MAGIC: u32 = 0x07230203
+priv const VERSION: u32 = 0x00010500
+
+const OP_EXTENSION: u32 = 10
+const OP_EXT_INST_IMPORT: u32 = 11
+const OP_EXT_INST: u32 = 12
+const OP_MEMORY_MODEL: u32 = 14
+const OP_ENTRY_POINT: u32 = 15
+const OP_EXECUTION_MODE: u32 = 16
+const OP_CAPABILITY: u32 = 17
+const OP_TYPE_VOID: u32 = 19
+const OP_TYPE_BOOL: u32 = 20
+const OP_TYPE_INT: u32 = 21
+const OP_TYPE_FLOAT: u32 = 22
+const OP_TYPE_VECTOR: u32 = 23
+const OP_TYPE_ARRAY: u32 = 28
+const OP_TYPE_STRUCT: u32 = 30
+const OP_TYPE_POINTER: u32 = 32
+const OP_TYPE_FUNCTION: u32 = 33
+const OP_CONSTANT_TRUE: u32 = 41
+const OP_CONSTANT_FALSE: u32 = 42
+const OP_CONSTANT: u32 = 43
+const OP_FUNCTION: u32 = 54
+const OP_FUNCTION_END: u32 = 56
+const OP_VARIABLE: u32 = 59
+const OP_LOAD: u32 = 61
+const OP_STORE: u32 = 62
+const OP_ACCESS_CHAIN: u32 = 65
+const OP_DECORATE: u32 = 71
+const OP_MEMBER_DECORATE: u32 = 72
+const OP_COMPOSITE_CONSTRUCT: u32 = 80
+const OP_COMPOSITE_EXTRACT: u32 = 81
+const OP_CONVERT_F_TO_U: u32 = 109
+const OP_CONVERT_F_TO_S: u32 = 110
+const OP_CONVERT_S_TO_F: u32 = 111
+const OP_CONVERT_U_TO_F: u32 = 112
+const OP_U_CONVERT: u32 = 113
+const OP_S_CONVERT: u32 = 114
+const OP_F_CONVERT: u32 = 115
+const OP_CONVERT_U_TO_PTR: u32 = 120
+const OP_BITCAST: u32 = 124
+const OP_S_NEGATE: u32 = 126
+const OP_F_NEGATE: u32 = 127
+const OP_I_ADD: u32 = 128
+const OP_F_ADD: u32 = 129
+const OP_I_SUB: u32 = 130
+const OP_F_SUB: u32 = 131
+const OP_I_MUL: u32 = 132
+const OP_F_MUL: u32 = 133
+const OP_U_DIV: u32 = 134
+const OP_S_DIV: u32 = 135
+const OP_F_DIV: u32 = 136
+const OP_U_MOD: u32 = 137
+const OP_S_REM: u32 = 138
+const OP_LOGICAL_OR: u32 = 166
+const OP_LOGICAL_AND: u32 = 167
+const OP_LOGICAL_NOT: u32 = 168
+const OP_SELECT: u32 = 169
+const OP_I_EQUAL: u32 = 170
+const OP_I_NOT_EQUAL: u32 = 171
+const OP_U_GREATER: u32 = 172
+const OP_S_GREATER: u32 = 173
+const OP_U_GREATER_EQUAL: u32 = 174
+const OP_S_GREATER_EQUAL: u32 = 175
+const OP_U_LESS: u32 = 176
+const OP_S_LESS: u32 = 177
+const OP_U_LESS_EQUAL: u32 = 178
+const OP_S_LESS_EQUAL: u32 = 179
+const OP_F_EQUAL: u32 = 180
+const OP_F_NOT_EQUAL: u32 = 183
+const OP_F_LESS: u32 = 184
+const OP_F_GREATER: u32 = 186
+const OP_F_LESS_EQUAL: u32 = 188
+const OP_F_GREATER_EQUAL: u32 = 190
+const OP_SHIFT_RIGHT: u32 = 194
+const OP_SHIFT_RIGHT_SIGNED: u32 = 195
+const OP_SHIFT_LEFT: u32 = 196
+const OP_BIT_OR: u32 = 197
+const OP_BIT_XOR: u32 = 198
+const OP_BIT_AND: u32 = 199
+const OP_BIT_NOT: u32 = 200
+const OP_FIELD_SIGNED: u32 = 202
+const OP_BARRIER: u32 = 224
+const OP_ATOMIC_ADD: u32 = 234
+const OP_LOOP_MERGE: u32 = 246
+const OP_SELECTION_MERGE: u32 = 247
+const OP_LABEL: u32 = 248
+const OP_BRANCH: u32 = 249
+const OP_BRANCH_IF: u32 = 250
+const OP_RETURN: u32 = 253
+const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u32 = 338
+const OP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 345
+const OP_GROUP_NON_UNIFORM_I_ADD: u32 = 349
+const OP_GROUP_NON_UNIFORM_F_ADD: u32 = 350
+const OP_GROUP_NON_UNIFORM_F_MAX: u32 = 358
+const OP_FMA_KHR: u32 = 4427
+const OP_TYPE_COOPERATIVE_MATRIX_KHR: u32 = 4456
+const OP_COOPERATIVE_MATRIX_LOAD_KHR: u32 = 4457
+const OP_COOPERATIVE_MATRIX_STORE_KHR: u32 = 4458
+const OP_COOPERATIVE_MATRIX_MUL_ADD_KHR: u32 = 4459
+
+const STORAGE_CLASS_INPUT: u32 = 1
+const STORAGE_CLASS_WORKGROUP: u32 = 4
+const STORAGE_CLASS_FUNCTION: u32 = 7
+const STORAGE_CLASS_PUSH_CONSTANT: u32 = 9
+const STORAGE_CLASS_PHYSICAL_STORAGE_BUFFER: u32 = 5349
+
+const F_ROUND_EVEN: u32 = 2
+const F_ABS: u32 = 4
+const S_ABS: u32 = 5
+const F_FLOOR: u32 = 8
+const F_CEIL: u32 = 9
+const F_EXP2: u32 = 29
+const F_SQRT: u32 = 31
+const F_INVERSE_SQRT: u32 = 32
+const U_MIN: u32 = 38
+const S_MIN: u32 = 39
+const U_MAX: u32 = 41
+const S_MAX: u32 = 42
+const F_FMA: u32 = 50
+const F_LDEXP: u32 = 53
+const F_MIN: u32 = 79
+const F_MAX: u32 = 80
+
+struct Words {
+    head: Vec<u32>,
+    marks: Vec<u32>,
+    globals: Vec<u32>,
+    locals: Vec<u32>,
+    body: Vec<u32>,
+}
+
+fn Words.new() -> Words { Words { head: [], marks: [], globals: [], locals: [], body: [] } }
+
+fn put_op(mut to: Vec<u32>, op: u32, args: [u32]) -> () {
+    to.push((args.len().to_u32() + 1) << 16 | op)
+    for a in args { to.push(a) }
+}
+
+fn text_words(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..s.len() / 4 + 1 {
+        let w = 0u32
+        for j in 0..4 {
+            if i * 4 + j < s.len() { w |= s.byte(i * 4 + j).to_u32() << (8 * j).to_u32() }
+        }
+        out.push(w)
+    }
+    out
+}
+
+fn Words.joined(w: Words, ids: u32) -> Vec<u32> {
+    let out: Vec<u32> = [MAGIC, VERSION, 0, ids, 0]
+    for part in [
+        w.head.view_of(),
+        w.marks.view_of(),
+        w.globals.view_of(),
+        w.locals.view_of(),
+        w.body.view_of(),
+    ] {
+        for x in part { out.push(x) }
+    }
+    out
+}

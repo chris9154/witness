@@ -1,0 +1,30 @@
+namespace witness.base
+
+@derive(std.Json)
+pub struct Event {
+    pub event: str,
+    @std.Json(omit_empty)
+    pub message: str = "",
+    @std.Json(omit_empty)
+    pub code: str = "",
+    @std.Json(omit_empty)
+    pub option: str = "",
+    @std.Json(omit_empty)
+    pub text: str = "",
+    @std.Json(omit_empty)
+    pub line: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub at: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub took: str = "",
+    @std.Json(omit_empty)
+    pub kind: str = "",
+    @std.Json(omit_empty)
+    pub title: str = "",
+}
+
+pub const MAY_DIFFER: str = "may-differ"
+pub const NOT_EXACT: str = "not-exact"
+pub const ENGLISH_ONLY: str = "english-only"
+pub const CUT: str = "cut"
+pub const FALLBACK: str = "fallback"

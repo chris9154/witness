@@ -1,0 +1,46 @@
+namespace witness.os
+
+pub fn slashes(path: str) -> str {
+    if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() }
+}
+
+pub fn from_root(path: str) -> bool {
+    path.starts_with("/") || std.os.target() is .Windows && is_windows_absolute(path)
+}
+
+priv fn is_windows_absolute(path: str) -> bool {
+    let has_drive =
+        path.len() >= 3 && path.byte(1) == ':' && (path.byte(2) == '/' || path.byte(2) == '\\')
+    path.starts_with("\\") || has_drive
+}
+
+pub fn root_of(path: str) -> str {
+    if !(std.os.target() is .Windows) { return "/" }
+    if path.starts_with("//") {
+        "//"
+    } else if path.starts_with("/") {
+        "/"
+    } else {
+        ""
+    }
+}
+
+priv const PLAIN_IN_COMMANDS: str = "/._-+=:,@%"
+
+priv fn is_plain(path: str) -> bool {
+    for b in std.bytes.of_str(path) {
+        let letter = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+        if !letter && !std.bytes.of_str(PLAIN_IN_COMMANDS).contains(b) { return false }
+    }
+    !path.is_empty()
+}
+
+pub fn quoted(path: str) -> str {
+    if is_plain(path) {
+        path.clone()
+    } else if std.os.target() is .Windows {
+        "\"${path}\""
+    } else {
+        "'${path.replace("'", "'\\''")}'"
+    }
+}

@@ -1,0 +1,344 @@
+namespace witness.serve
+
+pub struct Stop { pub msg: str, pub code: u8 = 1 }
+
+pub const PORT: u64 = 7860
+const LARGEST_PORT: u64 = 65535
+const PORTS_TO_TRY: u64 = 20
+const MOST_WORKERS_OF_PARALLEL_FOR: u64 = 64
+const CONNECTIONS_AT_ONCE: u64 = 16 + MOST_API_REQUESTS
+const MOST_CONNECTIONS_WAITING: u64 = 64
+const WRONG_USAGE: u8 = 2
+const LOOPBACK: u32 = 2130706433
+
+struct Config {
+    program: str,
+    env: Vec<str>,
+    folder: str,
+    folder_to_show: str,
+    models: str,
+    saved_voices: str,
+    kind: witness.device.Kind,
+    hardware: Hardware,
+    devices: Vec<Device>,
+    chosen_device: str,
+    exact_is_one_piece: bool = true,
+    way: str,
+    port: u16,
+    page_policy: str,
+}
+
+fn Config.is_exact_by_default(s: Config) -> bool { s.way == "exact" }
+
+struct Server {
+    config: Config,
+    takes: std.sync.Mutex<TakeList>,
+    waiting_ids: std.sync.Channel<str>,
+    ending: std.sync.Atomic<bool>,
+    voice_check: std.sync.Mutex<()>,
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
+
+struct Options { port: u64 = PORT, device: str = "", card: str = "", opens_browser: bool = true }
+
+fn wrong_usage(why: str) -> Stop { Stop { msg: "witness: ${why}", code: WRONG_USAGE } }
+
+fn options(args: Vec<str>) -> Options fails { Stop } {
+    let o = Options {}
+    let i = 0u64
+    while i < args.len() {
+        let key = args[i].split("=")[0].clone()
+        let has_value = key.len() < args[i].len()
+        let value = if has_value { args[i][key.len() + 1..args[i].len()].clone() } else { "" }
+        i += 1
+        if key == "--no-open" {
+            o.opens_browser = false
+            continue
+        }
+        if !["--port", "--device", "--card"].to_vec().contains(key) {
+            fail wrong_usage("serve takes --port, --device, --card and --no-open, not ${key}")
+        }
+        if !has_value && i < args.len() {
+            value = args[i].clone()
+            i += 1
+        }
+        match key {
+            "--device" => { o.device = value },
+            "--card" => { o.card = value },
+            _ => {
+                o.port = std.num.parse_u64(value) ?? LARGEST_PORT + 1
+                if o.port > LARGEST_PORT {
+                    fail wrong_usage("--port is a number up to ${LARGEST_PORT}, not ${value}")
+                }
+            },
+        }
+    }
+    if !o.device.is_empty() && witness.device.named(o.device) is .None {
+        fail wrong_usage("--device is vulkan, metal or cpu, not ${o.device}")
+    }
+    o
+}
+
+pub fn run(args: Vec<str>) -> ()
+    needs {
+        witness.device.Drivers,
+        std.tasks.Tasks,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.os.Libc,
+    }
+    fails { Stop }
+{
+    let o = options(args)?
+    let config = config_for(o)?
+    let token = random_token()?
+    let (listener, port) = listen(o.port)?
+    config.port = port
+    let address = "http://127.0.0.1:${port}/"
+    let needs_opening_by_hand = o.opens_browser && !open_browser(address)
+    let signals = try { witness.os.Machine.hold_signals()? } catch {
+        witness.os.Refused { why, .. } => {
+            std.sys.Net.close_quiet(move listener)
+            fail Stop { msg: why }
+        },
+    }
+    if o.port != 0 && port.to_u64() != o.port {
+        std.sys.Stdio.eprintln("Port ${o.port} is taken, so this is another one")
+    }
+    try {
+        std.sys.Stdio.write_out("${address}\n")?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln(address),
+    }
+    if needs_opening_by_hand { std.sys.Stdio.eprintln("Open this address in a browser") }
+    std.sys.Stdio.eprintln("The page is there as long as this program runs. Ctrl-C ends it")
+    std.sys.Process.ignore_sigpipe()
+    let server = Server {
+        takes: std.sync.Mutex.new(TakeList.of(config.kept_takes(), token)),
+        waiting_ids: std.sync.Channel.unbounded(),
+        ending: std.sync.Atomic.new(false),
+        voice_check: std.sync.Mutex.new(()),
+        config: move config,
+    }
+    server.serve_until_stopped(listener, signals)
+    std.sys.Net.close_quiet(move listener)
+    let Server { config, takes, waiting_ids, voice_check, .. } = move server
+    std.sync.Mutex.into_inner(move voice_check)
+    std.sync.Channel.release(move waiting_ids)
+    let TakeList { takes, .. } = std.sync.Mutex.into_inner(move takes)
+    config.remove_unfinished(takes)
+}
+
+fn random_token() -> str needs { std.sys.Random } fails { Stop } {
+    try {
+        std.enc.hex_str(std.sys.Random.bytes(TOKEN_BYTES)?)
+    } catch {
+        std.os.Errno { .. } => fail Stop { msg: "The system gives no random numbers" },
+    }
+}
+
+fn Config.remove_unfinished(s: Config, takes: Vec<Take>) -> () needs { std.sys.Fs } {
+    for t in takes {
+        if t.is_active() { remove_if_there(s.input_file(t.id)) }
+        if t.temporary && t.state == .Done { let _ = s.is_sound_removed(t.id) }
+    }
+}
+
+fn Server.serve_until_stopped(server: Server, listener: std.os.Fd, signals: witness.os.Held) -> ()
+    needs {
+        witness.os.Machine,
+        witness.os.Libc,
+        std.tasks.Tasks,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Process,
+        std.sys.Stdio,
+    }
+{
+    let connections: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(MOST_CONNECTIONS_WAITING)
+    scope {
+        let making = fork { server.make_takes() }
+        let answering = fork {
+            std.tasks.parallel_for(CONNECTIONS_AT_ONCE, { _ =>
+                server.answer_connections(connections)
+            })
+        }
+        accept_until_stopped(listener, signals, connections)
+        server.ending.store(true, .SeqCst)
+        if server.takes.with({ mut l => l.pid > 0 }) {
+            std.sys.Stdio.eprintln("Stopping the speech in the making")
+        }
+        std.sync.Channel.close(connections)
+        std.sync.Channel.close(server.waiting_ids)
+        let _ = std.tasks.Task.join(move answering)
+        let _ = std.tasks.Task.join(move making)
+    }
+    std.sync.Channel.close_drain(move connections) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+fn config_for(o: Options) -> Config
+    needs {
+        witness.device.Drivers,
+        witness.os.Machine,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Process,
+        std.os.Libc,
+    }
+    fails { Stop }
+{
+    let card = if o.card.is_empty() { witness.device.choice.asked_card() } else { o.card.clone() }
+    let chosen = try {
+        witness.device.choice.choose(o.device, card)?.on
+    } catch {
+        witness.device.Error { op, code, msg, kind } => fail Stop {
+            msg: witness.device.Error.format(witness.device.Error { op, code, msg, kind }),
+        },
+    }
+    let folder = witness.os.places.page()
+    for part in ["voices", "takes"] {
+        try {
+            std.sys.Fs.make_dir_all("${folder}/${part}")?
+        } catch {
+            std.sys.IoError { .. } => fail Stop {
+                msg: "Cannot create the folder ${folder}/${part}",
+            },
+        }
+    }
+    Config {
+        program: try {
+            std.sys.Process.self_path()?
+        } catch {
+            std.sys.IoError { .. } => fail Stop { msg: "Cannot find out where this program lies" },
+        },
+        env: environment_of_the_program(),
+        folder_to_show: with_tilde(folder, witness.os.places.home()),
+        folder: folder,
+        models: witness.os.places.models(),
+        saved_voices: witness.os.places.voices(),
+        kind: chosen.kind,
+        hardware: Hardware { device: o.device.clone(), card: card.clone() },
+        devices: [
+            Device { id: d.id.clone(), name: d.name.clone() }
+            for d in witness.device.choice.offers(card)
+        ],
+        chosen_device: chosen.title(),
+        exact_is_one_piece: witness.os.Machine.env("WITNESS_WHOLE") != "0",
+        way: match witness.speech.mode.from_environment() {
+            .Some(exact) => if exact { "exact" } else { "fast" },
+            .None => "",
+        },
+        port: 0,
+        page_policy: policy_of(witness.serve.page.TEXT),
+    }
+}
+
+fn with_tilde(folder: str, home: str) -> str {
+    if !home.is_empty() && folder.starts_with("${home}/") {
+        "~${folder[home.len()..folder.len()]}"
+    } else {
+        folder.clone()
+    }
+}
+
+fn listen(port: u64) -> (std.os.Fd, u16) needs { std.sys.Net } fails { Stop } {
+    for candidate in port..std.num.min(port + PORTS_TO_TRY, LARGEST_PORT + 1) {
+        let address = std.sys.SocketAddr.v4(
+            std.sys.Ipv4Addr.from_bits(LOOPBACK), candidate.to_u16()
+        )
+        let opened: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.listen(address, std.sys.ListenOptions {})?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(fd) = opened else { continue }
+        let bound = try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            std.sys.Net.local_port(fd)?
+        } catch { std.sys.IoError { .. } => 0 }
+        if bound > 0 { return (move fd, bound) }
+        std.sys.Net.close_quiet(move fd)
+    }
+    fail Stop {
+        msg: "Cannot open a port on this computer: ${port} to ${port + PORTS_TO_TRY - 1} are taken or not allowed",
+    }
+}
+
+fn has_no_screen() -> bool needs { std.sys.Env } {
+    std.os.linux()
+        && (std.sys.Env.var("DISPLAY") ?? "").is_empty()
+        && (std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty()
+}
+
+fn open_browser(address: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    if has_no_screen() { return false }
+    let opener = if std.os.target() is .Windows {
+        "explorer.exe"
+    } else if std.os.macos() {
+        "open"
+    } else {
+        "xdg-open"
+    }
+    let cmd = std.sys.command(opener)
+    std.sys.arg(mut cmd, address)
+    let own_session = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, own_session)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => true,
+            .Err(e) => {
+                let std.sys.IoDetachError { child, error: _ } = move e
+                std.sys.IoChild.abort(move child)
+                false
+            },
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn accept_until_stopped(
+    listener: std.os.Fd,
+    signals: witness.os.Held,
+    connections: std.sync.Channel<std.os.Fd>,
+) -> ()
+    needs { witness.os.Machine, std.sys.Net, std.sys.Poll }
+{
+    let poll = try {
+        poll_for(listener.borrow(), .Readable)?
+    } catch {
+        std.sys.IoError { .. } => return (),
+    }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let events: Vec<std.sys.PollEvent> = []
+    while witness.os.Machine.asked_to_stop(signals) == 0 {
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(LOOK_AROUND_NS)) ?? 0
+        loop {
+            let next: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.accept_nonblocking(listener)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let .Some(fd) = next else { break }
+            match connections.try_send(move fd) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+            }
+        }
+    }
+}

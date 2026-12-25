@@ -1,0 +1,97 @@
+namespace witness.vulkan
+
+const CARD_STUCK: i32 = -13
+const INTERNAL_ERROR: i32 = -14
+const WEIGHTS_STALLED: i32 = -15
+priv const LAST_VULKAN_CODE: i32 = -9
+
+fn reason_of(rc: i32) -> str {
+    match rc {
+        VK_OUT_OF_HOST_MEMORY => "the computer has no memory left for it",
+        VK_OUT_OF_DEVICE_MEMORY => "the graphics card has no memory left for it",
+        VK_DEVICE_LOST => "the driver has lost the graphics card",
+        VK_INITIALIZATION_FAILED => "the driver could not start",
+        VK_INCOMPATIBLE_DRIVER => "there is no driver for it",
+        VK_EXTENSION_NOT_PRESENT => "an extension is missing",
+        VK_FEATURE_NOT_PRESENT => "a feature is missing",
+        _ => "the driver gives no reason",
+    }
+}
+
+fn error(op: str, rc: i32) -> witness.device.Error {
+    if rc >= LAST_VULKAN_CODE {
+        witness.device.Error {
+            op: op.clone(),
+            code: rc,
+            msg: reason_of(rc),
+            kind: if rc == VK_DEVICE_LOST { .DeviceLost } else { .DeviceCannot },
+        }
+    } else {
+        refused("${op} failed (Vulkan's code ${rc}): ${reason_of(rc)}", INTERNAL_ERROR)
+    }
+}
+
+fn check(op: str, rc: i32) -> () fails { witness.device.Error } {
+    if rc < 0 { fail error(op, rc) }
+}
+
+fn refused(why: str, code: i32) -> witness.device.Error {
+    if code == INTERNAL_ERROR {
+        witness.device.refused_as(why, code, .DeviceCannot)
+    } else {
+        witness.device.refused(why, code)
+    }
+}
+
+fn no_vulkan(why: str) -> witness.device.Error {
+    witness.device.refused_as(why, witness.os.NOT_HERE, .NoVulkan)
+}
+
+fn stuck(op: str) -> witness.device.Error {
+    let why = "${op} failed (Vulkan's code ${CARD_STUCK}): ${reason_of(CARD_STUCK)}"
+    witness.device.refused_as(why, INTERNAL_ERROR, .Other)
+}
+
+fn not_here(why: str) -> witness.device.Error { refused(why, witness.os.NOT_HERE) }
+
+fn unfit(name: str, why: str) -> witness.device.Error {
+    let text = "The GPU ${witness.device.guard.UNFIT}: ${name}, ${why}"
+    witness.device.refused_as(text, witness.os.NOT_HERE, .UnfitKernel)
+}
+
+fn Gpu.can_wait(g: Gpu) -> () fails { witness.device.Error } {
+    let rc = g.wait_error.load(std.sync.Ordering.Relaxed)
+    if rc != 0 {
+        fail refused(
+            "The GPU did not finish earlier work (Vulkan's code ${rc}), so it gets no more",
+            CARD_STUCK,
+        )
+    }
+}
+
+fn Gpu.usable(g: Gpu) -> () fails { witness.device.Error } {
+    g.can_wait()?
+    let rc = g.submit_error.load(std.sync.Ordering.Relaxed)
+    if rc != 0 {
+        fail refused(
+            "An earlier call failed (Vulkan's code ${rc}), so the GPU gets no more work",
+            CARD_STUCK,
+        )
+    }
+}
+
+fn Gpu.check_wait(g: Gpu, op: str, rc: i32) -> () fails { witness.device.Error } {
+    if rc == 0 { return () }
+    if g.wait_error.load(std.sync.Ordering.Relaxed) == 0 {
+        g.wait_error.store(rc, std.sync.Ordering.Relaxed)
+    }
+    fail if rc > 0 { stuck(op) } else { error(op, rc) }
+}
+
+fn Gpu.check_submit(g: Gpu, op: str, rc: i32) -> () fails { witness.device.Error } {
+    if rc == 0 { return () }
+    if rc == VK_DEVICE_LOST { g.check_wait(op, rc)? }
+    g.submit_error.store(rc, std.sync.Ordering.Relaxed)
+    g.feed.abandon()
+    fail error(op, rc)
+}

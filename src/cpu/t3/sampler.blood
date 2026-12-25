@@ -1,0 +1,297 @@
+namespace witness.cpu.t3
+
+fn process_logits(a: witness.cpu.raw.Words, first: u64, n: u64, y: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    write(a.ptr(ARG_LOGITS) + first * 4, n)
+        .read(y, 2 * n)
+        .read(a.ptr(ARG_SAID) + first * 4, n)
+        .run(witness.cpu.raw.Raw.entry(process_body, b"\0", NOTHING), [
+            a.int(ARG_GUIDANCE),
+            a.int(ARG_PENALTY),
+            a.int(ARG_INVERSE_PENALTY),
+            a.int(ARG_INVERSE_TEMPERATURE),
+        ])
+}
+
+fn process_body(mut z: [f32], y: [f32], seen: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let guidance_bits = p[0]
+    let penalty_bits = p[1]
+    let inverse_penalty_bits = p[2]
+    let inverse_temperature_bits = p[3]
+    let n = z.len()
+    let (cfg, penalty, per_penalty, per_temperature) = (
+        float(guidance_bits),
+        float(penalty_bits),
+        float(inverse_penalty_bits),
+        float(inverse_temperature_bits),
+    )
+    for i in 0..n {
+        let v = y[i] + cfg * (y[i] - y[n + i])
+        if std.f32.to_bits(seen[i]) != 0 {
+            v = if v < 0.0 { v * penalty } else { v * per_penalty }
+        }
+        z[i] = v * per_temperature
+    }
+}
+
+priv const KEPT_AT: u64 = 299008
+priv const SORTED_AT: u64 = 335872
+priv const ABOVE_AT: u64 = 372736
+
+fn sample(a: witness.cpu.raw.Words, room: u64, size: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let step = a.int(ARG_STEP)
+    let (e, kept, ranked) =
+        (span(room + WIDE_AT, VOCAB), span(room + KEPT_AT, VOCAB), a.ptr(ARG_RANKED))
+    let above = if float(a.int(ARG_TAIL)) > 0.0 { span(room + ABOVE_AT, VOCAB) } else { none() }
+    if above.n > 0 {
+        write(room + SORTED_AT, VOCAB)
+            .read(ranked + VOCAB * 4, VOCAB)
+            .run(witness.cpu.raw.Raw.entry(powers_body, b"\0", NOTHING), [])
+        write_span(above)
+            .read(room + SORTED_AT, VOCAB)
+            .run(witness.cpu.raw.Raw.entry(above_body, b"\0", NOTHING), [a.int(ARG_TAIL)])
+    }
+    write_span(e)
+        .read(a.ptr(ARG_LOGITS), VOCAB)
+        .run(witness.cpu.raw.Raw.entry(powers_body, b"\0", NOTHING), [])
+    write_span(kept)
+        .read_span(e)
+        .read_span(above)
+        .read_span(if above.n > 0 { span(ranked, VOCAB) } else { none() })
+        .run(witness.cpu.raw.Raw.entry(kept_body, b"\0", NOTHING), [a.int(ARG_MIN_P)])
+    write(room, 2)
+        .read_span(e)
+        .read_span(kept)
+        .run(witness.cpu.raw.Raw.entry(draw_body, b"\0", NOTHING), [a.ptr(ARG_SEED), step])
+    let token = witness.cpu.raw.read_u32(room).to_u64()
+    let emb = floats(a.ptr(ARG_TOKEN_VECTORS) + token * DIM * size, DIM, room + SCRATCH_AT, size)
+    let pos = floats(
+        a.ptr(ARG_PLACE_VECTORS) + (step + 1) * DIM * size, DIM, room + SCRATCH_AT + 4096, size
+    )
+    for r in 0..2 { witness.cpu.raw.sum(a.ptr(ARG_INPUT) + r * 4096, emb, pos, DIM) }
+    witness.cpu.raw.write_u32(a.ptr(ARG_TOKENS) + step * 4, token.to_u32())
+    witness.cpu.raw.write_u32(a.ptr(ARG_SAID) + token * 4, 1)
+    witness.cpu.raw.write_u32(a.ptr(ARG_STATE) + NEXT_STEP_AT, (step + 1).to_u32())
+    if token == STOP { witness.cpu.raw.write_u32(a.ptr(ARG_STATE) + STOPPED_AT, 1) }
+    if witness.cpu.raw.read_u32(room + 4) == 0 {
+        witness.cpu.raw.write_u32(a.ptr(ARG_STATE) + STOPPED_AT, 2)
+    }
+}
+
+fn powers_body(mut e: [f32], z: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let top = std.f32.max(z[8192], z[8193])
+    for i in 0..8192 {
+        if z[i] > top { top = z[i] }
+    }
+    let i = 0u64
+    while i < 8192 {
+        witness.cpu.math.exp_native(at(z, i) - c(top)).store_slice(mut e, i)
+        i = i + 8
+    }
+    let last = witness.cpu.math.exp_native(
+        std.simd.f32x8.from_array([z[8192], z[8193], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) - c(top)
+    ).to_array()
+    e[8192] = last[0]
+    e[8193] = last[1]
+}
+
+fn inverse_of_sum(e: [f32], kept: [f32]) -> f32 {
+    let groups: [f32; 32] = [0.0; 32]
+    for w in 0..16 {
+        let s: [f32; 32] = [0.0; 32]
+        for l in 0..32 {
+            let t = w * 32 + l
+            for m in 0..4 {
+                for j in 0..4 {
+                    let i = (t + m * 512) * 4 + j
+                    if kept.len() == 0 || kept[i] > 0.0 { s[l] = s[l] + e[i] }
+                }
+            }
+            if t < 2 && (kept.len() == 0 || kept[8192 + t] > 0.0) { s[l] = s[l] + e[8192 + t] }
+        }
+        groups[w] = witness.cpu.math.attention.lanes_down(s)
+    }
+    1.0 / witness.cpu.math.attention.lanes_down(groups)
+}
+
+fn least_probability(e: [f32], by: f32, min_p: f32) -> f32 {
+    let high = 0.0f32
+    for i in 0..e.len() { high = std.f32.max(high, e[i] * by) }
+    min_p * high
+}
+
+fn kept_body(mut kept: [f32], e: [f32], above: [f32], ranks: [f32], d: [f32], p: [u64]) -> () {
+    let min_p_bits = p[0]
+    let by = inverse_of_sum(e, [])
+    let cut = least_probability(e, by, float(min_p_bits))
+    for i in 0..kept.len() {
+        kept[i] = if e[i] * by < cut
+            || ranks.len() > 0 && above[std.f32.to_bits(ranks[i]).to_u64()] == 0.0
+        {
+            0.0
+        } else {
+            1.0
+        }
+    }
+}
+
+fn draw_body(mut out: [f32], e: [f32], kept: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (seed, step) = (p[0], p[1])
+    let by = inverse_of_sum(e, kept)
+    let best = -1.0f32
+    let token = 0u32
+    for i in 0..e.len() {
+        if kept[i] == 0.0 { continue }
+        let v = e[i] * by / witness.cpu.math.attention.sampling_noise(seed, step, i)
+        if v > best {
+            best = v
+            token = i.to_u32()
+        }
+    }
+    out[0] = std.f32.from_bits(token)
+    out[1] = std.f32.from_bits(if by > 0.0 && by < std.f32.INFINITY { 1 } else { 0 })
+}
+
+fn rank(a: witness.cpu.raw.Words, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let (e, order, ranked) =
+        (span(room + WIDE_AT, VOCAB), span(room + KEPT_AT, 2 * VOCAB), a.ptr(ARG_RANKED))
+    write_span(e)
+        .read(a.ptr(ARG_LOGITS), VOCAB)
+        .run(witness.cpu.raw.Raw.entry(powers_body, b"\0", NOTHING), [])
+    write(ranked, VOCAB)
+        .read(a.ptr(ARG_LOGITS), VOCAB)
+        .read_span(e)
+        .run(witness.cpu.raw.Raw.entry(left_body, b"\0", NOTHING), [a.int(ARG_MIN_P)])
+    write_span(order)
+        .read(ranked, VOCAB)
+        .run(witness.cpu.raw.Raw.entry(sort_body, b"\0", NOTHING), [])
+    write(ranked + VOCAB * 4, VOCAB)
+        .read(ranked, VOCAB)
+        .read(order.at, VOCAB)
+        .run(witness.cpu.raw.Raw.entry(sorted_body, b"\0", NOTHING), [])
+    write(ranked, VOCAB)
+        .read(order.at, VOCAB)
+        .run(witness.cpu.raw.Raw.entry(places_body, b"\0", NOTHING), [])
+}
+
+fn left_body(mut out: [f32], z: [f32], e: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let min_p_bits = p[0]
+    let by = inverse_of_sum(e, [])
+    let cut = least_probability(e, by, float(min_p_bits))
+    for i in 0..out.len() {
+        out[i] = if e[i] * by < cut { -std.f32.INFINITY } else { z[i] }
+    }
+}
+
+@overflow(wrap)
+fn sort_body(mut order: [f32], v: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let n = v.len()
+    for i in 0..n { order[i] = std.f32.from_bits(i.to_u32()) }
+    let (from, to, run) = (0u64, n, 1u64)
+    while run < 16384 {
+        let start = 0u64
+        while start < n {
+            let (half, end) = (std.num.min(start + run, n), std.num.min(start + 2 * run, n))
+            let (i, j) = (start, half)
+            for k in start..end {
+                let first = i < half
+                    && (
+                        j >= end
+                            || !(
+                                v[std.f32.to_bits(order[from + j]).to_u64()]
+                                    < v[std.f32.to_bits(order[from + i]).to_u64()]
+                            )
+                    )
+                order[to + k] = if first { order[from + i] } else { order[from + j] }
+                if first { i = i + 1 } else { j = j + 1 }
+            }
+            start = end
+        }
+        let other = from
+        from = to
+        to = other
+        run = 2 * run
+    }
+}
+
+fn sorted_body(mut out: [f32], v: [f32], order: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..out.len() { out[i] = v[std.f32.to_bits(order[i]).to_u64()] }
+}
+
+fn places_body(mut out: [f32], order: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..order.len() {
+        out[std.f32.to_bits(order[i]).to_u64()] = std.f32.from_bits(i.to_u32())
+    }
+}
+
+priv const VALUES_OF_A_LANE: u64 = 14
+
+fn above_body(mut out: [f32], e: [f32], b0: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let tail_bits = p[0]
+    let by = inverse_of_sum(e, [])
+    let tail = float(tail_bits)
+    let (first, second) = (0.0f32, 0.0f32)
+    for b in 0..3 {
+        let start = b * 256 * VALUES_OF_A_LANE
+        let t: [f32; 256] = [0.0; 256]
+        for i in 0..256 {
+            for k in 0..VALUES_OF_A_LANE {
+                let x = prob(e, by, start + i * VALUES_OF_A_LANE + k)
+                t[i] = if k == 0 { x } else { t[i] + x }
+            }
+        }
+        t = witness.cpu.math.attention.running_sums(t)
+        let before = if b == 0 {
+            0.0
+        } else if b == 1 {
+            first
+        } else {
+            first + second
+        }
+        for i in 0..256 {
+            let x = prob(e, by, start + i * VALUES_OF_A_LANE)
+            let r = if i == 0 { x } else { t[i - 1] + x }
+            if b > 0 { r = before + r }
+            for k in 0..VALUES_OF_A_LANE {
+                let place = start + i * VALUES_OF_A_LANE + k
+                if k > 0 { r = r + prob(e, by, place) }
+                if place < e.len() {
+                    out[place] = if r <= tail && place + 1 < e.len() { 0.0 } else { 1.0 }
+                }
+            }
+            if b == 0 && i == 255 { first = r }
+        }
+        if b == 1 { second = t[255] }
+    }
+}
+
+@inline(always)
+fn prob(e: [f32], by: f32, i: u64) -> f32 {
+    if i < e.len() { e[i] * by } else { 0.0 }
+}
+
+fn begin(a: witness.cpu.raw.Words) -> () needs { witness.cpu.kernels.Kernels } {
+    let cap = a.int(ARG_CAP)
+    let said = a.ptr(ARG_SAID)
+    let state = a.ptr(ARG_STATE)
+    write(a.ptr(ARG_ROPE_TO_FILL), cap * 64)
+        .read(a.ptr(ARG_FREQUENCIES), 32)
+        .run(witness.cpu.raw.Raw.entry(rope_body, b"\0", NOTHING), [])
+    witness.cpu.raw.clear(said, VOCAB)
+    witness.cpu.raw.write_u32(said + START * 4, 1)
+    witness.cpu.raw.clear(state, 128)
+}
+
+fn rope_body(mut rope: [f32], freq: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..rope.len() / 16 {
+        let x = c((i / 4).to_f32()) * at(freq, i % 4 * 8)
+        let (co, si) = (witness.cpu.math.cos(x).to_array(), witness.cpu.math.sin(x).to_array())
+        for l in 0..8 {
+            rope[(i * 8 + l) * 2] = co[l]
+            rope[(i * 8 + l) * 2 + 1] = si[l]
+        }
+    }
+}

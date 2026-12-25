@@ -1,0 +1,537 @@
+namespace witness.cpu.t3
+
+test "products in blocks have the order of the whole chain" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            assert witness.cpu.x86.ready()
+            let first = ""
+            for (blocks, k, column, pitch, run, gap, panels) in [
+                (3u64, 1024u64, 384u64, 192u64, 1024u64, 0u64, 12u64),
+                (4, 1024, 640, 256, 64, 192, 4),
+                (1, 4096, 960, 256, 128, 384, 4),
+                (2, 300, 0, 64, 1024, 0, 2),
+            ] {
+                let o = witness.cpu.product.order(k, column, 8)
+                let x: Vec<f32> = [signed_of(b).to_f32() * 0.013 for b in noise(k * blocks * 16, 3)]
+                defer witness.cpu.raw.keep(x.view_of())
+                let w: Vec<f32> = [
+                    signed_of(b).to_f32() * 0.0017
+                    for b in noise((k + (k - 1) / run * gap) * pitch, 4)
+                ]
+                defer witness.cpu.raw.keep(w.view_of())
+                let room: Vec<f32> = Vec.filled(
+                    TEXT_SUMS_AT / 4 + half_up(blocks) * panels * 512, 7.0
+                )
+                defer witness.cpu.raw.keep(room.view_of())
+                let (px, pw, at) = (
+                    witness.cpu.raw.address_of(x.view_of()),
+                    witness.cpu.raw.address_of(w.view_of()),
+                    witness.cpu.raw.address_of(room.view_of()),
+                )
+                multiply_in_blocks(
+                    px,
+                    blocks,
+                    Lines { at: pw, pitch: pitch, run: run, gap: gap },
+                    k,
+                    panels,
+                    o,
+                    at,
+                    4,
+                )
+                for lane in 0..blocks * 16 {
+                    for out in 0..panels * 16 {
+                        let n = lanes(blocks, lane / 32)
+                        let want = 0.0f32
+                        for (start, end) in [(o.start, o.main), (0, o.start), (o.main, o.k)] {
+                            for i in start..end {
+                                want = std.f32.fma(
+                                    w[(i + i / run * gap) * pitch + out],
+                                    x[lane / 32 * 32 * k + i * n + lane % 32],
+                                    want,
+                                )
+                            }
+                        }
+                        let got = room[
+                            TEXT_SUMS_AT / 4 + lane / 32 * panels * 512 + out * 32 + lane % 32
+                        ]
+                        if got.to_bits() != want.to_bits() && first == "" {
+                            first = "k ${k}, output ${out}, lane ${lane}: ${got} instead of ${want}"
+                        }
+                    }
+                }
+            }
+            assert first == ""
+        }
+    }
+}
+
+test "a check's softmax is the plain one" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            assert witness.cpu.x86.ready()
+            let (wrong, seen) = (0u64, 0u64)
+            for (first, steps, from, size) in [
+                (1u64, 3u64, 0u64, 4.0f32), (31, 8, 8, 4.0), (150, 32, 0, 60.0), (224, 5, 27, 4.0),
+                (640, 12, 12, 30.0),
+            ] {
+                let ends: [u64; 32] = [0; 32]
+                for i in 0..steps { ends[from + i] = first + i }
+                let rows = (first + steps + 30) / 32 * 32
+                let some = noise(rows * 32, first)
+                let room: Vec<f32> = Vec.filled(rows * 32 + 1056, 7.0)
+                defer witness.cpu.raw.keep(room.view_of())
+                let plain: Vec<f32> = Vec.with_capacity(rows * 32)
+                for i in 0..rows * 32 {
+                    room[i] = signed_of(some[i]).to_f32() * size / 128.0
+                    plain.push(
+                        if i / 32 < std.num.max(ends[i % 32], 1) {
+                            room[i]
+                        } else {
+                            std.f32.NEG_INFINITY
+                        },
+                    )
+                }
+                shares(witness.cpu.raw.address_of(room.view_of()), rows, ends)
+                witness.cpu.flow.short_softmax_body(mut plain, [], [], [], [], [rows])
+                for i in 0..rows * 32 {
+                    if ends[i % 32] > 0 {
+                        seen = seen + 1
+                        if room[i].to_bits() != plain[i].to_bits() { wrong = wrong + 1 }
+                    }
+                }
+            }
+            assert wrong == 0 && seen > 10000
+        }
+    }
+}
+
+priv fn numbers(n: u64, seed: u64, size: f32) -> Vec<f32> {
+    [signed_of(b).to_f32() * size for b in noise(n, seed)]
+}
+
+test "attention of a checked block equals single steps" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            assert witness.cpu.x86.ready()
+            let (first, tiles) = (50u64, 3u64)
+            let keys = [numbers(tiles * 2048, 1, 0.01), numbers(tiles * 2048, 2, 0.01)]
+            defer witness.cpu.raw.keep(keys[0].view_of())
+            defer witness.cpu.raw.keep(keys[1].view_of())
+            let values = [numbers(tiles * 2048, 3, 0.01), numbers(tiles * 2048, 4, 0.01)]
+            defer witness.cpu.raw.keep(values[0].view_of())
+            defer witness.cpu.raw.keep(values[1].view_of())
+            let (wrong, seen) = (0u64, 0u64)
+            for count in [3u64, 16, 20, 40] {
+                let lanes = 2 * count
+                let wide = if witness.cpu.native.is_arm() { 32 } else { (lanes + 7) / 8 * 8 }
+                let room: Vec<f32> = Vec.filled(witness.cpu.kernels.ROOM_BYTES / 4, 0.0)
+                defer witness.cpu.raw.keep(room.view_of())
+                let queries = numbers(3 * 2048, count, 0.02)
+                for i in 0..queries.len() {
+                    if i / 2048 * 32 + i % 32 < lanes { room[QUERIES_AT / 4 + i] = queries[i] }
+                }
+                let heard: Vec<f32> = Vec.filled((lanes + 31) / 32 * 32 * DIM, 0.0)
+                defer witness.cpu.raw.keep(heard.view_of())
+                let s = Steps {
+                    from: 1,
+                    count: count,
+                    lanes: lanes,
+                    wide: wide,
+                    size: 4,
+                    x: 0,
+                    sums: 0,
+                    normed: 0,
+                    heard: witness.cpu.raw.address_of(heard.view_of()),
+                    hidden: 0,
+                }
+                attend_lanes(
+                    s,
+                    first,
+                    0,
+                    [
+                        witness.cpu.raw.address_of(keys[0].view_of()),
+                        witness.cpu.raw.address_of(keys[1].view_of()),
+                    ],
+                    [
+                        witness.cpu.raw.address_of(values[0].view_of()),
+                        witness.cpu.raw.address_of(values[1].view_of()),
+                    ],
+                    witness.cpu.raw.address_of(room.view_of()),
+                )
+                for lane in 0..lanes {
+                    let (r, end) = (lane / count, first + lane % count + 1)
+                    let rows = (end + 31) / 32 * 32
+                    let e: Vec<f32> = Vec.filled(rows * 32, std.f32.NEG_INFINITY)
+                    for k in 0..end {
+                        let sum = 0.0f32
+                        for i in 0..64 {
+                            sum = std.f32.fma(
+                                keys[r][k / 32 * 2048 + i * 32 + k % 32],
+                                queries[lane / 32 * 2048 + i * 32 + lane % 32],
+                                sum,
+                            )
+                        }
+                        e[k * 32] = sum
+                    }
+                    for l in 1..32 { e[l] = 0.0 }
+                    witness.cpu.flow.short_softmax_body(mut e, [], [], [], [], [rows])
+                    for i in 0..64 {
+                        let sum = 0.0f32
+                        for k in 0..end { sum = std.f32.fma(values[r][k * 64 + i], e[k * 32], sum) }
+                        seen = seen + 1
+                        if heard[lane / wide * wide * DIM + i * wide + lane % wide].to_bits()
+                            != sum.to_bits()
+                        {
+                            wrong = wrong + 1
+                        }
+                    }
+                }
+            }
+            assert wrong == 0 && seen == 10112
+        }
+    }
+}
+
+test "a tile of the matrix unit is the sum of its chains" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            witness.cpu.raw.Raw,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            assert witness.cpu.x86.ready()
+            if !witness.cpu.product.unit() {
+                std.sys.Stdio.eprintln("SKIPPED: this processor has no matrix unit")
+                return ()
+            }
+            let (wrong, seen) = (0u64, 0u64)
+            let w: Vec<f32> = [signed_of(b).to_f32() * 0.0017 for b in noise(16384 * 256, 5)]
+            defer witness.cpu.raw.keep(w.view_of())
+            for (lanes, k, run) in [(6u64, 1024u64, 64u64), (20, 1024, 64), (6, 4096, 128), (
+                36,
+                4096,
+                128,
+            )] {
+                let x: Vec<f32> = [signed_of(b).to_f32() * 0.013 for b in noise(k * 64, lanes)]
+                defer witness.cpu.raw.keep(x.view_of())
+                let start: Vec<f32> = [signed_of(b).to_f32() * 0.1 for b in noise(lanes * DIM, 7)]
+                let (one, two) = (start.clone(), start.clone())
+                defer witness.cpu.raw.keep(two.view_of())
+                defer witness.cpu.raw.keep(one.view_of())
+                let sums: Vec<f32> = Vec.filled(64 * lanes * 256, 0.0)
+                defer witness.cpu.raw.keep(sums.view_of())
+                let room: Vec<f32> = Vec.filled((WIDENED_AT + 262144) / 4, 7.0)
+                defer witness.cpu.raw.keep(room.view_of())
+                let (pw, px, at) = (
+                    witness.cpu.raw.address_of(w.view_of()),
+                    witness.cpu.raw.address_of(x.view_of()),
+                    witness.cpu.raw.address_of(room.view_of()),
+                )
+                let s = Steps {
+                    from: 0,
+                    count: lanes / 2,
+                    lanes: lanes,
+                    wide: 32,
+                    size: 4,
+                    x: witness.cpu.raw.address_of(one.view_of()),
+                    sums: witness.cpu.raw.address_of(sums.view_of()),
+                    normed: 0,
+                    heard: 0,
+                    hidden: 0,
+                }
+                for unit in 0..16 {
+                    chains_apart(
+                        s,
+                        Lines {
+                            at: pw + unit / 4 * run * 1024,
+                            pitch: 256,
+                            run: run,
+                            gap: 3 * run,
+                        },
+                        px,
+                        k,
+                        unit,
+                        at,
+                    )
+                }
+                for lane in 0..lanes { add_chains_to(s, lane) }
+                s.x = witness.cpu.raw.address_of(two.view_of())
+                for tile in 0..4 { whole_tile(s, pw + tile * run * 1024, run, px, k, tile, at) }
+                for i in 0..one.len() {
+                    if one[i].to_bits() != two[i].to_bits() { wrong = wrong + 1 }
+                    if one[i].to_bits() != start[i].to_bits() { seen = seen + 1 }
+                }
+            }
+            assert wrong == 0 && seen > 50000
+        }
+    }
+}
+
+test "a check's chains are a single step's" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            assert witness.cpu.x86.ready()
+            let first = ""
+            let seen = 0u64
+            for (k, pitch, run, gap) in [(512u64, 192u64, 1024u64, 0u64), (512, 256, 128, 384), (
+                256,
+                256,
+                64,
+                192,
+            )] {
+                let some = noise(2 * (k + (k - 1) / run * gap) * pitch, 5)
+                let halves: Vec<u8> = Vec.with_capacity(some.len())
+                defer witness.cpu.raw.keep_bytes(halves.view_of())
+                let w: Vec<f32> = Vec.with_capacity(some.len() / 2)
+                defer witness.cpu.raw.keep(w.view_of())
+                for i in 0..some.len() / 2 {
+                    let (low, high) = (some[2 * i], some[2 * i + 1] & 131 | 48)
+                    halves.push(low)
+                    halves.push(high)
+                    let size = std.f32.from_bits(
+                        ((high & 127).to_u32() << 8 | low.to_u32()) + (112u32 << 10) << 13
+                    )
+                    w.push(if high > 127 { 0.0 - size } else { size })
+                }
+                for lanes in [2u64, 10, 26] {
+                    for size in [4u64, 2] {
+                        let wide = if witness.cpu.native.is_arm() {
+                            32
+                        } else {
+                            (lanes + 7) / 8 * 8
+                        }
+                        let x: Vec<f32> = [
+                            signed_of(b).to_f32() * 0.013
+                            for b in noise(k * wide, 6)
+                        ]
+                        defer witness.cpu.raw.keep(x.view_of())
+                        let room: Vec<f32> = Vec.filled((WIDENED_AT + 262144) / 4, 7.0)
+                        defer witness.cpu.raw.keep(room.view_of())
+                        let to: Vec<f32> = Vec.filled(17 * lanes * pitch, 7.0)
+                        defer witness.cpu.raw.keep(to.view_of())
+                        let (px, at, out) = (
+                            witness.cpu.raw.address_of(x.view_of()),
+                            witness.cpu.raw.address_of(room.view_of()),
+                            witness.cpu.raw.address_of(to.view_of()),
+                        )
+                        let weights = Lines {
+                            at: if size == 2 {
+                                witness.cpu.raw.address_of_bytes(halves.view_of())
+                            } else {
+                                witness.cpu.raw.address_of(w.view_of())
+                            },
+                            pitch: pitch,
+                            run: run,
+                            gap: gap,
+                        }
+                        let s = Steps {
+                            from: 0,
+                            count: lanes / 2,
+                            lanes: lanes,
+                            wide: wide,
+                            size: size,
+                            x: 0,
+                            sums: 0,
+                            normed: 0,
+                            heard: 0,
+                            hidden: 0,
+                        }
+                        for q in 0..4 {
+                            four_chains(
+                                s, out + q * 16 * lanes * pitch, true, weights, px, k, q * 4, at
+                            )
+                            four_chains(
+                                s, out + 64 * lanes * pitch, false, weights, px, k, q * 4, at
+                            )
+                        }
+                        for lane in 0..lanes {
+                            for i in 0..pitch / 5 {
+                                let o = i * 5 + lane % 5
+                                if o >= pitch { continue }
+                                let sum = 0.0f32
+                                for t in 0..17 {
+                                    let want = 0.0f32
+                                    if t < 16 {
+                                        for j in 0..k / 16 {
+                                            let n = j / 4 * 64 + t * 4 + j % 4
+                                            want = std.f32.fma(
+                                                w[(n + n / run * gap) * pitch + o],
+                                                x[n * wide + lane],
+                                                want,
+                                            )
+                                        }
+                                        sum = if t == 0 { want } else { sum + want }
+                                    } else {
+                                        want = sum
+                                    }
+                                    let got = to[(t * lanes + lane) * pitch + o]
+                                    seen = seen + 1
+                                    if got.to_bits() != want.to_bits() && first == "" {
+                                        let place =
+                                            "k ${k}, pitch ${pitch}, ${size} bytes, ${lanes} lanes"
+                                        let number = ", chain ${t}, lane ${lane}, output ${o}"
+                                        first = "${place}${number}: ${got} instead of ${want}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert first == "" && seen > 100000
+        }
+    }
+}
+
+test "weights of 16 bits are their float32 values" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            assert witness.cpu.x86.ready()
+            let (first, seen) = ("", 0u64)
+            for (k, pitch, run, gap) in [(1024u64, 192u64, 1024u64, 0u64), (1024, 256, 64, 192), (
+                4096,
+                256,
+                128,
+                384,
+            )] {
+                let lines = k + (k - 1) / run * gap
+                let some = noise(2 * lines * pitch, 5)
+                let by = noise(k / 64 * pitch, 6)
+                let words: Vec<u32> = Vec.filled(lines * pitch / 2, 0)
+                let scales: Vec<u32> = Vec.filled(by.len() / 2, 0)
+                let w: Vec<f32> = Vec.filled(lines * pitch, 0.0)
+                defer witness.cpu.raw.keep(w.view_of())
+                let s: Vec<f32> = [
+                    std.f32.from_bits((900 + b.to_u32() % 64) << 20u32 >> 4u32 << 4)
+                    for b in by
+                ]
+                for i in 0..s.len() {
+                    scales[i / 16 * 8 + i % 8] = scales[i / 16 * 8 + i % 8]
+                        | if i % 16 < 8 { s[i].to_bits() >> 16 } else { s[i].to_bits() }
+                }
+                for i in 0..k {
+                    for o in 0..pitch {
+                        let at = (i + i / run * gap) * pitch + o
+                        let n = some[2 * at].to_u32() | some[2 * at + 1].to_u32() << 8
+                        let word = at / 16 * 8 + at % 8
+                        words[word] = words[word] | if at % 16 < 8 { n } else { n << 16 }
+                        w[at] = ((n << 16).to_i32() >> 16).to_f32()
+                            * s[(i / 1024 * 16 + i / 4 % 16) * pitch + o]
+                    }
+                }
+                let as_floats: Vec<f32> = [std.f32.from_bits(x) for x in words]
+                defer witness.cpu.raw.keep(as_floats.view_of())
+                let by_floats: Vec<f32> = [std.f32.from_bits(x) for x in scales]
+                defer witness.cpu.raw.keep(by_floats.view_of())
+                let plain_ones = Lines {
+                    at: witness.cpu.raw.address_of(w.view_of()),
+                    pitch: pitch,
+                    run: run,
+                    gap: gap,
+                }
+                let ours = Lines {
+                    at: witness.cpu.raw.address_of(as_floats.view_of()),
+                    pitch: pitch,
+                    run: run,
+                    gap: gap,
+                    scales: witness.cpu.raw.address_of(by_floats.view_of()),
+                }
+                let room: Vec<f32> = Vec.filled(witness.cpu.kernels.ROOM_BYTES / 4, 7.0)
+                defer witness.cpu.raw.keep(room.view_of())
+                let at = witness.cpu.raw.address_of(room.view_of())
+                for lanes in [2u64, 10, 38] {
+                    let wide = if witness.cpu.product.unit() { 32 } else { (lanes + 7) / 8 * 8 }
+                    let x: Vec<f32> = [
+                        signed_of(b).to_f32() * 0.013
+                        for b in noise(k * ((lanes + wide - 1) / wide * wide), 7)
+                    ]
+                    defer witness.cpu.raw.keep(x.view_of())
+                    let px = witness.cpu.raw.address_of(x.view_of())
+                    let made: Vec<Vec<f32>> = []
+                    for (l, size) in [(plain_ones, 4u64), (ours, SCALED_INTEGERS)] {
+                        let to: Vec<f32> = Vec.filled(5 * lanes * pitch, 7.0)
+                        let out = witness.cpu.raw.address_of(to.view_of())
+                        let s = Steps {
+                            from: 0,
+                            count: lanes / 2,
+                            lanes: lanes,
+                            wide: wide,
+                            size: size,
+                            x: 0,
+                            sums: 0,
+                            normed: 0,
+                            heard: 0,
+                            hidden: 0,
+                        }
+                        four_chains(s, out, true, l, px, k, 8, at)
+                        if gap == 0 {
+                            slice_of(s, l, px, at)
+                            for i in 0..lanes * pitch { to[4 * lanes * pitch + i] = room[i] }
+                        }
+                        made.push(move to)
+                    }
+                    for i in 0..made[0].len() {
+                        seen = seen + 1
+                        if made[0][i].to_bits() != made[1][i].to_bits() && first == "" {
+                            let place = "a check, k ${k}, ${lanes} lanes, number ${i}"
+                            first = "${place}: ${made[1][i]} instead of ${made[0][i]}"
+                        }
+                    }
+                }
+                let x: Vec<f32> = [signed_of(b).to_f32() * 0.013 for b in noise(k * 48, 8)]
+                defer witness.cpu.raw.keep(x.view_of())
+                let made: Vec<Vec<f32>> = []
+                for (l, size) in [(plain_ones, 4u64), (ours, SCALED_INTEGERS)] {
+                    multiply_text(
+                        witness.cpu.raw.address_of(x.view_of()), 3, l, k, 4, 192, at, size
+                    )
+                    made.push(
+                        room.view_of()[TEXT_SUMS_AT / 4..TEXT_SUMS_AT / 4 + 2 * 4 * 512].to_vec()
+                    )
+                }
+                for i in 0..made[0].len() {
+                    if i >= 2048 && i % 32 >= 16 { continue }
+                    seen = seen + 1
+                    if made[0][i].to_bits() != made[1][i].to_bits() && first == "" {
+                        let place = "a first pass, k ${k}, number ${i}"
+                        first = "${place}: ${made[1][i]} instead of ${made[0][i]}"
+                    }
+                }
+            }
+            assert first == "" && seen > 100000
+        }
+    }
+}

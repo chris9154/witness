@@ -1,0 +1,112 @@
+namespace witness.sound.mp3
+
+const SHORT_WINDOWS: u64 = 2
+const STOP_WINDOW: u64 = 3
+const MOST_PAIRS: u64 = 288
+const PREEMPHASIS_CODES: u64 = 500
+const ALL_REMAINING_BANDS: u64 = 255
+
+struct Granule {
+    coded_bits: u64,
+    pairs: u64,
+    global_gain: u64,
+    factor_code: u64,
+    window: u64 = 0,
+    is_mixed: bool = false,
+    pair_tables: [u64; 3] = [0; 3],
+    region_bands: [u64; 3] = [0; 3],
+    window_gains: [u64; 3] = [0; 3],
+    has_preemphasis: bool = false,
+    has_coarse_factors: bool = false,
+    has_fixed_length_quads: bool = false,
+    shared_groups: u64 = 0,
+    long_bands: u64 = 22,
+    short_bands: u64 = 0,
+}
+
+struct SideInfo { reservoir_bytes: u64, granules: Vec<Granule>, main_data_at: u64 }
+
+fn read_side_info(h: FrameHeader, b: [u8], frame: u64) -> Option<SideInfo> {
+    let r = witness.sound.Bits { at: h.side_info_at(frame) * 8, end: (frame + h.size) * 8 }
+    let reservoir_bytes = r.read(b, if h.is_mpeg1 { 9 } else { 8 })
+    let private_bits = match (h.is_mpeg1, h.channels) {
+        (true, 1) => 5,
+        (true, _) => 3,
+        (false, channels) => channels,
+    }
+    r.skip(private_bits)
+    let shared_groups = if h.is_mpeg1 { r.read(b, 4 * h.channels) } else { 0 }
+    let granules: Vec<Granule> = Vec.with_capacity(4)
+    let coded_bits = 0u64
+    for i in 0..h.channels * h.samples / GRANULE {
+        let g = read_granule(h, mut r, b)?
+        if i >= h.channels
+            && g.window != SHORT_WINDOWS
+            && granules[i - h.channels].window != SHORT_WINDOWS
+        {
+            g.shared_groups = shared_groups >> (4 * (2 * h.channels - 1 - i)) & 15
+        }
+        coded_bits += g.coded_bits
+        granules.push(g)
+    }
+    if r.is_past_end() || r.at + coded_bits > r.end + 8 * reservoir_bytes { return .None }
+    .Some(SideInfo { reservoir_bytes: reservoir_bytes, granules: granules, main_data_at: r.at / 8 })
+}
+
+fn read_granule(h: FrameHeader, mut r: witness.sound.Bits, b: [u8]) -> Option<Granule> {
+    let g = Granule {
+        coded_bits: r.read(b, 12),
+        pairs: r.read(b, 9),
+        global_gain: r.read(b, 8),
+        factor_code: r.read(b, if h.is_mpeg1 { 4 } else { 9 }),
+    }
+    if g.pairs > MOST_PAIRS { return .None }
+    if r.flag(b) {
+        if !g.read_window_switch(h, mut r, b) { return .None }
+    } else {
+        g.pair_tables = [r.read(b, 5), r.read(b, 5), r.read(b, 5)]
+        g.region_bands = [r.read(b, 4) + 1, r.read(b, 3) + 1, ALL_REMAINING_BANDS]
+    }
+    g.has_preemphasis = if h.is_mpeg1 { r.flag(b) } else { g.factor_code >= PREEMPHASIS_CODES }
+    g.has_coarse_factors = r.flag(b)
+    g.has_fixed_length_quads = r.flag(b)
+    .Some(g)
+}
+
+fn Granule.read_window_switch(
+    mut g: Granule,
+    h: FrameHeader,
+    mut r: witness.sound.Bits,
+    b: [u8],
+) -> bool {
+    g.window = r.read(b, 2)
+    if g.window == 0 { return false }
+    g.is_mixed = r.flag(b)
+    g.region_bands = [8, ALL_REMAINING_BANDS, 0]
+    if g.window == SHORT_WINDOWS {
+        if g.is_mixed {
+            g.long_bands = if h.is_mpeg1 { 8 } else { 6 }
+            g.short_bands = 30
+        } else {
+            g.region_bands[0] = 9
+            g.long_bands = 0
+            g.short_bands = 39
+        }
+    }
+    g.pair_tables = [r.read(b, 5), r.read(b, 5), 0]
+    for i in 0..3 { g.window_gains[i] = r.read(b, 3) }
+    true
+}
+
+fn Granule.bands(g: Granule) -> u64 { g.long_bands + g.short_bands }
+
+fn Granule.band_width(g: Granule, rate_row: u64, band: u64) -> u64 {
+    let width = if g.short_bands == 0 {
+        LONG_BAND_WIDTHS[rate_row * LONG_BANDS_PER_RATE + band]
+    } else if g.is_mixed {
+        MIXED_BAND_WIDTHS[rate_row * SHORT_BANDS_PER_RATE + band]
+    } else {
+        SHORT_BAND_WIDTHS[rate_row * SHORT_BANDS_PER_RATE + band]
+    }
+    width.to_u64()
+}

@@ -1,0 +1,318 @@
+namespace witness.device.fake
+
+pub struct Room {
+    env: Map<str, str>,
+    files: Map<str, Vec<u8>>,
+    reads: Vec<str>,
+    now: u64,
+    busy_until: u64,
+    lock_error: i32,
+    note: str,
+    later: Vec<(u64, str, str)>,
+    stop: i32,
+    stop_at: u64,
+    said: Vec<str>,
+    log: Vec<str>,
+    swaps: Map<str, str>,
+    gone_folders: Vec<str>,
+    may_leave: bool,
+    pace: u64,
+}
+
+pub shareable service Desk {
+    fn put_env(name: str, value: str) -> ()
+    fn put_file(path: str, bytes: Vec<u8>) -> ()
+    fn put_text(path: str, text: str) -> ()
+    fn put_later(us: u64, path: str, text: str) -> ()
+    fn swap_after_read(path: str, text: str) -> ()
+    fn drop_file(path: str) -> ()
+    fn drop_folder(path: str) -> ()
+    fn busy_until(us: u64) -> ()
+    fn lock_error(code: i32) -> ()
+    fn stop_with(sig: i32, at: u64) -> ()
+    fn hurry(times: u64) -> ()
+    fn expect_leave() -> ()
+    fn now() -> u64
+    fn note() -> str
+    fn said() -> Vec<str>
+    fn desk_log() -> Vec<str>
+    fn reads() -> Vec<str>
+}
+
+pub const NO_SIGNALS: i32 = -1
+
+pub const FREE_MEMORY: str = "/card/free"
+
+pub fn manifest() -> str {
+    let out = "witness-kernels ${witness.kernels.stamp.KERNELS}\n"
+    for name in [
+        "draft", "flow", "nano", "proof", "smoke", "t3", "t3_batch", "t3_batchf32", "t3f32",
+        "turbo", "vocoder",
+    ] {
+        out.push(
+            "${witness.device.guard.sha256_hex(std.bytes.of_str(name).view_of())}  ${name}.metallib\n",
+        )
+    }
+    out
+}
+
+priv fn room() -> Room {
+    let files: Map<str, Vec<u8>> = Map.new()
+    files.insert(FREE_MEMORY.clone(), std.bytes.of_str("7499415552\n"))
+    files.insert("/opt/witness/kernels/MANIFEST", std.bytes.of_str(manifest()))
+    for name in [
+        "draft", "flow", "nano", "proof", "smoke", "t3", "t3_batch", "t3_batchf32", "t3f32",
+        "turbo", "vocoder",
+    ] {
+        files.insert("/opt/witness/kernels/${name}.metallib", std.bytes.of_str(name))
+    }
+    let env: Map<str, str> = Map.new()
+    Room {
+        env: move env,
+        files: move files,
+        reads: [],
+        now: 0,
+        busy_until: 0,
+        lock_error: 0,
+        note: "",
+        stop: 0,
+        stop_at: 0,
+        said: [],
+        log: [],
+        later: [],
+        swaps: Map.new(),
+        gone_folders: [],
+        may_leave: false,
+        pace: 1,
+    }
+}
+
+pub layer Desk.Fake: witness.os.Machine, witness.os.Notices, Desk needs { witness.os.Libc } {
+    let desk: std.sync.Shared<std.sync.Mutex<Room>> = std.sync.Shared.new_mutex<Room>(room())
+
+    fn put_env(name: str, value: str) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| {
+            r.env.insert(name.clone(), value.clone())
+        })
+    }
+
+    fn put_file(path: str, bytes: Vec<u8>) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| {
+            r.files.insert(path.clone(), bytes.clone())
+        })
+    }
+
+    fn put_text(path: str, text: str) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| {
+            r.files.insert(path.clone(), std.bytes.of_str(text))
+        })
+    }
+
+    fn put_later(us: u64, path: str, text: str) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| {
+            r.later.push((us, path.clone(), text.clone()))
+        })
+    }
+
+    fn swap_after_read(path: str, text: str) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| {
+            r.swaps.insert(path.clone(), text.clone())
+        })
+    }
+
+    fn drop_file(path: str) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| { let _ = r.files.remove(path) })
+    }
+
+    fn drop_folder(path: str) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| {
+            r.gone_folders.push(path.clone())
+        })
+    }
+
+    fn is_folder(path: str) -> bool {
+        std.sync.Shared.with_mutex<Room, bool>(desk, |mut r: Room| {
+            !r.gone_folders.contains(path)
+        })
+    }
+
+    fn keep_file(path: str, content: [u8]) -> bool {
+        std.sync.Shared.with_mutex<Room, bool>(desk, |mut r: Room| {
+            r.files.insert(path.clone(), content.to_vec())
+            true
+        })
+    }
+
+    fn free_bytes(_path: str) -> Option<u64> { .None }
+
+    fn memory() -> Option<witness.os.SystemMemory> {
+        std.sync.Shared.with_mutex<Room, Option<witness.os.SystemMemory>>(desk, |mut r: Room| {
+            match r.files.lookup(witness.os.MEMORY_LIST) {
+                .Some(b) => witness.os.memory_in(std.text.from_utf8_lossy(b)),
+                .None => .None,
+            }
+        })
+    }
+
+    fn busy_until(us: u64) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| { r.busy_until = us })
+    }
+
+    fn lock_error(code: i32) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| { r.lock_error = code })
+    }
+
+    fn stop_with(sig: i32, at: u64) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| {
+            r.stop = sig
+            r.stop_at = at
+        })
+    }
+
+    fn now() -> u64 { std.sync.Shared.with_mutex<Room, u64>(desk, |mut r: Room| { r.now }) }
+
+    fn note() -> str {
+        std.sync.Shared.with_mutex<Room, str>(desk, |mut r: Room| { r.note.clone() })
+    }
+
+    fn said() -> Vec<str> {
+        std.sync.Shared.with_mutex<Room, Vec<str>>(desk, |mut r: Room| { r.said.clone() })
+    }
+
+    fn desk_log() -> Vec<str> {
+        std.sync.Shared.with_mutex<Room, Vec<str>>(desk, |mut r: Room| { r.log.clone() })
+    }
+
+    fn reads() -> Vec<str> {
+        std.sync.Shared.with_mutex<Room, Vec<str>>(desk, |mut r: Room| { r.reads.clone() })
+    }
+
+    fn env(name: str) -> str {
+        std.sync.Shared.with_mutex<Room, str>(desk, |mut r: Room| { r.env.lookup(name) ?? "" })
+    }
+
+    fn is_set(name: str) -> bool {
+        std.sync.Shared.with_mutex<Room, bool>(desk, |mut r: Room| { r.env.contains(name) })
+    }
+
+    fn read(path: str, limit: u64) -> Option<std.bytes.Bytes> {
+        std.sync.Shared.with_mutex<Room, Option<std.bytes.Bytes>>(desk, |mut r: Room| {
+            r.reads.push("${path} ${limit}")
+            for (at, name, text) in r.later {
+                if name == path && r.now >= at {
+                    return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(text)))
+                }
+            }
+            let had = r.files.lookup(path)
+            if r.swaps.lookup(path) is .Some(text) {
+                r.files.insert(path.clone(), std.bytes.of_str(text))
+            }
+            match had {
+                .Some(b) => if b.len() > limit {
+                    .None
+                } else {
+                    .Some(std.bytes.Bytes.from_vec(b))
+                },
+                .None => .None,
+            }
+        })
+    }
+
+    fn uid() -> u32 { 1000 }
+    fn pid() -> i32 { 77 }
+
+    fn program() -> str {
+        std.sync.Shared.with_mutex<Room, str>(desk, |mut r: Room| {
+            r.env.lookup("program") ?? "/opt/witness/witness"
+        })
+    }
+
+    fn lock_open(path: str) -> i32 {
+        std.sync.Shared.with_mutex<Room, i32>(desk, |mut r: Room| {
+            r.log.push("open ${path}")
+            if r.lock_error != 0 { 0 - r.lock_error } else { 5 }
+        })
+    }
+
+    fn lock_try(fd: i32) -> i32 {
+        std.sync.Shared.with_mutex<Room, i32>(desk, |mut r: Room| {
+            if r.now < r.busy_until {
+                1
+            } else {
+                r.log.push("lock")
+                0
+            }
+        })
+    }
+
+    fn lock_note(fd: i32, text: str) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| { r.note = text.clone() })
+    }
+
+    fn lock_read(fd: i32) -> str { "another program (pid 42)" }
+
+    fn close(fd: i32) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| { r.log.push("close ${fd}") })
+    }
+
+    fn now_ms() -> u64 {
+        std.sync.Shared.with_mutex<Room, u64>(desk, |mut r: Room| { r.now / 1000 })
+    }
+
+    fn sleep_us(us: u64) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| { r.now = r.now + us * r.pace })
+    }
+
+    fn hold_signals() -> witness.os.Held fails { witness.os.Refused } {
+        if std.sync.Shared.with_mutex<Room, bool>(desk, |mut r: Room| {
+            r.log.push("hold signals")
+            r.stop == NO_SIGNALS
+        }) {
+            fail witness.os.Refused { why: "Cannot hold back signals", code: witness.os.NO_SIGNALS }
+        }
+        witness.os.Held { before: 0, watch: 16391 }
+    }
+
+    fn let_signals(h: witness.os.Held) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| { r.log.push("let signals") })
+    }
+
+    fn asked_to_stop(h: witness.os.Held) -> i32 {
+        std.sync.Shared.with_mutex<Room, i32>(desk, |mut r: Room| {
+            if r.stop != 0 && r.now >= r.stop_at { r.stop } else { 0 }
+        })
+    }
+
+    fn hurry(times: u64) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| { r.pace = times })
+    }
+
+    fn expect_leave() -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| { r.may_leave = true })
+    }
+
+    fn leave(code: i32, at_once: bool) -> () {
+        let (stays, said) = std.sync.Shared.with_mutex<Room, (bool, str)>(desk, |mut r: Room| {
+            r.log.push("${if at_once { "_exit" } else { "exit" }} ${code}")
+            (r.may_leave, std.text.join(r.said, "\n"))
+        })
+        if !stays {
+            let b = std.bytes.of_str("${said}\n")
+            let _ = witness.os.Libc.write(2, b.view_of(), std.ffi.CSize.from_u64(b.len()))
+            witness.os.Libc.exit_now(code)
+        }
+    }
+
+    fn say(text: str) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| { r.said.push(text.clone()) })
+    }
+
+    fn say_waiting(_for_what: witness.os.Wait, _holder: str, message: str) -> () {
+        std.sync.Shared.with_mutex<Room, ()>(desk, |mut r: Room| { r.said.push(message.clone()) })
+    }
+}
+
+pub extern service Poke {
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+}

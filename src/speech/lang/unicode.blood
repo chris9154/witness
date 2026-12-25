@@ -1,0 +1,189 @@
+namespace witness.speech.lang.unicode
+
+pub fn points(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push(std.text.scalar_at(s, i))
+        i = i + std.text.scalar_len(s.byte(i))
+    }
+    out
+}
+
+pub fn text(t: [u32]) -> str {
+    let s = ""
+    for c in t { std.text.push_scalar(mut s, c) }
+    s
+}
+
+pub fn is_one_of(marks: str, c: u32) -> bool {
+    for m in marks.chars() {
+        if m == c { return true }
+    }
+    false
+}
+
+priv fn row(table: [u32], width: u64, c: u32) -> Option<u64> {
+    let lo = 0u64
+    let hi = table.len() / width
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if table[mid * width] <= c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { .None } else { .Some((lo - 1) * width) }
+}
+
+pub fn within(ranges: [u32], c: u32) -> bool {
+    if row(ranges, 2, c) is .Some(i) { c <= ranges[i + 1] } else { false }
+}
+
+priv fn expand(mut out: Vec<u32>, keys: [u32], ends: [u16], values: [u32], c: u32) -> () {
+    if row(keys, 1, c) is .Some(i) {
+        if keys[i] == c {
+            let from = if i == 0 { 0 } else { ends[i - 1].to_u64() }
+            for j in from..ends[i].to_u64() { out.push(values[j]) }
+            return ()
+        }
+    }
+    out.push(c)
+}
+
+pub fn is_other_letter(c: u32) -> bool { within(witness.speech.lang.tables.OTHER_LETTERS, c) }
+
+pub fn is_space(c: u32) -> bool {
+    let is_separator = c >= 28 && c <= 31
+    if is_separator { return true }
+    match std.text.Char.check(c) {
+        .Some(character) => std.text.is_whitespace(character),
+        .None => false,
+    }
+}
+
+priv const SIGMA: u32 = 931
+
+priv fn is_final(t: [u32], at: u64) -> bool {
+    let i = at
+    while i > 0 && within(witness.speech.lang.tables.IGNORABLE, t[i - 1]) { i = i - 1 }
+    if i == 0 || !within(witness.speech.lang.tables.CASED, t[i - 1]) { return false }
+    let j = at + 1
+    while j < t.len() && within(witness.speech.lang.tables.IGNORABLE, t[j]) { j = j + 1 }
+    j == t.len() || !within(witness.speech.lang.tables.CASED, t[j])
+}
+
+pub fn lower(t: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(t.len() + 8)
+    for i in 0..t.len() {
+        let c = t[i]
+        if c < 128 {
+            out.push(if c >= 65 && c <= 90 { c + 32 } else { c })
+        } else if c == SIGMA {
+            out.push(if is_final(t, i) { 962 } else { 963 })
+        } else if c == 304 {
+            out.push(105)
+            out.push(775)
+        } else if row(witness.speech.lang.tables.LOWER, 2, c) is .Some(k) {
+            out.push(
+                if witness.speech.lang.tables.LOWER[k] == c {
+                    witness.speech.lang.tables.LOWER[k + 1]
+                } else {
+                    c
+                },
+            )
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+
+pub fn first_letter(mut out: Vec<u32>, c: u32) -> () {
+    expand(
+        mut out,
+        witness.speech.lang.tables.FIRST_KEY,
+        witness.speech.lang.tables.FIRST_END,
+        witness.speech.lang.tables.FIRST_TO,
+        c,
+    )
+}
+
+priv fn combining(c: u32) -> u32 {
+    if c < 768 { return 0 }
+    if row(witness.speech.lang.tables.CLASS, 3, c) is .Some(i) {
+        if c <= witness.speech.lang.tables.CLASS[i + 1] {
+            return witness.speech.lang.tables.CLASS[i + 2]
+        }
+    }
+    0
+}
+
+pub const FIRST_SYLLABLE: u32 = 44032
+const LAST_SYLLABLE: u32 = 55203
+const FIRST_CONSONANT: u32 = 4352
+const FIRST_VOWEL: u32 = 4449
+const BEFORE_FINAL_CONSONANTS: u32 = 4519
+const VOWELS: u32 = 21
+const FINALS: u32 = 28
+
+pub fn push_jamo(mut out: Vec<u32>, syllable: u32) -> () {
+    let i = syllable - FIRST_SYLLABLE
+    let final_consonant = i % FINALS
+    out.push(FIRST_CONSONANT + i / (VOWELS * FINALS))
+    out.push(FIRST_VOWEL + i % (VOWELS * FINALS) / FINALS)
+    if final_consonant != 0 { out.push(BEFORE_FINAL_CONSONANTS + final_consonant) }
+}
+
+pub fn nfkd(t: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(t.len() * 2)
+    for c in t {
+        if c < 160 {
+            out.push(c)
+        } else if c >= FIRST_SYLLABLE && c <= LAST_SYLLABLE {
+            push_jamo(mut out, c)
+        } else {
+            expand(
+                mut out,
+                witness.speech.lang.tables.NFKD_KEY,
+                witness.speech.lang.tables.NFKD_END,
+                witness.speech.lang.tables.NFKD_TO,
+                c,
+            )
+        }
+    }
+    let i: u64 = 1
+    while i < out.len() {
+        let k = combining(out[i])
+        let j = i
+        while k != 0 && j > 0 && combining(out[j - 1]) > k {
+            let before = out[j - 1]
+            let mark = out[j]
+            out[j] = before
+            out[j - 1] = mark
+            j = j - 1
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn joined(t: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(t.len())
+    let gap = false
+    for c in t {
+        if is_space(c) {
+            gap = !out.is_empty()
+        } else {
+            if gap { out.push(32) }
+            gap = false
+            out.push(c)
+        }
+    }
+    out
+}
+
+pub fn stripped(t: [u32]) -> [u32] {
+    let a: u64 = 0
+    let b = t.len()
+    while a < b && is_space(t[a]) { a = a + 1 }
+    while b > a && is_space(t[b - 1]) { b = b - 1 }
+    t[a..b]
+}

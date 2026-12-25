@@ -1,0 +1,153 @@
+namespace witness.cli
+
+priv const SILENT: str = "Chatterbox returned silent or invalid audio"
+
+@derive(Copy)
+pub struct WaitingLine { pub line: u64, pub bytes: u64, pub is_silent: bool }
+
+pub struct Written {
+    pub samples: u64 = 0,
+    pub lines: u64 = 0,
+    pub waiting: Vec<WaitingLine> = [],
+    pub waiting_bytes: u64 = 0,
+}
+
+priv struct Output {
+    parts: Parts,
+    path: str,
+    pauses: Vec<u64>,
+    may_be_silent: bool,
+    is_raw: bool,
+    is_announced: bool,
+}
+
+pub fn Output.place(o: Output, samples: u64) -> u64 {
+    if o.is_raw {
+        4 * samples
+    } else if samples == 0 {
+        0
+    } else {
+        witness.sound.wav.HEADER + 2 * samples
+    }
+}
+
+pub fn Output.encoded(o: Output, samples: [f32], pause: u64, has_header: bool) -> std.bytes.Bytes {
+    let out = if has_header && !o.is_raw {
+        witness.sound.wav.header(0)
+    } else {
+        std.bytes.Bytes.with_capacity(4 * (pause + samples.len()))
+    }
+    if o.is_raw {
+        witness.sound.wav.put_silence(mut out, 2 * pause)
+        witness.sound.wav.put_floats(mut out, samples)
+    } else {
+        witness.sound.wav.put_silence(mut out, pause)
+        witness.sound.wav.put_samples(mut out, samples)
+    }
+    out
+}
+
+priv fn write_down(
+    sounds: std.sync.Channel<Vec<f32>>,
+    out: Output,
+    watermark: witness.pack.Pack,
+    before: Written,
+    tl: witness.base.timeline.Timeline,
+) -> Result<Written, Stop>
+    needs { witness.os.Io, std.tasks.Tasks, std.sys.Fs, Report }
+{
+    if out.parts.sound.is_empty() { return .Ok(Written {}) }
+    defer std.sync.Channel.close(sounds)
+    try { .Ok(write_part(sounds, out, watermark, before, tl)?) } catch {
+        Stop { msg, code, reason } => .Err(Stop { msg, code, reason }),
+        witness.pack.PackError { path, msg } => .Err(pack_stop(path, msg)),
+        std.sys.IoError { .. } => .Err(no_room(out.path)),
+    }
+}
+
+priv fn write_part(
+    sounds: std.sync.Channel<Vec<f32>>,
+    out: Output,
+    watermark: witness.pack.Pack,
+    before: Written,
+    tl: witness.base.timeline.Timeline,
+) -> Written
+    needs { witness.os.Io, std.tasks.Tasks, std.sys.Fs, Report }
+    fails { Stop, witness.pack.PackError, std.sys.IoError }
+{
+    let how = if before.lines > 0 { std.sys.OpenHow.ReadWrite } else { std.sys.OpenHow.Truncate }
+    let fd = std.sys.Fs.open(out.parts.sound, how)?
+    defer std.sys.Fs.close(move fd)?
+    write_lines(sounds, out, watermark, fd, before, tl)?
+}
+
+priv fn received(sounds: std.sync.Channel<Vec<f32>>) -> Option<Vec<f32>> {
+    try { .Some(sounds.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+}
+
+priv fn write_lines(
+    sounds: std.sync.Channel<Vec<f32>>,
+    out: Output,
+    watermark: witness.pack.Pack,
+    fd: std.os.Fd,
+    before: Written,
+    tl: witness.base.timeline.Timeline,
+) -> Written
+    needs { witness.os.Io, std.tasks.Tasks, std.sys.Fs, Report }
+    fails { Stop, witness.pack.PackError, std.sys.IoError }
+{
+    let w = before.clone()
+    if received(sounds) is .None { return w }
+    let marks = watermark.read_f32("perth")?
+    while received(sounds) is .Some(line) {
+        let samples = witness.speech.sound.marked(line.view_of(), marks.view_of(), tl)
+        let is_silent = !out.may_be_silent && !witness.speech.sound.is_speech(samples.view_of())
+        if (is_silent || line.is_empty()) && out.pauses.len() < 2 {
+            fail Stop { msg: SILENT, reason: .Silent }
+        }
+        let began = tl.now()
+        let pause = if w.lines < out.pauses.len() { out.pauses[w.lines] } else { 0 }
+        if is_silent || !w.waiting.is_empty() {
+            keep_waiting(mut w, out, samples.view_of(), pause, is_silent)?
+        } else {
+            let bytes = out.encoded(samples.view_of(), pause, w.samples == 0)
+            let place = out.place(w.samples)
+            let first = w.samples + pause
+            w.samples = first + samples.len()
+            if w.samples > witness.sound.wav.MOST && !out.is_raw { fail too_long() }
+            let _ = std.sys.Fs.write_at(fd, place, bytes.view_of())?
+            if out.is_announced { Report.tell(starts(w.lines, first)) }
+            tl.add(witness.base.timeline.WAV, began)
+        }
+        w.lines = w.lines + 1
+    }
+    if !out.is_raw && w.waiting.is_empty() {
+        let _ = std.sys.Fs.write_at(fd, 0, witness.sound.wav.header(w.samples).view_of())?
+    }
+    w
+}
+
+priv fn keep_waiting(mut w: Written, out: Output, samples: [f32], pause: u64, is_silent: bool) -> ()
+    needs { std.sys.Fs }
+    fails { Stop, std.sys.IoError }
+{
+    let bytes = 0
+    if !is_silent {
+        let encoded = out.encoded(samples, pause, false)
+        bytes = encoded.len()
+        write_file(out.parts.waiting, w.waiting_bytes, encoded.view_of())?
+        w.waiting_bytes = w.waiting_bytes + bytes
+        if w.samples + w.waiting_bytes / 2 > witness.sound.wav.MOST { fail too_long() }
+    }
+    w.waiting.push(WaitingLine { line: w.lines, bytes: bytes, is_silent: is_silent })
+}
+
+priv fn too_long() -> Stop {
+    Stop { msg: "The speech is longer than a WAV file can hold, 24 hours. Split the text" }
+}
+
+priv fn fixed(x: f64, digits: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, digits) }
+
+priv fn summary(seconds: f64, ns: u64) -> str {
+    "${fixed(seconds, 2)} seconds of speech in ${fixed(ns.to_f64() / 1e9, 1)} s"
+}

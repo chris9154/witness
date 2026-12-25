@@ -1,0 +1,165 @@
+namespace witness.kernels
+
+priv fn t3b_last(mut k: Kernel, box: Ptr, x: Ptr, norm: Ptr, one: V, other: V) -> () {
+    let (team, lane) = (k.team(), k.times(k.lane(), 4))
+    let which = k.and(team, k.i(1))
+    let from = t3m_line(mut k, x, k.pick(k.eq(which, k.i(0)), one, other), 1024)
+    let (v, s) = t3b_scale(mut k, from)
+    k.when(k.lt(team, k.i(2))) { k =>
+        for i in 0i32..8 {
+            let w = k.to(F32.by(4), k.at_many(norm, k.plus(lane, i * 128), 4))
+            let y = k.mul(w, k.mul(v[i.to_u64()], k.fill(F32.by(4), s)))
+            for j in 0i32..4 {
+                let e = k.part(y, j.to_u32())
+                k.put(box, k.add(k.times(k.plus(lane, i * 128 + j), 2), which), e)
+            }
+        }
+    }
+    k.wait()
+}
+
+priv fn t3b_logits(
+    mut k: Kernel,
+    weight: Type,
+    box: Ptr,
+    head: Ptr,
+    put: (mut Kernel, V, V, V) -> (),
+) -> () {
+    let (group, team, lane) = (k.group_x(), k.team(), k.lane())
+    let form = T3mForm { weight: weight, kept: F32, fast: false }
+    k.when(k.lt(group, k.i(16))) { k =>
+        let tile = k.add(k.times(group, 4), team)
+        let start = k.times(k.and(tile, k.i(15)), 64)
+        let w = k.skip(
+            head,
+            k.plus(
+                k.add(k.times(k.shr(tile, k.i(1)), 262144), k.times(k.and(tile, k.i(1)), 128)),
+                T3B_HEAD_TILES,
+            ),
+        )
+        let own = k.times(lane, 4)
+        let sums = [k.var(k.f(0.0)) for _ in 0i32..8]
+        let ahead = [t3m_line_var(mut k, form, 4) for _ in 0i32..16]
+        let p = t3m_line(mut k, w, start, 256)
+        for u in 0i32..16 {
+            let at = k.plus(own, u * 256)
+            t3m_load(mut k, ahead[u.to_u64()], p, at)
+        }
+        k.loop_to(k.i(0), k.i(1024), 16) { k, i =>
+            let n = k.and(k.add(start, i), k.i(1023))
+            let now: Vec<V> = []
+            for l in ahead {
+                for o in 0i32..4 { now.push(t3m_weight(mut k, l, o)) }
+            }
+            let next = t3m_line(mut k, w, k.and(k.plus(n, 16), k.i(1023)), 256)
+            for u in 0i32..16 {
+                let at = k.plus(own, u * 256)
+                t3m_load(mut k, ahead[u.to_u64()], next, at)
+            }
+            for u in 0i32..16 {
+                let two = k.at_many(box, k.times(k.plus(n, u), 2), 2)
+                for o in 0i32..4 {
+                    for r in 0i32..2 {
+                        let s = sums[(2 * o + r).to_u64()]
+                        k.set(
+                            s, k.fma(now[(4 * u + o).to_u64()], k.part(two, r.to_u32()), k.get(s))
+                        )
+                    }
+                }
+            }
+        }
+        for o in 0i32..4 {
+            let (a, b) = (k.get(sums[(2 * o).to_u64()]), k.get(sums[(2 * o + 1).to_u64()]))
+            put(mut k, k.plus(k.add(k.times(tile, 128), own), o), a, b)
+        }
+    }
+    k.when(k.eq(group, k.i(16))) { k =>
+        k.when(k.lt(k.me(), k.i(2))) { k =>
+            let w = k.skip(head, k.plus(lane, T3B_HEAD_TAIL))
+            let sums = [k.var(k.f(0.0)), k.var(k.f(0.0))]
+            k.loop_to(k.i(0), k.i(1024), 1) { k, i =>
+                let v = k.to(F32, k.at(w, k.times(i, 2)))
+                let two = k.at_many(box, k.times(i, 2), 2)
+                for r in 0i32..2 {
+                    let s = sums[r.to_u64()]
+                    k.set(s, k.fma(v, k.part(two, r.to_u32()), k.get(s)))
+                }
+            }
+            let (a, b) = (k.get(sums[0]), k.get(sums[1]))
+            put(mut k, k.plus(lane, 8192), a, b)
+        }
+    }
+}
+
+priv struct T3bJob {
+    w: Ptr,
+    z: Ptr,
+    seen: Ptr,
+    state: Ptr,
+    kept_logits: Ptr,
+    cap: V,
+    knobs: T3mKnobs,
+}
+
+fn t3b_job(mut k: Kernel, weight: Type, begins: bool) -> T3bJob {
+    let w = k.table(weight)
+    for _ in 0i32..7 { let _ = k.table(F32) }
+    let z = k.arg(F32)
+    let seen = if begins { k.arg(I32) } else { k.table(I32) }
+    let _ = k.table(I32)
+    let state = k.arg(I32)
+    let kept_logits = k.arg(F32)
+    let _ = k.arg_u64()
+    let cap = k.arg_i32()
+    let _ = k.arg_i32()
+    let knobs = t3m_knobs(mut k)
+    let _ = k.table(I32)
+    T3bJob {
+        w: w,
+        z: z,
+        seen: seen,
+        state: state,
+        kept_logits: kept_logits,
+        cap: cap,
+        knobs: knobs,
+    }
+}
+
+fn t3b_head(can: Can, name: str, weight: Type, apart: bool) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let c = t3b_job(mut k, weight, false)
+    let head = if apart { k.table(weight) } else { k.skip(c.w, k.i(T3M_HEAD)) }
+    let x = k.table(F32)
+    let (n, row_len) = (k.arg_i32(), k.arg_i32())
+    let box = k.shared(F32, 2048)
+    t3b_last(mut k, box, x, head, k.plus(row_len, T3B_VOICE_POSITIONS - 1), k.plus(n, -1))
+    t3b_logits(mut k, weight, box, head) { k, i, a, b =>
+        let said = k.at(c.seen, i)
+        let z = t3m_process(mut k, c.knobs, a, b, said)
+        k.put(c.z, i, z)
+        k.when(k.is_there(c.kept_logits)) { k =>
+            k.put(c.kept_logits, i, a)
+            k.put(c.kept_logits, k.plus(i, T3_VOCAB), b)
+        }
+    }
+    k.done()
+}
+
+fn t3b_many_head(can: Can, name: str, form: T3mForm) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let c = t3m_batch(mut k, form, [.Logits])
+    let (x, ends) = (k.table(F32), k.table(I32))
+    let e = k.at_many(ends, k.times(k.group_y(), 4), 4)
+    let head = k.skip(c.w, k.i(T3M_HEAD))
+    let box = k.shared(F32, 2048)
+    t3b_last(mut k, box, x, head, k.part(e, 0), k.part(e, 2))
+    t3b_logits(mut k, form.weight, box, head) { k, i, a, b =>
+        let (one, other) = (
+            t3m_line(mut k, c.logits, k.part(e, 1), T3_VOCAB),
+            t3m_line(mut k, c.logits, k.part(e, 3), T3_VOCAB),
+        )
+        k.put(one, i, a)
+        k.put(other, i, b)
+    }
+    k.done()
+}

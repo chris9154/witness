@@ -1,0 +1,108 @@
+namespace witness.cpu.kernels
+
+@derive(Copy)
+pub struct Job {
+    pub kernel: u64,
+    pub x: u64,
+    pub y: u64,
+    pub z: u64,
+    pub threads: u64,
+    pub args: u64,
+    pub quick: bool = false,
+}
+
+pub bundle Kernels = {
+    witness.cpu.raw.Raw,
+    witness.cpu.product.Matrix,
+    witness.cpu.native.Exp,
+    witness.cpu.arm.mac.Chip.Asked,
+}
+pub const ROOM_BYTES: u64 = 4456448
+
+pub fn module(name: str) -> Option<u64> {
+    match name {
+        "flow" => .Some(0),
+        "vocoder" => .Some(witness.cpu.vocoder.FIRST),
+        "t3" => .Some(witness.cpu.t3.FIRST_HALF_KERNEL),
+        "t3f32" => .Some(witness.cpu.t3.FIRST_FULL_KERNEL),
+        "voice" => .Some(witness.cpu.voice.FIRST_KERNEL),
+        "draft" => .Some(witness.cpu.t3.FIRST_DRAFT_KERNEL),
+        "turbo" => .Some(witness.cpu.turbo.FIRST_TURBO_KERNEL),
+        "nano" => .Some(witness.cpu.turbo.FIRST_NANO_KERNEL),
+        _ => .None,
+    }
+}
+
+pub fn find(module: u64, name: str) -> Option<u64> {
+    if module == 0 {
+        witness.cpu.flow.find(name)
+    } else if module == witness.cpu.vocoder.FIRST {
+        witness.cpu.vocoder.find(name)
+    } else if module == witness.cpu.voice.FIRST_KERNEL {
+        witness.cpu.voice.find(name)
+    } else if module >= witness.cpu.turbo.FIRST_TURBO_KERNEL {
+        if witness.cpu.turbo.find(name) is .Some(k) { .Some(module + k) } else { .None }
+    } else {
+        witness.cpu.t3.find(module, name)
+    }
+}
+
+pub fn joins(kernel: u64, beside: bool) -> bool {
+    kernel < witness.cpu.vocoder.FIRST
+        && (if beside {
+            witness.cpu.flow.joins_beside(kernel)
+        } else {
+            witness.cpu.flow.joins(kernel)
+        })
+}
+
+pub fn convolves(kernel: u64) -> bool {
+    kernel >= witness.cpu.vocoder.FIRST_CONVOLUTION && kernel < witness.cpu.t3.FIRST_HALF_KERNEL
+        || kernel >= witness.cpu.vocoder.IN_BLOCKS
+}
+
+@derive(Copy)
+enum Family { Flow, Vocoder, T3, Voice, Turbo }
+
+fn family(kernel: u64) -> Family {
+    match kernel {
+        k if k < witness.cpu.vocoder.FIRST => .Flow,
+        k if k < witness.cpu.t3.FIRST_HALF_KERNEL || k >= witness.cpu.vocoder.IN_BLOCKS => .Vocoder,
+        k if k < witness.cpu.voice.FIRST_KERNEL => .T3,
+        k if k < witness.cpu.t3.FIRST_DRAFT_KERNEL => .Voice,
+        k if k < witness.cpu.turbo.FIRST_TURBO_KERNEL => .T3,
+        _ => .Turbo,
+    }
+}
+
+pub fn units(j: Job) -> u64 needs { Kernels } {
+    match family(j.kernel) {
+        .Flow => witness.cpu.flow.units(j),
+        .Vocoder => witness.cpu.vocoder.units(j),
+        .T3 => witness.cpu.t3.units(j),
+        .Voice => witness.cpu.voice.units(j),
+        .Turbo => witness.cpu.turbo.units(j),
+    }
+}
+
+pub fn after(j: Job, unit: u64) -> u64 {
+    match family(j.kernel) {
+        .Flow | .Vocoder | .Voice => 0,
+        .Turbo => witness.cpu.turbo.after(j, unit),
+        .T3 => witness.cpu.t3.after(j, unit),
+    }
+}
+
+pub fn read_ahead(j: Job, unit: u64, k: u64, room: u64) -> bool needs { Kernels } {
+    family(j.kernel) is .T3 && witness.cpu.t3.read_ahead(j, unit, k, room)
+}
+
+pub fn run(j: Job, unit: u64, room: u64) -> () needs { Kernels } {
+    match family(j.kernel) {
+        .Flow => witness.cpu.flow.run(j, unit, room),
+        .Vocoder => witness.cpu.vocoder.run(j, unit, room),
+        .T3 => witness.cpu.t3.run(j, unit, room),
+        .Voice => witness.cpu.voice.run(j, unit, room),
+        .Turbo => witness.cpu.turbo.run(j, unit, room),
+    }
+}

@@ -1,0 +1,48 @@
+namespace witness.cpu.native
+
+pub shareable extern service Exp {
+    @indirect fn run(f: u64, v: u64, end: u64, less: u64, own: u64, table: u64, sums: u64) -> u64
+    @target(os: "windows")
+    fn win_run(
+        f: u64,
+        v: u64,
+        end: u64,
+        less: u64,
+        own: u64,
+        table: u64,
+        sums: u64,
+    ) -> u64 = "witness_table"
+}
+
+@inline(always)
+pub fn is_arm() -> bool { std.os.target() is .MacOs }
+
+pub fn exps(v: u64, n: u64) -> () needs { Exp, witness.cpu.raw.Raw } { exps_less(v, n, 0, 0) }
+
+pub fn exps_less(v: u64, n: u64, less: u64, sums: u64) -> () needs { Exp, witness.cpu.raw.Raw } {
+    if is_arm() {
+        witness.cpu.arm.exponentials.exps(v, n, less, sums)
+    } else {
+        witness.cpu.x86.exps(v, n, less, sums)
+    }
+}
+
+pub fn softmax(v: u64, n: u64) -> () needs { Exp, witness.cpu.raw.Raw } {
+    if !is_arm() { witness.cpu.x86.softmax(v, n) }
+}
+
+pub fn gelu(to: u64, sums: u64, n: u64, bias: u64) -> () needs { Exp, witness.cpu.raw.Raw } {
+    if is_arm() { witness.cpu.arm.exponentials.gelu(to, sums, n, bias) }
+}
+
+pub fn mish(y: u64, n: u64, add: u64) -> () needs { Exp, witness.cpu.raw.Raw } {
+    if is_arm() { witness.cpu.arm.exponentials.mish(y, n, add) }
+}
+
+pub fn greatest(v: u64, n: u64, to: u64) -> () needs { Exp, witness.cpu.raw.Raw } {
+    if is_arm() {
+        witness.cpu.arm.exponentials.greatest(v, n, to)
+    } else {
+        witness.cpu.x86.greatest(v, n, to)
+    }
+}

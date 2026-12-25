@@ -1,0 +1,180 @@
+namespace witness.cpu.vocoder.conv_chains
+
+priv struct Stage {
+    hidden: witness.device.DevPtr,
+    act: [witness.device.DevPtr; 3],
+    tmp: [witness.device.DevPtr; 3],
+    res: [witness.device.DevPtr; 3],
+    w: witness.device.DevPtr,
+    m: u64,
+    t: u64,
+    s: u64,
+    fast: bool = false,
+}
+
+priv fn chain_step(
+    c: witness.cpu.Cpu,
+    k: witness.device.Module,
+    name: str,
+    ptrs: [witness.device.DevPtr],
+    g: Stage,
+    post: i32,
+    apart: bool,
+) -> ()
+    needs { witness.device.Processor }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.new()
+    for p in ptrs { a.ptr(p) }
+    for v in [g.m, g.m, g.t, g.s, g.s] { a.i32(v.to_i32()) }
+    a.f32(0.0)
+    a.i32(post)
+    let f = c.function(k, name)?
+    if g.fast { f = witness.device.Function { raw: witness.cpu.vocoder.kernel_in_blocks(f.raw) } }
+    c.launch(
+        f,
+        witness.device.Dim3.d2(((g.t + 127) / 128).to_u32(), ((g.m + 31) / 32).to_u32()),
+        witness.device.Dim3.d1(256),
+        a.bytes(),
+    )?
+    if apart { c.finish() }
+}
+
+priv fn chain_run(
+    c: witness.cpu.Cpu,
+    k: witness.device.Module,
+    g: Stage,
+    input: [f32],
+    apart: bool,
+) -> Vec<u32>
+    needs { witness.device.Processor }
+    fails { witness.device.Error }
+{
+    let (none, room) = (witness.device.DevPtr.null(), g.m * g.s)
+    for p in [g.hidden, g.act[0], g.act[1], g.act[2]] { c.upload_f32(p, input) }
+    let widths = [3u64, 7, 11]
+    for j in 0..3 {
+        for i in 0..3 {
+            let far = 2 * i + 1
+            chain_step(
+                c,
+                k,
+                "voc_conv_${widths[j]}_${far}",
+                [g.tmp[j], g.act[j], g.w, g.w, g.w, g.w, none, none],
+                g,
+                4,
+                apart,
+            )?
+            chain_step(
+                c,
+                k,
+                "voc_conv_${widths[j]}_1",
+                [
+                    g.res[j],
+                    g.tmp[j],
+                    g.w.add(512),
+                    g.w,
+                    g.w,
+                    g.w,
+                    if i == 0 { g.hidden } else { g.res[j] },
+                    if i < 2 { g.act[j] } else { none },
+                ],
+                g,
+                5,
+                apart,
+            )?
+        }
+    }
+    let out: Vec<u32> = []
+    for p in [g.res[0], g.res[1], g.res[2], g.act[0], g.act[1], g.act[2]] {
+        let got: Vec<f32> = Vec.filled(room, 0.0)
+        c.download_f32(mut got.items.slice_mut(0, room), p)
+        for r in 0..g.m {
+            for i in 0..g.t { out.push(got[r * g.s + i].to_bits()) }
+        }
+    }
+    out
+}
+
+priv fn chain_check(
+    c: witness.cpu.Cpu,
+    k: witness.device.Module,
+    g: Stage,
+    input: [f32],
+    want: Vec<u32>,
+    workers: u64,
+) -> str
+    needs { witness.device.Processor }
+    fails { witness.device.Error }
+{
+    for round in 0..if g.fast || workers < 2 { 2u64 } else { 6 } {
+        if chain_run(c, k, g, input, false)? != want {
+            return "${g.m} channels, ${workers} threads, round ${round}: other bytes"
+        }
+    }
+    ""
+}
+
+priv fn stage_check(m: u64, t: u64, fast: bool, workers: u64) -> str
+    needs { witness.device.Processor, std.tasks.Tasks }
+    fails { witness.device.Error }
+{
+    let c = witness.cpu.crowded()?
+    defer { let _ = c.end() }
+    let k = witness.cpu.load_kernels("vocoder")?
+    let w = c.arena.alloc(3145728)?
+    let weights = [v * 0.02 for v in witness.cpu.numbers(786432, 5)]
+    c.upload_f32(w, weights.view_of())
+    let s = (t + 95) / 32 * 32 + 32
+    let input = witness.cpu.numbers(m * s, 6)
+    for i in 0..input.len() {
+        if i % s >= t { input[i] = 0.0 }
+    }
+    let places: Vec<witness.device.DevPtr> = []
+    for _ in 0..10 {
+        let p = c.arena.alloc(m * s * 4 + 256)?
+        c.zero(p, m * s * 4 + 256)
+        places.push(p.add(128))
+    }
+    let g = Stage {
+        hidden: places[0],
+        act: [places[1], places[2], places[3]],
+        tmp: [places[4], places[5], places[6]],
+        res: [places[7], places[8], places[9]],
+        w: w,
+        m: m,
+        t: t,
+        s: s,
+        fast: fast,
+    }
+    let want = chain_run(c, k, g, input.view_of(), true)?
+    let shared = g
+    shared.tmp = [places[4], places[4], places[4]]
+    if chain_run(c, k, shared, input.view_of(), false)? != want {
+        return "one place in between: other bytes"
+    }
+    scope {
+        let crew = fork { std.tasks.parallel_for(workers, { i => c.worker_loop(i) }) }
+        let wrong: str = try {
+            chain_check(c, k, g, input.view_of(), want, workers)?
+        } catch {
+            witness.device.Error { msg, .. } => msg,
+        }
+        c.stop_workers()
+        let _ = std.tasks.Task.join(move crew)
+        wrong
+    }
+}
+
+test "the vocoder's chains give the bytes of single launches" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Processor, witness.os.Io, std.tasks.PoolTasks } {
+            for workers in [0u64, 1, 4] {
+                assert stage_check(64, 1500, false, workers)? == ""
+                assert stage_check(256, 300, false, workers)? == ""
+                assert stage_check(64, 20, false, workers)? == ""
+            }
+            assert stage_check(64, 5400, true, 4)? == ""
+        }
+    }
+}

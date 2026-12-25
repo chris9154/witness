@@ -1,0 +1,75 @@
+namespace witness.speech.voice
+
+const SPEAKER_WIDTH: u64 = 256
+const LSTM_LAYERS: u64 = 3
+const MOST_PARTIALS_AT_ONCE: u64 = 32
+
+fn padded_partials(mel: [f32], first: u64, rows: u64) -> Vec<f32> {
+    let one = witness.speech.voice.cpu.FRAMES * witness.speech.voice.cpu.MELS
+    let step = witness.speech.voice.cpu.STEP * witness.speech.voice.cpu.MELS
+    let p = Vec.filled(rows * one, 0.0)
+    for r in 0..rows {
+        for i in 0..one {
+            let at = (first + r) * step + i
+            if at < mel.len() { p[r * one + i] = mel[at] }
+        }
+    }
+    p
+}
+
+fn Voice.speaker(v: Voice, gpu: witness.device.Device, speech: [f32]) -> Vec<f32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let mel = witness.speech.voice.cpu.mel(
+        witness.speech.voice.cpu.spectrum(speech, v.fft), v.filters
+    )
+    let n = witness.speech.voice.cpu.partials(mel.len() / witness.speech.voice.cpu.MELS)
+    let batches = ceil_div(n, MOST_PARTIALS_AT_ONCE)
+    let batch = ceil_div(n, batches)
+    let all: Vec<f32> = Vec.with_capacity(n * 256)
+    let first = 0u64
+    while first < n {
+        let mark = gpu.mark()
+        let rows = std.num.min(n - first, batch)
+        let h = v.upload(gpu, padded_partials(mel, first, rows))?
+        for l in 0..LSTM_LAYERS {
+            let y = v.floats(gpu, rows * 160 * 256)?
+            v.run(
+                gpu,
+                v.kernels.lstm,
+                [rows, 1, 1],
+                256,
+                args(
+                    [
+                        y,
+                        h,
+                        v.w("ve.lstm.weight_ih_l${l}")?,
+                        v.w("ve.lstm.weight_hh_l${l}")?,
+                        v.w("ve.lstm.bias_ih_l${l}")?,
+                        v.w("ve.lstm.bias_hh_l${l}")?,
+                    ],
+                    [160, if l == 0 { 40 } else { 256 }],
+                ),
+            )?
+            gpu.checkpoint()?
+            h = y
+        }
+        let e = v.map(
+            gpu,
+            v.linear(gpu, h.add(159 * 256 * 4), "ve.proj", rows, 256, 256, 160 * 256)?,
+            rows * 256,
+            RELU,
+            0.0,
+            witness.device.DevPtr.null(),
+        )?
+        let norm = v.floats(gpu, rows)?
+        v.reduce(gpu, v.kernels.norm_rows, norm, e, rows, 256, 256, 4)?
+        let out = v.floats(gpu, rows * 256)?
+        v.run(gpu, v.kernels.divide_rows, [rows, 1, 1], 256, args([out, e, norm], [256]))?
+        for f in v.download(gpu, out, rows * 256)? { all.push(f) }
+        gpu.reset(mark)
+        first = first + rows
+    }
+    witness.speech.voice.cpu.average(all, n)
+}

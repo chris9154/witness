@@ -1,0 +1,112 @@
+namespace witness.get.list
+
+pub const DEFAULT: str = "v3"
+pub const SMALL: str = "t3-v3-small turbo-small nano-small"
+
+pub fn small_speaks(small: str) -> bool { !small.is_empty() && SMALL.split(" ").contains(small) }
+
+pub fn light_said() -> str {
+    "\nWith --device cpu --fast, `get` leaves out the weights of v3 that only the exact way needs. Then only the fast way is there, and by default only English uses it."
+}
+
+pub fn light(model: str) -> bool { short(model) == "v3" }
+
+const SHARED: str = "watermark.cbw detector.cbw positions.cbw voice.cbw"
+pub const TWO_STEPS: str = "flow_turbo.cbw"
+
+pub fn of(model: str, device: witness.device.Kind, light: bool = false) -> Option<Vec<str>> {
+    let own = match model {
+        "english" =>
+            "t3.cbw ${few("t3-small.cbw", device)} flow.cbw vocoder.cbw voices/default.cbv",
+        "v2" | "multilingual" | "multilingual-v2" =>
+            "t3-v2.cbw zh.cbw ja.cbw flow.cbw vocoder.cbw voices/default.cbv",
+        "v3" | "multilingual-v3" =>
+            "${v3(device)} zh.cbw ja.cbw flow.cbw vocoder.cbw voices/default.cbv",
+        "zh-cmn" => "t3-zh-cmn.cbw zh.cbw flow.cbw vocoder-v3.cbw voices/zh-cmn.cbv",
+        "pt-br" | "pt-pt" | "es-es" | "es-mx-latam" | "hi" =>
+            "t3-${model}.cbw flow.cbw vocoder-v3.cbw voices/default.cbv",
+        "convert" => "flow.cbw vocoder.cbw voices/default.cbv",
+        "turbo" => "turbo.cbw ${few("turbo-small.cbw", device)} turbo_words.cbw flow_turbo.cbw vocoder.cbw voice_turbo.cbw voices/turbo/default.cbv ${few(witness.speech.turbo.voice_cache.name("turbo"), device)}",
+        "nano" => "nano.cbw ${few("nano-small.cbw", device)} nano_words.cbw flow_turbo.cbw vocoder.cbw voice_turbo.cbw voices/turbo/default.cbv ${few(witness.speech.turbo.voice_cache.name("nano"), device)}",
+        _ => {
+            let found: Vec<str> = [
+                p.name.clone()
+                for p in packs()
+                if p.place() == "${model}.cbw" && (p.name == p.place() || device == .Metal)
+            ]
+            if found.is_empty() { return .None }
+            let one: Vec<str> = [found[found.len() - 1].clone()]
+            return .Some(one)
+        },
+    }
+    let all = words("${own} ${SHARED}")
+    .Some(if light && device == .Cpu { [p.clone() for p in all if p != "t3-v3.cbw"] } else { all })
+}
+
+pub fn sixteen(pack: str) -> str { "${pack.replace(".cbw", "")}-16.cbw" }
+
+pub const MODELS: str = "v3, english, turbo, nano, v2, zh-cmn, hi, es-es, es-mx-latam, pt-br, pt-pt"
+
+pub fn short(model: str) -> str {
+    match model {
+        "multilingual" | "multilingual-v2" => "v2",
+        "multilingual-v3" => "v3",
+        _ => model.clone(),
+    }
+}
+
+pub fn models_with(pack: str) -> Vec<str> {
+    [
+        m.clone()
+        for m in MODELS.split(", ")
+        if (of(m, .Cpu) ?? []).contains(pack)
+            || (of(m, .Cpu, true) ?? []).contains(pack)
+            || (of(m, .Vulkan) ?? []).contains(pack)
+            || (of(m, .Metal) ?? []).contains("metal/${pack}")
+    ]
+}
+
+fn v3(device: witness.device.Kind) -> str {
+    match device {
+        .Vulkan => "t3-v3-split.cbw",
+        .Metal => "metal/t3-v3-split.cbw",
+        .Cpu => "t3-v3.cbw t3-v3-16.cbw t3-v3-small.cbw",
+    }
+}
+
+fn few(pack: str, device: witness.device.Kind) -> str {
+    if device == .Cpu { pack.clone() } else { "" }
+}
+
+pub fn Pack.is_for_metal(p: Pack) -> bool { p.name.starts_with("metal/") }
+
+pub fn Pack.is_small(p: Pack) -> bool { p.name.ends_with("-small.cbw") }
+
+pub fn Pack.is_sixteen(p: Pack) -> bool { p.name.ends_with("-16.cbw") }
+
+pub fn Pack.of_voice(p: Pack) -> bool { p.name.ends_with(".past") }
+
+pub fn Pack.speaks(p: Pack) -> bool {
+    p.large.len() == 1
+        && p.large[0].starts_with("t3_")
+        && !p.is_small()
+        && !p.is_sixteen()
+        && !p.name.ends_with("_words.cbw")
+}
+
+pub fn apart(models: Vec<str>, device: witness.device.Kind) -> Vec<str> {
+    [
+        short(m)
+        for m in models
+        if device == .Metal
+            && MODELS.split(", ").contains(short(m))
+            && [
+                p.clone()
+                for p in of(m, .Cpu) ?? []
+                if !p.ends_with("-small.cbw") && !p.ends_with("-16.cbw") && !p.ends_with(".past")
+            ]
+                != (of(m, .Metal) ?? [])
+    ]
+}
+
+pub fn Pack.place(p: Pack) -> str { p.name.replace("metal/", "") }

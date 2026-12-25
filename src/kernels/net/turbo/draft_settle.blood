@@ -1,0 +1,69 @@
+namespace witness.kernels
+
+fn turbo_settle(can: Can, name: str, s: TurboSize) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (mine, drawn) = (k.table(I32), k.table(I32))
+    let (speech, positions) = (k.table(F32), k.table(F32))
+    let x = k.arg(F32)
+    let place = k.arg(I32)
+    let (state, all_tokens, all_seen) =
+        (k.seen_by_all(k.arg(I32)), k.seen_by_all(k.arg(I32)), k.seen_by_all(k.arg(I32)))
+    let live = k.arg(I32)
+    let (l, t) = (k.me(), k.group_x())
+    let at = k.times(t, 4)
+    let m = [k.at(mine, k.plus(at, i)) for i in 0i32..4]
+    k.leave_if(k.eq(m[1], k.i(0)))
+    let (count, right) = (m[1], m[2])
+    let (tokens, seen) =
+        (k.skip(all_tokens, k.times(t, 1024)), k.skip(all_seen, k.times(t, 32 * TURBO_STRIPS)))
+    let (said, ended) = (k.at(state, at), k.at(state, k.plus(at, 1)))
+    let (n, token, end) = (k.var(k.i(-1)), k.var(k.i(0)), k.var(k.i(0)))
+    k.loop_to(k.i(0), count, 1) { k, i =>
+        k.when(k.lt(k.get(n), k.i(0))) { k =>
+            let v = k.at(drawn, k.add(m[0], i))
+            let which = k.add(right, i)
+            let there = k.lt(which, said)
+            let old = k.at(tokens, k.pick(there, which, k.i(0)))
+            let stops = k.either(k.eq(v, k.i(TURBO_STOP)), k.ge(which, k.i(TURBO_MOST_TOKENS - 1)))
+            let last = k.either(
+                k.lt(v, k.i(0)), k.either(stops, k.either(k.isnt(there), k.ne(old, v)))
+            )
+            k.when(k.either(last, k.eq(k.plus(i, 1), count))) { k =>
+                k.set(n, i)
+                k.set(token, k.max(v, k.i(0)))
+                k.set(end, k.pick(k.lt(v, k.i(0)), k.i(2), k.pick(stops, k.i(1), k.i(0))))
+            }
+        }
+    }
+    let (n, token, end) = (k.get(n), k.get(token), k.get(end))
+    let now = k.add(right, k.plus(n, 1))
+    let pos = k.add(m[3], k.plus(n, 1))
+    k.wait_all()
+    k.loop_to(l, k.i(32 * TURBO_STRIPS), 256) { k, i => k.put(seen, i, k.i(0)) }
+    k.wait_all()
+    k.loop_to(l, k.plus(now, -1), 256) { k, i =>
+        let v = k.at(tokens, i)
+        k.add_to(seen, k.max(k.min(v, k.i(TURBO_VOCAB - 1)), k.i(0)), k.i(1))
+    }
+    k.when(k.both(k.lt(l, k.i(s.units())), k.eq(end, k.i(0)))) { k =>
+        let l4 = k.times(l, 4)
+        let a = k.at_many(k.skip(speech, k.times(token, s.dim)), l4, 4)
+        let b = k.at_many(k.skip(positions, k.times(pos, s.dim)), l4, 4)
+        k.put(k.skip(x, k.times(t, s.dim)), l4, k.add(a, b))
+    }
+    k.wait_all()
+    k.when(k.eq(l, k.i(0))) { k =>
+        k.put(seen, token, k.i(1))
+        k.put(tokens, k.plus(now, -1), token)
+        k.put(state, at, now)
+        k.put(state, k.plus(at, 1), end)
+        k.put(place, k.times(t, 2), k.pick(k.eq(end, k.i(0)), t, k.i(TURBO_NONE)))
+        k.put(place, k.plus(k.times(t, 2), 1), pos)
+        let (was, is) = (
+            k.pick(k.eq(ended, k.i(0)), k.i(1), k.i(0)), k.pick(k.eq(end, k.i(0)), k.i(1), k.i(0))
+        )
+        k.add_to(live, k.i(0), k.sub(is, was))
+        if can.is_metal { k.add_to(live, k.i(1), k.shl(k.sub(is, was), t)) }
+    }
+    k.done()
+}

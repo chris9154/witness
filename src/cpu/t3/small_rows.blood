@@ -1,0 +1,21 @@
+namespace witness.cpu.t3
+
+priv const ROWS_AT: u64 = 131072
+priv const ROW_BYTES: u64 = 16
+pub const MOST_ROWS: u64 = 1024
+
+fn row(room: u64, i: u64, x: Normed) -> () needs { witness.cpu.raw.Raw } {
+    let (low, high) = ((x.x & 4294967295).to_u32(), (x.x >> 32).to_u32())
+    witness.cpu.raw.write_words(room + ROWS_AT + i * ROW_BYTES, [low, high, x.one, x.two])
+}
+
+fn rows(to: u64, apart: u64, w: u64, k: u64, bits: u64, room: u64, n: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    assert n <= MOST_ROWS
+    if witness.cpu.native.is_arm() {
+        witness.cpu.arm.mac.rows(to, apart, w, k / 32, bits, room + ROWS_AT, n)
+    } else {
+        witness.cpu.x86.rows(to, apart, w, k / 32, bits, room + ROWS_AT, n)
+    }
+}

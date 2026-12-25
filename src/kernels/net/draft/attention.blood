@@ -1,0 +1,111 @@
+namespace witness.kernels
+
+fn dc_attention(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (out, q, kv) = (k.arg(F32), k.table(F32), k.table(F32))
+    let (cap, start, count, blocks) = (k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let box = k.shared(F32, (8 * DC_POSITIONS_IN_ONE_PASS).to_u32())
+    let small = k.shared(F32, 64)
+    let head = k.group_y()
+    let b = k.shr(k.group_x(), k.i(1))
+    let half = k.times(k.and(k.group_x(), k.i(1)), 8)
+    let (row, i0) = dc_place(mut k, b, blocks)
+    let i = k.add(i0, half)
+    let pos = k.add(start, i)
+    let n = k.min(k.sub(count, i), k.i(8))
+    let from = k.add(k.times(k.add(k.times(b, 1024), k.times(head, 64)), 16), half)
+    let (to, queries) = (k.skip(out, from), k.skip(q, from))
+    let nothing = k.f(0.0)
+    let nobody = k.le(n, k.i(0))
+    k.when(k.both(nobody, k.lt(k.me(), k.i(64)))) { k =>
+        k.put(to, k.times(k.me(), 16), k.fill(F32.by(8), nothing))
+    }
+    k.leave_if(nobody)
+    let length = k.add(pos, n)
+    let tiles = k.shr(k.plus(length, 31), k.i(5))
+    let whole = k.le(k.times(tiles, 32), k.i(DC_POSITIONS_IN_ONE_PASS))
+    let keys = t3m_line(mut k, kv, k.mul(k.add(k.times(head, 2), row), cap), 128)
+    let values = t3m_line(mut k, keys, cap, 64)
+    k.loop_to(k.i(0), k.pick(whole, k.i(1), k.i(2)), 1) { k, turn =>
+        let r = token_rows(mut k, box, small, tiles, whole, turn, 8)
+        let tops = dc_scores(mut k, r, queries, keys, pos, n)
+        softmax_of_tokens(mut k, r, tops)
+        dc_weigh_values(mut k, r, values, length, n, to)
+        k.wait()
+    }
+    k.done()
+}
+
+priv fn dc_scores(
+    mut k: Kernel,
+    r: TokenRows,
+    queries: Ptr,
+    keys: Ptr,
+    first_position: V,
+    tokens: V,
+) -> Vec<Var> {
+    let (lane, least) = (k.lane(), t3_least(mut k))
+    let own = k.times(lane, 4)
+    let tops = [k.var(least) for _ in 0i32..8]
+    t3_team_rounds(mut k, r.blocks) { k, m =>
+        let line = t3m_line(mut k, keys, m, 2048)
+        let key = [k.at_many(line, k.plus(own, 128 * e), 4) for e in 0i32..16]
+        let s = [k.f(0.0) for _ in 0i32..8]
+        for e in 0i32..64 {
+            let x = k.at_many(queries, k.i(16 * e), 8)
+            let one = k.part(key[(e / 4).to_u64()], (e % 4).to_u32())
+            for t in 0..8 { s[t] = k.fma(one, k.part(x, t.to_u32()), s[t]) }
+        }
+        let p = k.add(k.times(m, 32), lane)
+        for h in 0..2 {
+            k.when(r.halves[h]) { k =>
+                for t in 4 * h..4 * h + 4 {
+                    let token = t.to_i32()
+                    let hidden = k.either(
+                        k.gt(p, k.plus(first_position, token)), k.ge(k.i(token), tokens)
+                    )
+                    let v = k.pick(hidden, least, s[t])
+                    k.put(r.weights, k.add(r.starts[t], p), v)
+                    k.set(tops[t], k.max(k.get(tops[t]), v))
+                }
+            }
+        }
+    }
+    tops
+}
+
+priv fn dc_weigh_values(
+    mut k: Kernel,
+    r: TokenRows,
+    values: Ptr,
+    length: V,
+    tokens: V,
+    to: Ptr,
+) -> () {
+    let (team, nothing) = (k.team(), k.f(0.0))
+    let two = k.times(k.shr(team, k.i(1)), 2)
+    let d = k.add(k.times(k.and(team, k.i(1)), 32), k.lane())
+    k.when(row_is_here(mut k, r, two)) { k =>
+        let a = [k.var(nothing), k.var(nothing)]
+        let weights = [row_start(mut k, r, k.plus(two, t)) for t in 0i32..2]
+        k.loop_to(k.i(0), r.blocks, 1) { k, m =>
+            let line = k.skip(t3m_line(mut k, values, m, 2048), k.times(d, 4))
+            let now = [k.at_many(line, k.i(256 * u), 4) for u in 0i32..8]
+            let first = k.times(m, 32)
+            for u in 0i32..8 {
+                let at = k.plus(first, 4 * u)
+                let e = [k.at_many(r.weights, k.add(weights[t], at), 4) for t in 0..2]
+                for j in 0i32..4 {
+                    let written = k.lt(k.plus(at, j), length)
+                    let v = k.pick(written, k.part(now[u.to_u64()], j.to_u32()), nothing)
+                    for t in 0..2 { k.set(a[t], k.fma(k.part(e[t], j.to_u32()), v, k.get(a[t]))) }
+                }
+            }
+        }
+        let both = [
+            k.pick(k.lt(k.plus(two, t), tokens), k.get(a[t.to_u64()]), nothing)
+            for t in 0i32..2
+        ]
+        k.put(to, k.add(k.times(d, 16), two), k.vec(both))
+    }
+}

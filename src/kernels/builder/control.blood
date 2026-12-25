@@ -1,0 +1,113 @@
+namespace witness.kernels
+
+pub fn Kernel.var(mut k: Kernel, first: V) -> Var {
+    let out: [u32; 4] = [0; 4]
+    for c in 0..chunks(first.t.n) {
+        let of = k.type_id(chunk_type(first.t, c))
+        let p = k.pointer_to(STORAGE_CLASS_FUNCTION, of)
+        let i = k.id()
+        put_op(mut k.words.locals, OP_VARIABLE, [p, i, STORAGE_CLASS_FUNCTION])
+        out[c.to_u64()] = i
+    }
+    let x = Var { ids: out, t: first.t }
+    k.set(x, first)
+    x
+}
+
+pub fn Kernel.get(mut k: Kernel, x: Var) -> V {
+    let out: [u32; 4] = [0; 4]
+    for c in 0..chunks(x.t.n) {
+        out[c.to_u64()] = k.emit(chunk_type(x.t, c), OP_LOAD, [x.ids[c.to_u64()]])
+    }
+    V { ids: out, t: x.t }
+}
+
+pub fn Kernel.set(mut k: Kernel, x: Var, v: V) -> () {
+    if x.t != v.t {
+        k.bad("set a variable of ${x.t.name()} to ${v.t.name()}")
+        return ()
+    }
+    for c in 0..chunks(v.t.n).to_u64() { put_op(mut k.words.body, OP_STORE, [x.ids[c], v.ids[c]]) }
+}
+
+priv fn Kernel.label(mut k: Kernel, i: u32) -> () { put_op(mut k.words.body, OP_LABEL, [i]) }
+
+priv fn Kernel.jump(mut k: Kernel, to: u32) -> () { put_op(mut k.words.body, OP_BRANCH, [to]) }
+
+priv fn Kernel.branch(mut k: Kernel, q: V, yes: u32, no: u32, after: u32) -> () {
+    if q.t != BOOL { k.bad("a question of ${q.t.name()}") }
+    put_op(mut k.words.body, OP_SELECTION_MERGE, [after, 0])
+    put_op(mut k.words.body, OP_BRANCH_IF, [q.ids[0], yes, no])
+}
+
+pub fn Kernel.when(mut k: Kernel, q: V, body: (mut Kernel) -> ()) -> () {
+    let (yes, after) = (k.id(), k.id())
+    k.branch(q, yes, after, after)
+    k.label(yes)
+    body(mut k)
+    k.jump(after)
+    k.label(after)
+}
+
+pub fn Kernel.when_else(
+    mut k: Kernel,
+    q: V,
+    body: (mut Kernel) -> (),
+    other: (mut Kernel) -> (),
+) -> () {
+    let (yes, no, after) = (k.id(), k.id(), k.id())
+    k.branch(q, yes, no, after)
+    k.label(yes)
+    body(mut k)
+    k.jump(after)
+    k.label(no)
+    other(mut k)
+    k.jump(after)
+    k.label(after)
+}
+
+pub fn Kernel.leave_if(mut k: Kernel, q: V) -> () {
+    let (yes, after) = (k.id(), k.id())
+    k.branch(q, yes, after, after)
+    k.label(yes)
+    put_op(mut k.words.body, OP_RETURN, [])
+    k.label(after)
+}
+
+pub fn Kernel.quit_if(mut k: Kernel, q: V) -> () {
+    if k.loop_ends.is_empty() {
+        k.bad("quit_if outside of a loop")
+        return ()
+    }
+    let (yes, after) = (k.id(), k.id())
+    k.branch(q, yes, after, after)
+    k.label(yes)
+    k.jump(k.loop_ends[k.loop_ends.len() - 1])
+    k.label(after)
+}
+
+priv const DONT_UNROLL: u32 = 2
+
+pub fn Kernel.loop_to(mut k: Kernel, from: V, to: V, step: i32, body: (mut Kernel, V) -> ()) -> () {
+    k.expect_same_type("loop_to", from, to)
+    if from.t != I32 || step == 0 { k.bad("a loop over ${from.t.name()} by ${step}") }
+    let x = k.var(from)
+    let (head, ask, round, next, after) = (k.id(), k.id(), k.id(), k.id(), k.id())
+    k.jump(head)
+    k.label(head)
+    put_op(mut k.words.body, OP_LOOP_MERGE, [after, next, DONT_UNROLL])
+    k.jump(ask)
+    k.label(ask)
+    let i = k.get(x)
+    let more = if step > 0 { k.lt(i, to) } else { k.gt(i, to) }
+    put_op(mut k.words.body, OP_BRANCH_IF, [more.ids[0], round, after])
+    k.label(round)
+    k.loop_ends.push(after)
+    body(mut k, i)
+    let _ = k.loop_ends.pop() ?? 0
+    k.jump(next)
+    k.label(next)
+    k.set(x, k.plus(i, step))
+    k.jump(head)
+    k.label(after)
+}

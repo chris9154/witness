@@ -1,0 +1,227 @@
+{
+  "commit": "ab55923c27757c90cfcc407baa57dc25a7d25217",
+  "classes": {
+    "tts": {
+      "Conditionals": {
+        "to": {"arguments": ["self", "device"], "defaults": [], "classmethod": false},
+        "save": {"arguments": ["self", "fpath"], "defaults": [], "classmethod": false},
+        "load": {"arguments": ["cls", "fpath", "map_location"], "defaults": ["cpu"], "classmethod": true}
+      },
+      "ChatterboxTTS": {
+        "from_local": {"arguments": ["cls", "ckpt_dir", "device"], "defaults": [], "classmethod": true},
+        "from_pretrained": {"arguments": ["cls", "device"], "defaults": [], "classmethod": true},
+        "prepare_conditionals": {"arguments": ["self", "wav_fpath", "exaggeration"], "defaults": [0.5], "classmethod": false},
+        "generate": {"arguments": ["self", "text", "repetition_penalty", "min_p", "top_p", "audio_prompt_path", "exaggeration", "cfg_weight", "temperature"], "defaults": [1.2, 0.05, 1.0, null, 0.5, 0.5, 0.8], "classmethod": false}
+      }
+    },
+    "vc": {
+      "ChatterboxVC": {
+        "from_local": {"arguments": ["cls", "ckpt_dir", "device"], "defaults": [], "classmethod": true},
+        "from_pretrained": {"arguments": ["cls", "device"], "defaults": [], "classmethod": true},
+        "set_target_voice": {"arguments": ["self", "wav_fpath"], "defaults": [], "classmethod": false},
+        "generate": {"arguments": ["self", "audio", "target_voice_path"], "defaults": [null], "classmethod": false}
+      }
+    },
+    "mtl_tts": {
+      "Conditionals": {
+        "to": {"arguments": ["self", "device"], "defaults": [], "classmethod": false},
+        "save": {"arguments": ["self", "fpath"], "defaults": [], "classmethod": false},
+        "load": {"arguments": ["cls", "fpath", "map_location"], "defaults": ["cpu"], "classmethod": true}
+      },
+      "ChatterboxMultilingualTTS": {
+        "get_supported_languages": {"arguments": ["cls"], "defaults": [], "classmethod": true},
+        "from_local": {"arguments": ["cls", "ckpt_dir", "device", "t3_model"], "defaults": [null], "classmethod": true},
+        "from_pretrained": {"arguments": ["cls", "device", "t3_model"], "defaults": [null], "classmethod": true},
+        "prepare_conditionals": {"arguments": ["self", "wav_fpath", "exaggeration"], "defaults": [0.5], "classmethod": false},
+        "generate": {"arguments": ["self", "text", "language_id", "audio_prompt_path", "exaggeration", "cfg_weight", "temperature", "repetition_penalty", "min_p", "top_p"], "defaults": [null, 0.5, 0.5, 0.8, 1.2, 0.05, 1.0], "classmethod": false}
+      }
+    },
+    "tts_turbo": {
+      "Conditionals": {
+        "to": {"arguments": ["self", "device"], "defaults": [], "classmethod": false},
+        "save": {"arguments": ["self", "fpath"], "defaults": [], "classmethod": false},
+        "load": {"arguments": ["cls", "fpath", "map_location"], "defaults": ["cpu"], "classmethod": true}
+      },
+      "ChatterboxTurboTTS": {
+        "from_local": {"arguments": ["cls", "ckpt_dir", "device", "nano"], "defaults": [false], "classmethod": true},
+        "from_pretrained": {"arguments": ["cls", "device", "nano"], "defaults": [false], "classmethod": true},
+        "prepare_conditionals": {"arguments": ["self", "wav_fpath", "exaggeration", "norm_loudness"], "defaults": [0.5, true], "classmethod": false},
+        "generate": {"arguments": ["self", "text", "repetition_penalty", "min_p", "top_p", "audio_prompt_path", "exaggeration", "cfg_weight", "temperature", "top_k", "norm_loudness"], "defaults": [1.2, 0.0, 0.95, null, 0.0, 0.0, 0.8, 1000, true], "classmethod": false}
+      }
+    },
+    "models.t3.modules.cond_enc": {
+      "T3Cond": {
+        "to": {"arguments": ["self", "device", "dtype"], "defaults": [null, null], "classmethod": false, "keyword_only": ["device", "dtype"]},
+        "save": {"arguments": ["self", "fpath"], "defaults": [], "classmethod": false},
+        "load": {"arguments": ["fpath", "map_location"], "defaults": ["cpu"], "classmethod": false}
+      }
+    }
+  },
+  "fields": {
+    "T3Cond": {
+      "speaker_emb": "needed",
+      "clap_emb": null,
+      "cond_prompt_speech_tokens": null,
+      "cond_prompt_speech_emb": null,
+      "emotion_adv": 0.5
+    },
+    "Conditionals": {"t3": "needed", "gen": "needed"}
+  },
+  "seconds_of_a_voice": {
+    "tts.ChatterboxTTS": [6, 10],
+    "vc.ChatterboxVC": [6, 10],
+    "mtl_tts.ChatterboxMultilingualTTS": [6, 10],
+    "tts_turbo.ChatterboxTurboTTS": [15, 10]
+  },
+  "constants": {
+    "tts": {"REPO_ID": "ResembleAI/chatterbox", "S3_SR": 16000, "S3GEN_SR": 24000},
+    "mtl_tts": {"REPO_ID": "ResembleAI/chatterbox", "S3_SR": 16000, "S3GEN_SR": 24000, "S3_TOKEN_RATE": 25},
+    "tts_turbo": {"REPO_ID": "ResembleAI/chatterbox-turbo", "NANO_REPO_ID": "ResembleAI/chatterbox-nano", "S3_SR": 16000, "S3GEN_SR": 24000, "S3GEN_SIL": 4299},
+    "vc": {"REPO_ID": "ResembleAI/chatterbox", "S3_SR": 16000, "S3GEN_SR": 24000},
+    "models.s3gen": {"S3GEN_SR": 24000},
+    "models.s3gen.const": {"S3GEN_SR": 24000, "S3GEN_SIL": 4299},
+    "models.s3tokenizer": {"S3_SR": 16000, "S3_HOP": 160, "S3_TOKEN_HOP": 640, "S3_TOKEN_RATE": 25, "SPEECH_VOCAB_SIZE": 6561, "SOS": 6561, "EOS": 6562}
+  },
+  "tables": {
+    "SUPPORTED_LANGUAGES": {"ar": "Arabic", "da": "Danish", "de": "German", "el": "Greek", "en": "English", "es": "Spanish", "fi": "Finnish", "fr": "French", "he": "Hebrew", "hi": "Hindi", "it": "Italian", "ja": "Japanese", "ko": "Korean", "ms": "Malay", "nl": "Dutch", "no": "Norwegian", "pl": "Polish", "pt": "Portuguese", "ru": "Russian", "sv": "Swedish", "sw": "Swahili", "tr": "Turkish", "zh": "Chinese"},
+    "MULTILINGUAL_T3_MODELS": {"v2": "t3_mtl23ls_v2.safetensors", "t3_mtl23ls_v2": "t3_mtl23ls_v2.safetensors", "v3": "t3_mtl23ls_v3.safetensors", "t3_mtl23ls_v3": "t3_mtl23ls_v3.safetensors"},
+    "DEFAULT_MULTILINGUAL_T3_MODEL": "t3_mtl23ls_v2.safetensors"
+  },
+  "punc_norm": {
+    "tts": [
+      ["", "You need to add some text for me to talk."],
+      [" ", "."],
+      ["\n", "."],
+      ["a", "A."],
+      ["hello", "Hello."],
+      ["éa", "Éa."],
+      ["ßa", "SSa."],
+      ["ŉa", "ʼNa."],
+      ["1a", "1a."],
+      [" leading", "leading."],
+      ["a  b\t\nc", "A b c."],
+      ["a\u001cb　c ", "A b c."],
+      ["Wait... what; no: yes - ok", "Wait,  what,  no, yes, ok."],
+      ["a ... b", "A,  b."],
+      ["....", ", ."],
+      ["…", ","],
+      ["a…", "A,"],
+      ["a:b", "A,b."],
+      ["a - b", "A, b."],
+      ["a -b", "A -b."],
+      ["a;b;", "A, b,"],
+      ["a — b", "A - b."],
+      ["a–b—", "A-b-"],
+      ["a , b", "A, b."],
+      ["a  ,b", "A,b."],
+      ["“x” ‘y’", "\"x\" 'y'."],
+      ["“x”", "\"x\"."],
+      ["end。", "End。."],
+      ["你好，", "你好，."],
+      ["ok？", "Ok？."],
+      ["ok！", "Ok！."],
+      ["a、", "A、."],
+      ["a ;", "A,"],
+      ["a :", "A,"],
+      ["Hi [laugh]", "Hi [laugh]."],
+      ["a.", "A."],
+      ["a!", "A!"],
+      ["a?", "A?"],
+      ["a-", "A-"],
+      ["a,", "A,"],
+      ["a. ", "A."],
+      ["\"a.\"", "\"a.\"."],
+      ["नमस्ते।", "नमस्ते।."]
+    ],
+    "mtl_tts": [
+      ["", "You need to add some text for me to talk."],
+      [" ", "."],
+      ["\n", "."],
+      ["a", "A."],
+      ["hello", "Hello."],
+      ["éa", "Éa."],
+      ["ßa", "SSa."],
+      ["ŉa", "ʼNa."],
+      ["1a", "1a."],
+      [" leading", "leading."],
+      ["a  b\t\nc", "A b c."],
+      ["a\u001cb　c ", "A b c."],
+      ["Wait... what; no: yes - ok", "Wait,  what,  no, yes, ok."],
+      ["a ... b", "A,  b."],
+      ["....", ", ."],
+      ["…", ","],
+      ["a…", "A,"],
+      ["a:b", "A,b."],
+      ["a - b", "A, b."],
+      ["a -b", "A -b."],
+      ["a;b;", "A, b,"],
+      ["a — b", "A - b."],
+      ["a–b—", "A-b-"],
+      ["a , b", "A, b."],
+      ["a  ,b", "A,b."],
+      ["“x” ‘y’", "\"x\" 'y'."],
+      ["“x”", "\"x\"."],
+      ["end。", "End。"],
+      ["你好，", "你好，"],
+      ["ok？", "Ok？"],
+      ["ok！", "Ok！"],
+      ["a、", "A、"],
+      ["a ;", "A,"],
+      ["a :", "A,"],
+      ["Hi [laugh]", "Hi [laugh]."],
+      ["a.", "A."],
+      ["a!", "A!"],
+      ["a?", "A?"],
+      ["a-", "A-"],
+      ["a,", "A,"],
+      ["a. ", "A."],
+      ["\"a.\"", "\"a.\"."],
+      ["नमस्ते।", "नमस्ते।."]
+    ],
+    "tts_turbo": [
+      ["", "You need to add some text for me to talk."],
+      [" ", "."],
+      ["\n", "."],
+      ["a", "A."],
+      ["hello", "Hello."],
+      ["éa", "Éa."],
+      ["ßa", "SSa."],
+      ["ŉa", "ʼNa."],
+      ["1a", "1a."],
+      [" leading", "leading."],
+      ["a  b\t\nc", "A b c."],
+      ["a\u001cb　c ", "A b c."],
+      ["Wait... what; no: yes - ok", "Wait... what; no, yes - ok."],
+      ["a ... b", "A ... b."],
+      ["....", "...."],
+      ["…", ","],
+      ["a…", "A,"],
+      ["a:b", "A,b."],
+      ["a - b", "A - b."],
+      ["a -b", "A -b."],
+      ["a;b;", "A;b;."],
+      ["a — b", "A - b."],
+      ["a–b—", "A-b-"],
+      ["a , b", "A, b."],
+      ["a  ,b", "A,b."],
+      ["“x” ‘y’", "\"x\" 'y'."],
+      ["“x”", "\"x\"."],
+      ["end。", "End。."],
+      ["你好，", "你好，."],
+      ["ok？", "Ok？."],
+      ["ok！", "Ok！."],
+      ["a、", "A、."],
+      ["a ;", "A ;."],
+      ["a :", "A,"],
+      ["Hi [laugh]", "Hi [laugh]."],
+      ["a.", "A."],
+      ["a!", "A!"],
+      ["a?", "A?"],
+      ["a-", "A-"],
+      ["a,", "A,"],
+      ["a. ", "A."],
+      ["\"a.\"", "\"a.\"."],
+      ["नमस्ते।", "नमस्ते।."]
+    ]
+  }
+}

@@ -1,0 +1,97 @@
+namespace witness.cli
+
+priv fn split_plan(folder: str) -> Plan {
+    Plan {
+        on: witness.device.choice.Seen { kind: .Metal },
+        way: witness.speech.flow.fast(),
+        t3: ["${folder}/t3-v3-split.cbw"],
+    }
+}
+
+test "the known sentence is said the exact way, into a WAV file" {
+    for sample in witness.device.proof.samples() {
+        for output in ["speech.f32", ""] {
+            let r = Request {
+                output: output.clone(),
+                sound: "fast",
+                sound_named: true,
+                models: Models { folder: "models" },
+            }
+            let short = sentence_request(sample, r)?
+            assert short.mode.promises_original() && short.sound.is_empty() && !short.is_raw()
+            assert short.speaking_pace() == 1.0 && !short.chooses_way_itself()
+        }
+    }
+}
+
+test "only what a job does with several lines is compared" {
+    let r = Request { language: "en", models: Models { folder: "models" } }
+    let p = split_plan("models")
+    assert batches_to_compare(r, p, 5).is_empty()
+    p.batches_exact = true
+    assert batches_to_compare(r, p, 5) == [false] && batches_to_compare(r, p, 1).is_empty()
+    p.batches_exact = false
+    p.batches_draft = true
+    assert batches_to_compare(r, p, 5) == [true]
+    r.settings.top_p = 0.9
+    assert batches_to_compare(r, p, 5).is_empty()
+}
+
+test "several lines are compared in the batch that the look is about, and a long text takes the other" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            witness.os.Io,
+            witness.device.Plain,
+            Report.ForPeople,
+        } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            sized("${dir.path()}/t3-v3-split.cbw", 1977860096)?
+            let on = Progress { on: witness.device.choice.Seen { kind: .Metal } }
+            provide { witness.device.fake.Desk.Fake, std.sys.Env.Test } {
+                let r = asked(dir.path(), "--fast")?
+                for half in [false, true] {
+                    let job = comparison_of_lines(r, half)?
+                    let p = plan_of(job, on, job.reading.script.lines, .None)?
+                    assert p.batches_draft == half && p.batches_exact != half
+                    assert batches_to_compare(job.request, p, job.reading.script.lines.len())
+                        == [half]
+                    job.goal = .WriteFile
+                    let long = plan_of(job, on, job.reading.script.lines, .None)?
+                    assert long.batches_exact && !long.batches_draft
+                }
+            }
+        }
+    }
+}
+
+test "fine-tuned weights are judged by the notes of the published ones" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.os.Io, witness.device.Plain } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let own = "${dir.path()}/own/0123456789abcdef"
+            std.sys.Fs.make_dir_all(own)?
+            std.sys.Fs.write("${own}/${witness.get.OWN}", std.bytes.of_str("x"))?
+            let models = Models { folder: own.clone() }
+            let r = Request { language: "en", models: models.clone() }
+            let t3 = split_plan(own).t3
+            assert chip_looks(r, false, [true, false]).len() == 1
+            provide { witness.device.fake.Desk.Fake } {
+                let words = chip_note(models, ["t3-v3-split.cbw"], .Words)
+                let lines = chip_note(models, ["t3-v3-split.cbw"], .SeveralLines {
+                    in_half_precision: true,
+                })
+                assert !published_t3_differs(r, t3)
+                assert !published_t3_fails_at_batches(models, [true, false])
+                witness.device.fake.Desk.put_text(lines, "several\n1\n")
+                assert published_t3_fails_at_batches(models, [true, false])
+                assert !published_t3_fails_at_batches(models, [false])
+                witness.device.fake.Desk.put_text(words, "${OTHER_SENTENCE}\n1\n")
+                assert published_t3_differs(r, t3)
+            }
+        }
+    }
+}

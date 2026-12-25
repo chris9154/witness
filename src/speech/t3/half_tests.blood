@@ -1,0 +1,103 @@
+namespace witness.speech.t3
+
+priv const DRAFT_12: u64 = 16384 + 524288 + 25165824
+
+priv fn nearest_half(x: f32) -> u32 {
+    let bits = x.to_bits()
+    let e = std.num.max((bits >> 23 & 255).to_i32() - 127, -14)
+    let q = x.to_f64().abs()
+    for _ in e..10 { q = q * 2.0 }
+    for _ in 10..e { q = q / 2.0 }
+    let n = q.to_u64()
+    let over = q - n.to_f64()
+    if over > 0.5 || over == 0.5 && n % 2 == 1 { n = n + 1 }
+    (bits >> 31u32 << 15) + ((e + 14).to_u32() << 10) + n.to_u32()
+}
+
+test "float16: nearest number" {
+    for (x, bits) in [
+        (0.0f32, 0u32),
+        (1.0, 0x3c00),
+        (-2.0, 0xc000),
+        (1.00048828125, 0x3c00),
+        (1.00146484375, 0x3c02),
+        (0.99999, 0x3c00),
+        (0.00006103515625, 0x0400),
+        (0.000000059604644775390625, 1),
+        (0.0000000298, 0),
+    ] {
+        assert nearest_half(x) == bits
+    }
+}
+
+priv fn some_layer() -> std.bytes.Bytes {
+    let state: u64 = 11
+    let out = std.bytes.Bytes.zeroed(DRAFT_12)
+    for i in 0..DRAFT_12 / 8 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let v = state ^ (state >> 29)
+        if i < 2048 {
+            v = v & 0x007fffff007fffff | 0x3f8000003f800000
+        } else if i < 67584 {
+            v = (v & 0x0fff0fff0fff0fff) + 0x1800180018001800
+        }
+        out.put_u64_le(8 * i, v)
+    }
+    out
+}
+
+@tag("gpu")
+test "float16: 12 bits rounded" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !(witness.device.choose()? is .Metal) {
+                std.sys.Stdio.eprintln("SKIPPED: these kernels are for Metal")
+                return ()
+            }
+            let gpu = witness.device.start(2 * ROOM + 67108864)?
+            defer gpu.deinit()
+            let m = gpu.load_kernels("draft")?
+            let draft = gpu.alloc(DRAFT_12)?
+            gpu.upload(draft, some_layer().view_of())?
+            let whole = gpu.alloc(ROOM)?
+            let half = gpu.alloc(HALF)?
+            let again = gpu.alloc(HALF)?
+            for (name, to) in [("restore", whole), ("restore_half", half)] {
+                let a = witness.device.Args.new()
+                a.ptr(to)
+                a.ptr(draft)
+                for _ in 0..2 { a.ptr(witness.device.DevPtr.null()) }
+                a.int(0)
+                a.int(0)
+                gpu.launch_grid(gpu.function(m, name)?, 8192, 1, 256, a)?
+            }
+            let b = witness.device.Args.new()
+            b.ptr(again)
+            b.ptr(whole)
+            gpu.launch_grid(gpu.function(m, "halve")?, LAYER_NUMBERS / 1024, 1, 256, b)?
+            let n = LAYER_NUMBERS
+            let want: Vec<f32> = Vec.filled(n, 0.0)
+            gpu.download_f32(mut want.items.slice_mut(0, n), whole)?
+            for from in [half, again] {
+                let got: Vec<u8> = Vec.filled(2 * n, 0)
+                gpu.download(mut got.items.slice_mut(0, 2 * n), from)?
+                let wrong: u64 = 0
+                let small: u64 = 0
+                for i in 0..n / 37 {
+                    let k = i * 37
+                    if want[k].abs() < 0.00006 { small = small + 1 }
+                    if got[2 * k].to_u32() + (got[2 * k + 1].to_u32() << 8)
+                        != nearest_half(want[k])
+                    {
+                        wrong = wrong + 1
+                    }
+                }
+                std.sys.Stdio.eprintln(
+                    "${n / 37} numbers looked at, ${small} of them very small, ${wrong} wrong"
+                )
+                assert wrong == 0 && small > 1000
+            }
+        }
+    }
+}

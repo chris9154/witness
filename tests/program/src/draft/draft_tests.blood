@@ -1,0 +1,88 @@
+namespace program_tests.draft
+
+test "draft: a pack for another device is refused" {
+    provide { program_tests.stage.Host } {
+        let d = models("whole", program_tests.packs.FORM)?
+        let r = run_with_models("draft-check", d, ["--check"], [])?
+        assert r.code == 0 && r.started_no_device() && r.err.contains("packs       whole")
+        let r = run_with_models("draft-load", d, ["--load-only"], [])?
+        assert r.code == 0 && r.fault() == ""
+        let d = models("other", "rows 12+4+16")?
+        let r = run_with_models("draft-other", d, ["--check"], [])?
+        assert r.code == 1 && r.err.contains("its weights are laid out as")
+    }
+}
+
+test "draft: the exact model corrects it" {
+    provide { program_tests.stage.Host } {
+        let d = models("speaks", program_tests.packs.FORM)?
+        for (spoil, unsure, corrected) in [
+            ("", false, 0u64), ("first", false, 2), ("last", false, 2), ("some", true, 14),
+            ("all", false, 48), ("stop", false, 2),
+        ] {
+            let out = program_tests.stage.out("draft-says-${spoil}")
+            let r = run_with_models(
+                "draft-says-${spoil}",
+                d,
+                ["One is here now. Two are here.", "--timeline", "-o", out.clone()],
+                [WITH_DRAFTS, ("STANDIN_TOKENS", "24"), ("STANDIN_DRAFT_MISTAKES", spoil.clone())],
+            )?
+            assert r.code == 0 && r.fault() == ""
+            let (looked, exact) = corrections_in(r.err) ?? (99, 99)
+            assert r.err.contains("drafted 46 tokens, ")
+                && looked + exact == corrected
+                && if unsure { looked >= 4 } else { looked == 0 }
+            let w = std.sys.Fs.read(out)?
+            assert program_tests.wav.fault(w.view_of()) == ""
+            assert w.len()
+                == program_tests.wav.HEADER
+                    + 2
+                        * (
+                            2 * 22 * program_tests.wav.SAMPLES_A_TOKEN
+                                + program_tests.wav.SENTENCE_PAUSE
+                        )
+        }
+    }
+}
+
+test "draft: a signal during the check leaves no file" {
+    provide { program_tests.stage.Host } {
+        let d = models("signal", program_tests.packs.FORM)?
+        let out = program_tests.stage.out("draft-signal")
+        let r = run_with_models(
+            "draft-signal",
+            d,
+            ["One is here now. Two are here.", "-o", out.clone()],
+            [WITH_DRAFTS, ("STANDIN_TOKENS", "24"), (
+                "STANDIN_SIGTERM_IN",
+                "vkGetSemaphoreCounterValue",
+            )],
+        )?
+        assert r.code == 143 && r.fault() == "" && !program_tests.stage.exists(out)
+    }
+}
+
+test "draft: without its pack V3 speaks step by step" {
+    provide { program_tests.stage.Host } {
+        let d = models("none", program_tests.packs.FORM)?
+        std.sys.Fs.remove("${d}/t3-v3-split.cbw")?
+        let r = run_with_models("draft-neither", d, ["--check"], [("WITNESS_DEVICE", "vulkan")])?
+        assert r.code == 1
+            && r.err.ends_with(
+                "The model v3 is not in ${d}. This loads the original's files and makes it: witness get v3\n",
+            )
+            && r.started_no_device()
+        program_tests.packs.write_pack("${d}/t3-v3.cbw", program_tests.packs.t3_like("f32", 704))?
+        let out = program_tests.stage.out("draft-none")
+        let r = run_with_models(
+            "draft-none",
+            d,
+            ["One is here now. Two are here.", "--timeline", "-o", out.clone()],
+            program_tests.program.short_speech(),
+        )?
+        assert r.code == 0
+            && r.fault() == ""
+            && !r.err.contains("drafted")
+            && program_tests.stage.exists(out)
+    }
+}

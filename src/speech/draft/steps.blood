@@ -1,0 +1,200 @@
+namespace witness.speech.draft
+
+@derive(Copy)
+struct Steps { from: u64, count: u64, x: witness.device.DevPtr }
+
+priv fn blocks_of(count: u64) -> u64 { witness.device.round_up(count, 16) / 16 }
+
+priv fn first_of(k: u64) -> u64 { 1 + k * PIECE }
+
+priv fn count_of(l: Draft, k: u64) -> u64 {
+    std.num.min(PIECE, l.tokens.len() + if l.ended { 0 } else { 1 } - first_of(k))
+}
+
+priv fn piece(l: Draft, k: u64) -> Steps {
+    Steps { from: first_of(k), count: count_of(l, k), x: l.m.x.add(k * 2 * PIECE * 4096) }
+}
+
+priv fn parts_of(from: u64, to: u64, x: witness.device.DevPtr) -> Vec<Steps> {
+    let parts: Vec<Steps> = []
+    let at = from
+    while at < to {
+        parts.push(Steps {
+            from: at,
+            count: std.num.min(PIECE, to - at),
+            x: x.add(parts.len() * 2 * PIECE * 4096),
+        })
+        at = at + PIECE
+    }
+    parts
+}
+
+priv fn pieces_of(l: Draft) -> u64 {
+    if l.ended {
+        witness.device.round_up(l.tokens.len() - 1, PIECE) / PIECE
+    } else {
+        l.tokens.len() / PIECE
+    }
+}
+
+priv fn text_layer(
+    gpu: witness.device.Device,
+    t: witness.speech.t3.T3,
+    j: witness.speech.t3.Job,
+    rows: u64,
+    l: Draft,
+    i: u64,
+    w: witness.device.DevPtr,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if i == 0 {
+        witness.speech.t3.begin(gpu, t, j)?
+        witness.speech.t3.condition(gpu, t, j, l.prompt, l.emotion)?
+        witness.speech.t3.prefill_embed(gpu, t, j, rows)?
+    }
+    witness.speech.t3.prefill_layer(gpu, t, j, rows, i, w)?
+}
+
+priv fn draw_steps(
+    gpu: witness.device.Device,
+    t: DraftAndExact,
+    j: witness.speech.t3.Job,
+    from: u64,
+    to: u64,
+    logits: witness.device.DevPtr,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    for step in from..std.num.max(from, to) {
+        let a = witness.speech.t3.context(t.exact, j)
+        a.int(step)
+        a.ptr(logits)
+        gpu.launch_grid(t.sample, 1, 1, 512, a)?
+        if j.knobs.tail > 0.0 {
+            witness.speech.t3.final_phase(gpu, t.exact, j, t.exact.rank, 17, step)?
+            let b = witness.speech.t3.context(t.exact, j)
+            b.int(step)
+            b.ptr(witness.device.DevPtr.null())
+            gpu.launch_grid(t.sample, 1, 1, 512, b)?
+        }
+    }
+}
+
+priv fn decide(
+    gpu: witness.device.Device,
+    t: DraftAndExact,
+    m: Memory,
+    j: witness.speech.t3.Job,
+    p: Steps,
+    w: witness.device.DevPtr,
+    judged: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let blocks = blocks_of(p.count)
+    let at = m.logits.less(p.from * 2 * witness.speech.t3.VOCAB * 4)
+    normalise(gpu, t, m, p, w)?
+    let a = witness.device.Args.new()
+    a.ptr(w.add(2048 * 4))
+    a.ptr(w.add((2048 + 8192 * 1024) * 4))
+    a.ptr(m.normed)
+    a.ptr(at)
+    a.int(p.from)
+    a.int(p.count)
+    a.int(blocks)
+    gpu.launch_grid(t.logits, 2 * blocks, 65, 512, a)?
+    draw_steps(gpu, t, j, std.num.max(p.from, judged), p.from + p.count, at)?
+}
+
+priv fn normalise(
+    gpu: witness.device.Device,
+    t: DraftAndExact,
+    m: Memory,
+    p: Steps,
+    w: witness.device.DevPtr,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.new()
+    a.ptr(m.normed)
+    a.ptr(p.x)
+    a.ptr(w)
+    gpu.launch_grid(t.normalise, 4 * blocks_of(p.count), 1, 256, a)?
+}
+
+priv fn times(
+    gpu: witness.device.Device,
+    f: witness.device.Function,
+    w: witness.device.DevPtr,
+    from: witness.device.DevPtr,
+    to: witness.device.DevPtr,
+    blocks: u64,
+    y: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.new()
+    a.ptr(w)
+    a.ptr(from)
+    a.ptr(to)
+    gpu.launch_grid(f, blocks, y, 512, a)?
+}
+
+priv fn places(mut a: witness.device.Args, j: witness.speech.t3.Job, p: Steps) -> () {
+    a.int(j.capacity)
+    a.int(witness.speech.t3.COND + j.row + p.from - 1)
+    a.int(p.count)
+    a.int(blocks_of(p.count))
+}
+
+priv fn layer(
+    gpu: witness.device.Device,
+    t: DraftAndExact,
+    m: Memory,
+    j: witness.speech.t3.Job,
+    p: Steps,
+    i: u64,
+    w: witness.device.DevPtr,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let blocks = blocks_of(p.count)
+    let kv = j.kv.add(i * witness.speech.t3.layer_bytes(j.capacity))
+    let a = witness.device.Args.with_capacity(64)
+    if i == 0 {
+        a.ptr(p.x)
+        a.ptr(m.draft.tokens)
+        a.ptr(t.exact.speech_emb)
+        a.ptr(t.exact.speech_pos)
+        a.int(p.from)
+        a.int(p.count)
+        a.int(blocks)
+        gpu.launch_grid(t.embed, blocks * 16, 1, 256, a)?
+    }
+    normalise(gpu, t, m, p, w)?
+    a.clear()
+    a.ptr(w)
+    a.ptr(m.normed)
+    a.ptr(m.q)
+    a.ptr(kv)
+    a.ptr(j.rope)
+    places(mut a, j, p)
+    gpu.launch_grid(t.qkv, 2 * blocks, 16, 512, a)?
+    a.clear()
+    a.ptr(m.a)
+    a.ptr(m.q)
+    a.ptr(kv)
+    places(mut a, j, p)
+    gpu.launch_grid(t.attention, 4 * blocks, 16, 256, a)?
+    times(gpu, t.project, w, m.a, p.x, 2 * blocks, 8)?
+    normalise(gpu, t, m, p, w.add(1024 * 4))?
+    times(gpu, t.expand, w, m.normed, m.h, 2 * blocks, 32)?
+    times(gpu, t.contract, w, m.h, p.x, 2 * blocks, 8)?
+}

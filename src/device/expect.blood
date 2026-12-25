@@ -1,0 +1,371 @@
+namespace witness.device.expect
+
+priv fn bad(p: witness.pack.Pack, msg: str) -> witness.pack.PackError {
+    witness.pack.PackError { path: p.path.clone(), msg: msg.clone() }
+}
+
+priv fn dims(shape: [u64]) -> str {
+    "[${std.text.join([if d == 0 { "*" } else { "${d}" } for d in shape], ",")}]"
+}
+
+priv fn need(p: witness.pack.Pack, name: str, dtype: str, shape: [u64]) -> ()
+    fails { witness.pack.PackError }
+{
+    if !p.has(name) { fail bad(p, "there is no ${name}") }
+    let t = p.tensors[p.find(name)?]
+    let same = t.shape.len() == shape.len() && t.dtype.name() == dtype
+    if same {
+        for i in 0..shape.len() {
+            if t.shape[i] != shape[i] && (shape[i] != 0 || t.shape[i] == 0) { same = false }
+        }
+    }
+    if !same {
+        fail bad(
+            p,
+            "${name} is ${t.dtype.name()}${dims(t.shape.view_of())} and should be ${dtype}${dims(shape)}",
+        )
+    }
+}
+
+priv const LAYERS: u64 = witness.get.t3.LAYERS
+priv const SMALL_HEAD_BYTES: u64 = 8695808
+priv const NOT_IN_ONE_PIECE: str = "the layers are not in one piece"
+pub const SPEECH_TOKENS: u64 = 8194
+priv const FIRST_PART: str = "t3.rope_freq"
+
+pub fn cut(p: witness.pack.Pack, kind: witness.device.Kind) -> u64
+    fails { witness.pack.PackError }
+{
+    if witness.speech.t3.is_split(p) && kind.is_card() { p.offset_of("t3.rest.0")? } else { p.size }
+}
+
+pub fn steps(p: witness.pack.Pack) -> Vec<u64> fails { witness.pack.PackError } {
+    let names: [str; 21] = [
+        "t3.layer.4", "t3.layer.7", "t3.layer.10", "t3.layer.13", "t3.layer.16", "t3.layer.19",
+        "t3.layer.22", "t3.layer.25", "t3.layer.27", "t3.layer.29", "t3.draft.8", "t3.draft.12",
+        "t3.draft.15", "t3.draft.18", "t3.draft.21", "t3.draft.24", "t3.draft.27", "t3.more.0",
+        "t3.rest.0", "t3.rest.10", "t3.rest.20",
+    ]
+    [p.offset_of(name)? for name in names if p.has(name)]
+}
+
+priv fn t3_split(p: witness.pack.Pack, kind: witness.device.Kind) -> ()
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let metal = kind == .Metal
+    let wanted = witness.get.split.format(metal)
+    let found = p.read_bytes("t3.format")?.into_str_lossy()
+    if found != wanted {
+        fail bad(
+            p,
+            "its weights are laid out as \"${found}\", and the device ${kind.name()} needs \"${wanted}\"",
+        )
+    }
+    tables(p, "f32")?
+    need(p, "tokenizer.json", "u8", [0])?
+    let drafts = p.offset_of("t3.draft.0")?
+    let mores = p.offset_of("t3.more.0")?
+    let draft_layer = witness.get.split.draft_bytes(metal, false)
+    let more_layer = witness.get.split.more_bytes(false)
+    for i in 0..=LAYERS {
+        let head = i == LAYERS
+        need(p, "t3.draft.${i}", "u8", [witness.get.split.draft_bytes(metal, head)])?
+        need(p, "t3.more.${i}", "u8", [witness.get.split.more_bytes(head)])?
+        need(p, "t3.rest.${i}", "u8", [0])?
+        if p.tensors[p.find("t3.rest.${i}")?].bytes < least_rest_bytes(head) {
+            fail bad(p, "t3.rest.${i} is too short")
+        }
+        if p.offset_of("t3.draft.${i}")? != drafts + i * draft_layer
+            || p.offset_of("t3.more.${i}")? != mores + i * more_layer
+        {
+            fail bad(p, NOT_IN_ONE_PIECE)
+        }
+    }
+    split_order(p)?
+}
+
+priv fn least_rest_bytes(head: bool) -> u64 {
+    let triples = witness.get.split.triples(head)
+    triples * 12 + triples / 8
+}
+
+priv fn split_stage(name: str) -> u64 {
+    if name.starts_with("t3.draft.") {
+        1
+    } else if name.starts_with("t3.more.") {
+        2
+    } else if name.starts_with("t3.rest.") {
+        3
+    } else {
+        0
+    }
+}
+
+priv fn split_order(p: witness.pack.Pack) -> () fails { witness.pack.PackError } {
+    let stage = 0u64
+    for t in p.tensors {
+        let next = split_stage(t.name)
+        if next < stage { fail bad(p, "${t.name} comes too late in the file") }
+        stage = next
+    }
+    for i in 0..LAYERS {
+        if p.offset_of("t3.rest.${i}")? > p.offset_of("t3.rest.${i + 1}")? {
+            fail bad(p, "t3.rest.${i} comes too late in the file")
+        }
+    }
+}
+
+priv fn t3_small(p: witness.pack.Pack) -> ()
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    if p.read_bytes("t3.small.format")?.into_str_lossy() != witness.get.small.LLAMA {
+        fail bad(
+            p, "the draft is not in the format of this program; make it again with `witness get`"
+        )
+    }
+    let bits = witness.speech.t3.small_bits(p)?
+    if bits.len() != LAYERS * witness.cpu.t3.MATRICES {
+        fail bad(p, "t3.small.bits does not have 7 numbers for each layer")
+    }
+    for i in 0..bits.len() {
+        if !witness.cpu.t3.has_product(bits[i]) {
+            fail bad(
+                p,
+                "this program cannot read how many bits a weight has in layer ${i / witness.cpu.t3.MATRICES}",
+            )
+        }
+    }
+    let map = witness.cpu.t3.map_of(bits.view_of())
+    let at = p.offset_of("t3.small.0")?
+    for i in 0..LAYERS + 1 {
+        let t = p.tensors[p.find("t3.small.${i}")?]
+        need(p, "t3.small.${i}", "u8", [
+            if i == LAYERS { SMALL_HEAD_BYTES } else { (map[i * 8 + 8] - map[i * 8]).to_u64() },
+        ])?
+        if t.offset != at { fail bad(p, NOT_IN_ONE_PIECE) }
+        at = at + t.bytes
+    }
+}
+
+priv fn t3_sixteen(p: witness.pack.Pack) -> ()
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    if p.read_bytes("t3.numbers")?.into_str_lossy() != witness.get.sixteen.FORMAT {
+        fail bad(
+            p,
+            "the weights are not in the format of this program; make them again with `witness get`",
+        )
+    }
+    tables(p, "f32")?
+    need(p, "tokenizer.json", "u8", [0])?
+    let first = p.offset_of("t3.layer.0")?
+    for i in 0..LAYERS + 1 {
+        let name = if i == LAYERS { "t3.head" } else { "t3.layer.${i}" }
+        need(p, name, "u8", [
+            if i == LAYERS { witness.get.sixteen.HEAD } else { witness.cpu.t3.SCALED_LAYER_BYTES },
+        ])?
+        if p.offset_of(name)? != first + i * witness.cpu.t3.SCALED_LAYER_BYTES {
+            fail bad(p, NOT_IN_ONE_PIECE)
+        }
+    }
+}
+
+pub fn t3(p: witness.pack.Pack, kind: witness.device.Kind) -> ()
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    if witness.speech.t3.is_split(p) {
+        t3_split(p, kind)?
+        return ()
+    }
+    if witness.speech.t3.is_small(p) {
+        t3_small(p)?
+        return ()
+    }
+    if witness.speech.t3.is_sixteen(p) {
+        t3_sixteen(p)?
+        return ()
+    }
+    if !p.has("t3.layer.0") { fail bad(p, "there is no t3.layer.0") }
+    let dtype = p.tensors[p.find("t3.layer.0")?].dtype.name()
+    if dtype != "f16" && dtype != "f32" {
+        fail bad(p, "t3.layer.0 is ${dtype} and should be f16 or f32")
+    }
+    let layer = witness.get.t3.LAYER * if dtype == "f32" { 4 } else { 2 }
+    tables(p, dtype)?
+    need(p, "t3.layer.0", dtype, [witness.get.t3.LAYER])?
+    let first = p.offset_of("t3.layer.0")?
+    for i in 0..LAYERS {
+        need(p, "t3.layer.${i}", dtype, [witness.get.t3.LAYER])?
+        if p.offset_of("t3.layer.${i}")? != first + i * layer { fail bad(p, NOT_IN_ONE_PIECE) }
+    }
+    need(p, "t3.head", dtype, [witness.get.t3.HEAD])?
+    if p.offset_of("t3.head")? != first + LAYERS * layer {
+        fail bad(p, "the head does not follow the layers")
+    }
+    need(p, "tokenizer.json", "u8", [0])?
+    let there = p.tensors[p.find(FIRST_PART)?]
+    for t in p.tensors {
+        let early =
+            t.name.starts_with("t3.") && !t.name.starts_with("t3.layer.") && t.name != "t3.head"
+        if early && t.offset > there.offset {
+            fail bad(
+                p, "${t.name} comes after ${FIRST_PART}, but T3 starts when that one has arrived"
+            )
+        }
+        if !early && t.offset < there.offset {
+            fail bad(p, "${t.name} comes before ${FIRST_PART}, which has to be there first")
+        }
+    }
+}
+
+priv fn tables(p: witness.pack.Pack, kind: str) -> () fails { witness.pack.PackError } {
+    need(p, "t3.speech_emb", kind, [SPEECH_TOKENS, 1024])?
+    need(p, "t3.speech_pos", kind, [1024, 1024])?
+    need(p, "t3.text_emb", kind, [0, 1024])?
+    need(p, "t3.text_pos", kind, [1024, 1024])?
+    need(p, "t3.cond.speaker", kind, [1024, 256])?
+    need(p, "t3.cond.speaker_bias", kind, [1024])?
+    need(p, "t3.cond.emotion", kind, [1024])?
+    need(p, "t3.cond.query", kind, [32, 1024])?
+    need(p, "t3.cond.norm", kind, [2, 1024])?
+    for n in ["to_q", "to_k", "to_v", "proj_out"] {
+        need(p, "t3.cond.${n}", kind, [1, 4, 1024, 256])?
+        need(p, "t3.cond.${n}_bias", kind, [1024])?
+    }
+    need(p, "t3.rope_freq", "f32", [32])?
+}
+
+pub fn flow(p: witness.pack.Pack, way: witness.speech.flow.Solver) -> ()
+    fails { witness.pack.PackError }
+{
+    need(p, witness.speech.flow.TENSOR, "f32", [way.floats])?
+}
+
+pub fn vocoder(p: witness.pack.Pack) -> () fails { witness.pack.PackError } {
+    need(p, witness.speech.vocoder.TENSOR, "f32", [witness.get.vocoder.FLOATS])?
+}
+
+pub fn positions(p: witness.pack.Pack) -> () fails { witness.pack.PackError } {
+    need(p, witness.speech.flow.POSITIONS, "f32", [witness.speech.flow.FAR_FLOATS])?
+}
+
+pub fn detector(p: witness.pack.Pack) -> () fails { witness.pack.PackError } {
+    need(p, "detector", "f32", [witness.speech.watermark.DETECTOR])?
+}
+
+pub fn watermark(p: witness.pack.Pack) -> () fails { witness.pack.PackError } {
+    need(p, "perth", "f32", [witness.get.watermark.FLOATS])?
+}
+
+priv fn finite(p: witness.pack.Pack, name: str) -> ()
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    for x in p.read_f32(name)? {
+        if !(x <= 3.4028235e38 && x >= -3.4028235e38) {
+            fail bad(p, "${name} has values that are not numbers")
+        }
+    }
+}
+
+priv fn at_most(p: witness.pack.Pack, name: str, most: u64) -> () fails { witness.pack.PackError } {
+    need(p, name, "i32", [1, 0])?
+    let count = p.tensors[p.find(name)?].count()
+    if count > most { fail bad(p, "${name} has ${count} tokens, the most is ${most}") }
+}
+
+priv fn below(p: witness.pack.Pack, name: str, end: u64) -> ()
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    for x in p.read_i32(name)? {
+        if x < 0 || x.to_u64() >= end {
+            fail bad(p, "${name} has the token ${x}, the largest is ${end - 1}")
+        }
+    }
+}
+
+pub const PROMPT_TOKENS: u64 = 250
+priv const CODES: u64 = 6561
+
+pub fn voice(p: witness.pack.Pack, prompt: u64 = 256) -> ()
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    need(p, "t3.speaker_emb", "f32", [1, 256])?
+    at_most(p, "t3.cond_prompt_speech_tokens", prompt)?
+    if p.tensors[p.find("t3.emotion_adv")?].count() != 1 {
+        fail bad(p, "t3.emotion_adv is not one number")
+    }
+    at_most(p, "gen.prompt_token", PROMPT_TOKENS)?
+    need(p, "gen.prompt_feat", "f32", [1, 0, 80])?
+    let tokens = p.tensors[p.find("gen.prompt_token")?].count()
+    let frames = p.tensors[p.find("gen.prompt_feat")?].shape[1]
+    if frames / 2 != tokens {
+        fail bad(
+            p,
+            "${frames} frames of gen.prompt_feat do not belong to ${tokens} tokens of gen.prompt_token",
+        )
+    }
+    need(p, "gen.embedding", "f32", [1, 192])?
+    below(p, "t3.cond_prompt_speech_tokens", SPEECH_TOKENS)?
+    below(p, "gen.prompt_token", CODES)?
+    for name in ["t3.speaker_emb", "t3.emotion_adv", "gen.prompt_feat", "gen.embedding"] {
+        finite(p, name)?
+    }
+}
+
+pub fn tokens(p: witness.pack.Pack, texts: Vec<str>, language: str, dir: str) -> Vec<Vec<i32>>
+    needs { witness.os.Io, std.os.Libc }
+    fails { witness.pack.PackError }
+{
+    let json = p.read_bytes("tokenizer.json")?
+    let tok = try {
+        witness.speech.text.parse(json.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail bad(p, "tokenizer.json is damaged"),
+    }
+    if language.is_empty() {
+        [witness.speech.text.tokens(tok, text) for text in texts]
+    } else {
+        witness.speech.lang.tokens(tok, texts, language, dir)?
+    }
+}
+
+pub fn lines(
+    p: witness.pack.Pack,
+    texts: Vec<str>,
+    language: str,
+    dir: str,
+    in_one: bool = false,
+) -> Vec<Vec<i32>>
+    needs { witness.os.Io, std.os.Libc }
+    fails { witness.pack.PackError }
+{
+    let rows = p.tensors[p.find("t3.text_emb")?].shape[0]
+    let most = if in_one {
+        witness.speech.t3.max_text(4)
+    } else {
+        witness.speech.t3.max_text(witness.speech.t3.unit(p)?)
+    }
+    let out = tokens(p, texts, language, dir)?
+    for i in 0..out.len() {
+        let ids = out[i]
+        if ids.len() > most {
+            fail witness.pack.PackError {
+                path: "text",
+                msg: "a line of ${ids.len()} text tokens is too long, the most is ${most}: ${texts[i]}",
+            }
+        }
+        for id in ids {
+            if id < 0 || id.to_u64() >= rows {
+                fail bad(p, "tokenizer.json gives the token ${id}, t3.text_emb has ${rows} rows")
+            }
+        }
+    }
+    out
+}

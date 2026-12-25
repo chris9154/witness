@@ -1,0 +1,10 @@
+namespace witness.speech.text.philox
+
+const WORDS_PER_BLOCK: u64 = 4
+const NORMAL_GRID: u64 = 204800
+
+pub fn after_t3(draws: u64) -> u64 { WORDS_PER_BLOCK * draws }
+
+pub fn after_normal(offset: u64, elements: u64) -> u64 {
+    offset + WORDS_PER_BLOCK * ((elements + NORMAL_GRID - 1) / NORMAL_GRID)
+}

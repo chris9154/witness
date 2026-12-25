@@ -1,0 +1,91 @@
+namespace witness.os.disk
+
+@repr(C)
+priv struct LinuxStatvfs {
+    block_bytes: u64,
+    fragment_bytes: u64,
+    blocks: u64,
+    free_blocks: u64,
+    available_blocks: u64,
+    rest: [u64; 24],
+}
+
+@repr(C)
+priv struct MacStatfs {
+    block_bytes: u32,
+    io_bytes: i32,
+    blocks: u64,
+    free_blocks: u64,
+    available_blocks: u64,
+    rest: [u64; 268],
+}
+
+pub shareable extern service Query {
+    @indirect fn statvfs(function: u64, path: std.ffi.CStr, mut answer: LinuxStatvfs) -> i32
+    @indirect fn statfs(function: u64, path: std.ffi.CStr, mut answer: MacStatfs) -> i32
+    @indirect
+    fn get_disk_free_space(
+        function: u64,
+        @ptr path: [u16],
+        mut available: witness.os.U64Box,
+        total: u64,
+        free: u64,
+    ) -> i32
+}
+
+pub fn free(path: str) -> Option<u64> needs { witness.os.Machine } {
+    witness.os.Machine.free_bytes(path)
+}
+
+pub fn free_now(path: str) -> Option<u64> needs { witness.os.Lib, Query } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) ?? return .None
+        if std.os.linux() {
+            free_on_linux(name)
+        } else if std.os.macos() {
+            free_on_mac(name)
+        } else {
+            free_on_windows(name)
+        }
+    }
+}
+
+priv fn free_on_linux(path: std.ffi.CStr) -> Option<u64> needs { witness.os.Lib, Query } {
+    let statvfs = witness.os.Lib.system_function(c"statvfs")
+    if statvfs == 0 { return .None }
+    let answer = LinuxStatvfs {
+        block_bytes: 0,
+        fragment_bytes: 0,
+        blocks: 0,
+        free_blocks: 0,
+        available_blocks: 0,
+        rest: [0; 24],
+    }
+    if Query.statvfs(statvfs, path, mut answer) != 0 { return .None }
+    .Some(answer.fragment_bytes.saturating_mul(answer.available_blocks))
+}
+
+priv fn free_on_mac(path: std.ffi.CStr) -> Option<u64> needs { witness.os.Lib, Query } {
+    let on_intel = witness.os.Lib.system_function(c"statfs$$INODE64")
+    let statfs = if on_intel != 0 { on_intel } else { witness.os.Lib.system_function(c"statfs") }
+    if statfs == 0 { return .None }
+    let answer = MacStatfs {
+        block_bytes: 0,
+        io_bytes: 0,
+        blocks: 0,
+        free_blocks: 0,
+        available_blocks: 0,
+        rest: [0; 268],
+    }
+    if Query.statfs(statfs, path, mut answer) != 0 { return .None }
+    .Some(answer.block_bytes.to_u64().saturating_mul(answer.available_blocks))
+}
+
+priv fn free_on_windows(path: std.ffi.CStr) -> Option<u64> needs { witness.os.Lib, Query } {
+    let ask = witness.os.Lib.system_function(c"GetDiskFreeSpaceExW")
+    if ask == 0 { return .None }
+    let name = witness.os.wide(path)
+    let available = witness.os.U64Box { val: 0 }
+    if Query.get_disk_free_space(ask, name.view_of(), mut available, 0, 0) == 0 { return .None }
+    .Some(available.val)
+}

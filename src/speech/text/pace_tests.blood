@@ -1,0 +1,61 @@
+namespace witness.speech.text.pace
+
+test "frames at every pace" {
+    for before in [0u64, 13, 314, 500, 501] {
+        for old in [2u64, 3, 24, 86, 250, 999, 2002] {
+            if (before + old) % 2 == 1 { continue }
+            assert frames(old, before, 1.0) == old && most(old, 1.0) == old
+            for hundredths in 60..151 {
+                let pace = hundredths.to_f64() / 100.0
+                let new = frames(old, before, pace)
+                assert new > 0 && new <= std.num.max(old, most(old, pace))
+                if pace == 1.0 { continue }
+                let (all, off) = (before + new, new.to_f64() - old.to_f64() / pace)
+                assert all % 2 == 0 && (all <= 2048 || all % 4 == 0)
+                assert off.abs() < if all > 2046 { 2.001 } else { 1.001 }
+            }
+        }
+    }
+}
+
+test "samples at a pace are whole frames" {
+    assert samples(4560, 1.0) == 4560 && samples(23040, 1.0) == 23040
+    assert samples(23040, 0.8) == 28800
+        && samples(23040, 1.5) == 15360
+        && samples(960, 0.6) == 1440
+        && samples(4560, 0.8) == 5760
+}
+
+test "frames are spread evenly and the voice's stay" {
+    let (channels, before, old) = (3u64, 37u64, 41u64)
+    let x: Vec<f32> = Vec.filled(96 * channels, 7.0)
+    for f in 0..before + old {
+        for c in 0..channels {
+            x[(f / 32 * channels + c) * 32 + f % 32] = (c + 1).to_f32() * (f.to_f32() - 50.0)
+        }
+    }
+    for new in [27u64, 41, 51, 69] {
+        let y = spread(x.view_of(), channels, before, old, new)
+        assert y.len() == (before + new + 31) / 32 * 32 * channels
+        for f in 0..before + new {
+            for c in 0..channels {
+                let place = if f < before {
+                    f.to_f64()
+                } else {
+                    before.to_f64()
+                        + std.num.clamp(
+                            ((f - before).to_f64() + 0.5) * old.to_f64() / new.to_f64() - 0.5,
+                            0.0,
+                            40.0,
+                        )
+                }
+                let off =
+                    at(y.view_of(), channels, f, c).to_f64() - (c + 1).to_f64() * (place - 50.0)
+                assert if f < before || new == old { off == 0.0 } else { off.abs() < 0.0001 }
+            }
+        }
+        for f in before + new..(before + new + 31) / 32 * 32 {
+            for c in 0..channels { assert at(y.view_of(), channels, f, c) == 0.0 }
+        }
+    }
+}

@@ -1,0 +1,25 @@
+namespace witness.speech.long
+
+pub fn review_places(kind: witness.device.Kind) -> u64 {
+    if kind.is_card() { 1 } else { 4 }
+}
+
+pub fn at_once(counts: Vec<u64>) -> bool {
+    let (all, longest) = lengths(counts)
+    counts.len() > 1 && 3 * longest <= 2 * all
+}
+
+pub fn is_long_text(counts: Vec<u64>) -> bool {
+    let (all, longest) = lengths(counts)
+    all >= 5 * longest
+}
+
+priv fn lengths(counts: Vec<u64>) -> (u64, u64) {
+    let all: u64 = 0
+    let longest: u64 = 0
+    for n in counts {
+        all = all + witness.speech.t3.expected(n)
+        longest = std.num.max(longest, witness.speech.t3.expected(n))
+    }
+    (all, longest)
+}

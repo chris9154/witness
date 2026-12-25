@@ -1,0 +1,202 @@
+namespace witness.kernels
+
+const DC_POSITIONS_IN_ONE_PASS: i32 = 960
+
+fn dc_chains(
+    mut k: Kernel,
+    inputs: i32,
+    outputs: i32,
+    apart: i32,
+    x: Ptr,
+    line: (mut Kernel, V) -> Ptr,
+) -> Vec<Var> {
+    let from = k.times(k.team(), 4)
+    t3b_chain(
+        mut k, F32, inputs / 16, outputs, apart, x, { k, i => k.add(k.times(i, 16), from) }, line
+    )
+}
+
+fn dc_add_up(
+    mut k: Kernel,
+    box: Ptr,
+    a: Vec<Var>,
+    outputs: i32,
+    each: i32,
+    then: (mut Kernel, i32) -> (),
+) -> () {
+    let own = k.times(k.me(), outputs * each)
+    let wide = if outputs % 4 == 0 { 4 } else { 2 }
+    let first = 0i32
+    while first < 16 {
+        for e in 0..each {
+            for part in 0..outputs / wide {
+                let some = [
+                    k.get(a[((first + e) * outputs + part * wide + j).to_u64()])
+                    for j in 0..wide
+                ]
+                k.put(box, k.plus(own, e * outputs + part * wide), k.vec(some))
+            }
+        }
+        k.wait()
+        then(mut k, first)
+        k.wait()
+        first = first + each
+    }
+}
+
+fn dc_place(mut k: Kernel, b: V, blocks: V) -> (V, V) {
+    let other = k.ge(b, blocks)
+    (k.pick(other, k.i(1), k.i(0)), k.times(k.pick(other, k.sub(b, blocks), b), 16))
+}
+
+fn dc_embed(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (x, tokens, emb, pos) = (k.arg(F32), k.table(I32), k.table(F32), k.table(F32))
+    let (step, count, blocks) = (k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let i = k.group_x()
+    let v = k.var(k.constant(F32.by(4), 0.0))
+    k.when(k.lt(i, count)) { k =>
+        let now = k.add(step, i)
+        let e = t3b_four(mut k, emb, k.at(tokens, k.plus(now, -1)))
+        k.set(v, k.add(e, t3b_four(mut k, pos, now)))
+    }
+    let own = k.times(k.me(), 4)
+    k.put(x, k.add(k.times(i, T3_DIM), own), k.get(v))
+    k.put(x, k.add(k.times(k.add(k.times(blocks, 16), i), T3_DIM), own), k.get(v))
+    k.done()
+}
+
+fn dc_norm(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (out, x, norm) = (k.arg(F32), k.table(F32), k.table(F32))
+    let (group, lane) = (k.group_x(), k.times(k.lane(), 4))
+    let b = k.shr(group, k.i(1))
+    let t = k.add(k.times(k.and(group, k.i(1)), 8), k.team())
+    let from = t3m_line(mut k, x, k.add(k.times(b, 16), t), T3_DIM)
+    let v = [k.at_many(from, k.plus(lane, i * 128), 4) for i in 0i32..8]
+    let p: Vec<V> = []
+    for i in 0..8 {
+        let q = k.mul(v[i], v[i])
+        p.push(k.add(k.add(k.add(k.part(q, 0), k.part(q, 1)), k.part(q, 2)), k.part(q, 3)))
+    }
+    let far = [k.add(p[i], p[i + 4]) for i in 0..4]
+    let all = t3m_sum_up(mut k, k.add(k.add(far[0], far[2]), k.add(far[1], far[3])))
+    let s = k.fill(F32.by(4), t3m_rms(mut k, all))
+    let to = k.skip(t3m_line(mut k, out, b, 16384), k.add(k.times(lane, 16), t))
+    for i in 0i32..8 {
+        let y = k.mul(k.at_many(norm, k.plus(lane, i * 128), 4), k.mul(v[i.to_u64()], s))
+        for j in 0i32..4 { k.put(to, k.i((i * 128 + j) * 16), k.part(y, j.to_u32())) }
+    }
+    k.done()
+}
+
+fn dc_qkv(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let (layer, x, q, kv, rope) = (k.table(F32), k.table(F32), k.arg(F32), k.arg(F32), k.table(F32))
+    let (cap, start, count, blocks) = (k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let box = k.shared(F32, 6144)
+    let (b, head, team, lane) = (k.group_x(), k.group_y(), k.team(), k.lane())
+    let (row, i0) = dc_place(mut k, b, blocks)
+    let w = k.skip(layer, k.plus(k.times(head, 196608), T3_NORMS))
+    let a = dc_chains(mut k, 1024, 6, 192, t3m_line(mut k, x, b, 16384)) { k, n =>
+        t3m_line(mut k, w, n, 192)
+    }
+    let keys = t3m_line(mut k, kv, k.mul(k.add(k.times(head, 2), row), cap), 128)
+    let values = t3m_line(mut k, keys, cap, 64)
+    dc_add_up(mut k, box, a, 6, 2) { k, first =>
+        k.when(k.lt(team, k.i(6))) { k =>
+            let (kind, e) = (k.shr(team, k.i(1)), k.and(team, k.i(1)))
+            let p = k.skip(box, k.add(k.add(k.times(lane, 12), k.times(e, 6)), k.times(kind, 2)))
+            let (s0, s1) = (t3_sum16(mut k, p, 384), t3_sum16(mut k, k.skip(p, k.i(1)), 384))
+            let t = k.plus(e, first)
+            let i = k.add(i0, t)
+            let pos = k.add(start, i)
+            let there = k.lt(i, count)
+            let d = k.plus(lane, 32)
+            let none = k.f(0.0)
+            let (v0, v1) = (k.var(none), k.var(none))
+            k.when(k.both(there, k.lt(kind, k.i(2)))) { k =>
+                let turn = k.at_many(rope, k.times(k.add(k.times(pos, 32), lane), 2), 2)
+                let (c, d) = t3m_rotated(mut k, s0, s1, k.part(turn, 0), k.part(turn, 1))
+                k.set(v0, c)
+                k.set(v1, d)
+            }
+            k.when(k.eq(kind, k.i(0))) { k =>
+                let to = k.add(
+                    k.times(k.add(k.add(k.times(b, 1024), k.times(head, 64)), lane), 16), t
+                )
+                k.put(q, to, k.get(v0))
+                k.put(q, k.plus(to, 512), k.get(v1))
+            }
+            k.when(k.both(there, k.eq(kind, k.i(1)))) { k =>
+                k.put(keys, t3_k_at(mut k, pos, lane), k.get(v0))
+                k.put(keys, t3_k_at(mut k, pos, d), k.get(v1))
+            }
+            k.when(k.both(there, k.eq(kind, k.i(2)))) { k =>
+                k.put(values, t3_v_at(mut k, pos, lane), s0)
+                k.put(values, t3_v_at(mut k, pos, d), s1)
+            }
+        }
+    }
+    k.done()
+}
+
+fn dc_add(can: Can, name: str, inputs: i32, inner: i32, from: i32) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let (layer, given, x) = (k.table(F32), k.table(F32), k.arg(F32))
+    let box = k.shared(F32, 8192)
+    let (b, g, me) = (k.group_x(), k.group_y(), k.me())
+    let w = k.skip(layer, k.plus(k.times(k.and(g, k.i(1)), 128), from))
+    let tile = k.shr(g, k.i(1))
+    let a = dc_chains(mut k, inputs, 4, 256, t3m_line(mut k, given, b, inputs * 16)) { k, n =>
+        let (block, rest) =
+            (k.shr(n, k.i(if inner == 64 { 6 } else { 7 })), k.and(n, k.i(inner - 1)))
+        t3m_line(mut k, w, k.add(k.times(k.add(k.times(block, 4), tile), inner), rest), 256)
+    }
+    let (o, e) = (k.and(me, k.i(127)), k.shr(me, k.i(7)))
+    let spot = dc_spot(mut k, box, o, e)
+    dc_add_up(mut k, box, a, 4, 4) { k, first =>
+        let s = t3_sum16(mut k, spot, 512)
+        let to = k.add(
+            k.times(k.add(k.times(b, 16), k.plus(e, first)), T3_DIM), k.add(k.times(g, 128), o)
+        )
+        k.put(x, to, k.add(k.at(x, to), s))
+    }
+    k.done()
+}
+
+fn dc_spot(mut k: Kernel, box: Ptr, o: V, e: V) -> Ptr {
+    k.skip(box, k.add(k.times(k.add(k.times(k.shr(o, k.i(2)), 4), e), 4), k.and(o, k.i(3))))
+}
+
+fn dc_expand(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let (layer, x, hidden) = (k.table(F32), k.table(F32), k.arg(F32))
+    let box = k.shared(F32, 8192)
+    let (b, slice, me) = (k.group_x(), k.group_y(), k.me())
+    let w = k.skip(layer, k.plus(k.times(slice, 262144), T3_NORMS + T3_QKV + T3_OUT))
+    let given = t3m_line(mut k, x, b, 16384)
+    let (unit, e) = (k.and(me, k.i(127)), k.shr(me, k.i(7)))
+    let spot = dc_spot(mut k, box, unit, e)
+    let gates = [k.var(k.f(0.0)) for _ in 0i32..4]
+    for part in 0i32..2 {
+        let own = k.plus(k.times(k.lane(), 4), 4 * part)
+        let a = dc_chains(mut k, 1024, 4, 256, given) { k, n =>
+            k.skip(t3m_line(mut k, w, n, 256), own)
+        }
+        dc_add_up(mut k, box, a, 4, 4) { k, first =>
+            let s = t3_sum16(mut k, spot, 512)
+            let gate = gates[(first / 4).to_u64()]
+            if part == 0 {
+                k.set(gate, k.silu(s))
+            } else {
+                let to = k.add(
+                    k.times(k.add(k.add(k.times(b, 4096), k.times(slice, 128)), unit), 16),
+                    k.plus(e, first),
+                )
+                k.put(hidden, to, k.mul(k.get(gate), s))
+            }
+        }
+    }
+    k.done()
+}

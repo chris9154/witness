@@ -1,0 +1,280 @@
+namespace witness.cpu.flow
+
+pub fn touches(j: witness.cpu.kernels.Job) -> witness.cpu.launch_list.Touches
+    needs { witness.cpu.kernels.Kernels }
+{
+    let a = witness.cpu.raw.words(j.args)
+    let none = witness.cpu.launch_list.Touch {}
+    match KERNELS[j.kernel].1 {
+        .Norm256 | .Norm256Mish => input_to_output(a, 256, 256, j.x),
+        .Norm512 | .Norm512Scale => input_to_output(a, 512, 512, j.x),
+        .Norm256MishAdd => norm256_mish_add_touches(j, a),
+        .LinearRes => linear_res_touches(j, a),
+        .LinearGelu | .LinearAct => input_to_output(a, j.x * 16, a.int(8), j.y),
+        .Qkv | .QkvBias => qkv_touches(j, a, none),
+        .Attention | .RelativeAttention => attention_touches(j, a, none),
+        .Conv3 => conv3_touches(j, a, none),
+        .Conv1Res => conv1_res_touches(j, a),
+        .Recall => recall_touches(a, none),
+        .CopyTile => copy_tile_touches(j, a, none),
+        .Blend => blend_touches(j, a, none),
+        .Halves => halves_touches(j, a, none),
+        .ProjectStep => project_step_touches(j, a),
+        _ => { assert false },
+    }
+}
+
+fn project_step_touches(
+    j: witness.cpu.kernels.Job,
+    a: witness.cpu.raw.Words,
+) -> witness.cpu.launch_list.Touches {
+    let t = input_to_output(a, 640, 512, j.y)
+    t.half = a.int(12)
+    t.spans_halves = true
+    t
+}
+
+fn norm256_mish_add_touches(
+    j: witness.cpu.kernels.Job,
+    a: witness.cpu.raw.Words,
+) -> witness.cpu.launch_list.Touches {
+    let t = input_to_output(a, 256, 256, j.x)
+    t.t[2] = same_for_all_tiles(a.ptr(8), 1024)
+    t.n = 3
+    t
+}
+
+fn linear_res_touches(
+    j: witness.cpu.kernels.Job,
+    a: witness.cpu.raw.Words,
+) -> witness.cpu.launch_list.Touches {
+    let t = input_to_output(a, a.int(11), a.int(10), j.y)
+    t.t[0].bytes = j.x * 2048
+    t.t[2] = reads(a.ptr(8), j.x * 16, OWN_TILE)
+    t.n = 3
+    t
+}
+
+fn qkv_touches(
+    j: witness.cpu.kernels.Job,
+    a: witness.cpu.raw.Words,
+    none: witness.cpu.launch_list.Touch,
+) -> witness.cpu.launch_list.Touches {
+    let biased = KERNELS[j.kernel].1 is .QkvBias
+    let all = a.int(if biased { 12 } else { 10 })
+    let half = all - if biased { 0 } else { a.int(11) }
+    witness.cpu.launch_list.Touches {
+        t: [
+            with_kept_tiles(writes(a.ptr(0), 512), all - half),
+            with_kept_tiles(writes(a.ptr(2), 512), all - half),
+            with_kept_tiles(writes(a.ptr(4), 512), all - half),
+            reads(a.ptr(6), if biased { 512 } else { 256 }, OWN_TILE),
+            none,
+        ],
+        n: 4,
+        tiles: j.y,
+        half: half,
+    }
+}
+
+fn attention_touches(
+    j: witness.cpu.kernels.Job,
+    a: witness.cpu.raw.Words,
+    none: witness.cpu.launch_list.Touch,
+) -> witness.cpu.launch_list.Touches {
+    let relative = KERNELS[j.kernel].1 is .RelativeAttention
+    let half = queried_tiles(j, a)
+    let first = a.int(9) - half
+    witness.cpu.launch_list.Touches {
+        t: [
+            writes(a.ptr(0), 512),
+            with_kept_tiles(reads(a.ptr(2), 512, OWN_TILE), first),
+            with_kept_tiles(reads(a.ptr(4), 512, ALL_TILES), first),
+            with_kept_tiles(reads(a.ptr(6), 512, ALL_TILES), first),
+            if relative { reads(a.ptr(10) - half * 65536, 1024, ALL_TILES) } else { none },
+        ],
+        n: if relative { 5 } else { 4 },
+        tiles: half * j.z,
+        half: half,
+        heads: HEADS_OF_A_HALF,
+    }
+}
+
+fn conv3_touches(
+    j: witness.cpu.kernels.Job,
+    a: witness.cpu.raw.Words,
+    none: witness.cpu.launch_list.Touch,
+) -> witness.cpu.launch_list.Touches {
+    let (y, x) = (writes(a.ptr(0), a.int(10)), reads(a.ptr(2), a.int(9), NEIGHBOUR_TILES))
+    y.bytes = j.x * 2048
+    x.bytes = a.int(8) * 128
+    let before = same_for_all_tiles(a.ptr(14), a.int(8) * 128)
+    witness.cpu.launch_list.Touches {
+        t: [y, x, before, none, none],
+        n: if before.at > 0 { 3 } else { 2 },
+        tiles: j.y,
+        half: a.int(12),
+    }
+}
+
+fn conv1_res_touches(
+    j: witness.cpu.kernels.Job,
+    a: witness.cpu.raw.Words,
+) -> witness.cpu.launch_list.Touches {
+    let t = input_to_output(a, 256, a.int(10), j.y)
+    t.t[2] = reads(a.ptr(8), 256, OWN_TILE)
+    t.n = 3
+    t.half = a.int(12)
+    t
+}
+
+fn recall_touches(
+    a: witness.cpu.raw.Words,
+    none: witness.cpu.launch_list.Touch,
+) -> witness.cpu.launch_list.Touches {
+    let first = a.int(6)
+    witness.cpu.launch_list.Touches {
+        t: [
+            with_kept_tiles(writes(a.ptr(0), 512), first),
+            with_kept_tiles(writes(a.ptr(2), 512), first),
+            same_for_all_tiles(a.ptr(4), first * 131072),
+            none,
+            none,
+        ],
+        n: 3,
+        tiles: tiles_beside_kept(a),
+    }
+}
+
+fn copy_tile_touches(
+    j: witness.cpu.kernels.Job,
+    a: witness.cpu.raw.Words,
+    none: witness.cpu.launch_list.Touch,
+) -> witness.cpu.launch_list.Touches {
+    let pitch = a.int(4) * 128
+    let wide = j.x * 2048
+    witness.cpu.launch_list.Touches {
+        t: [
+            witness.cpu.launch_list.Touch {
+                at: a.ptr(0),
+                pitch: 0,
+                bytes: wide,
+                reach: ALL_TILES,
+                writes: true,
+            },
+            witness.cpu.launch_list.Touch {
+                at: a.ptr(2) - (j.y - 1) * pitch,
+                pitch: pitch,
+                bytes: wide,
+                reach: OWN_TILE,
+            },
+            none,
+            none,
+            none,
+        ],
+        n: 2,
+        tiles: j.y,
+    }
+}
+
+fn blend_touches(
+    j: witness.cpu.kernels.Job,
+    a: witness.cpu.raw.Words,
+    none: witness.cpu.launch_list.Touch,
+) -> witness.cpu.launch_list.Touches {
+    let answers = reads(a.ptr(4), 80, ALL_TILES)
+    answers.bytes = (a.int(30) * a.int(33) + 1) * 10240
+    witness.cpu.launch_list.Touches {
+        t: [writes(a.ptr(0), 320), writes(a.ptr(2), 320), answers, none, none],
+        n: 3,
+        tiles: j.y,
+    }
+}
+
+fn halves_touches(
+    j: witness.cpu.kernels.Job,
+    a: witness.cpu.raw.Words,
+    none: witness.cpu.launch_list.Touch,
+) -> witness.cpu.launch_list.Touches {
+    let (had, all) = (a.int(6), a.int(7))
+    if a.int(8) == 0 {
+        return witness.cpu.launch_list.Touches {
+            t: [
+                with_kept_tiles(writes(a.ptr(2), 512), had),
+                with_kept_tiles(writes(a.ptr(4), 512), had),
+                same_for_all_tiles(a.ptr(0), had * 65536),
+                none,
+                none,
+            ],
+            n: 3,
+            tiles: tiles_beside_kept(a),
+        }
+    }
+    let kept = same_for_all_tiles(a.ptr(0), had * 65536)
+    kept.writes = true
+    witness.cpu.launch_list.Touches {
+        t: [
+            kept,
+            with_kept_tiles(reads(a.ptr(2), 512, ALL_TILES), all - had),
+            with_kept_tiles(reads(a.ptr(4), 512, ALL_TILES), all - had),
+            none,
+            none,
+        ],
+        n: 3,
+        tiles: j.y,
+    }
+}
+
+fn tiles_beside_kept(a: witness.cpu.raw.Words) -> u64 { a.int(7) - a.int(6) }
+
+fn queried_tiles(j: witness.cpu.kernels.Job, a: witness.cpu.raw.Words) -> u64 {
+    (a.int(8) + 31) / 32 - if KERNELS[j.kernel].1 is .Attention { a.int(10) } else { 0 }
+}
+
+priv const OWN_TILE: u64 = witness.cpu.launch_list.OWN_TILE
+priv const NEIGHBOUR_TILES: u64 = witness.cpu.launch_list.NEIGHBOUR_TILES
+priv const ALL_TILES: u64 = witness.cpu.launch_list.ALL_TILES
+priv const HEADS_OF_A_HALF: u64 = 8
+
+fn input_to_output(
+    a: witness.cpu.raw.Words,
+    to: u64,
+    from: u64,
+    tiles: u64,
+) -> witness.cpu.launch_list.Touches {
+    let none = witness.cpu.launch_list.Touch {}
+    witness.cpu.launch_list.Touches {
+        t: [writes(a.ptr(0), to), reads(a.ptr(2), from, OWN_TILE), none, none, none],
+        n: 2,
+        tiles: tiles,
+    }
+}
+
+fn writes(at: u64, channels: u64) -> witness.cpu.launch_list.Touch {
+    witness.cpu.launch_list.Touch {
+        at: at,
+        pitch: channels * 128,
+        bytes: channels * 128,
+        reach: OWN_TILE,
+        writes: true,
+    }
+}
+
+fn with_kept_tiles(t: witness.cpu.launch_list.Touch, tiles: u64) -> witness.cpu.launch_list.Touch {
+    let u = t
+    u.bytes_behind = tiles * t.pitch
+    u
+}
+
+fn same_for_all_tiles(at: u64, bytes: u64) -> witness.cpu.launch_list.Touch {
+    witness.cpu.launch_list.Touch { at: at, bytes: bytes, reach: ALL_TILES }
+}
+
+fn reads(at: u64, channels: u64, reach: u64) -> witness.cpu.launch_list.Touch {
+    witness.cpu.launch_list.Touch {
+        at: at,
+        pitch: channels * 128,
+        bytes: channels * 128,
+        reach: reach,
+    }
+}

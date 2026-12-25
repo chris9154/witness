@@ -1,0 +1,25 @@
+namespace witness.speech.t3
+
+test "batch: pages for every line" {
+    for s in [shape(.Vulkan, 4), shape(.Metal, 4)] {
+        for longest in 1..max_text(4) + 1 {
+            for other in longest.saturating_sub(40) + 1..longest + 1 {
+                let lines: Vec<Vec<i32>> = [std.Vec.filled(longest, 1), std.Vec.filled(other, 1)]
+                let .Some(room) = room_for(lines, 17179869184, s) else {
+                    assert false
+                    return ()
+                }
+                let free = room.pages - blocks_for(COND + longest)
+                for n in [longest, other] { assert own_pages(n, MAX_TOKENS + CHUNK) <= free }
+            }
+        }
+    }
+}
+
+test "batch: pages for the first tokens" {
+    for ids in 1..max_text(4) + 1 {
+        let blocks = blocks_for(COND + ids + 2 + CHUNK)
+        let taken = 2 * blocks - COND / PAGE - (COND + ids) / PAGE
+        assert taken <= own_pages(ids, expected(ids))
+    }
+}

@@ -1,0 +1,74 @@
+namespace witness.cpu
+
+priv fn may_use(list: str, group: str, quotas: [(str, str)]) -> u64 needs { witness.os.Libc } {
+    provide { witness.device.fake.Desk.Fake } {
+        for i in 0..12 {
+            witness.device.fake.Desk.put_text(
+                "/sys/devices/system/cpu/cpu${i}/topology/thread_siblings_list",
+                "${i % 6},${i % 6 + 6}\n",
+            )
+        }
+        witness.device.fake.Desk.put_text("/sys/devices/system/cpu/online", "0-11\n")
+        if !list.is_empty() {
+            witness.device.fake.Desk.put_text(
+                "/proc/self/status",
+                "Name:\tprogram\nCpus_allowed_list:\t${list}\nMems_allowed_list:\t0\n",
+            )
+        }
+        if !group.is_empty() {
+            witness.device.fake.Desk.put_text(
+                "/proc/self/cgroup", "1:name=systemd:/old\n0::${group}\n"
+            )
+        }
+        for (at, quota) in quotas {
+            witness.device.fake.Desk.put_text("/sys/fs/cgroup${at}/cpu.max", "${quota}\n")
+        }
+        linux_cores()
+    }
+}
+
+test "unknown names of the system are 0" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.cpu.Memory } {
+            if !(std.os.target() is .MacOs) {
+                std.sys.Stdio.eprintln("SKIPPED: this is no Mac")
+                return ()
+            }
+            assert sysctl_number(b"hw.memsize\0") > 4294967296
+                && sysctl_number(b"hw.physicalcpu\0") > 1
+                && sysctl_number(b"hw.nobody.knows.this\0") == 0
+        }
+    }
+}
+
+test "processors with high numbers count" {
+    assert processors_in("0-3,8") == [0, 1, 2, 3, 8]
+        && processors_in("1024-1026") == [1024, 1025, 1026]
+        && processors_in("").is_empty()
+        && processors_in("odd,5").len() == 1
+    provide { witness.os.Libc } {
+        provide { witness.device.fake.Desk.Fake } {
+            witness.device.fake.Desk.put_text("/sys/devices/system/cpu/online", "1024-1031\n")
+            assert linux_cores() == 8
+        }
+    }
+}
+
+test "threads follow the cores that a process may use" {
+    provide { witness.os.Libc } {
+        assert may_use("0-11", "/user.slice/a.scope", [
+            ("/user.slice", "max 100000"),
+            ("/user.slice/a.scope", "max 100000"),
+        ])
+            == 6
+        assert may_use("", "", []) == 6
+        assert may_use("0-3", "", []) == 4 && may_use("0,2,4", "", []) == 3
+        assert may_use("6-11", "", []) == 6 && may_use("7,8", "", []) == 2
+        assert may_use("0,6", "", []) == 1
+        assert may_use("0-11", "/a/b", [("/a/b", "max 100000"), ("/a", "250000 100000")]) == 3
+        assert may_use("0-11", "/a/b", [("/a/b", "150000 100000"), ("/a", "400000 100000")]) == 2
+        assert may_use("0-11", "/", [("", "50000 100000")]) == 1
+        assert may_use("0-1", "/a", [("/a", "900000 100000")]) == 2
+        assert may_use("0-11", "/a", [("/a", "odd"), ("", "0 0")]) == 6
+    }
+}

@@ -1,0 +1,66 @@
+namespace witness.cli
+
+pub enum SpeakerVoice {
+    Ready { voice: witness.speech.voice.Conditioning },
+    NewOnDevice { heard: witness.speech.voice.Heard },
+    NewBesideDevice { tokens: u64 },
+}
+
+pub struct Files {
+    pub token_packs: Vec<witness.pack.Pack>,
+    pub feed_cuts: Vec<Vec<u64>>,
+    pub first_part_end: u64,
+    pub joined_bytes: u64,
+    pub in_half_precision: bool,
+    pub last_word: LastWord,
+    pub recording: Vec<f32>,
+    pub positions: Vec<witness.pack.Pack>,
+    pub flow: witness.pack.Pack,
+    pub way: witness.speech.flow.Solver,
+    pub vocoder: witness.pack.Pack,
+    pub voice: SpeakerVoice,
+    pub recordings: Vec<witness.speech.voice.make.Recording>,
+    pub voice_pack: str,
+    pub kept_voice: str,
+    pub voice_encoder: Vec<witness.pack.Pack>,
+    pub watermark: witness.pack.Pack,
+    pub text_tokens: Vec<Vec<i32>>,
+    pub longest_text: u64,
+    pub batches: bool,
+    pub shape: witness.speech.t3.Shape,
+    pub small_model: Vec<witness.speech.turbo.Session>,
+    pub lines_at_once: u64,
+    pub lines_after_first: u64,
+}
+
+priv fn close_all(move packs: Vec<witness.pack.Pack>) -> () needs { witness.os.Io } {
+    for p in move packs { p.close() }
+}
+
+priv fn close_recordings(move recordings: Vec<witness.speech.voice.make.Recording>) -> ()
+    needs { witness.os.Io }
+{
+    for r in move recordings { r.weights.close() }
+}
+
+priv fn close_talks(move talks: Vec<witness.speech.turbo.Session>) -> () needs { witness.os.Io } {
+    for t in move talks { t.close() }
+}
+
+pub fn Files.close(move f: Files) -> () needs { witness.os.Io } {
+    let Files { token_packs, positions, flow, vocoder, recordings, voice_encoder, watermark, small_model, .. } = move f
+    close_all(move token_packs)
+    close_all(move positions)
+    close_all(move voice_encoder)
+    close_recordings(move recordings)
+    close_talks(move small_model)
+    flow.close()
+    vocoder.close()
+    watermark.close()
+}
+
+pub fn Files.exact_t3(f: Files) -> view witness.pack.Pack from f {
+    f.token_packs[f.token_packs.len() - 1]
+}
+
+pub fn Files.is_small(f: Files) -> bool { !f.small_model.is_empty() }

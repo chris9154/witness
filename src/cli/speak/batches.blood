@@ -1,0 +1,265 @@
+namespace witness.cli
+
+priv const COMPARED_EVERY: u64 = 4
+
+priv struct BatchRoom { room: witness.speech.t3.Room, helper_bytes: u64, second_looks: u64 }
+
+priv fn batch_room(gpu: witness.device.Device, f: Files, looks_again: bool) -> Option<BatchRoom>
+    needs { witness.device.Drivers }
+{
+    let spare = gpu.spare(f.least_arena(gpu.kind))
+    let look_bytes = f.second_look_bytes()
+    let looks = if looks_again { most_second_looks(gpu.kind, f, spare) } else { 0 }
+    let free = if looks_again && looks == 0 {
+        0
+    } else {
+        witness.speech.long.beside_places(spare, looks, look_bytes)
+    }
+    let helper = witness.speech.long.helper_workspace(gpu.kind, f.way)
+    let without = witness.speech.t3.room_for(f.text_tokens, free, f.shape)
+    let beside = witness.speech.t3.room_for(f.text_tokens, free.saturating_sub(helper), f.shape)
+    if helper > 0 && beside is .Some(b) && without is .Some(w) && b.lines >= w.lines {
+        return .Some(BatchRoom { room: b, helper_bytes: helper, second_looks: looks })
+    }
+    let .Some(room) = without else { return .None }
+    .Some(BatchRoom { room: room, helper_bytes: 0, second_looks: looks })
+}
+
+priv fn most_second_looks(kind: witness.device.Kind, f: Files, spare: Vec<u64>) -> u64
+    needs { witness.device.Drivers }
+{
+    let looks = 0
+    let most_lines = 0
+    for n in 1..witness.speech.long.review_places(kind) + 1 {
+        let free = witness.speech.long.beside_places(spare, n, f.second_look_bytes())
+        let .Some(room) = witness.speech.t3.room_for(f.text_tokens, free, f.shape) else { break }
+        if room.lines == 0 || room.lines < most_lines { break }
+        most_lines = room.lines
+        looks = n
+    }
+    looks
+}
+
+priv fn say_too_little_for_batches(f: Files) -> () needs { witness.os.Notices } {
+    let what = if f.last_word == .TwelveBits {
+        ". With 12 bits a weight the result can differ from one with more free memory"
+    } else {
+        ". The sound is the same"
+    }
+    witness.os.Notices.say(
+        "Too little memory is free to speak several lines at once, so it speaks one after the other, which takes longer${what}",
+    )
+}
+
+priv fn sound_models(sound: SoundModel, f: Files) -> witness.speech.long.SoundModels {
+    witness.speech.long.SoundModels {
+        flow: sound.flow,
+        vocoder: sound.vocoder,
+        flow_pack: f.flow,
+        vocoder_pack: f.vocoder,
+    }
+}
+
+priv fn lines_of(
+    f: Files,
+    s: Speaking,
+    who: witness.speech.voice.Conditioning,
+    voice: witness.speech.t3.Voice,
+) -> witness.speech.long.Lines {
+    witness.speech.long.Lines {
+        ids: f.text_tokens,
+        voice: voice,
+        conditioning: who,
+        seed: s.seed,
+        settings: s.settings,
+        trims_end: s.trims_end,
+        first_soon: s.first_sentence_soon,
+    }
+}
+
+priv fn speak_batches(
+    gpu: witness.device.Device,
+    t3: witness.speech.t3.T3,
+    second_look: Option<witness.speech.draft.DraftAndExact>,
+    sound: SoundModel,
+    f: Files,
+    s: Speaking,
+    who: witness.speech.voice.Conditioning,
+    b: BatchRoom,
+    sounds: std.sync.Channel<Vec<f32>>,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { witness.device.Drivers, witness.os.Io, Report }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    gpu.allocate_from(witness.device.OF_PLACES)
+    let workspaces: Vec<witness.device.DevPtr> = {
+        defer { gpu.allocate_from(0) }
+        [gpu.alloc(f.second_look_bytes())? for _ in 0..b.second_looks]
+    }
+    let voice = witness.speech.t3.voice_of(who.speaker, who.speech_tokens, f.voice_pack)?
+    try {
+        witness.speech.long.speak(
+            gpu,
+            t3,
+            f.token_packs[0],
+            second_look,
+            workspaces,
+            sound_models(sound, f),
+            lines_of(f, s, who, voice),
+            b.room,
+            b.helper_bytes,
+            sounds,
+            { line => s.announce(line, gpu) },
+            tl,
+        )?
+    } catch {
+        witness.speech.long.Closed {} => fail receiver_closed(),
+        _ => ?,
+    }
+}
+
+priv fn speak_drafts_ahead(
+    gpu: witness.device.Device,
+    two: witness.speech.draft.DraftAndExact,
+    workspace: witness.device.DevPtr,
+    sound: SoundModel,
+    f: Files,
+    s: Speaking,
+    who: witness.speech.voice.Conditioning,
+    sounds: std.sync.Channel<Vec<f32>>,
+    tl: witness.base.timeline.Timeline,
+) -> bool
+    needs { witness.device.Drivers, witness.os.Io, Report }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    let line_bytes = f.ahead_line_bytes()
+    let free = witness.speech.long.for_places(gpu.spare(f.least_arena(gpu.kind)), line_bytes)
+    let .Some(places) = witness.speech.long.places(s.lines.len(), line_bytes, free) else {
+        return false
+    }
+    let voice = witness.speech.t3.voice_of(who.speaker, who.speech_tokens, f.voice_pack)?
+    try {
+        witness.speech.long.speak_drafts(
+            gpu,
+            two,
+            f.token_packs[0],
+            f.token_packs[f.token_packs.len() - 1],
+            sound_models(sound, f),
+            lines_of(f, s, who, voice),
+            witness.speech.long.DraftPlaces { first: workspace, bytes: line_bytes, count: places },
+            sounds,
+            { line => s.announce(line, gpu) },
+            tl,
+        )?
+    } catch {
+        witness.speech.long.Closed {} => fail receiver_closed(),
+        _ => ?,
+    }
+    true
+}
+
+priv fn part_for_flow(who: witness.speech.voice.Conditioning) -> witness.speech.voice.ForFlow {
+    witness.speech.voice.ForFlow {
+        prompt_tokens: who.prompt_tokens.clone(),
+        mel: who.mel.clone(),
+        embedding: who.embedding.clone(),
+    }
+}
+
+priv fn speak_beside_sound(
+    gpu: witness.device.Device,
+    model: SpeechModel,
+    f: Files,
+    s: Speaking,
+    who: witness.speech.voice.Conditioning,
+    orders: std.sync.Channel<witness.device.both.Order>,
+    tl: witness.base.timeline.Timeline,
+) -> bool
+    needs { witness.device.Drivers, witness.os.Io, Report }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    if !(model is .Batched { .. } | .Drafted { .. }) { return false }
+    let _ = orders.send(.Voice { it: part_for_flow(who) })
+    if model is .Batched { .. } && s.lines.len() > 1 {
+        s.announce_batch(0, f.lines_at_once, gpu)
+    } else {
+        s.announce(0, gpu)
+    }
+    let voice = witness.speech.t3.voice_of(who.speaker, who.speech_tokens, f.voice_pack)?
+    try {
+        match model {
+            .Batched { t3 } => witness.device.both.speak(
+                gpu,
+                t3,
+                f.exact_t3(),
+                voice,
+                f.text_tokens,
+                s.seed,
+                s.settings,
+                f.lines_at_once,
+                orders,
+                tl,
+            )?,
+            .Drafted { two, workspace } => witness.device.both.speak_checked(
+                gpu,
+                two,
+                f.token_packs[0],
+                f.exact_t3(),
+                workspace,
+                voice,
+                f.text_tokens[0].clone(),
+                s.seed,
+                s.settings,
+                orders,
+                tl,
+            )?,
+            _ => (),
+        }
+    } catch {
+        witness.device.both.Closed {} => fail receiver_closed(),
+        _ => ?,
+    }
+    true
+}
+
+priv fn compare_lines(
+    gpu: witness.device.Device,
+    t3: witness.speech.t3.T3,
+    f: Files,
+    s: Speaking,
+    who: witness.speech.voice.Conditioning,
+    room: witness.speech.t3.Room,
+    wants_exact: bool,
+) -> ()
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    if f.in_half_precision == wants_exact { fail not_compared() }
+    let pack: view witness.pack.Pack = f.token_packs[0]
+    let ids = f.text_tokens[0]
+    let voice = witness.speech.t3.voice_of(who.speaker, who.speech_tokens, f.voice_pack)?
+    let mark = gpu.mark()
+    let sums = witness.speech.t3.many_sums(gpu, t3, pack, voice, ids, s.seed, room)?
+    gpu.reset(mark)
+    if sums.is_empty() { fail not_compared() }
+    let first = witness.speech.t3.TOGETHER - sums.len()
+    let known = witness.device.proof.together(s.model, f.in_half_precision) ?? []
+    for i in first..witness.speech.t3.TOGETHER {
+        if known.is_empty() && i % COMPARED_EVERY != COMPARED_EVERY - 1 { continue }
+        let wanted = if known.is_empty() {
+            witness.speech.t3.alone_sum(gpu, t3, pack, voice, ids, s.seed, i)?
+        } else {
+            known[i]
+        }
+        if sums[i - first] != wanted { fail other_bytes() }
+    }
+}
+
+priv fn not_compared() -> Stop {
+    Stop { msg: "Too little memory is free to compare several lines at once", reason: .NotCompared }
+}
+
+priv const OTHER_SENTENCE: str = "the sentence it says for this"
+
+priv fn other_bytes() -> Stop { Stop { msg: OTHER_SENTENCE, reason: .OtherBytes } }

@@ -1,0 +1,73 @@
+namespace witness.kernels
+
+pub fn Kernel.tanh(mut k: Kernel, x: V) -> V {
+    let a = k.abs(x)
+    let t = k.mul(x, x)
+    let y = k.var(k.fma(
+        t,
+        k.mul(
+            a,
+            math_poly(mut k, t, [-0.3333328, 0.13331416, -0.05373793, 0.020634072, -0.0057000206]),
+        ),
+        a,
+    ))
+    k.when(k.ge(a, k.f(0.625))) { k =>
+        let r = k.chip_rcp(k.add(k.exp(k.mul(k.min(a, k.f(40.0)), k.f(2.0))), k.f(1.0)))
+        k.set(y, k.fma(r, k.f(-2.0), k.f(1.0)))
+    }
+    math_signed(mut k, k.get(y), x)
+}
+
+pub fn Kernel.erf(mut k: Kernel, x: V) -> V {
+    let a = k.abs(x)
+    let t = k.mul(x, x)
+    let y = k.var(k.fma(
+        a,
+        math_poly(mut k, t, [
+            0.1283791, -0.37612295, 0.11280011, -0.026707515, 0.004913816, -0.0005618018,
+        ]),
+        a,
+    ))
+    k.when(k.ge(a, k.f(1.0))) { k =>
+        let b = k.min(a, k.f(10.0))
+        let q = math_poly(mut k, b, [
+            0.12868941, 0.6349333, 0.10666826, -0.024181698, 0.0038578159, -0.00037867785,
+            0.00001699881,
+        ])
+        k.set(y, k.sub(k.f(1.0), k.exp(k.neg(k.fma(b, q, b)))))
+    }
+    math_signed(mut k, k.get(y), x)
+}
+
+pub fn Kernel.gelu(mut k: Kernel, x: V) -> V {
+    if k.can.is_metal {
+        let y = mac_gelus(mut k, [x])
+        return y[0]
+    }
+    let e = k.erf(k.mul(x, k.f(0.70710677)))
+    k.mul(k.mul(x, k.f(0.5)), k.add(k.f(1.0), e))
+}
+
+pub fn Kernel.silu(mut k: Kernel, x: V) -> V {
+    let e = k.exp(k.neg(x))
+    k.div(x, k.add(k.f(1.0), e))
+}
+
+pub fn Kernel.mish(mut k: Kernel, x: V) -> V {
+    if k.can.is_metal {
+        let y = mac_mishes(mut k, [x])
+        return y[0]
+    }
+    let y = k.var(x)
+    k.when(k.le(x, k.f(20.0))) { k =>
+        let l = k.log1p(k.exp(x))
+        k.set(y, k.mul(x, k.tanh(l)))
+    }
+    k.get(y)
+}
+
+pub fn Kernel.gelu_new(mut k: Kernel, x: V) -> V {
+    let cube = k.mul(k.mul(x, x), x)
+    let t = k.tanh(k.mul(k.f(0.7978846), k.add(x, k.mul(k.f(0.044715), cube))))
+    k.mul(k.mul(k.f(0.5), x), k.add(k.f(1.0), t))
+}

@@ -1,0 +1,124 @@
+namespace witness.speech.lang
+
+pub const NAMES: [str; 23] = [
+    "ar", "da", "de", "el", "en", "es", "fi", "fr", "he", "hi", "it", "ja", "ko", "ms", "nl", "no",
+    "pl", "pt", "ru", "sv", "sw", "tr", "zh",
+]
+
+pub const NONE: str = "none"
+
+pub fn known(name: str) -> bool {
+    for n in NAMES {
+        if n == name { return true }
+    }
+    false
+}
+
+const SENTENCE_ENDS: [str; 10] = [".", "!", "?", "-", ",", "、", "，", "。", "？", "！"]
+
+pub fn normalized(raw: str) -> Vec<u32> {
+    let s = witness.speech.text.NOTHING_TO_SAY.clone()
+    if !raw.is_empty() {
+        let p = witness.speech.lang.unicode.points(raw)
+        let t: Vec<u32> = []
+        witness.speech.lang.unicode.first_letter(mut t, p[0])
+        for c in p.view_of()[1..p.len()] { t.push(c) }
+        let single_spaced = witness.speech.lang.unicode.text(witness.speech.lang.unicode.joined(t))
+        s = witness.speech.text.simpler_marks(single_spaced)
+        while s.ends_with(" ") { s = s[0..s.len() - 1].clone() }
+        s = witness.speech.text.ended(move s, SENTENCE_ENDS)
+    }
+    let small = witness.speech.lang.unicode.lower(witness.speech.lang.unicode.points(s))
+    witness.speech.lang.unicode.nfkd(small)
+}
+
+const END_OF_SYLLABLE_BLOCK: u32 = 55215
+
+fn korean(t: [u32]) -> str {
+    let out: Vec<u32> = Vec.with_capacity(t.len())
+    for c in t {
+        if c >= witness.speech.lang.unicode.FIRST_SYLLABLE && c <= END_OF_SYLLABLE_BLOCK {
+            witness.speech.lang.unicode.push_jamo(mut out, c)
+        } else {
+            out.push(c)
+        }
+    }
+    witness.speech.lang.unicode.text(witness.speech.lang.unicode.stripped(out))
+}
+
+enum Data {
+    Without,
+    Chinese(witness.speech.lang.chinese.Tables),
+    Japanese(witness.speech.lang.japanese.Tables),
+}
+
+fn prepared(raw: str, language: str, d: [u8], data: Data) -> str
+    fails { witness.speech.lang.data.Damaged }
+{
+    let t = normalized(raw)
+    let s = match data {
+        .Chinese(tables) => witness.speech.lang.chinese.convert(d, tables, t)?,
+        .Japanese(tables) => witness.speech.lang.japanese.convert(d, tables, t)?,
+        .Without => if language == "ko" { korean(t) } else { witness.speech.lang.unicode.text(t) },
+    }
+    if language == NONE { s } else { "[${language}]${s}" }
+}
+
+pub fn tokens(
+    tok: witness.speech.text.Tokenizer,
+    lines: Vec<str>,
+    lang: str,
+    dir: str,
+) -> Vec<Vec<i32>>
+    needs { witness.os.Io, std.os.Libc }
+    fails { witness.pack.PackError }
+{
+    [witness.speech.text.framed(tok, s) for s in texts(lines, lang, dir)?]
+}
+
+const MOST_COMPARED_BYTES: u64 = 32 + 16777216
+
+fn refuse_other_file(p: witness.pack.Pack, mapped: [u8]) -> ()
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    if mapped.len() != p.size { fail witness.speech.lang.data.unusable(p.path) }
+    let index: Vec<u8> = Vec.filled(std.num.min(p.tensors[0].offset, MOST_COMPARED_BYTES), 0)
+    p.read_at(mut index.items.slice_mut(0, index.len()), 0)?
+    if std.bytes.cmp(mapped[0..index.len()], index) != std.Ordering.Equal {
+        fail witness.speech.lang.data.unusable(p.path)
+    }
+}
+
+fn converted(lines: Vec<str>, language: str, p: witness.pack.Pack, d: [u8]) -> Vec<str>
+    fails { witness.pack.PackError, witness.speech.lang.data.Damaged }
+{
+    let data = if language == "zh" {
+        Data.Chinese(witness.speech.lang.chinese.tables(p)?)
+    } else {
+        Data.Japanese(witness.speech.lang.japanese.tables(p, d)?)
+    }
+    [prepared(line, language, d, data)? for line in lines]
+}
+
+pub fn texts(lines: Vec<str>, lang: str, dir: str) -> Vec<str>
+    needs { witness.os.Io, std.os.Libc }
+    fails { witness.pack.PackError }
+{
+    let path = "${dir}/${lang}.cbw"
+    try {
+        if lang != "zh" && lang != "ja" {
+            return [prepared(line, lang, b"", .Without)? for line in lines]
+        }
+        let p = witness.pack.open(path)?
+        defer { p.close() }
+        let map = std.os.mmap_ro(path)?
+        defer { let _ = try map.close() }
+        refuse_other_file(p, map.view_of())?
+        converted(lines, lang, p, map.view_of())?
+    } catch {
+        std.os.Errno { .. } => fail witness.pack.PackError { path: path, msg: "cannot map it" },
+        witness.speech.lang.data.Damaged {} => fail witness.speech.lang.data.unusable(path),
+        witness.pack.PackError { path, msg } => fail witness.pack.PackError { path, msg },
+    }
+}

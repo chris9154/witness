@@ -1,0 +1,166 @@
+namespace witness.speech.voice
+
+const WEIGHTS: u64 = 531136512
+pub const ROOM: u64 = 202866688
+pub const ARENA: u64 = WEIGHTS + ROOM
+const BLOCK_LAYERS: [u64; 3] = [12, 24, 16]
+const CHANNELS_PER_LAYER: u64 = 32
+const FFT_HALVES: u64 = 1570
+
+struct Layout { tensors: Vec<(str, u64)> }
+
+fn Layout.tensor(mut l: Layout, name: str, count: u64) -> () {
+    l.tensors.push((name.clone(), count))
+}
+
+fn Layout.linear(mut l: Layout, name: str, inputs: u64, outputs: u64) -> () {
+    l.tensor("${name}.weight", inputs * outputs)
+    l.tensor("${name}.bias", outputs)
+}
+
+fn Layout.layer_norm(mut l: Layout, name: str) -> () {
+    l.tensor("${name}.weight", WIDTH)
+    l.tensor("${name}.bias", WIDTH)
+}
+
+fn Layout.batch_statistics(mut l: Layout, name: str, channels: u64) -> () {
+    l.tensor("${name}.mean", channels)
+    l.tensor("${name}.var", channels)
+}
+
+fn Layout.batch_norm(mut l: Layout, name: str, channels: u64) -> () {
+    l.tensor("${name}.weight", channels)
+    l.tensor("${name}.bias", channels)
+    l.batch_statistics(name, channels)
+}
+
+fn Layout.tables(mut l: Layout) -> () {
+    for (name, count) in [
+        ("mel.s3gen", 80u64 * 961),
+        ("window.1920", 1920),
+        ("window.400", TOKENIZER_FFT),
+        ("sinc.24000.16000", 2 * 23),
+        ("rotary", 750 * 64 * 2),
+        ("ve.mel", 40 * 201),
+        ("window.kaldi", 400),
+        ("mel.kaldi", 80 * 257),
+        ("s3._mel_filters", TOKENIZER_MELS * TOKENIZER_BINS),
+    ] {
+        l.tensor(name, count)
+    }
+}
+
+fn Layout.x_vector_head(mut l: Layout) -> () {
+    let square = 3u64 * 3
+    l.tensor("camp.head.conv1.weight", 32 * square)
+    l.batch_norm("camp.head.bn1", 32)
+    for name in ["layer1.0", "layer1.1", "layer2.0", "layer2.1"] {
+        for n in ["1", "2"] {
+            l.tensor("camp.head.${name}.conv${n}.weight", 32 * 32 * square)
+            l.batch_norm("camp.head.${name}.bn${n}", 32)
+        }
+        if name.ends_with(".0") {
+            l.tensor("camp.head.${name}.shortcut.0.weight", 32 * 32)
+            l.batch_norm("camp.head.${name}.shortcut.1", 32)
+        }
+    }
+    l.tensor("camp.head.conv2.weight", 32 * 32 * square)
+    l.batch_norm("camp.head.bn2", 32)
+}
+
+fn Layout.dense_layer(mut l: Layout, name: str, channels: u64) -> () {
+    l.batch_norm("${name}.nonlinear1.batchnorm", channels)
+    l.tensor("${name}.linear1.weight", channels * 128)
+    l.batch_norm("${name}.nonlinear2.batchnorm", 128)
+    l.tensor("${name}.cam_layer.linear_local.weight", 128 * CHANNELS_PER_LAYER * 3)
+    l.linear("${name}.cam_layer.linear1", 128, 64)
+    l.linear("${name}.cam_layer.linear2", 64, CHANNELS_PER_LAYER)
+}
+
+fn Layout.x_vector(mut l: Layout) -> () {
+    l.x_vector_head()
+    let channels = FIRST_CHANNELS
+    l.tensor("camp.tdnn.linear.weight", 320 * channels * 5)
+    l.batch_norm("camp.tdnn.nonlinear.batchnorm", channels)
+    for i in 0..BLOCK_LAYERS.len() {
+        for layer in 1..BLOCK_LAYERS[i] + 1 {
+            l.dense_layer("camp.block${i + 1}.tdnnd${layer}", channels)
+            channels = channels + CHANNELS_PER_LAYER
+        }
+        l.batch_norm("camp.transit${i + 1}.nonlinear.batchnorm", channels)
+        l.tensor("camp.transit${i + 1}.linear.weight", channels * (channels / 2))
+        channels = channels / 2
+    }
+    l.batch_norm("camp.out_nonlinear.batchnorm", channels)
+    l.tensor("camp.dense.linear.weight", 2 * channels * 192)
+    l.batch_statistics("camp.dense.nonlinear.batchnorm", 192)
+}
+
+fn Layout.tokenizer(mut l: Layout) -> () {
+    l.tensor("s3.conv1.weight", WIDTH * TOKENIZER_MELS * 3)
+    l.tensor("s3.conv1.bias", WIDTH)
+    l.tensor("s3.conv2.weight", WIDTH * WIDTH * 3)
+    l.tensor("s3.conv2.bias", WIDTH)
+    for i in 0..TOKENIZER_BLOCKS {
+        let name = "s3.blocks.${i}"
+        l.linear("${name}.attn.query", WIDTH, WIDTH)
+        l.tensor("${name}.attn.key.weight", WIDTH * WIDTH)
+        l.linear("${name}.attn.value", WIDTH, WIDTH)
+        l.linear("${name}.attn.out", WIDTH, WIDTH)
+        l.tensor("${name}.attn.fsmn_block.weight", WIDTH * 31)
+        l.layer_norm("${name}.attn_ln")
+        l.layer_norm("${name}.mlp_ln")
+        l.linear("${name}.mlp.0", WIDTH, MLP_WIDTH)
+        l.linear("${name}.mlp.2", MLP_WIDTH, WIDTH)
+    }
+    l.linear("s3.project_down", WIDTH, 8)
+}
+
+fn Layout.speaker(mut l: Layout) -> () {
+    let gates = 4 * SPEAKER_WIDTH
+    for i in 0..3 {
+        let inputs = if i == 0 { witness.speech.voice.cpu.MELS } else { SPEAKER_WIDTH }
+        l.tensor("ve.lstm.weight_ih_l${i}", inputs * gates)
+        l.tensor("ve.lstm.weight_hh_l${i}", SPEAKER_WIDTH * gates)
+        l.tensor("ve.lstm.bias_ih_l${i}", gates)
+        l.tensor("ve.lstm.bias_hh_l${i}", gates)
+    }
+    l.linear("ve.proj", SPEAKER_WIDTH, SPEAKER_WIDTH)
+}
+
+fn layout() -> Layout {
+    let l = Layout { tensors: [] }
+    l.tables()
+    l.x_vector()
+    l.tokenizer()
+    l.speaker()
+    l
+}
+
+fn has(p: witness.pack.Pack, name: str, dtype: str, count: u64) -> bool
+    fails { witness.pack.PackError }
+{
+    let t = p.tensors[p.find(name)?]
+    t.dtype.name() == dtype && t.count() == count
+}
+
+fn check(p: witness.pack.Pack) -> () fails { witness.pack.PackError } {
+    let fits = p.on_card() == WEIGHTS && has(p, "ve.fft", "i32", FFT_HALVES)?
+    for (name, count) in layout().tensors { fits = fits && has(p, name, "f32", count)? }
+    if !fits {
+        fail witness.pack.PackError {
+            path: p.path.clone(),
+            msg: "not the weights this program needs",
+        }
+    }
+}
+
+pub fn weights(models: str) -> witness.pack.Pack
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let p = witness.pack.open("${models}/voice.cbw")?
+    errdefer { p.close() }
+    check(p)?
+    p
+}

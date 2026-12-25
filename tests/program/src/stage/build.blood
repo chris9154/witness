@@ -1,0 +1,180 @@
+namespace program_tests.stage
+
+priv const BUILD_LIMIT_MS: u64 = 1800000
+priv const STAMP: str = "src/kernels/stamp.blood"
+priv const SOURCE_FOLDERS: [str; 6] = [
+    "src", "tools", "tests/program/src", "tests/standins/signals", "tests/standins/metal",
+    "tests/standins/vulkan",
+]
+priv const SOURCE_FILES: [str; 3] = ["package.blood", "package.lock", "tests/data/voice.json"]
+
+priv fn state_of(path: str, name: str) -> str needs { Machine } fails { std.sys.IoError } {
+    let file = std.sys.Fs.stat(path)?
+    "${name} ${file.len} ${file.modified.ns}"
+}
+
+fn inputs(repo: str) -> str needs { Machine } fails { std.sys.IoError, program_tests.proc.Failed } {
+    let version = program_tests.proc.run(["blood", "--version"], [], "", repo, 60000)?
+    let all: Vec<str> = [version.out.trim().clone()]
+    for name in SOURCE_FILES { all.push(state_of("${repo}/${name}", name)?) }
+    for folder in SOURCE_FOLDERS {
+        for entry in std.fs_ops.walk_dir("${repo}/${folder}")? {
+            let name = if entry.path.starts_with("/") {
+                entry.path.clone()
+            } else {
+                "${repo}/${folder}/${entry.path}"
+            }
+            let is_made_by_blood = name.contains("/.blood/")
+            if entry.is_dir || is_made_by_blood || name.ends_with("_tests.blood") { continue }
+            all.push(state_of(name, name)?)
+        }
+    }
+    all.sort()
+    sha256(std.bytes.of_str(std.text.join(all, "\n")).view_of())[0..12].clone()
+}
+
+fn build(repo: str, shared: str) -> ()
+    needs { Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    for d in ["bin", "models/voices/turbo", "drafts"] { std.sys.Fs.make_dir_all("${shared}/${d}")? }
+    write_models(repo, "${shared}/models")?
+    program_tests.packs.write_pack(
+        "${shared}/drafts/t3-v3-split.cbw",
+        program_tests.packs.split_pack(program_tests.packs.FORM),
+    )?
+    write_known_sums(shared)?
+    let source = "${shared}/source"
+    let copied = program_tests.proc.run(
+        ["${repo}/tools/source.sh", source.clone()], [], "", shared, BUILD_LIMIT_MS
+    )?
+    if copied.code != 0 {
+        fail program_tests.proc.Failed { why: "tools/source.sh failed:\n${copied.err}" }
+    }
+    write_kernels("${shared}/bin/kernels", kernel_stamp(source)?)?
+    compile_all(jobs(repo, shared, source))?
+    write("${shared}/ready", "")?
+}
+
+priv struct Job { name: str, folder: str, argv: Vec<str> }
+
+priv fn jobs(repo: str, shared: str, source: str) -> Vec<Job> {
+    let program = "${shared}/bin/witness"
+    let library = "${shared}/libvulkan.${SO}"
+    let out: Vec<Job> = [
+        Job {
+            name: "${shared}/program",
+            folder: source.clone(),
+            argv: ["blood", "build", "witness.main", "--release", "-o", program],
+        },
+        Job {
+            name: "${shared}/vulkan",
+            folder: "${repo}/tests/standins/vulkan",
+            argv: ["blood", "build", "vulkan_standin", "--emit", "cdylib", "-o", library],
+        },
+        Job {
+            name: "${shared}/signals",
+            folder: "${repo}/tests/standins/signals",
+            argv: linked("${shared}/libsignals", "signals_standin"),
+        },
+    ]
+    if has_metal() {
+        out.push(Job {
+            name: "${shared}/metal",
+            folder: "${repo}/tests/standins/metal",
+            argv: linked("${shared}/libmetal", "metal_standin"),
+        })
+    }
+    out
+}
+
+priv fn compile_all(jobs: Vec<Job>) -> () needs { Machine } fails { program_tests.proc.Failed } {
+    let faults: Vec<str> = []
+    let running: Vec<program_tests.proc.Child> = []
+    for job in jobs {
+        try {
+            running.push(program_tests.proc.start(program_tests.proc.Start {
+                argv: job.argv.clone(),
+                keeps_program_variables: true,
+                dir: job.folder.clone(),
+                out: "${job.name}.out.txt",
+                err: "${job.name}.txt",
+            })?)
+        } catch {
+            program_tests.proc.Failed { why } => faults.push(why),
+        }
+    }
+    for child in mut running {
+        try {
+            child.end(BUILD_LIMIT_MS)?
+        } catch {
+            program_tests.proc.Failed { why } => faults.push(why),
+        }
+        if child.code() != 0 { faults.push(program_tests.proc.text(child.err)) }
+    }
+    if !faults.is_empty() {
+        fail program_tests.proc.Failed {
+            why: "Cannot build the program and its stand-ins:\n${std.text.join(faults, "\n")}",
+        }
+    }
+}
+
+priv fn linked(library: str, package: str) -> Vec<str> {
+    let build = "blood build \"$$1\" --emit staticlib -o \"$$0.a\""
+    let link = "cc -shared -o \"$$0.${SO}\" src/names.S \"$$0.a\" -lpthread"
+    let script = "${build} && ${link}"
+    ["/bin/sh", "-c", script, library.clone(), package.clone()]
+}
+
+priv fn kernel_stamp(source: str) -> str needs { Machine } fails { program_tests.proc.Failed } {
+    let parts = program_tests.proc.text("${source}/${STAMP}").split("KERNELS: str = \"")
+    if parts.len() != 2 {
+        fail program_tests.proc.Failed { why: "${STAMP} has no stamp of the kernels" }
+    }
+    parts[1].split("\"")[0].clone()
+}
+
+pub fn write_kernels(dir: str, stamp: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let manifest = "witness-kernels ${stamp}\n"
+    for name in [
+        "t3", "t3f32", "t3_batch", "t3_batchf32", "draft", "turbo", "nano", "flow", "vocoder",
+        "proof", "smoke",
+    ] {
+        write("${dir}/${name}.metallib", name)?
+        manifest.push("${sha256(std.bytes.of_str(name).view_of())}  ${name}.metallib\n")
+    }
+    write("${dir}/MANIFEST", manifest)?
+}
+
+priv fn write_models(repo: str, dir: str) -> ()
+    needs { Machine }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    for (name, tensors) in [
+        ("t3.cbw", program_tests.packs.t3_pack()),
+        ("t3-v2.cbw", program_tests.packs.t3_like("f32", 2454)),
+        ("turbo.cbw", program_tests.packs.small_model(1024, 24)),
+        ("turbo_words.cbw", program_tests.packs.small_model_words(1024)),
+        ("nano.cbw", program_tests.packs.small_model(768, 12)),
+        ("nano_words.cbw", program_tests.packs.small_model_words(768)),
+        ("voice.cbw", program_tests.packs.voice_model(repo)?),
+        ("voice_turbo.cbw", [program_tests.packs.hole("window.400", "f32", [400])]),
+        ("flow_turbo.cbw", [program_tests.packs.hole("flow", "f32", [117268096])]),
+        ("vocoder.cbw", [program_tests.packs.hole("vocoder", "f32", [20824832])]),
+        ("positions.cbw", [program_tests.packs.hole("positions", "f32", [8257536])]),
+        ("watermark.cbw", program_tests.packs.watermark()),
+        ("voices/default.cbv", program_tests.packs.voice_pack(0)),
+        ("voices/turbo/default.cbv", program_tests.packs.small_voice_pack()),
+    ] {
+        program_tests.packs.write_pack("${dir}/${name}", tensors)?
+    }
+    program_tests.packs.write_flow("${dir}/flow.cbw")?
+    program_tests.packs.write_detector("${dir}/detector.cbw", 1.0)?
+    for (_, token) in SPEAKERS {
+        program_tests.packs.write_pack(
+            "${dir}/voices/${sha256(speaker(token).view_of())}.cbv",
+            program_tests.packs.voice_pack(token),
+        )?
+    }
+}

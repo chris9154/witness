@@ -1,0 +1,179 @@
+namespace witness.speech.flow
+
+pub const MOST: u64 = PARTS / 2
+
+pub struct Line { pub tokens: Vec<i32>, pub seed: u64, pub offset: u64 }
+
+pub fn Flow.together(m: Flow, voice: Voice, tokens: Vec<u64>, bytes: u64) -> u64 {
+    if m.k.parts is .None || tokens.is_empty() { return std.num.min(tokens.len(), 1) }
+    let n: u64 = 1
+    let kernel = m.kernel(voice, tokens[0])
+    while n < std.num.min(tokens.len(), MOST)
+        && kernel < 2
+        && m.kernel(voice, tokens[n]) == kernel
+        && m.takes(voice, tokens.slice(0, n + 1)) <= bytes
+    {
+        n = n + 1
+    }
+    n
+}
+
+fn Flow.kernel(m: Flow, v: Voice, tokens: u64) -> u64 {
+    let frames = v.mel_frames + frames_of(m, v, tokens)
+    if frames <= ROWS16 {
+        0
+    } else if frames <= ROWS8 {
+        1
+    } else {
+        2
+    }
+}
+
+pub fn Flow.takes(m: Flow, voice: Voice, tokens: Vec<u64>) -> u64 {
+    let s = witness.device.Space.counting()
+    let (tiles, longest, sent) = (0u64, 0u64, 0u64)
+    let made = witness.device.Space.counting()
+    for n in tokens {
+        let spoken = frames_of(m, voice, n)
+        let encoded_tiles = tiles_of(2 * (voice.token_count + n))
+        tiles = tiles + tiles_of(voice.mel_frames + spoken)
+        longest = std.num.max(longest, encoded_tiles)
+        sent = sent + n + if m.way.pace == 1.0 { 0 } else { spoken }
+        let _ = s.take(320 * spoken)
+        let _ = s.take(tile_bytes(tiles_of(voice.mel_frames + spoken), 80))
+        if m.way.pace != 1.0 { let _ = made.take(tile_bytes(encoded_tiles, 80)) }
+    }
+    let _ = s.take(4 * sent)
+    let steps = m.way.estimator_bytes(Layout { frames: 32 * tiles }) + m.way.time_bytes()
+    s.used + std.num.max(steps, made.used + encoder_bytes(longest))
+}
+
+pub fn run_together(gpu: witness.device.Device, m: Flow, voice: Voice, lines: Vec<Line>) -> Vec<Mel>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if m.together(voice, [l.tokens.len() for l in lines], 1099511627776) != lines.len()
+        || lines.is_empty()
+    {
+        fail witness.device.Error {
+            op: "flow",
+            code: 1,
+            msg: "Internal error: ${lines.len()} sentences do not go together. Please report this",
+        }
+    }
+    let mels: Vec<Mel> = []
+    let parts: Vec<Part> = []
+    let (tiles, most) = (0u64, 0u64)
+    for l in lines {
+        let spoken = frames_of(m, voice, l.tokens.len())
+        let frames = voice.mel_frames + spoken
+        mels.push(Mel { at: gpu.alloc(320 * spoken)?, frames: spoken })
+        parts.push(Part { behind: tiles, tiles: tiles_of(frames), frames: frames })
+        tiles = tiles + tiles_of(frames)
+        most = std.num.max(most, frames)
+    }
+    let mark = gpu.mark()
+    let sent = send_all(gpu, m, voice, lines)?
+    let mus = [buffer(gpu, tiles_of(p.frames), 80)? for p in parts]
+    let inner = gpu.mark()
+    let made = if m.way.pace == 1.0 {
+        mus.clone()
+    } else {
+        [buffer(gpu, tiles_of(2 * (voice.token_count + l.tokens.len())), 80)? for l in lines]
+    }
+    encode_all(gpu, m, voice, lines, sent, made, mus, mels)?
+    gpu.reset(inner)
+    let s = memory(gpu, m, 32 * tiles)?
+    s.frames = most
+    s.recorded = voice.mel_frames
+    embed_times(gpu, m, s)?
+    for i in 0..lines.len() {
+        let l = lines[i]
+        input(gpu, m, s, parts[i], voice, mus[i], l.tokens.len(), l.seed, l.offset)?
+    }
+    s.parts = parts_of(parts)
+    for i in 0..m.way.steps() {
+        if i > 0 && 32 * tiles > IN_ONE { gpu.sync_card()? }
+        solver_step(gpu, m, s, i)?
+        gpu.checkpoint()?
+    }
+    for i in 0..lines.len() {
+        give(
+            gpu,
+            m,
+            mels[i],
+            s.x.add(parts[i].behind * 320 * 128),
+            voice.mel_frames,
+            parts[i].frames,
+        )?
+    }
+    gpu.reset(mark)
+    mels
+}
+
+priv fn send_all(
+    gpu: witness.device.Device,
+    m: Flow,
+    voice: Voice,
+    lines: Vec<Line>,
+) -> Vec<witness.device.DevPtr>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let sent: Vec<i32> = []
+    let starts: Vec<u64> = []
+    for l in lines {
+        starts.push(4 * sent.len())
+        for v in sent_of(gpu, m, voice, l.tokens.view_of()) { sent.push(v) }
+    }
+    let ids = gpu.alloc(4 * sent.len())?
+    gpu.upload_i32(ids, sent.view_of())?
+    [ids.add(start) for start in starts]
+}
+
+priv fn encode_all(
+    gpu: witness.device.Device,
+    m: Flow,
+    voice: Voice,
+    lines: Vec<Line>,
+    sent: Vec<witness.device.DevPtr>,
+    made: Vec<witness.device.DevPtr>,
+    mus: Vec<witness.device.DevPtr>,
+    mels: Vec<Mel>,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let encoder = gpu.mark()
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let own = sent[i]
+        encode(gpu, m, made[i], voice, own, voice.token_count + l.tokens.len())?
+        if m.way.pace != 1.0 && gpu.stretches() {
+            stretch_there(
+                gpu,
+                m,
+                made[i],
+                mus[i],
+                own.add(4 * l.tokens.len()),
+                voice.mel_frames,
+                encoded(voice, l.tokens.len()),
+                mels[i].frames,
+            )?
+        }
+        gpu.checkpoint()?
+        gpu.reset(encoder)
+    }
+    if m.way.pace != 1.0 && !gpu.stretches() {
+        for i in 0..lines.len() {
+            stretch(
+                gpu,
+                made[i],
+                mus[i],
+                voice.mel_frames,
+                encoded(voice, lines[i].tokens.len()),
+                mels[i].frames,
+            )?
+        }
+    }
+}

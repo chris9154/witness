@@ -1,0 +1,35 @@
+namespace witness.serve
+
+fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn is_removed(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch { std.sys.IoError { kind, .. } => kind is .NotFound }
+}
+
+fn remove_if_there(path: str) -> () needs { std.sys.Fs } { let _ = is_removed(path) }
+
+fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+}
+
+fn write_new(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    let written = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !written {
+        remove_if_there(path)
+        fail std.sys.IoError { kind: .Other { code: 0 }, path: path.clone() }
+    }
+}
+
+fn open_to_read(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.open(path, .Read)?) } catch { std.sys.IoError { .. } => .None }
+}

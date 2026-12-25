@@ -1,0 +1,67 @@
+namespace witness.vulkan
+
+priv const CHECKSUM_BYTES: u64 = 65
+priv const MAX_CACHE_BYTES: u64 = 0x1000_0000
+
+fn checksum_line(bytes: [u8]) -> str { "${witness.device.guard.sha256_hex(bytes)}\n" }
+
+fn checked_contents(file: [u8]) -> Option<[u8]> {
+    if file.len() <= CHECKSUM_BYTES { return .None }
+    let contents = file[CHECKSUM_BYTES..file.len()]
+    if std.text.from_utf8_lossy(file[0..CHECKSUM_BYTES]) != checksum_line(contents) { return .None }
+    .Some(contents)
+}
+
+fn Gpu.open_cache(mut g: Gpu) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let folder = witness.os.places.cache()
+    let file = std.bytes.Bytes.new()
+    if !folder.is_empty() {
+        g.cache_file = "${folder}/vulkan-${g.card.id}"
+        file = witness.os.Machine.read(g.cache_file, MAX_CACHE_BYTES) ?? file
+    }
+    if checked_contents(file.view_of()) is .Some(contents) {
+        let mapped = mapped_copy(contents)?
+        let rc = g.create_cache(contents.len(), mapped)
+        witness.os.unmap(mapped, contents.len())
+        if rc == 0 {
+            put(g.cached_bytes, contents.len())
+            g.cache = g.keep_cache(rc)?
+            return ()
+        }
+    }
+    g.cache = g.keep_cache(g.create_cache(0, 0))?
+}
+
+priv fn Gpu.create_cache(g: Gpu, bytes: u64, contents: u64) -> i32
+    needs { witness.device.Drivers }
+{
+    let info = write_words(g.slot(0), [PIPELINE_CACHE_CREATE_INFO, 0, 0, bytes, contents])
+    Lib.create(g.api.create_pipeline_cache, g.device, info, 0, g.answer())
+}
+
+priv fn Gpu.keep_cache(g: Gpu, rc: i32) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.keep_handle("vkCreatePipelineCache", rc, g.api.destroy_pipeline_cache)?
+}
+
+fn Gpu.save_cache(g: Gpu, scratch: u64) -> () needs { witness.device.Drivers } {
+    if g.cache == 0 || g.cache_file.is_empty() { return () }
+    let answer = empty_answer(scratch)
+    let get_data = g.api.pipeline_cache_data
+    if Lib.get_cache_data(get_data, g.device, g.cache, answer, 0) != 0 { return () }
+    let bytes = read_u64(answer)
+    if bytes <= get(g.cached_bytes) || bytes > MAX_CACHE_BYTES - CHECKSUM_BYTES { return () }
+    let data = std.bytes.Bytes.zeroed(bytes)
+    let target = witness.os.Lib.addr_mut_u8(mut data.slice_mut(0, bytes), 0, size(0))
+    if Lib.get_cache_data(get_data, g.device, g.cache, answer, target) != 0 { return () }
+    let contents = data.view_of()[0..read_u64(answer)]
+    let checksum = std.bytes.of_str(checksum_line(contents))
+    if witness.device.guard.keep_file(g.cache_file, checksum.view_of(), contents) {
+        put(g.cached_bytes, bytes)
+    }
+}

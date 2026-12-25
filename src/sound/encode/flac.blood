@@ -1,0 +1,349 @@
+namespace witness.sound.encode.flac
+
+pub const BLOCK: u64 = 1152
+const CHANNELS: u64 = 1
+const SAMPLE_BITS: u64 = 16
+const MOST_ORDER: u64 = 10
+const COEFFICIENT_BITS: u64 = 13
+const MOST_SPLITS: u64 = 6
+const RICE_PARAMETERS: u64 = 15
+const BLOCK_CODE_1152: u64 = 3
+const BLOCK_CODE_16_BITS_FOLLOW: u64 = 7
+const RATE_CODE_24000: u64 = 7
+const DEPTH_CODE_16_BITS: u64 = 4
+const KIND_CONSTANT: u64 = 0
+const KIND_VERBATIM: u64 = 1
+const KIND_FIXED: u64 = 8
+const KIND_LINEAR: u64 = 32
+const STREAM_INFO_BYTES: u64 = 34
+
+pub struct Flac { held: Vec<i64>, number: u64, window: Vec<f64> }
+
+pub fn Flac.new() -> Flac {
+    let window = Vec.filled(BLOCK, 1.0f64)
+    let edge = BLOCK / 4
+    for i in 0..edge {
+        let w = 0.5 - 0.5 * std.f64.cos(std.f64.PI * (i.to_f64() + 0.5) / edge.to_f64())
+        window[i] = w
+        window[BLOCK - 1 - i] = w
+    }
+    Flac { held: Vec.with_capacity(BLOCK), number: 0, window: move window }
+}
+
+pub fn head(mut out: std.bytes.Bytes, samples: u64) {
+    out.push_str("fLaC")
+    let w = witness.sound.encode.Bits.new()
+    let last_metadata_block = 0x80u64
+    let unknown_frame_size = 0u64
+    w.put(last_metadata_block, 8)
+    w.put(STREAM_INFO_BYTES, 24)
+    w.put(BLOCK, 16)
+    w.put(BLOCK, 16)
+    w.put(unknown_frame_size, 24)
+    w.put(unknown_frame_size, 24)
+    w.put(witness.sound.wav.RATE.to_u64(), 20)
+    w.put(CHANNELS - 1, 3)
+    w.put(SAMPLE_BITS - 1, 5)
+    w.put(samples >> 32 & 15, 4)
+    w.put(samples & 0xffffffff, 32)
+    let words_of_unknown_checksum = 4u64
+    for _ in 0..words_of_unknown_checksum { w.put(0, 32) }
+    out.push_bytes(w.bytes.view_of())
+}
+
+pub fn Flac.push(mut e: Flac, pcm: [u8], mut out: std.bytes.Bytes) {
+    for i in 0..pcm.len() / 2 {
+        e.held.push(witness.sound.encode.sample_at(pcm, i))
+        if e.held.len() == BLOCK { e.frame(mut out) }
+    }
+}
+
+pub fn Flac.finish(mut e: Flac, mut out: std.bytes.Bytes) {
+    if !e.held.is_empty() { e.frame(mut out) }
+}
+
+struct Rice { bits: u64, splits: u64, parameters: Vec<u64> }
+
+struct Plan {
+    kind: u64,
+    order: u64,
+    coefficients: Vec<i64>,
+    shift: u64,
+    residual: Vec<i64>,
+    rice: Rice,
+    bits: u64,
+}
+
+fn frame_header(samples: u64, number: u64) -> witness.sound.encode.Bits {
+    let sync_with_fixed_block_size = 0xfff8u64
+    let mono = 0u64
+    let reserved = 0u64
+    let is_full = samples == BLOCK
+    let w = witness.sound.encode.Bits.new()
+    w.put(sync_with_fixed_block_size, 16)
+    w.put(if is_full { BLOCK_CODE_1152 } else { BLOCK_CODE_16_BITS_FOLLOW }, 4)
+    w.put(RATE_CODE_24000, 4)
+    w.put(mono, 4)
+    w.put(DEPTH_CODE_16_BITS, 3)
+    w.put(reserved, 1)
+    put_as_utf8(mut w, number)
+    if !is_full { w.put(samples - 1, 16) }
+    let checksum = crc8(w.bytes.view_of())
+    w.put(checksum, 8)
+    w
+}
+
+fn is_constant(x: [i64]) -> bool {
+    for v in x {
+        if v != x[0] { return false }
+    }
+    true
+}
+
+fn Flac.best_plan(e: Flac, x: [i64]) -> Option<Plan> {
+    let best: Option<Plan> = .None
+    for order in 0..std.num.min(5u64, x.len()) {
+        let p = plan(x, KIND_FIXED + order, fixed(order), 0)
+        if is_cheaper(p, best) { best = .Some(move p) }
+    }
+    if x.len() == BLOCK {
+        if predictor(x, e.window.view_of()) is .Some(made) {
+            let (coefficients, shift) = made
+            let order = coefficients.len()
+            let p = plan(x, KIND_LINEAR + order - 1, coefficients, shift)
+            p.bits += 9 + COEFFICIENT_BITS * order
+            if is_cheaper(p, best) { best = .Some(move p) }
+        }
+    }
+    best
+}
+
+fn Flac.frame(mut e: Flac, mut out: std.bytes.Bytes) {
+    let x = e.held.view_of()
+    let w = frame_header(x.len(), e.number)
+    if is_constant(x) {
+        w.put(KIND_CONSTANT << 1, 8)
+        w.put(word(x[0], 16), 16)
+    } else {
+        match e.best_plan(x) {
+            .Some(p) => {
+                if p.bits >= SAMPLE_BITS * x.len() {
+                    verbatim(mut w, x)
+                } else {
+                    write(mut w, x, p)
+                }
+            },
+            .None => verbatim(mut w, x),
+        }
+    }
+    w.fill_last_byte()
+    let sum = crc16(w.bytes.view_of())
+    w.put(sum, 16)
+    out.push_bytes(w.bytes.view_of())
+    e.number += 1
+    e.held.clear()
+}
+
+fn is_cheaper(p: Plan, than: Option<Plan>) -> bool {
+    match than {
+        .Some(q) => p.bits < q.bits,
+        .None => true,
+    }
+}
+
+fn word(v: i64, bits: u64) -> u64 {
+    (if v < 0 { v + (1i64 << bits.to_i64()) } else { v }).to_u64()
+}
+
+fn verbatim(mut w: witness.sound.encode.Bits, x: [i64]) {
+    w.put(KIND_VERBATIM << 1, 8)
+    for v in x { w.put(word(v, 16), 16) }
+}
+
+fn write(mut w: witness.sound.encode.Bits, x: [i64], p: Plan) {
+    w.put(p.kind << 1, 8)
+    for i in 0..p.order { w.put(word(x[i], 16), 16) }
+    if p.kind >= KIND_LINEAR {
+        w.put(COEFFICIENT_BITS - 1, 4)
+        w.put(p.shift, 5)
+        for v in p.coefficients { w.put(word(v, COEFFICIENT_BITS), COEFFICIENT_BITS) }
+    }
+    let parameters_of_4_bits = 0u64
+    w.put(parameters_of_4_bits, 2)
+    w.put(p.rice.splits, 4)
+    let size = x.len() >> p.rice.splits
+    for part in 0..p.rice.parameters.len() {
+        let k = p.rice.parameters[part]
+        w.put(k, 4)
+        for i in (if part == 0 { p.order } else { part * size })..(part + 1) * size {
+            let u = folded(p.residual[i])
+            w.unary(u >> k)
+            if k > 0 { w.put(u & ((1u64 << k) - 1), k) }
+        }
+    }
+}
+
+fn put_as_utf8(mut w: witness.sound.encode.Bits, v: u64) {
+    if v < 128 {
+        w.put(v, 8)
+        return ()
+    }
+    let more: u64 = 1
+    while v >= 1u64 << (5 * more + 6) { more += 1 }
+    w.put((0xff00u64 >> (more + 1) & 255) | v >> (6 * more), 8)
+    while more > 0 {
+        more = more - 1
+        w.put(128 | (v >> (6 * more) & 63), 8)
+    }
+}
+
+fn fixed(order: u64) -> Vec<i64> {
+    match order {
+        0 => [],
+        1 => [1],
+        2 => [2, -1],
+        3 => [3, -3, 1],
+        _ => [4, -6, 4, -1],
+    }
+}
+
+@inline
+fn folded(v: i64) -> u64 {
+    (if v < 0 { -2 * v - 1 } else { 2 * v }).to_u64()
+}
+
+fn plan(x: [i64], kind: u64, coefficients: [i64], shift: u64) -> Plan {
+    let order = coefficients.len()
+    let residual = Vec.filled(x.len(), 0i64)
+    for i in order..x.len() {
+        let sum: i64 = 0
+        for j in 0..order { sum += coefficients[j] * x[i - 1 - j] }
+        residual[i] = x[i] - (sum >> shift.to_i64())
+    }
+    let rice = rice(residual, order)
+    let bits = rice.bits + 16 * order
+    Plan {
+        kind: kind,
+        order: order,
+        coefficients: coefficients.to_vec(),
+        shift: shift,
+        residual: move residual,
+        rice: move rice,
+        bits: bits,
+    }
+}
+
+fn rice(residual: [i64], order: u64) -> Rice {
+    let n = residual.len()
+    let split: u64 = 0
+    while split < MOST_SPLITS && n % (2u64 << split) == 0 && n >> (split + 1) > order { split += 1 }
+    let parts = 1u64 << split
+    let size = n >> split
+    let costs = Vec.filled(parts * RICE_PARAMETERS, 0u64)
+    for part in 0..parts {
+        for i in (if part == 0 { order } else { part * size })..(part + 1) * size {
+            let u = folded(residual[i])
+            for k in 0..RICE_PARAMETERS { costs[part * RICE_PARAMETERS + k] += (u >> k) + k + 1 }
+        }
+    }
+    let best: Option<Rice> = .None
+    loop {
+        let r = Rice { bits: 0, splits: split, parameters: [] }
+        for part in 0..1u64 << split {
+            let k: u64 = 0
+            for j in 1..RICE_PARAMETERS {
+                if costs[part * RICE_PARAMETERS + j] < costs[part * RICE_PARAMETERS + k] { k = j }
+            }
+            r.bits += 4 + costs[part * RICE_PARAMETERS + k]
+            r.parameters.push(k)
+        }
+        let is_best = match best {
+            .Some(b) => r.bits < b.bits,
+            .None => true,
+        }
+        if is_best { best = .Some(move r) }
+        if split == 0 { break }
+        split = split - 1
+        for part in 0..1u64 << split {
+            for k in 0..RICE_PARAMETERS {
+                costs[part * RICE_PARAMETERS + k] = costs[2 * part * RICE_PARAMETERS + k]
+                    + costs[(2 * part + 1) * RICE_PARAMETERS + k]
+            }
+        }
+    }
+    match move best {
+        .Some(b) => b,
+        .None => Rice { bits: 0, splits: 0, parameters: [0] },
+    }
+}
+
+fn predictor(x: [i64], window: [f64]) -> Option<(Vec<i64>, u64)> {
+    let y = [x[i].to_f64() * window[i] for i in 0..x.len()]
+    let r = [0.0f64; 11]
+    for lag in 0..MOST_ORDER + 1 {
+        let sum = 0.0f64
+        for i in lag..y.len() { sum += y[i] * y[i - lag] }
+        r[lag] = sum
+    }
+    if r[0] <= 0.0 { return .None }
+    let a = [0.0f64; 10]
+    let best = a
+    let order: u64 = 0
+    let least = std.f64.INFINITY
+    let left = r[0] * (1.0 + 1e-9)
+    for i in 0..MOST_ORDER {
+        let sum = r[i + 1]
+        for j in 0..i { sum = sum - a[j] * r[i - j] }
+        let k = sum / left
+        let before = a
+        a[i] = k
+        for j in 0..i { a[j] = before[j] - k * before[i - 1 - j] }
+        left = left * (1.0 - k * k)
+        if !(left > 0.0) { break }
+        let bits = 0.5 * std.f64.log2(left / r[0]) * y.len().to_f64()
+            + ((i + 1) * (16 + COEFFICIENT_BITS)).to_f64()
+        if bits < least {
+            least = bits
+            best = a
+            order = i + 1
+        }
+    }
+    if order == 0 { return .None }
+    let top = 0.0f64
+    for j in 0..order { top = std.f64.max(top, best[j].abs()) }
+    let most = (1u64 << (COEFFICIENT_BITS - 1)).to_f64() - 1.0
+    let shift: u64 = 15
+    while shift > 0 && top * (1u64 << shift).to_f64() > most { shift = shift - 1 }
+    if top * (1u64 << shift).to_f64() > most { return .None }
+    let coefficients: Vec<i64> = []
+    let rounding_error = 0.0f64
+    for j in 0..order {
+        rounding_error += best[j] * (1u64 << shift).to_f64()
+        let v = std.f64.clamp(std.f64.round(rounding_error), -most, most)
+        rounding_error = rounding_error - v
+        coefficients.push(v.to_i64())
+    }
+    .Some((move coefficients, shift))
+}
+
+fn crc8(b: [u8]) -> u64 {
+    let c: u64 = 0
+    for v in b {
+        c = c ^ v.to_u64()
+        for _ in 0..8 {
+            c = if c & 128 != 0 { (c << 1 ^ 7) & 255 } else { c << 1 }
+        }
+    }
+    c
+}
+
+fn crc16(b: [u8]) -> u64 {
+    let c: u64 = 0
+    for v in b {
+        c = c ^ v.to_u64() << 8
+        for _ in 0..8 {
+            c = if c & 32768 != 0 { (c << 1 ^ 0x8005) & 65535 } else { c << 1 }
+        }
+    }
+    c
+}

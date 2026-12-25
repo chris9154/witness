@@ -1,0 +1,27 @@
+namespace witness.kernels
+
+pub fn voc_kernel(name: str, can: Can, threads: u32) -> Option<Program> {
+    match name {
+        "voc_conv_1_1" => .Some(voc_conv(can, name, 1, 1)),
+        "voc_conv_3_1" => .Some(voc_conv(can, name, 3, 1)),
+        "voc_conv_3_3" => .Some(voc_conv(can, name, 3, 3)),
+        "voc_conv_3_5" => .Some(voc_conv(can, name, 3, 5)),
+        "voc_conv_7_1" => .Some(voc_conv(can, name, 7, 1)),
+        "voc_conv_7_3" => .Some(voc_conv(can, name, 7, 3)),
+        "voc_conv_7_5" => .Some(voc_conv(can, name, 7, 5)),
+        "voc_conv_11_1" => .Some(voc_conv(can, name, 11, 1)),
+        "voc_conv_11_3" => .Some(voc_conv(can, name, 11, 3)),
+        "voc_conv_11_5" => .Some(voc_conv(can, name, 11, 5)),
+        "voc_down" => .Some(voc_down(can, name)),
+        "voc_up" => .Some(voc_up(can, name)),
+        "voc_mel" => .Some(voc_mel(can, name)),
+        "voc_join" => .Some(voc_join(can, name)),
+        "voc_f0" => .Some(voc_f0(can, name)),
+        "voc_cumsum" => .Some(voc_cumsum(can, name, threads)),
+        "voc_source" => .Some(voc_source(can, name)),
+        "voc_stft" => .Some(voc_stft(can, name)),
+        "voc_frames" => .Some(voc_frames(can, name)),
+        "voc_overlap" => .Some(voc_overlap(can, name)),
+        _ => .None,
+    }
+}

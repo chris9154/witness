@@ -1,0 +1,98 @@
+namespace witness.cpu.flow
+
+@derive(Copy)
+struct Stat { mean: simd<f32, 8>, spread: simd<f32, 8> }
+
+@inline(always)
+fn merged(a: Stat, b: Stat, count: f32) -> Stat {
+    let d = b.mean - a.mean
+    Stat {
+        mean: fma(c(0.5), a.mean, c(0.5) * b.mean),
+        spread: fma(d * d, c(count * 0.5), a.spread + b.spread),
+    }
+}
+
+fn norm(a: witness.cpu.raw.Words, tile: u64, room: u64, channels: u64, act: u64, eps: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let normed = a.ptr(0)
+    let x = a.ptr(2)
+    let weight = a.ptr(4)
+    let bias = a.ptr(6)
+    let gain = a.int(9)
+    let n = channels * 32
+    let add = if eps == 10 { span(a.ptr(8), channels) } else { none() }
+    let own = act == MISH
+    write(normed + tile * n * 4, n)
+        .read(x + tile * n * 4, n)
+        .read(weight, channels)
+        .read(bias, channels)
+        .read_span(add)
+        .run(witness.cpu.raw.Raw.entry(norm_body, b"\0", NOTHING), [
+            channels,
+            if own { PLAIN } else { act },
+            a.int(eps),
+            if act == SCALE { gain } else { 0 },
+        ])
+    if own {
+        let y = normed + tile * n * 4
+        if witness.cpu.native.is_arm() {
+            witness.cpu.native.mish(y, n, add.at)
+        } else {
+            mish(y, n, add, room)
+        }
+    }
+}
+
+@overflow(wrap)
+fn norm_body(mut out: [f32], x: [f32], gamma: [f32], beta: [f32], add: [f32], p: [u64]) -> () {
+    let (channels, act, epsilon_bits, gain_bits) = (p[0], p[1], p[2], p[3])
+    let eps = std.f32.from_bits(epsilon_bits.to_u32())
+    let zero = Stat { mean: c(0.0), spread: c(0.0) }
+    for l in [0u64, 8, 16, 24] {
+        let groups: [Stat; 4] = [zero; 4]
+        for w in 0..channels / 128 {
+            let s: [Stat; 32] = [zero; 32]
+            for j in 0..32 {
+                let first = (w * 128 + j * 4) * 32 + l
+                let m = at(x, first)
+                let v = c(0.0)
+                for (i, r) in [(1u64, 0.5f32), (2, 0.33333331), (3, 0.25)] {
+                    let xi = at(x, first + i * 32)
+                    let d = xi - m
+                    m = fma(d, c(r), m)
+                    v = fma(d, xi - m, v)
+                }
+                s[j] = Stat { mean: m, spread: v }
+            }
+            let half = 16u64
+            let count = 4.0f32
+            while half > 0 {
+                for j in 0..half { s[j] = merged(s[j], s[j + half], count) }
+                half = half / 2
+                count = count * 2.0
+            }
+            groups[w] = s[0]
+        }
+        let s = if channels == 256 {
+            merged(groups[0], groups[1], 128.0)
+        } else {
+            merged(merged(groups[0], groups[2], 128.0), merged(groups[1], groups[3], 128.0), 256.0)
+        }
+        let r = witness.cpu.reference.rsq(s.spread / c(channels.to_f32()) + c(eps))
+        let factor = c(if act == SCALE { std.f32.from_bits(gain_bits.to_u32()) } else { 1.0 })
+        for i in 0..channels {
+            (fma(c(gamma[i]), r * (at(x, i * 32 + l) - s.mean), c(beta[i])) * factor).store_slice(
+                mut out, i * 32 + l
+            )
+        }
+    }
+    if act == MISH + APPROXIMATE {
+        for i in 0..channels {
+            for l in 0..4 {
+                let v = witness.cpu.math.approximate.mish(at(out, i * 32 + l * 8))
+                (if add.len() > 0 { v + c(add[i]) } else { v }).store_slice(mut out, i * 32 + l * 8)
+            }
+        }
+    }
+}

@@ -1,0 +1,368 @@
+namespace witness.cli
+
+pub struct Speaking {
+    pub lines: Vec<str>,
+    pub first: u64,
+    pub seed: u64,
+    pub settings: witness.speech.settings.Settings,
+    pub model: str,
+    pub trims_end: bool,
+    pub must_end: bool,
+    pub first_sentence_soon: bool,
+    pub is_announced: bool,
+    pub is_retry: bool,
+}
+
+priv fn speaking_of(job: Job, lines: Vec<str>, first: u64) -> Speaking {
+    let r = job.request
+    Speaking {
+        lines: lines.clone(),
+        seed: r.seed.value.wrapping_add(first),
+        settings: r.settings,
+        model: r.model.clone(),
+        trims_end: !r.language.is_empty(),
+        must_end: job.reading.must_end,
+        first_sentence_soon: r.wants_first_soon,
+        first: first,
+        is_announced: !(job.goal is .MatchSum { .. }),
+        is_retry: job.goal is .RetrySentence,
+    }
+}
+
+pub fn Speaking.seed_of(s: Speaking, line: u64) -> u64 { s.seed.wrapping_add(line) }
+
+pub fn Speaking.announce(s: Speaking, line: u64, gpu: witness.device.Device) -> ()
+    needs { witness.device.Drivers, Report }
+{
+    s.announce_as(line, "Speaking ${line + 1}/${s.lines.len()}", gpu)
+}
+
+pub fn Speaking.announce_batch(
+    s: Speaking,
+    from: u64,
+    at_once: u64,
+    gpu: witness.device.Device,
+) -> ()
+    needs { witness.device.Drivers, Report }
+{
+    let count = s.lines.len() - from
+    let what = if count == 1 { "line" } else { "lines" }
+    s.announce_as(from, "Speaking ${count} ${what}, ${std.num.min(at_once, count)} at once", gpu)
+}
+
+pub fn Speaking.announce_as(s: Speaking, line: u64, message: str, gpu: witness.device.Device) -> ()
+    needs { witness.device.Drivers, Report }
+{
+    if !s.is_announced { return () }
+    Report.tell(
+        if s.is_retry {
+            progress(message)
+        } else {
+            witness.base.Event {
+                event: "sentence",
+                message: message.clone(),
+                line: .Some(s.first + line + 1),
+            }
+        },
+    )
+    gpu.heard()
+}
+
+pub enum SpeechModel {
+    OneByOne { t3: witness.speech.t3.T3, second_look: Option<witness.speech.draft.DraftAndExact> },
+    LooksTwice { two: witness.speech.draft.DraftAndExact },
+    Batched { t3: witness.speech.t3.Several },
+    Drafted { two: witness.speech.draft.DraftAndExact, workspace: witness.device.DevPtr },
+    DraftedThenBatched {
+        two: witness.speech.draft.DraftAndExact,
+        workspace: witness.device.DevPtr,
+        rest: witness.speech.t3.Several,
+    },
+    SmallModel { t3: witness.speech.turbo.t3.T3 },
+}
+
+pub struct Said {
+    pub lines: Vec<witness.speech.t3.Speech> = [],
+    pub draft: Option<witness.speech.draft.Draft> = .None,
+}
+
+priv fn speech_model(gpu: witness.device.Device, f: Files, s: Speaking) -> SpeechModel
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let first: view witness.pack.Pack = f.token_packs[0]
+    let exact = f.exact_t3()
+    if f.is_small() {
+        let talk: view witness.speech.turbo.Session = f.small_model[0]
+        let t3 = witness.speech.turbo.t3.prepare(gpu, first, talk.size)?
+        if f.token_packs.len() == 2 { t3.takes(gpu, exact, talk.checked)? }
+        if talk.cut { t3.cuts(gpu)? }
+        return .SmallModel { t3: move t3 }
+    }
+    if f.lines_at_once > 0 {
+        if f.token_packs.len() == 1 {
+            return .Batched { t3: batched_model(gpu, first, s.first_sentence_soon)? }
+        }
+        let t3 = witness.speech.t3.prepare_alone(gpu, first, exact)?
+        t3.leads = s.first_sentence_soon
+        return .Batched { t3: move t3 }
+    }
+    if f.looks_twice_in_turn(gpu.kind) {
+        return .LooksTwice { two: witness.speech.draft.prepare_two(gpu, first, first, true)? }
+    }
+    if f.drafts() { return drafted_model(gpu, f)? }
+    let t3 = if f.in_half_precision {
+        witness.speech.t3.prepare_half(gpu, first)?
+    } else if f.is_joined() {
+        witness.speech.t3.prepare_joined(gpu, first)?
+    } else if f.last_word != .Exact {
+        witness.speech.t3.prepare_draft(gpu, first)?
+    } else {
+        witness.speech.t3.prepare(gpu, first)?
+    }
+    if gpu.kind == .Cpu { t3.keeps(gpu, gpu.alloc(witness.speech.t3.VOICE_CACHE_BYTES)?)? }
+    .OneByOne {
+        t3: move t3,
+        second_look: if f.looks_again() {
+            .Some(witness.speech.draft.prepare_two(gpu, first, first, true)?)
+        } else {
+            .None
+        },
+    }
+}
+
+priv fn batched_model(
+    gpu: witness.device.Device,
+    pack: witness.pack.Pack,
+    first_sentence_soon: bool,
+) -> witness.speech.t3.Several
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let t3 = witness.speech.t3.prepare_several(gpu, pack)?
+    t3.keeps(gpu, gpu.alloc(witness.speech.t3.VOICE_CACHE_BYTES)?)?
+    t3.leads = first_sentence_soon
+    t3
+}
+
+priv fn drafted_model(gpu: witness.device.Device, f: Files) -> SpeechModel
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let exact = f.exact_t3()
+    let two = witness.speech.draft.prepare_two(gpu, f.token_packs[0], exact, f.last_word != .Exact)?
+    if gpu.kind == .Cpu { two.exact.keeps(gpu, gpu.alloc(witness.speech.t3.VOICE_CACHE_BYTES)?)? }
+    gpu.allocate_from(witness.device.OF_LINE)
+    let workspace = {
+        defer { gpu.allocate_from(0) }
+        gpu.alloc(witness.speech.draft.workspace_two(f.longest_text, f.shares_cache(gpu.kind)))?
+    }
+    if f.lines_after_first == 0 { return .Drafted { two: move two, workspace: workspace } }
+    .DraftedThenBatched {
+        two: move two,
+        workspace: workspace,
+        rest: batched_model(gpu, exact, false)?,
+    }
+}
+
+pub fn SpeechModel.say(
+    m: SpeechModel,
+    gpu: witness.device.Device,
+    f: Files,
+    s: Speaking,
+    who: witness.speech.voice.Conditioning,
+    kept: Option<witness.speech.turbo.voice_cache.VoiceCache>,
+    mut said: Said,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { witness.device.Drivers, witness.os.Io, Report }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let next = said.lines.len()
+    match m {
+        .LooksTwice { two } => said.lines.push(say_with_second_look(
+            gpu, two, f, s, who, next, tl,
+        )?),
+        .OneByOne { t3, second_look } => said.lines.push(
+            if second_look is .Some(two) {
+                say_with_second_look(gpu, two, f, s, who, next, tl)?
+            } else {
+                say_alone(gpu, t3, f, s, who, next, tl)?
+            },
+        ),
+        .Drafted { two, workspace } => {
+            let line = say_drafted(gpu, two, workspace, f, s, who, next, tl)?
+            said.lines.push(line.speech())
+            said.draft = .Some(move line)
+        },
+        .DraftedThenBatched { two, workspace, rest } => {
+            if next > 0 {
+                return say_batch(gpu, rest, f.lines_after_first, f, s, who, mut said, tl)?
+            }
+            let line = say_drafted(gpu, two, workspace, f, s, who, next, tl)?
+            said.lines.push(line.speech())
+            note_draft(line, line.speech().tokens.len(), tl)
+        },
+        .Batched { t3 } => say_batch(gpu, t3, f.lines_at_once, f, s, who, mut said, tl)?,
+        .SmallModel { t3 } => {
+            let talk: view witness.speech.turbo.Session = f.small_model[0]
+            let lines = s.lines.len()
+            let to = if s.first_sentence_soon && next == 0 { 1 } else { lines }
+            if to == lines { s.announce_batch(next, talk.rows, gpu) } else { s.announce(next, gpu) }
+            let at = tl.now()
+            let tally = witness.speech.turbo.t3.Tally {}
+            said.lines.append_move(talk.say(
+                gpu,
+                t3,
+                f.token_packs[0],
+                who,
+                s.seed,
+                kept,
+                next,
+                to,
+                mut tally,
+            )?)
+            tl.drafted(tally.drafted, 0, tally.corrected, 0, 0)
+            tl.add(witness.base.timeline.T3, at)
+        },
+    }
+}
+
+priv fn note_draft(
+    line: witness.speech.draft.Draft,
+    tokens: u64,
+    tl: witness.base.timeline.Timeline,
+) -> () {
+    tl.drafted(tokens, line.changed.len(), line.corrected.len(), line.looks, line.looked)
+}
+
+priv fn say_alone(
+    gpu: witness.device.Device,
+    t3: witness.speech.t3.T3,
+    f: Files,
+    s: Speaking,
+    who: witness.speech.voice.Conditioning,
+    line: u64,
+    tl: witness.base.timeline.Timeline,
+) -> witness.speech.t3.Speech
+    needs { witness.device.Drivers, witness.os.Io, Report }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let voice = witness.speech.t3.voice_of(who.speaker, who.speech_tokens, f.voice_pack)?
+    s.announce(line, gpu)
+    let at = tl.now()
+    let mark = gpu.mark()
+    let started = witness.speech.t3.start(
+        gpu, t3, f.token_packs[0], voice, f.text_tokens[line], s.seed_of(line), s.settings
+    )?
+    let said = witness.speech.t3.finish(gpu, t3, started)?
+    gpu.reset(mark)
+    tl.add(witness.base.timeline.T3, at)
+    said
+}
+
+priv fn say_with_second_look(
+    gpu: witness.device.Device,
+    two: witness.speech.draft.DraftAndExact,
+    f: Files,
+    s: Speaking,
+    who: witness.speech.voice.Conditioning,
+    line: u64,
+    tl: witness.base.timeline.Timeline,
+) -> witness.speech.t3.Speech
+    needs { witness.device.Drivers, witness.os.Io, Report }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let pack: view witness.pack.Pack = f.token_packs[0]
+    let ids = f.text_tokens[line]
+    let voice = witness.speech.t3.voice_of(who.speaker, who.speech_tokens, f.voice_pack)?
+    s.announce(line, gpu)
+    let at = tl.now()
+    let mark = gpu.mark()
+    let workspace = gpu.alloc(witness.speech.draft.workspace_two(ids.len(), true))?
+    let draft = witness.speech.draft.begin_draft(
+        gpu, two, pack, pack, workspace, voice, ids, s.seed_of(line), s.settings
+    )?
+    witness.speech.draft.speak(gpu, two, pack, mut draft)?
+    gpu.reset(mark)
+    tl.drafted(draft.speech().tokens.len(), draft.changed.len(), 0, draft.looks, draft.looked)
+    tl.add(witness.base.timeline.T3, at)
+    draft.speech()
+}
+
+priv fn say_drafted(
+    gpu: witness.device.Device,
+    two: witness.speech.draft.DraftAndExact,
+    workspace: witness.device.DevPtr,
+    f: Files,
+    s: Speaking,
+    who: witness.speech.voice.Conditioning,
+    line: u64,
+    tl: witness.base.timeline.Timeline,
+) -> witness.speech.draft.Draft
+    needs { witness.device.Drivers, witness.os.Io, Report }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let exact = f.exact_t3()
+    let voice = witness.speech.t3.voice_of(who.speaker, who.speech_tokens, f.voice_pack)?
+    s.announce(line, gpu)
+    let at = tl.now()
+    let draft = witness.speech.draft.begin_draft(
+        gpu,
+        two,
+        f.token_packs[0],
+        exact,
+        workspace,
+        voice,
+        f.text_tokens[line],
+        s.seed_of(line),
+        s.settings,
+    )?
+    witness.speech.draft.speak(gpu, two, exact, mut draft)?
+    tl.add(witness.base.timeline.T3, at)
+    draft
+}
+
+priv fn say_batch(
+    gpu: witness.device.Device,
+    t3: witness.speech.t3.Several,
+    at_once: u64,
+    f: Files,
+    s: Speaking,
+    who: witness.speech.voice.Conditioning,
+    mut said: Said,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { witness.device.Drivers, witness.os.Io, Report }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let exact = f.exact_t3()
+    let lines = s.lines.len()
+    let voice = witness.speech.t3.voice_of(who.speaker, who.speech_tokens, f.voice_pack)?
+    let from = said.lines.len()
+    let to = if !s.first_sentence_soon {
+        lines
+    } else if from == 0 {
+        1
+    } else {
+        std.num.min(from + at_once, lines)
+    }
+    if to - from > 1 && !s.first_sentence_soon {
+        s.announce_batch(0, at_once, gpu)
+    } else {
+        s.announce(from, gpu)
+    }
+    let at = tl.now()
+    let mark = gpu.mark()
+    let ids = [f.text_tokens[i].clone() for i in from..to]
+    let batch = witness.speech.t3.alone(gpu, t3, voice, ids, s.seed_of(from), s.settings, at_once)?
+    let done: Vec<witness.speech.t3.Finished> = []
+    while batch.busy() { done.append_move(batch.go_on(gpu, t3, exact)?) }
+    for i in 0..ids.len() {
+        for d in done {
+            if d.index == i { said.lines.push(d.speech.clone()) }
+        }
+    }
+    gpu.reset(mark)
+    tl.add(witness.base.timeline.T3, at)
+}

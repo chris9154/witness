@@ -1,0 +1,91 @@
+namespace witness.speech.voice
+
+const TWIDDLES_1920: u64 = 1424
+const TWIDDLES_512: u64 = 380
+const TWIDDLES_400: u64 = 290
+const COMPLEX_BYTES: u64 = 8
+
+pub struct Voice {
+    priv at: Map<str, witness.device.DevPtr>,
+    priv kernels: Kernels,
+    priv w1920: witness.device.DevPtr,
+    priv w512: witness.device.DevPtr,
+    priv w400: witness.device.DevPtr,
+    priv fft: Vec<f64>,
+    priv filters: Vec<f32>,
+}
+
+pub fn prepare(gpu: witness.device.Device, pack: witness.pack.Pack) -> Voice
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let at: Map<str, witness.device.DevPtr> = Map.new()
+    for (name, _) in layout().tensors { at.insert(name.clone(), pack.tensor(name)?) }
+    let v = Voice {
+        w1920: gpu.alloc(TWIDDLES_1920 * COMPLEX_BYTES)?,
+        w512: gpu.alloc(TWIDDLES_512 * COMPLEX_BYTES)?,
+        w400: gpu.alloc(TWIDDLES_400 * COMPLEX_BYTES)?,
+        at: move at,
+        kernels: load_kernels(gpu)?,
+        fft: witness.speech.voice.cpu.doubles(pack.read_i32("ve.fft")?),
+        filters: pack.read_f32("ve.mel")?,
+    }
+    let a = witness.device.Args.new()
+    a.ptr(v.w1920)
+    a.ptr(v.w512)
+    a.ptr(v.w400)
+    let one = witness.device.Dim3.d1(1)
+    gpu.launch(v.kernels.fft_tables, one, one, a.bytes())?
+    gpu.checkpoint()?
+    v
+}
+
+pub fn load(gpu: witness.device.Device, mut pack: witness.pack.Pack) -> Voice
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    if gpu.kind.is_card() { pack.upload(gpu)? } else { pack.place(gpu)? }
+    prepare(gpu, pack)?
+}
+
+pub fn Voice.create(v: Voice, gpu: witness.device.Device, h: Heard) -> Conditioning
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let flow = v.for_flow(gpu, h)?
+    v.for_t3(gpu, h)?.with(move flow)
+}
+
+pub fn Voice.for_flow(v: Voice, gpu: witness.device.Device, h: Heard) -> ForFlow
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let begin = gpu.mark()
+    let n = h.flow_samples()
+    let n16 = ceil_div(2 * n, 3)
+    let frames = n / 480
+    let x24 = v.upload(gpu, h.wav24.view_of()[0..n])?
+    let x16 = v.to_16k(gpu, x24, n)?
+    let prompt = gpu.mark()
+    let mel = v.transpose(gpu, v.prompt_mel(gpu, x24, n)?, MEL_CHANNELS, frames)?
+    let mel = v.download(gpu, mel, frames * MEL_CHANNELS)?
+    gpu.reset(prompt)
+    let embedding = v.download(gpu, v.x_vector(gpu, x16, n16)?, X_VECTOR_VALUES)?
+    gpu.reset(prompt)
+    let tokens = v.tokens(gpu, x16, n16)?
+    tokens.truncate(frames / 2)
+    gpu.reset(begin)
+    ForFlow { prompt_tokens: move tokens, mel: move mel, embedding: move embedding }
+}
+
+pub fn Voice.for_t3(v: Voice, gpu: witness.device.Device, h: Heard) -> ForT3
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let wav16 = h.wav16.view_of()
+    let mark = gpu.mark()
+    let m = std.num.min(wav16.len(), h.prompt)
+    let speech = v.tokens(gpu, v.upload(gpu, wav16[0..m])?, m)?
+    gpu.reset(mark)
+    ForT3 { speaker: v.speaker(gpu, wav16[h.from..h.to])?, speech_tokens: move speech }
+}

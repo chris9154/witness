@@ -1,0 +1,399 @@
+namespace witness.cpu.flow
+
+@derive(Copy)
+enum Kernel {
+    Norm256,
+    Norm256Mish,
+    Norm256MishAdd,
+    Norm512,
+    Norm512Scale,
+    LinearRes,
+    LinearGelu,
+    LinearAct,
+    Qkv,
+    QkvBias,
+    Attention,
+    RelativeAttention,
+    Conv3,
+    Conv1Res,
+    Lookahead,
+    Conv3Res,
+    Upsample,
+    Normalize192,
+    Embed,
+    ProjectStep,
+    EstimatorInput,
+    MelOut,
+    TimeTable,
+    MeanInput,
+    MeanTimes,
+    MeanStep,
+    MeanStart,
+    Recall,
+    CopyTile,
+    PartInput,
+    Blend,
+    Halves,
+}
+
+priv const KERNELS: [(str, Kernel); 32] = [
+    ("norm256", .Norm256),
+    ("norm256_mish", .Norm256Mish),
+    ("norm256_mish_add", .Norm256MishAdd),
+    ("norm512", .Norm512),
+    ("norm512_scale", .Norm512Scale),
+    ("linear_res", .LinearRes),
+    ("linear_gelu", .LinearGelu),
+    ("linear_act", .LinearAct),
+    ("qkv", .Qkv),
+    ("qkv_bias", .QkvBias),
+    ("attention16", .Attention),
+    ("attention_rel16", .RelativeAttention),
+    ("conv3", .Conv3),
+    ("conv1_res", .Conv1Res),
+    ("lookahead", .Lookahead),
+    ("conv3_res", .Conv3Res),
+    ("upsample", .Upsample),
+    ("normalize192", .Normalize192),
+    ("embed", .Embed),
+    ("project_step", .ProjectStep),
+    ("estimator_input", .EstimatorInput),
+    ("mel_out", .MelOut),
+    ("time_table", .TimeTable),
+    ("mean_input", .MeanInput),
+    ("mean_times", .MeanTimes),
+    ("mean_step", .MeanStep),
+    ("mean_start", .MeanStart),
+    ("recall", .Recall),
+    ("copy_tile", .CopyTile),
+    ("part_input", .PartInput),
+    ("blend", .Blend),
+    ("halves", .Halves),
+]
+
+fn any_width(name: str) -> str {
+    match name {
+        "attention8" | "attention4" | "attention2" => "attention16",
+        "attention_rel8" | "attention_rel4" | "attention_rel2" => "attention_rel16",
+        _ => name.clone(),
+    }
+}
+
+pub fn find(name: str) -> Option<u64> {
+    let wanted = any_width(name)
+    for i in 0..KERNELS.len() {
+        if KERNELS[i].0 == wanted { return .Some(i) }
+    }
+    .None
+}
+
+priv const PANELS_IN_A_UNIT: u64 = 8
+
+pub fn units(j: witness.cpu.kernels.Job) -> u64 needs { witness.cpu.kernels.Kernels } {
+    match KERNELS[j.kernel].1 {
+        .Norm256 | .Norm256Mish | .Norm256MishAdd | .Norm512 | .Norm512Scale => j.x,
+        .LinearRes | .LinearGelu | .LinearAct | .Qkv | .QkvBias =>
+            (j.x + PANELS_IN_A_UNIT - 1) / PANELS_IN_A_UNIT * j.y,
+        .Attention | .RelativeAttention =>
+            queried_tiles(j, witness.cpu.raw.words(j.args)) * 8 * j.z,
+        .Normalize192 | .TimeTable => 1,
+        .MeanTimes => j.x,
+        .Recall => tiles_beside_kept(witness.cpu.raw.words(j.args)),
+        .Halves => {
+            let a = witness.cpu.raw.words(j.args)
+            if a.int(8) == 0 { tiles_beside_kept(a) } else { j.y }
+        },
+        _ => j.y,
+    }
+}
+
+pub fn run(j: witness.cpu.kernels.Job, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let a = witness.cpu.raw.words(j.args)
+    let quick = if j.quick { APPROXIMATE } else { 0 }
+    match KERNELS[j.kernel].1 {
+        .Norm256 => norm(a, unit, room, 256, PLAIN, 8),
+        .Norm256Mish => norm(a, unit, room, 256, MISH + quick, 8),
+        .Norm256MishAdd => norm(a, unit, room, 256, MISH + quick, 10),
+        .Norm512 => norm(a, unit, room, 512, PLAIN, 8),
+        .Norm512Scale => norm(a, unit, room, 512, SCALE, 8),
+        .LinearRes => linear(j, a, unit, room, a.int(10), a.int(11), ADD_RESIDUAL, a.ptr(8), 0),
+        .LinearGelu => linear(j, a, unit, room, a.int(8), j.x * 16, GELU + quick, 0, 0),
+        .LinearAct => linear_act_launch(j, a, unit, room, quick),
+        .Qkv => qkv(a, unit, room, j, 256, 0, a.int(10), a.int(11)),
+        .QkvBias => qkv(a, unit, room, j, 512, a.ptr(10), a.int(12), 0),
+        .Attention => attention(a, unit, room, false, j.quick),
+        .RelativeAttention => attention(a, unit, room, true, j.quick),
+        .Conv3 => conv3_launch(j, a, unit, room),
+        .Conv1Res => conv1_res_launch(a, unit, room),
+        .Lookahead => lookahead_launch(j, a, unit, room),
+        .Conv3Res => conv3_res_launch(j, a, unit, room),
+        .Upsample => upsample_launch(j, a, unit, room),
+        .Normalize192 => normalize192_launch(a),
+        .Embed => embed(a, unit),
+        .ProjectStep => solver_step(a, unit, room),
+        .EstimatorInput => noise_input(a, unit),
+        .MelOut => mel_out(a, unit),
+        .TimeTable => write(a.ptr(0), 10240).run(
+            witness.cpu.raw.Raw.entry(times_body, b"\0", NOTHING), []
+        ),
+        .MeanInput => input_tile(a, unit, unit, 0, a.int(14), a.int(15), a.ptr(12), a.int(16)),
+        .MeanTimes => write(a.ptr(0) + unit * 40960, 10240)
+            .read(j.args + 8, 11)
+            .run(witness.cpu.raw.Raw.entry(times_body, b"\0", NOTHING), [unit, a.int(13)]),
+        .MeanStart => stretched_input(a, unit),
+        .Recall => recall_launch(a, unit),
+        .CopyTile => copy_tile_launch(j, a, unit),
+        .PartInput => part_input(a, unit),
+        .Blend => blend(a, unit, j.args + 24),
+        .Halves => halves_launch(a, unit),
+        .MeanStep => mean_step(a, unit, room, j.y),
+    }
+    if KERNELS[j.kernel].1 is .TimeTable {
+        write(a.ptr(2), 10).run(witness.cpu.raw.Raw.entry(steps_body, b"\0", NOTHING), [])
+    }
+}
+
+fn linear_act_launch(
+    j: witness.cpu.kernels.Job,
+    a: witness.cpu.raw.Words,
+    unit: u64,
+    room: u64,
+    quick: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    linear(
+        j,
+        a,
+        unit,
+        room,
+        a.int(8),
+        j.x * 16,
+        a.int(9) + if a.int(9) == MISH || a.int(9) == SILU { quick } else { 0 },
+        0,
+        a.int(10),
+    )
+}
+
+fn conv3_launch(j: witness.cpu.kernels.Job, a: witness.cpu.raw.Words, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    conv(
+        a,
+        unit,
+        room,
+        Shape {
+            taps: 3,
+            inputs: a.int(8),
+            pitch: a.int(9),
+            outputs: j.x * 16,
+            out_pitch: a.int(10),
+            frames: a.int(11),
+            tiles: a.int(12),
+            pad: 2,
+            before: a.ptr(14),
+        },
+        PLAIN,
+        0,
+    )
+}
+
+fn conv1_res_launch(a: witness.cpu.raw.Words, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    conv(
+        a,
+        unit,
+        room,
+        Shape {
+            taps: 1,
+            inputs: a.int(10),
+            pitch: a.int(10),
+            outputs: 256,
+            out_pitch: 256,
+            frames: a.int(11),
+            tiles: a.int(12),
+        },
+        ADD_RESIDUAL,
+        a.ptr(8),
+    )
+}
+
+fn lookahead_launch(
+    j: witness.cpu.kernels.Job,
+    a: witness.cpu.raw.Words,
+    unit: u64,
+    room: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    conv(
+        a,
+        unit,
+        room,
+        Shape {
+            taps: 4,
+            inputs: 512,
+            pitch: 512,
+            outputs: 512,
+            out_pitch: 512,
+            frames: a.int(8),
+            tiles: j.y,
+        },
+        LEAKY,
+        0,
+    )
+}
+
+fn conv3_res_launch(
+    j: witness.cpu.kernels.Job,
+    a: witness.cpu.raw.Words,
+    unit: u64,
+    room: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    conv(
+        a,
+        unit,
+        room,
+        Shape {
+            taps: 3,
+            inputs: 512,
+            pitch: 512,
+            outputs: 512,
+            out_pitch: 512,
+            frames: a.int(10),
+            tiles: j.y,
+            pad: 2,
+        },
+        ADD_RESIDUAL,
+        a.ptr(8),
+    )
+}
+
+fn upsample_launch(j: witness.cpu.kernels.Job, a: witness.cpu.raw.Words, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    conv(
+        a,
+        unit,
+        room,
+        Shape {
+            taps: 5,
+            inputs: 512,
+            pitch: 512,
+            outputs: 512,
+            out_pitch: 512,
+            frames: a.int(8),
+            tiles: j.y,
+            pad: 4,
+            twice: 1,
+        },
+        PLAIN,
+        0,
+    )
+}
+
+fn normalize192_launch(a: witness.cpu.raw.Words) -> () needs { witness.cpu.kernels.Kernels } {
+    let normalized = a.ptr(0)
+    let vector = a.ptr(2)
+    write(normalized, 6144)
+        .read(vector, 192)
+        .run(witness.cpu.raw.Raw.entry(normalize_body, b"\0", NOTHING), [])
+}
+
+fn recall_launch(a: witness.cpu.raw.Words, unit: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let keys = a.ptr(0)
+    let values = a.ptr(2)
+    let kept_store = a.ptr(4)
+    let all_tiles = a.int(7)
+    let (first, tiles) = (a.int(6), tiles_beside_kept(a))
+    for t in unit * first / tiles..(unit + 1) * first / tiles {
+        for h in 0..16 {
+            let to = (if h < HEADS_OF_A_HALF { keys } else { values })
+                + (h % HEADS_OF_A_HALF * all_tiles + t) * 8192
+            witness.cpu.raw.copy(to, kept_store + (h * first + t) * 8192, 2048)
+        }
+    }
+}
+
+fn copy_tile_launch(j: witness.cpu.kernels.Job, a: witness.cpu.raw.Words, unit: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let to = a.ptr(0)
+    let from = a.ptr(2)
+    if unit + 1 == j.y { witness.cpu.raw.copy(to, from, j.x * 512) }
+}
+
+fn halves_launch(a: witness.cpu.raw.Words, unit: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let (had, store) = (a.int(6), a.int(8) > 0)
+    let tiles = if store { had } else { tiles_beside_kept(a) }
+    for t in unit * had / tiles..(unit + 1) * had / tiles {
+        for h in 0..16 {
+            let kept = span(a.ptr(0) + (h * had + t) * 4096, 2048)
+            let full = span(
+                (if h < HEADS_OF_A_HALF { a.ptr(2) } else { a.ptr(4) })
+                    + (h % HEADS_OF_A_HALF * a.int(7) + t) * 8192,
+                2048,
+            )
+            if store {
+                write_span(kept)
+                    .read_span(full)
+                    .run(witness.cpu.raw.Raw.entry_to_half(narrow_body, b"\0", NOTHING), [])
+            } else {
+                write_span(full)
+                    .read_span(kept)
+                    .run(witness.cpu.raw.Raw.entry_half(wide_body, b"\0", NOTHING), [])
+            }
+        }
+    }
+}
+
+pub fn joins(kernel: u64) -> bool {
+    match KERNELS[kernel].1 {
+        .Norm256 | .Norm256Mish | .Norm256MishAdd | .Norm512 | .Norm512Scale => true,
+        .LinearRes | .LinearGelu | .LinearAct | .Qkv | .QkvBias => true,
+        .Attention | .RelativeAttention | .Conv3 | .Conv1Res => true,
+        .ProjectStep | .CopyTile | .Recall | .Halves => true,
+        _ => false,
+    }
+}
+
+pub fn joins_beside(kernel: u64) -> bool { joins(kernel) || KERNELS[kernel].1 is .Blend }
+
+priv const NOTHING: std.ffi.CSize = witness.cpu.raw.NOTHING
+
+@inline(always)
+fn write(at: u64, n: u64) -> witness.cpu.raw.Loop { witness.cpu.raw.write(at, n) }
+
+@inline(always)
+fn write_span(s: witness.cpu.raw.Span) -> witness.cpu.raw.Loop { witness.cpu.raw.write_span(s) }
+
+@inline(always)
+fn span(at: u64, n: u64) -> witness.cpu.raw.Span { witness.cpu.raw.span(at, n) }
+
+@inline(always)
+fn none() -> witness.cpu.raw.Span { witness.cpu.raw.none() }
+
+@inline(always)
+fn at(v: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, i) }
+
+@inline(always)
+fn c(x: f32) -> simd<f32, 8> { witness.cpu.math.c(x) }
+
+@inline(always)
+fn fma(a: simd<f32, 8>, b: simd<f32, 8>, d: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.fma(a, b, d)
+}
+
+priv const PLAIN: u64 = 0
+priv const MISH: u64 = 1
+priv const SILU: u64 = 2
+priv const SCALE: u64 = 3
+priv const GELU: u64 = 4
+priv const ADD_RESIDUAL: u64 = 5
+priv const LEAKY: u64 = 7
+priv const APPROXIMATE: u64 = 8

@@ -1,0 +1,269 @@
+namespace witness.cpu.x86
+
+priv const GROUP_BYTES: u32 = 136
+priv const INPUT_SUMS_AT: u32 = 64
+priv const WORTH_AT: u32 = 128
+
+priv const SCALE: u32 = 12
+priv const SUM: u32 = 13
+priv const END: u32 = 14
+
+fn inputs(pair: u32) -> u32 {
+    if pair == 3 { RBX } else { 9 + pair }
+}
+
+priv const SCRATCH: u32 = 2
+priv const FIFTH_BIT: u32 = 3
+priv const LOW_BITS: u32 = 4
+priv const UPPER_BITS: u32 = 5
+priv const START_SUMS: u32 = 6
+priv const SECOND_SCRATCH: u32 = 7
+
+@derive(Copy)
+struct Shape { bits: u32, rows: u32 }
+
+fn Shape.pairs(s: Shape) -> u32 { (s.rows + 1) / 2 }
+
+fn Shape.spread(s: Shape, pair: u32, four: u32) -> u32 { (pair * 16 + four) * 32 }
+
+fn Shape.start(s: Shape, row: u32) -> u32 { (s.pairs() * 16 + row) * 32 }
+
+fn Shape.worth(s: Shape, row: u32) -> u32 { (s.pairs() * 16 + s.rows + row) * 32 }
+
+fn Shape.fifth(s: Shape) -> u32 { (s.pairs() * 16 + 2 * s.rows) * 32 }
+
+fn Shape.sums(s: Shape) -> u32 { s.fifth() + 32 }
+
+fn Shape.frame(s: Shape) -> u32 { s.sums() + s.rows * 256 }
+
+fn all(mut c: Code, to: u32, n: u32) -> () {
+    c.put(Ins.Number { to: RAX, n: n })
+    c.put(Ins.ToVector { to: to, from: RAX })
+    one(mut c, One.Spread, to, y(to))
+}
+
+fn spread_inputs(mut c: Code, s: Shape) -> () {
+    let (bits, rows) = (s.bits, s.rows)
+    for r in 0..rows {
+        let x = inputs(r / 2)
+        if bits < 8 {
+            for i in 0u32..8 {
+                one(mut c, One.Spread, SCRATCH, at(x, (2 * i + r % 2) * 4))
+                store(mut c, RSP, s.spread(r / 2, 2 * i + r % 2), SCRATCH)
+            }
+            one(mut c, One.Spread, SCRATCH, at(x, INPUT_SUMS_AT + r % 2 * 4))
+            shift(mut c, Shift.LeftW, SCRATCH, SCRATCH, bits - 1)
+            if r == 0 { make_half_words(mut c) }
+            v(mut c, Op.SubW, SCRATCH, SECOND_SCRATCH, y(SCRATCH))
+            store(mut c, RSP, s.start(r), SCRATCH)
+        }
+        one(mut c, One.SpreadF32, SCRATCH, at(x, WORTH_AT + r % 2 * 4))
+        store(mut c, RSP, s.worth(r), SCRATCH)
+    }
+}
+
+fn scale_and_store(mut c: Code, s: Shape) -> () {
+    let rows = s.rows
+    for r in 0..rows {
+        if r > 0 && r % 2 == 0 { c.put(Ins.PlusReg { to: RDI, from: RSI }) }
+        one(mut c, One.SpreadF32, SECOND_SCRATCH, at(R8, r / 2 * 16 + 8 + r % 2 * 4))
+        for i in 0u32..8 {
+            one(mut c, One.LoadAligned, SCRATCH, at(RSP, s.sums() + r * 256 + i * 32))
+            v(mut c, Op.Mul, SCRATCH, SCRATCH, at(RDX, i * 32))
+            v(mut c, Op.Mul, SCRATCH, SCRATCH, y(SECOND_SCRATCH))
+            c.put(Ins.StoreAny { base: RDI, by: r % 2 * 256 + i * 32, from: SCRATCH })
+        }
+    }
+}
+
+fn made(bits: u32, rows: u32) -> Code {
+    let s = Shape { bits: bits, rows: rows }
+    let c = empty()
+    for r in [RBP, RBX, SCALE, SUM, END] { c.put(Ins.Push { r: r }) }
+    c.put(Ins.Copy { to: RBP, from: RSP })
+    c.put(Ins.Minus { to: RSP, n: s.frame() })
+    c.put(Ins.Align { r: RSP })
+    if bits == 5 {
+        all(mut c, SCRATCH, 269488144)
+        store(mut c, RSP, s.fifth(), SCRATCH)
+    }
+    v(mut c, Op.Xor, SCRATCH, SCRATCH, y(SCRATCH))
+    for i in 0..rows * 8 { store(mut c, RSP, s.sums() + i * 32, SCRATCH) }
+    if bits < 8 {
+        if bits == 4 { all(mut c, FIFTH_BIT, 2290649224) }
+        all(mut c, LOW_BITS, 252645135)
+        all(mut c, UPPER_BITS, 4294901760)
+    } else {
+        all(mut c, FIFTH_BIT, 32768)
+        all(mut c, LOW_BITS, 262144)
+    }
+    for p in 0..s.pairs() { c.put(Ins.Read { to: inputs(p), base: R8, by: p * 16 }) }
+    c.put(Ins.Lea { to: RAX, base: RDX, by: 256 })
+    let group = c.n
+    c.put(Ins.Copy { to: SCALE, from: RAX })
+    c.put(Ins.Plus { to: RAX, n: 64 })
+    spread_inputs(mut c, s)
+    c.put(Ins.Lea { to: SUM, base: RSP, by: s.sums() })
+    c.put(Ins.Lea { to: END, base: SUM, by: 256 })
+    let eight = c.n
+    if bits < 8 { few_bits(mut c, s) } else { eight_bits(mut c, s) }
+    c.put(Ins.Plus { to: RAX, n: bits * 32 })
+    c.put(Ins.Plus { to: SCALE, n: 8 })
+    c.put(Ins.Plus { to: SUM, n: 32 })
+    c.put(Ins.Cmp { a: SUM, b: END })
+    c.put(Ins.BackIfNot { to: eight })
+    for p in 0..s.pairs() { c.put(Ins.Plus { to: inputs(p), n: GROUP_BYTES }) }
+    c.put(Ins.Minus { to: RCX, n: 1 })
+    c.put(Ins.BackIfNot { to: group })
+    scale_and_store(mut c, s)
+    c.put(Ins.Copy { to: RSP, from: RBP })
+    for r in [END, SUM, SCALE, RBX, RBP] { c.put(Ins.Pop { r: r }) }
+    c.put(Ins.Upper)
+    c.put(Ins.Ret)
+    c
+}
+
+fn make_half_words(mut c: Code) -> () {
+    shift(mut c, Shift.LeftW, SECOND_SCRATCH, UPPER_BITS, 15)
+    shift(mut c, Shift.RightD, 0, SECOND_SCRATCH, 16)
+    v(mut c, Op.Or, SECOND_SCRATCH, SECOND_SCRATCH, y(0))
+}
+
+fn few_bits(mut c: Code, s: Shape) -> () {
+    if s.bits == 5 { one(mut c, One.Load, START_SUMS, at(RAX, 128)) }
+    for h in 0u32..4 {
+        if s.bits == 4 {
+            v(mut c, Op.Xor, 0, FIFTH_BIT, at(RAX, h * 32))
+        } else {
+            one(mut c, One.Load, 0, at(RAX, h * 32))
+        }
+        shift(mut c, Shift.RightW, 1, 0, 4)
+        v(mut c, Op.And, 0, 0, y(LOW_BITS))
+        v(mut c, Op.And, 1, 1, y(LOW_BITS))
+        if s.bits == 5 {
+            for k in 0u32..2 {
+                let bit = 2 * h + k
+                if bit < 4 {
+                    shift(mut c, Shift.LeftW, SCRATCH, START_SUMS, 4 - bit)
+                } else if bit > 4 {
+                    shift(mut c, Shift.RightW, SCRATCH, START_SUMS, bit - 4)
+                }
+                v(
+                    mut c,
+                    Op.And,
+                    SCRATCH,
+                    if bit == 4 { START_SUMS } else { SCRATCH },
+                    at(RSP, s.fifth()),
+                )
+                v(mut c, Op.Or, k, k, y(SCRATCH))
+            }
+        }
+        for r in 0..s.rows {
+            for k in 0u32..2 {
+                v(mut c, Op.MulPairs, SCRATCH, k, at(RSP, s.spread(r / 2, 4 * h + 2 * k + r % 2)))
+                v(
+                    mut c,
+                    Op.AddW,
+                    8 + r,
+                    SCRATCH,
+                    if h + k == 0 { at(RSP, s.start(r)) } else { y(8 + r) },
+                )
+            }
+        }
+    }
+    scales(mut c)
+    for r in 0..s.rows {
+        v(mut c, Op.Or, SCRATCH, UPPER_BITS, y(8 + r))
+        shift(mut c, Shift.RightD, 8 + r, 8 + r, 16)
+        v(mut c, Op.AddD, 8 + r, SCRATCH, y(8 + r))
+        add(mut c, s, r)
+    }
+}
+
+fn eight_bits(mut c: Code, s: Shape) -> () {
+    for h in 0u32..8 {
+        one(mut c, One.Load, 0, at(RAX, h * 32))
+        one(mut c, One.Abs, 1, y(0))
+        for r in 0..s.rows {
+            one(mut c, One.Spread, SCRATCH, at(inputs(r / 2), (2 * h + r % 2) * 4))
+            v(mut c, Op.Sign, SCRATCH, SCRATCH, y(0))
+            v(mut c, Op.MulPairs, SCRATCH, 1, y(SCRATCH))
+            if h == 0 {
+                v(mut c, Op.Xor, 8 + r, SCRATCH, y(FIFTH_BIT))
+                shift(mut c, Shift.DownD, 12 + r, 8 + r, 16)
+            } else {
+                v(mut c, Op.Xor, SCRATCH, SCRATCH, y(FIFTH_BIT))
+                v(mut c, Op.AddD, 8 + r, SCRATCH, y(8 + r))
+                shift(mut c, Shift.DownD, SCRATCH, SCRATCH, 16)
+                v(mut c, Op.AddD, 12 + r, SCRATCH, y(12 + r))
+            }
+        }
+    }
+    scales(mut c)
+    for r in 0..s.rows {
+        shift(mut c, Shift.LeftD, SCRATCH, 12 + r, 16)
+        v(mut c, Op.SubD, 8 + r, 8 + r, y(SCRATCH))
+        v(mut c, Op.AddD, 8 + r, 8 + r, y(12 + r))
+        v(mut c, Op.SubD, 8 + r, 8 + r, y(LOW_BITS))
+        add(mut c, s, r)
+    }
+}
+
+fn scales(mut c: Code) -> () {
+    one(mut c, One.Bytes, START_SUMS, at(SCALE, 0))
+    one(mut c, One.Real, START_SUMS, y(START_SUMS))
+}
+
+fn add(mut c: Code, s: Shape, r: u32) -> () {
+    one(mut c, One.Real, 8 + r, y(8 + r))
+    v(mut c, Op.Mul, SCRATCH, START_SUMS, at(RSP, s.worth(r)))
+    v(mut c, Op.Fma213, SCRATCH, 8 + r, at(SUM, r * 256))
+    store(mut c, SUM, r * 256, SCRATCH)
+}
+
+pub const SHAPES: [(u32, u32); 14] = [
+    (4, 1), (4, 2), (4, 3), (4, 4), (4, 8), (5, 1), (5, 2), (5, 3), (5, 4), (5, 8), (8, 1), (8, 2),
+    (8, 3), (8, 4),
+]
+
+pub fn rows_shape(i: u64) -> Code {
+    let (bits, rows) = SHAPES[i]
+    made(bits, rows)
+}
+
+pub fn rows(out: u64, apart: u64, w: u64, groups: u64, bits: u64, pairs: u64, n: u64) -> ()
+    needs { witness.cpu.product.Matrix, witness.cpu.raw.Raw }
+{
+    if n == 0 || groups == 0 { return }
+    let last = std.f32.from_bits(witness.cpu.raw.read_u32(pairs + n * 16 - 4))
+    let left = 2 * n - if last == 0.0 { 1 } else { 0 }
+    let first = if bits == 4 {
+        0
+    } else if bits == 5 {
+        5
+    } else {
+        10
+    }
+    let (code, strip, pairs_left) = (place(), out, pairs)
+    while left > 0 {
+        let (shape, rows) = if left >= 8 && bits < 8 {
+            (4u64, 8u64)
+        } else if left >= 4 {
+            (3u64, 4u64)
+        } else {
+            (left - 1, left)
+        }
+        if std.os.target() is .Windows {
+            let _ = witness.cpu.product.Matrix.win_strip(
+                code + START[first + shape], strip, apart, w, groups, pairs_left, 0
+            )
+        } else {
+            witness.cpu.product.Matrix.strip(
+                code + START[first + shape], strip, apart, w, groups, pairs_left
+            )
+        }
+        strip = strip + rows / 2 * apart
+        pairs_left = pairs_left + rows / 2 * 16
+        left = left - rows
+    }
+}

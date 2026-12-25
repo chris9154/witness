@@ -1,0 +1,566 @@
+namespace witness.speech.watermark
+
+const SHORT: u64 = 1024
+const LONG: u64 = 4096
+
+const UP_FILTER_LEN: u64 = LONG
+const DOWN_FILTER_LEN: u64 = SHORT + 2
+const LONG_TWIDDLES_AT: u64 = SHORT
+const UP_FILTER_AT: u64 = LONG_TWIDDLES_AT + LONG
+const DOWN_FILTER_AT: u64 = UP_FILTER_AT + UP_FILTER_LEN
+const NUMBERS: u64 = DOWN_FILTER_AT + DOWN_FILTER_LEN
+
+const TICKS_PER_SLOW_SAMPLE: u64 = 4
+const TICKS_PER_FAST_SAMPLE: u64 = 3
+
+const BATCHES_PER_CHUNK: u64 = 3
+const BLOCKS_PER_CHUNK: u64 = BATCHES_PER_CHUNK * LANES
+
+const UP_BLOCK_TICKS: u64 = 3320
+const UP_BLOCK_INPUTS: u64 = UP_BLOCK_TICKS / TICKS_PER_SLOW_SAMPLE
+const UP_CHUNK_OUTPUTS: u64 = BLOCKS_PER_CHUNK * UP_BLOCK_TICKS / TICKS_PER_FAST_SAMPLE
+const UP_LEAD_INPUTS: u64 = 97
+
+const DOWN_BLOCK_TICKS: u64 = 3324
+const DOWN_BLOCK_INPUTS: u64 = DOWN_BLOCK_TICKS / TICKS_PER_FAST_SAMPLE
+const DOWN_BLOCK_OUTPUTS: u64 = DOWN_BLOCK_TICKS / TICKS_PER_SLOW_SAMPLE
+const DOWN_CHUNK_OUTPUTS: u64 = BLOCKS_PER_CHUNK * DOWN_BLOCK_OUTPUTS
+const DOWN_LEAD_INPUTS: u64 = 128
+const DOWN_FIRST_INPUT_TICK: u64 = 2
+
+const CUTOFF: f64 = 0.1196089783287
+const WINDOW_SHAPE: f64 = 13.04003575
+const UP_HALF_LEN: u64 = 388
+const DOWN_HALF_LEN: u64 = 386
+const UP_GAIN: f64 = 4.0
+const DOWN_GAIN: f64 = 3.0
+
+const SQRT_HALF: f32 = std.f32.from_bits(0x3F3504F3)
+const SQRT_TWO: f32 = std.f32.from_bits(0x3FB504F3)
+
+@derive(Copy)
+priv struct Bin {
+    re: simd<f32, 8>,
+    im: simd<f32, 8>,
+}
+
+priv struct Quarters {
+    a: simd<f32, 8>,
+    b: simd<f32, 8>,
+    c: simd<f32, 8>,
+    e: simd<f32, 8>,
+}
+
+priv struct Workspace {
+    short: Vec<simd<f32, 8>>,
+    long: Vec<simd<f32, 8>>,
+    scratch: Vec<simd<f32, 8>>,
+}
+
+fn resample(x: [f32], tables: [f32], up: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    if up { raise_rate(x, tables) } else { lower_rate(x, tables) }
+}
+
+fn transform(mut a: [simd<f32, 8>], mut b: [simd<f32, 8>], tw: [f32], inv: bool) {
+    if inv { transform_inverse(mut a, mut b, tw) } else { transform_forward(mut a, mut b, tw) }
+}
+
+pub fn numbers() -> Vec<f32> {
+    let short_twiddles = twiddles(SHORT)
+    let long_twiddles = twiddles(LONG)
+    let up_filter = filter_spectrum(UP_HALF_LEN, UP_GAIN, long_twiddles)
+    let down_filter = filter_spectrum(DOWN_HALF_LEN, DOWN_GAIN, long_twiddles)
+    let all = Vec.with_capacity<f32>(NUMBERS)
+    all.append_copy(short_twiddles)
+    all.append_copy(long_twiddles)
+    all.append_copy(up_filter)
+    down_filter.truncate(DOWN_FILTER_LEN)
+    all.append_copy(down_filter)
+    all
+}
+
+priv fn raise_rate(x: [f32], tables: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let ticks = x.len() * TICKS_PER_SLOW_SAMPLE
+    let y = Vec.filled((ticks + 2) / TICKS_PER_FAST_SAMPLE, 0.0)
+    let computed = (ticks + 1) / TICKS_PER_FAST_SAMPLE
+    let to_compute = y.slice_mut(0, computed)
+    std.tasks.par_for_chunks_mut(mut to_compute, UP_CHUNK_OUTPUTS) { index, mut part =>
+        raise_chunk(x, tables, index * BLOCKS_PER_CHUNK, mut part)
+    }
+    y
+}
+
+priv fn lower_rate(x: [f32], tables: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let ticks = x.len() * TICKS_PER_FAST_SAMPLE
+    let y = Vec.filled((ticks + 2) / TICKS_PER_SLOW_SAMPLE, 0.0)
+    std.tasks.par_for_chunks_mut(mut y, DOWN_CHUNK_OUTPUTS) { index, mut part =>
+        lower_chunk(x, tables, index * BLOCKS_PER_CHUNK, mut part)
+    }
+    y
+}
+
+priv fn raise_chunk(x: [f32], tables: [f32], first_block: u64, mut out: [f32]) {
+    let work = Workspace.new()
+    for batch in 0..BATCHES_PER_CHUNK {
+        let block = batch * LANES
+        if up_block_start(block) >= out.len() { return }
+        load_slow_samples(x, (first_block + block) * UP_BLOCK_INPUTS, mut work.short)
+        transform(mut work.short, mut work.scratch[..SHORT], short_twiddles_of(tables), false)
+        repeat_filtered(work.short, up_filter_of(tables), mut work.long)
+        transform(mut work.long, mut work.scratch, long_twiddles_of(tables), true)
+        for lane in 0..LANES { store_fast_samples(work.long, lane, block + lane, mut out) }
+    }
+}
+
+priv fn lower_chunk(x: [f32], tables: [f32], first_block: u64, mut out: [f32]) {
+    let work = Workspace.new()
+    for batch in 0..BATCHES_PER_CHUNK {
+        let block = batch * LANES
+        if block * DOWN_BLOCK_OUTPUTS >= out.len() { return }
+        load_fast_samples(x, (first_block + block) * DOWN_BLOCK_INPUTS, mut work.long)
+        transform(mut work.long, mut work.scratch, long_twiddles_of(tables), false)
+        cut_filtered(work.long, down_filter_of(tables), mut work.short)
+        transform(mut work.short, mut work.scratch[..SHORT], short_twiddles_of(tables), true)
+        for lane in 0..LANES { store_slow_samples(work.short, lane, block + lane, mut out) }
+    }
+}
+
+priv fn Workspace.new() -> Workspace {
+    Workspace {
+        short: Vec.filled(SHORT, spl(0.0)),
+        long: Vec.filled(LONG, spl(0.0)),
+        scratch: Vec.filled(LONG, spl(0.0)),
+    }
+}
+
+priv fn short_twiddles_of(tables: [f32]) -> [f32] { tables[..SHORT] }
+
+priv fn long_twiddles_of(tables: [f32]) -> [f32] {
+    tables[LONG_TWIDDLES_AT..LONG_TWIDDLES_AT + LONG]
+}
+
+priv fn up_filter_of(tables: [f32]) -> [f32] { tables[UP_FILTER_AT..UP_FILTER_AT + UP_FILTER_LEN] }
+
+priv fn down_filter_of(tables: [f32]) -> [f32] {
+    tables[DOWN_FILTER_AT..DOWN_FILTER_AT + DOWN_FILTER_LEN]
+}
+
+@overflow(wrap)
+priv fn load_slow_samples(x: [f32], start: u64, mut short: [simd<f32, 8>]) {
+    for i in 0..short.len() { short[i] = gather(x, start + i - UP_LEAD_INPUTS, UP_BLOCK_INPUTS) }
+}
+
+@overflow(wrap)
+priv fn load_fast_samples(x: [f32], start: u64, mut long: [simd<f32, 8>]) {
+    long.fill(spl(0.0))
+    for i in 0..long.len() / TICKS_PER_FAST_SAMPLE {
+        let tick = i * TICKS_PER_FAST_SAMPLE + DOWN_FIRST_INPUT_TICK
+        long[tick] = gather(x, start + i - DOWN_LEAD_INPUTS, DOWN_BLOCK_INPUTS)
+    }
+}
+
+@inline @overflow(wrap)
+priv fn gather(x: [f32], first: u64, stride: u64) -> simd<f32, 8> {
+    let lanes: [f32; 8] = [0.0; 8]
+    for lane in 0..LANES { lanes[lane] = sample_or_silence(x, first + lane * stride) }
+    std.simd.f32x8.from_array(lanes)
+}
+
+@inline
+priv fn sample_or_silence(x: [f32], at: u64) -> f32 {
+    if at < x.len() { x[at] } else { 0.0 }
+}
+
+priv fn up_block_start(block: u64) -> u64 {
+    (block * UP_BLOCK_TICKS + TICKS_PER_FAST_SAMPLE - 1) / TICKS_PER_FAST_SAMPLE
+}
+
+priv fn store_fast_samples(long: [simd<f32, 8>], lane: u64, block: u64, mut out: [f32]) {
+    let start = up_block_start(block)
+    let end = std.num.min(up_block_start(block + 1), out.len())
+    let tick = start * TICKS_PER_FAST_SAMPLE - block * UP_BLOCK_TICKS
+    for at in start..end {
+        out[at] = std.simd.f32x8.lane(long[tick], lane)
+        tick += TICKS_PER_FAST_SAMPLE
+    }
+}
+
+priv fn store_slow_samples(short: [simd<f32, 8>], lane: u64, block: u64, mut out: [f32]) {
+    let start = block * DOWN_BLOCK_OUTPUTS
+    let end = std.num.min(start + DOWN_BLOCK_OUTPUTS, out.len())
+    for at in start..end { out[at] = std.simd.f32x8.lane(short[at - start], lane) }
+}
+
+priv fn repeat_filtered(spectrum: [simd<f32, 8>], filter: [f32], mut to: [simd<f32, 8>])
+    requires spectrum.len() == SHORT && filter.len() == UP_FILTER_LEN && to.len() == LONG
+{
+    let zeroth = spectrum[0]
+    let middle = spectrum[SHORT - 1]
+    let silent = spl(0.0)
+    to[0] = zeroth * spl(filter[0])
+    to[LONG - 1] = zeroth * spl(filter[1])
+    put_filtered(mut to, filter, SHORT, Bin { re: zeroth, im: silent })
+    put_filtered(mut to, filter, SHORT / 2, Bin { re: middle, im: silent })
+    put_filtered(mut to, filter, SHORT + SHORT / 2, Bin { re: middle, im: silent })
+    for k in 1..SHORT / 2 {
+        let bin = bin_at(spectrum, 2 * k - 1)
+        let mirrored = Bin { re: bin.re, im: -bin.im }
+        put_filtered(mut to, filter, k, bin)
+        put_filtered(mut to, filter, SHORT + k, bin)
+        put_filtered(mut to, filter, SHORT - k, mirrored)
+        put_filtered(mut to, filter, 2 * SHORT - k, mirrored)
+    }
+}
+
+priv fn cut_filtered(spectrum: [simd<f32, 8>], filter: [f32], mut to: [simd<f32, 8>])
+    requires spectrum.len() == LONG && filter.len() == DOWN_FILTER_LEN && to.len() == SHORT
+{
+    to[0] = spectrum[0] * spl(filter[0])
+    for k in 1..SHORT / 2 { put_filtered(mut to, filter, k, bin_at(spectrum, 2 * k - 1)) }
+    to[SHORT - 1] = filtered(bin_at(spectrum, SHORT - 1), filter, SHORT / 2).re
+}
+
+@inline(always)
+priv fn put_filtered(mut to: [simd<f32, 8>], filter: [f32], k: u64, bin: Bin) {
+    let product = filtered(bin, filter, k)
+    put_bin(mut to, 2 * k - 1, product)
+}
+
+@inline(always)
+priv fn filtered(bin: Bin, filter: [f32], k: u64) -> Bin {
+    times(bin, Bin { re: spl(filter[2 * k]), im: spl(filter[2 * k + 1]) })
+}
+
+priv fn transform_forward(mut a: [simd<f32, 8>], mut b: [simd<f32, 8>], tw: [f32]) {
+    let n = a.len()
+    let width: u64 = 1
+    while width < n {
+        forward_stage(a, mut b, tw, width)
+        if 4 * width >= n {
+            a.copy_from(b)
+            return
+        }
+        forward_stage(b, mut a, tw, 4 * width)
+        width *= 16
+    }
+}
+
+priv fn transform_inverse(mut a: [simd<f32, 8>], mut b: [simd<f32, 8>], tw: [f32]) {
+    let width = widest_stage(a.len())
+    loop {
+        inverse_stage(a, mut b, tw, width)
+        if width == 1 {
+            a.copy_from(b)
+            return
+        }
+        inverse_stage(b, mut a, tw, width / 4)
+        if width == 4 { return }
+        width /= 16
+    }
+}
+
+priv fn widest_stage(n: u64) -> u64 {
+    let width: u64 = 1
+    while 4 * width < n { width *= 4 }
+    width
+}
+
+priv fn forward_stage(from: [simd<f32, 8>], mut to: [simd<f32, 8>], tw: [f32], width: u64) {
+    if width == 1 {
+        forward_first_stage(from, mut to)
+    } else if 2 * width == from.len() {
+        forward_halves(from, mut to, tw, width)
+    } else {
+        for group in 0..from.len() / (4 * width) {
+            let start = group * width
+            forward_quarters(from, start, mut to[4 * start..4 * (start + width)], tw, width)
+        }
+    }
+}
+
+priv fn inverse_stage(from: [simd<f32, 8>], mut to: [simd<f32, 8>], tw: [f32], width: u64) {
+    if width == 1 {
+        inverse_last_stage(from, mut to)
+    } else if 2 * width == from.len() {
+        inverse_halves(from, mut to, tw, width)
+    } else {
+        for group in 0..from.len() / (4 * width) {
+            let start = group * width
+            inverse_quarters(from[4 * start..4 * (start + width)], mut to, start, tw, width)
+        }
+    }
+}
+
+priv fn forward_first_stage(from: [simd<f32, 8>], mut to: [simd<f32, 8>]) {
+    for start in 0..from.len() / 4 {
+        put_outer_bins(mut to[4 * start..4 * start + 4], 1, quarters_at(from, start))
+    }
+}
+
+priv fn inverse_last_stage(from: [simd<f32, 8>], mut to: [simd<f32, 8>]) {
+    for start in 0..from.len() / 4 {
+        put_quarters(mut to, start, outer_bins(from[4 * start..4 * start + 4], 1))
+    }
+}
+
+priv fn forward_quarters(
+    from: [simd<f32, 8>],
+    start: u64,
+    mut to: [simd<f32, 8>],
+    tw: [f32],
+    width: u64,
+)
+    requires to.len() == 4 * width
+{
+    let quarter = from.len() / 4
+    let a = from[start..start + width]
+    let b = from[quarter + start..quarter + start + width]
+    let c = from[2 * quarter + start..2 * quarter + start + width]
+    let e = from[3 * quarter + start..3 * quarter + start + width]
+    let tw_b = tw[width..2 * width]
+    let tw_c = tw[2 * width..3 * width]
+    let tw_e = tw[3 * width..4 * width]
+    put_outer_bins(mut to, width, quarters_at(from, start))
+    put_middle_bins(mut to, width, quarters_at(from, start + width - 1))
+    for k in 1..width / 2 {
+        let at = 2 * k - 1
+        let bin_a = bin_at(a, at)
+        let bin_b = times_conjugate(bin_at(b, at), twiddle_at(tw_b, at))
+        let bin_c = times_conjugate(bin_at(c, at), twiddle_at(tw_c, at))
+        let bin_e = times_conjugate(bin_at(e, at), twiddle_at(tw_e, at))
+        let even = plus(bin_a, bin_c)
+        let odd = plus(bin_b, bin_e)
+        let even_gap = minus(bin_a, bin_c)
+        let odd_gap = Bin { re: bin_b.im - bin_e.im, im: bin_e.re - bin_b.re }
+        put_bin(mut to[..width], at, plus(even, odd))
+        put_bin(mut to[width..2 * width], width - 2 - at, mirrored_gap(even_gap, odd_gap))
+        put_bin(mut to[2 * width..3 * width], at, plus(even_gap, odd_gap))
+        put_bin(mut to[3 * width..], width - 2 - at, mirrored_gap(even, odd))
+    }
+}
+
+priv fn inverse_quarters(
+    from: [simd<f32, 8>],
+    mut to: [simd<f32, 8>],
+    start: u64,
+    tw: [f32],
+    width: u64,
+)
+    requires from.len() == 4 * width
+{
+    let quarter = to.len() / 4
+    let first = from[..width]
+    let second = from[width..2 * width]
+    let third = from[2 * width..3 * width]
+    let fourth = from[3 * width..4 * width]
+    let to_b = start + quarter
+    let to_c = to_b + quarter
+    let to_e = to_c + quarter
+    let tw_b = tw[width..2 * width]
+    let tw_c = tw[2 * width..3 * width]
+    let tw_e = tw[3 * width..4 * width]
+    let is_first_stage = 4 * width == to.len()
+    put_quarters(mut to, start, outer_bins(from, width))
+    put_quarters(mut to, start + width - 1, middle_bins(from, width, is_first_stage))
+    for k in 1..width / 2 {
+        let at = 2 * k - 1
+        let (even, odd) = mirrored_at(first, fourth, at)
+        let (even_gap, odd_gap) = mirrored_at(third, second, at)
+        let turned_gap = Bin { re: -odd_gap.im, im: odd_gap.re }
+        put_bin(mut to[start..start + width], at, plus(even, even_gap))
+        put_bin(mut to[to_b..to_b + width], at, times(plus(odd, turned_gap), twiddle_at(tw_b, at)))
+        put_bin(mut to[to_c..to_c + width], at, times(minus(even, even_gap), twiddle_at(tw_c, at)))
+        put_bin(mut to[to_e..to_e + width], at, times(minus(odd, turned_gap), twiddle_at(tw_e, at)))
+    }
+}
+
+priv fn forward_halves(from: [simd<f32, 8>], mut to: [simd<f32, 8>], tw: [f32], width: u64)
+    requires from.len() == 2 * width && to.len() == 2 * width
+{
+    let a = from[..width]
+    let b = from[width..]
+    let tw_b = tw[width..2 * width]
+    to[0] = a[0] + b[0]
+    to[2 * width - 1] = a[0] - b[0]
+    to[width - 1] = a[width - 1]
+    to[width] = -b[width - 1]
+    for k in 1..width / 2 {
+        let at = 2 * k - 1
+        let bin_a = bin_at(a, at)
+        let bin_b = times_conjugate(bin_at(b, at), twiddle_at(tw_b, at))
+        put_bin(mut to[..width], at, plus(bin_a, bin_b))
+        put_bin(mut to[width..], width - 2 - at, mirrored_gap(bin_a, bin_b))
+    }
+}
+
+priv fn inverse_halves(from: [simd<f32, 8>], mut to: [simd<f32, 8>], tw: [f32], width: u64)
+    requires from.len() == 2 * width && to.len() == 2 * width
+{
+    let tw_b = tw[width..2 * width]
+    to[0] = from[0] + from[2 * width - 1]
+    to[width] = from[0] - from[2 * width - 1]
+    to[width - 1] = spl(2.0) * from[width - 1]
+    to[2 * width - 1] = spl(-2.0) * from[width]
+    for k in 1..width / 2 {
+        let at = 2 * k - 1
+        let (bin_a, bin_b) = mirrored_at(from[..width], from[width..], at)
+        put_bin(mut to[..width], at, bin_a)
+        put_bin(mut to[width..], at, times(bin_b, twiddle_at(tw_b, at)))
+    }
+}
+
+@inline(always)
+priv fn quarters_at(from: [simd<f32, 8>], at: u64) -> Quarters {
+    let quarter = from.len() / 4
+    Quarters {
+        a: from[at],
+        b: from[quarter + at],
+        c: from[2 * quarter + at],
+        e: from[3 * quarter + at],
+    }
+}
+
+@inline(always)
+priv fn put_quarters(mut to: [simd<f32, 8>], at: u64, values: Quarters) {
+    let quarter = to.len() / 4
+    to[at] = values.a
+    to[quarter + at] = values.b
+    to[2 * quarter + at] = values.c
+    to[3 * quarter + at] = values.e
+}
+
+@inline(always)
+priv fn put_outer_bins(mut to: [simd<f32, 8>], width: u64, zeroth: Quarters) {
+    let Quarters { a, b, c, e } = zeroth
+    to[0] = (a + c) + (b + e)
+    to[2 * width - 1] = a - c
+    to[2 * width] = e - b
+    to[4 * width - 1] = (a + c) - (b + e)
+}
+
+@inline(always)
+priv fn outer_bins(from: [simd<f32, 8>], width: u64) -> Quarters {
+    let a = from[0] + from[4 * width - 1]
+    let b = from[0] - from[4 * width - 1]
+    let c = spl(2.0) * from[2 * width - 1]
+    let e = spl(2.0) * from[2 * width]
+    Quarters { a: a + c, b: b - e, c: a - c, e: b + e }
+}
+
+@inline(always)
+priv fn put_middle_bins(mut to: [simd<f32, 8>], width: u64, middle: Quarters) {
+    let Quarters { a, b, c, e } = middle
+    let u = spl(SQRT_HALF) * (b - e)
+    let v = spl(-SQRT_HALF) * (b + e)
+    to[width - 1] = a + u
+    to[width] = v - c
+    to[3 * width - 1] = a - u
+    to[3 * width] = v + c
+}
+
+@inline(always)
+priv fn middle_bins(from: [simd<f32, 8>], width: u64, is_first_stage: bool) -> Quarters {
+    let low = bin_at(from, width - 1)
+    let high = bin_at(from, 3 * width - 1)
+    let u = low.re - high.re
+    let v = high.im + low.im
+    let root = spl(SQRT_TWO)
+    let minus_root = spl(-SQRT_TWO)
+    Quarters {
+        a: spl(2.0) * (low.re + high.re),
+        b: if is_first_stage { root * u - root * v } else { root * (u - v) },
+        c: spl(2.0) * (high.im - low.im),
+        e: if is_first_stage { minus_root * u - root * v } else { minus_root * (u + v) },
+    }
+}
+
+@inline(always)
+priv fn bin_at(spectrum: [simd<f32, 8>], at: u64) -> Bin {
+    Bin { re: spectrum[at], im: spectrum[at + 1] }
+}
+
+@inline(always)
+priv fn put_bin(mut spectrum: [simd<f32, 8>], at: u64, bin: Bin) {
+    spectrum[at] = bin.re
+    spectrum[at + 1] = bin.im
+}
+
+@inline(always)
+priv fn twiddle_at(row: [f32], at: u64) -> Bin { Bin { re: spl(row[at - 1]), im: spl(row[at]) } }
+
+@inline(always)
+priv fn mirrored_gap(u: Bin, v: Bin) -> Bin { Bin { re: u.re - v.re, im: v.im - u.im } }
+
+@inline(always)
+priv fn mirrored_at(lows: [simd<f32, 8>], highs: [simd<f32, 8>], at: u64) -> (Bin, Bin) {
+    let u = bin_at(lows, at)
+    let v = bin_at(highs, highs.len() - 2 - at)
+    (Bin { re: u.re + v.re, im: u.im - v.im }, Bin { re: u.re - v.re, im: u.im + v.im })
+}
+
+@inline(always)
+priv fn plus(u: Bin, v: Bin) -> Bin { Bin { re: u.re + v.re, im: u.im + v.im } }
+
+@inline(always)
+priv fn minus(u: Bin, v: Bin) -> Bin { Bin { re: u.re - v.re, im: u.im - v.im } }
+
+@inline(always)
+priv fn times(bin: Bin, factor: Bin) -> Bin {
+    Bin { re: bin.re * factor.re - bin.im * factor.im, im: bin.im * factor.re + bin.re * factor.im }
+}
+
+@inline(always)
+priv fn times_conjugate(bin: Bin, factor: Bin) -> Bin {
+    Bin { re: bin.re * factor.re + bin.im * factor.im, im: bin.im * factor.re - bin.re * factor.im }
+}
+
+priv fn twiddles(n: u64) -> Vec<f32> {
+    let table = Vec.filled(n, 0.0f32)
+    let width: u64 = 4
+    while width < n {
+        for m in 1..4 { put_twiddle_row(mut table[m * width..(m + 1) * width], n, width, m) }
+        width *= 4
+    }
+    table
+}
+
+priv fn put_twiddle_row(mut row: [f32], n: u64, width: u64, m: u64) {
+    for k in 1..width / 2 {
+        let (cosine, sine) = cis(twiddle_angle(n, width, m, k))
+        row[2 * k - 2] = cosine
+        row[2 * k - 1] = sine
+    }
+    if 4 * width == n { row[width - 2] = 1.0 }
+}
+
+priv fn twiddle_angle(n: u64, width: u64, m: u64, k: u64) -> f32 {
+    if 4 * width == n { return (std.f64.TAU * (m * k).to_f64() / n.to_f64()).to_f32() }
+    let step = m.to_f32() * std.f32.TAU / (4 * width).to_f32()
+    k.to_f32() * step
+}
+
+priv fn filter_spectrum(half_len: u64, gain: f64, tw: [f32]) -> Vec<f32> {
+    let values = Vec.filled(LONG, spl(0.0))
+    let scratch = Vec.filled(LONG, spl(0.0))
+    for tap in 0..=2 * half_len {
+        let offset = tap.to_f64() - half_len.to_f64()
+        let coefficient = low_pass_at(offset) * window_at(offset, half_len) * gain / LONG.to_f64()
+        values[(LONG - tap) % LONG] = spl(coefficient.to_f32())
+    }
+    transform(mut values, mut scratch, tw, false)
+    let spectrum = Vec.with_capacity<f32>(LONG)
+    spectrum.push(std.simd.f32x8.lane(values[0], 0))
+    spectrum.push(std.simd.f32x8.lane(values[LONG - 1], 0))
+    for value in values[1..LONG - 1] { spectrum.push(std.simd.f32x8.lane(value, 0)) }
+    spectrum
+}
+
+priv fn low_pass_at(offset: f64) -> f64 {
+    if offset == 0.0 { return 2.0 * CUTOFF }
+    std.f64.sin(std.f64.TAU * CUTOFF * offset) / (std.f64.PI * offset)
+}
+
+priv fn window_at(offset: f64, half_len: u64) -> f64 {
+    let position = offset / (half_len.to_f64() + 0.5)
+    i0(WINDOW_SHAPE * std.f64.sqrt(1.0 - position * position)) / i0(WINDOW_SHAPE)
+}

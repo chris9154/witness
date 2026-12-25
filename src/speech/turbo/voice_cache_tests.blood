@@ -1,0 +1,113 @@
+namespace witness.speech.turbo.voice_cache
+
+priv fn pack_at(path: str, one: Vec<u8>, two: Vec<u8>) -> witness.pack.Pack
+    needs { std.sys.Fs, witness.os.Io }
+    fails { std.sys.IoError, witness.pack.PackError }
+{
+    std.sys.Fs.write(
+        path,
+        witness.pack.file_of([
+            ("t3.layer.0", "f32", [2048], one.clone()),
+            ("t3.layer.1", "f32", [2048], two.clone()),
+        ])
+            .view_of()
+            .to_vec(),
+    )?
+    witness.pack.open(path)?
+}
+
+test "voice cache: damaged files refused" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            std.tasks.PoolTasks,
+            witness.device.Drivers,
+            witness.os.Io,
+        } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let gpu = witness.device.open_processor(witness.device.hold()?, 67108864)?
+            defer witness.device.Device.deinit(move gpu)
+            let n = 10000001u64
+            let all: Vec<u8> = [(i * 7 + i / 251 & 255).to_u8() for i in 0..n]
+            let to = gpu.alloc(n)?
+            let pack = pack_at("${dir.path()}/w.cbw", Vec.filled(8192, 1), Vec.filled(8192, 2))?
+            let right = head("nano", "ab", n, [0.5], [7], pack)?
+            let path = "${dir.path()}/default.nano.past"
+            assert right.len() == 4096 && !recall(path, right, to, n)
+            let file = right.clone()
+            for b in all { file.push(b) }
+            std.sys.Fs.write(path, file)?
+            assert recall(path, right, to, n)
+            let back: Vec<u8> = Vec.filled(n, 0)
+            gpu.download(mut back.items.slice_mut(0, n), to)?
+            assert back == all
+            assert !recall(path, head("nano", "ab", n, [0.5], [8], pack)?, to, n)
+                && !recall(path, head("nano", "ac", n, [0.5], [7], pack)?, to, n)
+                && !recall(path, head("turbo", "ab", n, [0.5], [7], pack)?, to, n)
+            assert !recall(path, right, to, n - 1) && !recall(path, right, to, n + 1)
+            let short = file.clone()
+            let _ = short.pop()?
+            std.sys.Fs.write(path, short)?
+            assert !recall(path, right, to, n)
+        }
+    }
+}
+
+test "voice cache: mark of voice and weights" {
+    provide { std.sys.Host, witness.os.Io } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let seen: Vec<u64> = []
+        for i in 0..6 {
+            let changed = std.num.max(i, 1) - 1
+            let (one, two): (Vec<u8>, Vec<u8>) = (Vec.filled(8192, 1), Vec.filled(8192, 2))
+            if changed == 1 { one[4095] = 9 }
+            if changed == 2 { two[0] = 9 }
+            let file = "${dir.path()}/${i}.cbw"
+            seen.push(mark(
+                [0.5, if changed == 3 { -0.0 } else { 0.0 }],
+                [7, if changed == 4 { 9 } else { 8 }],
+                pack_at(file, one, two)?,
+            )?)
+        }
+        assert seen[0] == seen[1]
+        for i in 1..seen.len() {
+            for k in i + 1..seen.len() { assert seen[i] != seen[k] }
+        }
+    }
+}
+
+@tag("models") @timeout(secs: 3600)
+test "voice cache: made as listed" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            std.tasks.PoolTasks,
+            witness.device.Drivers,
+            witness.os.Io,
+        } {
+            if !witness.device.has_weights([
+                "nano.cbw", "nano_words.cbw", "turbo.cbw", "turbo_words.cbw",
+                "voices/turbo/default.cbv",
+            ]) {
+                return ()
+            }
+            let home = witness.os.places.models()
+            for model in ["nano", "turbo"] {
+                let file = make(model, home, home)?
+                let own = witness.device.guard.sha256_hex(file.view_of()[HEAD..file.len()])
+                let all = witness.device.guard.sha256_hex(file.view_of())
+                assert own == numbers(model)
+                assert [
+                    p.sum.clone()
+                    for p in witness.get.list.packs()
+                    if p.name == name(model) && p.bytes == file.len()
+                ]
+                    == [all]
+            }
+        }
+    }
+}

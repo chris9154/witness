@@ -1,0 +1,84 @@
+namespace program_tests.work
+
+fn step_of_one_line(l: program_tests.tape.Launch, w: u64) -> Option<Work> {
+    let seen = l.at(116) + l.at(152)
+    let d = HALF_BYTES_OF_12_BITS
+    match l.kernel {
+        "attend" => .Some(product(2, 1024, 3072, w).plus(attention(32, seen, 1, 64 * seen))),
+        "draft_attend" => .Some(product(2, 1024, 3072, d).plus(attention(32, seen, 1, 64 * seen))),
+        "project" => .Some(product(2, 1024, 1024, w)),
+        "draft_project" => .Some(product(2, 1024, 1024, d)),
+        "expand" => .Some(product(2, 1024, 8192, w)),
+        "draft_expand" => .Some(product(2, 1024, 8192, d)),
+        "contract" => .Some(product(2, 4096, 1024, w)),
+        "draft_contract" => .Some(product(2, 4096, 1024, d)),
+        "head" => .Some(product(2, 1024, VOCAB, w)),
+        "draft_head" => .Some(product(2, 1024, VOCAB, d)),
+        "pre_head" | "draft_pre_head" => .Some(product(2, 1024, VOCAB, w)),
+        "sample" | "draft_sample" | "rank" | "check_sample" => .Some(moved(VOCAB * 2 * F, F)),
+        _ => .None,
+    }
+}
+
+fn first_pass(l: program_tests.tape.Launch, w: u64) -> Option<Work> {
+    let x = l.x
+    let blocks = x * 16
+    match l.kernel {
+        "pre_norm" | "check_norm" => .Some(moved(x * 8 * 1024 * F, x * 8 * 1024 * F)),
+        "pre_qkv" | "check_qkv" => .Some(product(blocks, 1024, 3072, w)),
+        "pre_out" | "check_project" => .Some(product(blocks, 1024, 1024, w)),
+        "pre_gate_up" | "check_expand" => .Some(product(blocks, 1024, 8192, w)),
+        "pre_down" | "check_contract" => .Some(product(blocks, 4096, 1024, w)),
+        "check_logits" => .Some(product(blocks, 1024, VOCAB, w)),
+        "pre_attention" => .Some(first_attention(x, l.at(28), l.at(32), l.at(36), l.at(40))),
+        "check_attention" => .Some(check_attention(l.at(28), l.at(32))),
+        "pre_embed" | "check_embed" | "cond_embed" => .Some(moved(
+            x * 1024 * (w + F),
+            x * 1024 * F,
+        )),
+        "begin" | "draft_resume" => .Some(moved(0, x * 256 * F)),
+        _ => .None,
+    }
+}
+
+fn conditioning(l: program_tests.tape.Launch, w: u64) -> Option<Work> {
+    let (x, y) = (l.x, l.y)
+    let blocks = x * 16
+    match l.kernel {
+        "cond_small" => .Some(product(1, 256, 1024, w)),
+        "cond_norm" => .Some(moved(x * 1024 * F, x * 1024 * F)),
+        "cond_linear" => .Some(product(blocks, 1024, y * 512, w)),
+        "cond_attention" => .Some(Work {
+            adds: x * y * l.at(32) * 512,
+            read: (x + 2 * l.at(32)) * 1024 * F,
+            written: x * 1024 * F,
+            exps: x * y * l.at(32),
+        }),
+        _ => .None,
+    }
+}
+
+fn first_attention(blocks: u64, n: u64, length: u64, first: u64, stride: u64) -> Work {
+    let all = Work {}
+    for b in 0..blocks {
+        let from = (first + b * stride) * 16
+        if from >= n { continue }
+        let to = std.num.min(from + 15, n - 1)
+        let (one, two) =
+            (if from < 34 + length { 0u64 } else { 1 }, if to < 34 + length { 0u64 } else { 1 })
+        let keys = if one != two { 34 + length } else { to - two * length + 1 }
+        all = all.plus(attention(16 * 16, keys * (two - one + 1), 1, 32 * keys))
+    }
+    all
+}
+
+fn check_attention(start: u64, count: u64) -> Work {
+    let all = Work {}
+    let i = 0u64
+    while i < count {
+        let n = std.num.min(count - i, 8)
+        all = all.plus(attention(2 * 16 * 8, start + i + n, 1, 2 * 32 * (start + i + n)))
+        i = i + n
+    }
+    all
+}

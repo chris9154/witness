@@ -1,0 +1,200 @@
+namespace vulkan_standin
+
+const LEAST_SUBGROUP: u32 = 32
+const MOST_SUBGROUP: u32 = 64
+const USUAL_SUBGROUP: u32 = 64
+
+const NO_VENDOR: u32 = 65537
+
+const VULKAN_1_1_PROPERTIES: u32 = 50
+priv const VULKAN_1_2_PROPERTIES: u32 = 52
+priv const VULKAN_1_3_PROPERTIES: u32 = 54
+const SUBGROUP_SIZE_PROPERTIES: u32 = 1000225000
+priv const SUBGROUP_PROPERTIES: u32 = 1000094000
+priv const MAINTENANCE_3_PROPERTIES: u32 = 1000168000
+priv const MAINTENANCE_4_PROPERTIES: u32 = 1000413001
+priv const DRIVER_PROPERTIES: u32 = 1000196000
+priv const PCI_BUS_PROPERTIES: u32 = 1000212000
+
+priv const DEVICE_UUID: u64 = 16
+
+priv const COMPUTE_STAGE: u32 = 32
+priv const BASIC_TO_QUAD_OPERATIONS: u32 = 255
+
+priv const MAX_STORAGE_BUFFER_RANGE: u64 = 28
+priv const MAX_PUSH_CONSTANTS_SIZE: u64 = 32
+priv const MAX_ALLOCATION_COUNT: u64 = 36
+priv const MAX_SHARED_MEMORY_SIZE: u64 = 216
+priv const MAX_GROUP_COUNT: u64 = 220
+priv const MAX_GROUP_INVOCATIONS: u64 = 232
+priv const MAX_GROUP_SIZE: u64 = 236
+priv const MIN_MAP_ALIGNMENT: u64 = 304
+priv const TIMESTAMP_PERIOD: u64 = 424
+priv const NON_COHERENT_ATOM_SIZE: u64 = 496
+
+fn most_of_a_buffer() -> u64 needs { Host } {
+    let s = setting(c"STANDIN_LARGEST_BUFFER_MIB")
+    if s.is_empty() { 1099511627776 } else { number(s).to_u64() * 1048576 }
+}
+
+fn piece() -> u64 needs { Host } {
+    let s = setting(c"STANDIN_LARGEST_ALLOCATION_MIB")
+    if s.is_empty() { 4294967296 } else { number(s).to_u64() * 1048576 }
+}
+
+fn put_cache_identity(at: u64) -> () needs { std.Unsafe } {
+    for i in 0..16 { w8(at + i, (i + 1).to_u8()) }
+}
+
+priv fn put_identity(card: u64, to: u64) -> () needs { std.Unsafe } {
+    w32(to, VULKAN_1_3)
+    w32(to + 4, 1)
+    w32(to + 8, NO_VENDOR)
+    w32(to + 12, 1)
+    w32(to + 16, r64(card + CARD_KIND).to_u32())
+    put_text(to + 20, text_at(card + CARD_NAME), 256)
+    put_cache_identity(to + 276)
+}
+
+priv fn put_limits(to: u64) -> () needs { std.Unsafe } {
+    w32(to + MAX_STORAGE_BUFFER_RANGE, std.u32.MAX)
+    w32(to + MAX_PUSH_CONSTANTS_SIZE, 256)
+    w32(to + MAX_ALLOCATION_COUNT, 4096)
+    w32(to + MAX_SHARED_MEMORY_SIZE, 32768)
+    for i in 0..3 {
+        w32(to + MAX_GROUP_COUNT + 4 * i, 65535)
+        w32(to + MAX_GROUP_SIZE + 4 * i, 1024)
+    }
+    w32(to + MAX_GROUP_INVOCATIONS, 1024)
+    w64(to + MIN_MAP_ALIGNMENT, 4096)
+    w32(to + TIMESTAMP_PERIOD, 1.0f32.to_bits())
+    w64(to + NON_COHERENT_ATOM_SIZE, 64)
+}
+
+priv fn card_number(card: u64) -> u32 needs { Host } {
+    let (c, n) = (get(CARDS), 1u32)
+    while c != 0 && c != card {
+        c = r64(c + CARD_NEXT)
+        n = n + 1
+    }
+    n
+}
+
+priv fn put_more(card: u64, to: u64) -> () needs { Host } {
+    match r32(to) {
+        VULKAN_1_1_PROPERTIES => {
+            w32(to + DEVICE_UUID, card_number(card))
+            w32(to + 64, USUAL_SUBGROUP)
+            w32(to + 68, COMPUTE_STAGE)
+            w32(to + 72, BASIC_TO_QUAD_OPERATIONS)
+            w64(to + 104, piece())
+        },
+        VULKAN_1_2_PROPERTIES | DRIVER_PROPERTIES => {
+            w32(to + 16, 0)
+            put_text(to + 20, "stand-in", 256)
+            put_text(to + 276, "tests/standins/vulkan", 256)
+        },
+        VULKAN_1_3_PROPERTIES | SUBGROUP_SIZE_PROPERTIES => {
+            w32(to + 16, LEAST_SUBGROUP)
+            w32(to + 20, MOST_SUBGROUP)
+            w32(to + 24, std.u32.MAX)
+            w32(to + 28, COMPUTE_STAGE)
+        },
+        SUBGROUP_PROPERTIES => {
+            w32(to + 16, USUAL_SUBGROUP)
+            w32(to + 20, COMPUTE_STAGE)
+            w32(to + 24, BASIC_TO_QUAD_OPERATIONS)
+        },
+        MAINTENANCE_3_PROPERTIES => {
+            w32(to + 16, 1024)
+            w64(to + 24, piece())
+        },
+        MAINTENANCE_4_PROPERTIES => w64(to + 16, most_of_a_buffer()),
+        PCI_BUS_PROPERTIES => {
+            let (domain, bus) = (16u64, 20u64)
+            w32(to + domain, 0)
+            w32(to + bus, 11)
+        },
+        _ => note("unknown-structure", r32(to).to_u64()),
+    }
+}
+
+fn properties(card: u64, to: u64) -> () needs { Host } {
+    let _ = call("vkGetPhysicalDeviceProperties2", 0)
+    put_identity(card, to + 16)
+    put_limits(to + 312)
+    let more = r64(to + 8)
+    while more != 0 {
+        put_more(card, more)
+        more = r64(more + 8)
+    }
+}
+
+@export("vkGetPhysicalDeviceProperties2")
+pub fn vk_properties(card: u64, to: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { properties(card, to) }
+    }
+}
+
+fn heaps(card: u64, to: u64) -> () needs { Host } {
+    let _ = call("vkGetPhysicalDeviceMemoryProperties2", 0)
+    let (p, mega) = (to + 16, 1048576u64)
+    let total = r64(card + CARD_MIB) * mega
+    w32(p, 3)
+    for (i, kind, heap) in [(0u64, 1u32, 0u32), (1, 6, 1), (2, 14, 1)] {
+        w32(p + 4 + 8 * i, kind)
+        w32(p + 8 + 8 * i, heap)
+    }
+    w32(p + 260, 2)
+    w64(p + 264, total)
+    w32(p + 272, 1)
+    w64(p + 280, 16384 * mega)
+    w32(p + 288, 0)
+    let more = r64(to + 8)
+    while more != 0 {
+        if r32(more) == MEMORY_BUDGET {
+            let b = setting(c"STANDIN_FREE_MIB").split(",")
+            let free = if b[0].is_empty() {
+                total - std.num.min(total, get(CARD_BYTES_USED))
+            } else {
+                let later = b.len() > 2
+                    && std.perf.now_ns() - get(BEGAN) >= number(b[1]).to_u64() * 1000000
+                number(if later { b[2] } else { b[0] }).to_u64() * mega
+            }
+            w64(more + 16, free + get(CARD_BYTES_USED))
+            w64(more + 144, get(CARD_BYTES_USED))
+            w64(more + 24, 16384 * mega)
+            w64(more + 152, 0)
+        } else {
+            note("unknown-structure", r32(more).to_u64())
+        }
+        more = r64(more + 8)
+    }
+}
+
+@export("vkGetPhysicalDeviceMemoryProperties2")
+pub fn vk_heaps(card: u64, to: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { heaps(card, to) }
+    }
+}
+
+fn queues(n: u64, to: u64) -> () needs { Host } {
+    let _ = call("vkGetPhysicalDeviceQueueFamilyProperties", 0)
+    if to != 0 {
+        for i in 0..std.num.min(r32(n).to_u64(), 2) {
+            w32(to + 24 * i, if i == 0 { 7 } else { 6 })
+            w32(to + 24 * i + 4, 1)
+            w32(to + 24 * i + 8, 64)
+        }
+    }
+    w32(n, 2)
+}
+
+@export("vkGetPhysicalDeviceQueueFamilyProperties")
+pub fn vk_queues(card: u64, n: u64, to: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { queues(n, to) }
+    }
+}

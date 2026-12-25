@@ -1,0 +1,267 @@
+namespace witness.cpu.vocoder.conv_chains
+
+pub const MOST_LAUNCHES: u64 = 18
+priv const MOST_CHAINS: u64 = 3
+priv const MOST_PIECES: u64 = 2730
+priv const PIECES_AT_ONCE: u64 = 24
+priv const ZERO_BYTES_BEFORE_A_ROW: u64 = 128
+
+pub struct Chains {
+    pub count: std.sync.Atomic<u64>,
+    priv chain_count: std.sync.Atomic<u64>,
+    priv chain_lengths: Vec<std.sync.Atomic<u64>>,
+    priv chain_launches: Vec<std.sync.Atomic<u64>>,
+    priv chain_pieces: Vec<std.sync.Atomic<u64>>,
+    priv blocks_of_a_piece: Vec<std.sync.Atomic<u64>>,
+    priv launches_are_units: std.sync.Atomic<bool>,
+    priv units_taken: Vec<std.sync.Atomic<u64>>,
+    priv done: Vec<std.sync.Atomic<u64>>,
+    priv stretch: std.sync.Atomic<u64>,
+    priv units_left: std.sync.Atomic<u64>,
+}
+
+pub fn new() -> Chains {
+    Chains {
+        count: std.sync.Atomic.new(0),
+        chain_count: std.sync.Atomic.new(0),
+        chain_lengths: std.Vec.zeroed_atomic_u64(MOST_LAUNCHES),
+        chain_launches: std.Vec.zeroed_atomic_u64(MOST_LAUNCHES * MOST_LAUNCHES),
+        chain_pieces: std.Vec.zeroed_atomic_u64(MOST_CHAINS),
+        blocks_of_a_piece: std.Vec.zeroed_atomic_u64(MOST_CHAINS),
+        launches_are_units: std.sync.Atomic.new(false),
+        units_taken: std.Vec.zeroed_atomic_u64(MOST_CHAINS * MOST_PIECES),
+        done: std.Vec.zeroed_atomic_u64(MOST_CHAINS * MOST_PIECES),
+        stretch: std.sync.Atomic.new(0),
+        units_left: std.sync.Atomic.new(0),
+    }
+}
+
+priv fn load(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Relaxed) }
+
+priv fn load_acquire(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Acquire) }
+
+priv fn store(a: std.sync.Atomic<u64>, v: u64) -> () { a.store(v, std.sync.Ordering.Relaxed) }
+
+priv fn add(a: std.sync.Atomic<u64>, v: u64) -> u64 { a.fetch_add(v, std.sync.Ordering.AcqRel) }
+
+priv fn exchange(a: std.sync.Atomic<u64>, from: u64, to: u64) -> bool {
+    let (_, done) = a.compare_exchange(
+        from, to, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed
+    )
+    done
+}
+
+@derive(Copy)
+priv struct Range { from: u64, to: u64, writes: bool }
+
+priv fn Range.clashes(a: Range, b: Range) -> bool {
+    (a.writes || b.writes) && a.from < b.to && b.from < a.to
+}
+
+priv fn range(at: u64, bytes: u64, writes: bool) -> Range {
+    if at == 0 { return Range { from: 0, to: 0, writes: false } }
+    let from = at - ZERO_BYTES_BEFORE_A_ROW
+    Range { from: from, to: from + bytes, writes: writes }
+}
+
+priv fn ranges(a: witness.cpu.raw.Words) -> [Range; 4] {
+    let (out, x) = (a.int(16) * a.int(20) * 4, a.int(17) * a.int(19) * 4)
+    [
+        range(a.ptr(0), out, true),
+        range(a.ptr(2), x, false),
+        range(a.ptr(12), out, false),
+        range(a.ptr(14), out, true),
+    ]
+}
+
+priv fn clash(a: [Range; 4], b: [Range; 4]) -> bool {
+    for x in a {
+        for y in b {
+            if x.clashes(y) { return true }
+        }
+    }
+    false
+}
+
+pub fn fits(kernel: u64, a: witness.cpu.raw.Words) -> bool {
+    let pieces = witness.cpu.vocoder.pieces(kernel, a)
+    pieces > 0 && pieces <= MOST_PIECES
+}
+
+priv fn chains_of_launches(at: u64, n: u64) -> (Vec<u64>, u64)
+    needs { witness.cpu.kernels.Kernels, witness.cpu.Memory }
+{
+    let of: Vec<u64> = []
+    let chains = 0u64
+    let seen = [
+        ranges(witness.cpu.raw.words(
+            witness.cpu.job_at(at + i * witness.cpu.launch_list.LAUNCH_BYTES).args,
+        ))
+        for i in 0..n
+    ]
+    for i in 0..n {
+        let mine = chains
+        for j in 0..i {
+            if clash(seen[j], seen[i]) {
+                if mine == chains {
+                    mine = of[j]
+                } else if mine != of[j] {
+                    mine = MOST_LAUNCHES
+                }
+            }
+        }
+        if mine == MOST_LAUNCHES || mine == MOST_CHAINS { return ([0 for _ in 0..n], 1) }
+        of.push(mine)
+        chains = std.num.max(chains, mine + 1)
+    }
+    (of, chains)
+}
+
+pub fn Chains.arrange(l: Chains, at: u64) -> ()
+    needs { witness.cpu.kernels.Kernels, witness.cpu.Memory }
+{
+    let n = load(l.count)
+    let (of, chains) = chains_of_launches(at, n)
+    for k in 0..chains { store(l.chain_lengths[k], 0) }
+    for i in 0..n {
+        let k = of[i]
+        store(l.chain_launches[k * MOST_LAUNCHES + load(l.chain_lengths[k])], i)
+        store(l.chain_lengths[k], load(l.chain_lengths[k]) + 1)
+    }
+    let whole = false
+    for i in 0..n {
+        if !have_equal_pieces(at, i, load(l.chain_launches[of[i] * MOST_LAUNCHES])) { whole = true }
+    }
+    l.launches_are_units.store(whole, std.sync.Ordering.Relaxed)
+    let left = 0u64
+    for k in 0..chains {
+        let (pieces, blocks) = if whole {
+            (1u64, 1u64)
+        } else {
+            pieces_and_blocks(at, load(l.chain_launches[k * MOST_LAUNCHES]))
+        }
+        store(l.chain_pieces[k], pieces)
+        store(l.blocks_of_a_piece[k], blocks)
+        for i in 0..pieces {
+            store(l.units_taken[k * MOST_PIECES + i], 0)
+            store(l.done[k * MOST_PIECES + i], 0)
+        }
+        left = left + load(l.chain_lengths[k]) * blocks * pieces
+    }
+    store(l.chain_count, chains)
+    store(l.stretch, 0)
+    store(l.units_left, left)
+}
+
+priv fn pieces_and_blocks(at: u64, i: u64) -> (u64, u64)
+    needs { witness.cpu.kernels.Kernels, witness.cpu.Memory }
+{
+    let j = witness.cpu.job_at(at + i * witness.cpu.launch_list.LAUNCH_BYTES)
+    let pieces = witness.cpu.vocoder.pieces(j.kernel, witness.cpu.raw.words(j.args))
+    (pieces, witness.cpu.vocoder.units(j) / pieces)
+}
+
+priv fn have_equal_pieces(at: u64, i: u64, k: u64) -> bool
+    needs { witness.cpu.kernels.Kernels, witness.cpu.Memory }
+{
+    let (a, b) = (
+        witness.cpu.job_at(at + i * witness.cpu.launch_list.LAUNCH_BYTES),
+        witness.cpu.job_at(at + k * witness.cpu.launch_list.LAUNCH_BYTES),
+    )
+    let (x, y) = (witness.cpu.raw.words(a.args), witness.cpu.raw.words(b.args))
+    pieces_and_blocks(at, i) == pieces_and_blocks(at, k)
+        && witness.cpu.vocoder.length(x) == witness.cpu.vocoder.length(y)
+        && witness.cpu.vocoder.piece_steps(a.kernel, x)
+            == witness.cpu.vocoder.piece_steps(b.kernel, y)
+}
+
+pub fn Chains.work(l: Chains, c: witness.cpu.Cpu, at: u64, mine: u64, threads: u64, room: u64) -> ()
+    needs { witness.device.Processor }
+{
+    let chains = load(l.chain_count)
+    let all = 0u64
+    for k in 0..chains { all = all + load(l.chain_pieces[k]) }
+    while true {
+        let s = add(l.stretch, 1)
+        let k = chains
+        let (size, pieces) = (0u64, 0u64)
+        while k > 0 {
+            k = k - 1
+            pieces = load(l.chain_pieces[k])
+            size = std.num.clamp(pieces * chains / (2 * threads), 1, PIECES_AT_ONCE)
+            let each = (pieces + size - 1) / size
+            if s < each { break }
+            s = s - each
+            size = 0
+        }
+        if size == 0 { break }
+        let from = s * size
+        let to = std.num.min(from + size, pieces)
+        let deep = load(l.chain_lengths[k])
+        for x in from..to + deep {
+            for i in 0..deep {
+                if x >= from + i && x - i < to {
+                    while l.take(c, mine, at, k, x - i, room) {}
+                }
+            }
+        }
+    }
+    let w = witness.cpu.waiting()
+    while load_acquire(l.units_left) > 0 {
+        let any = false
+        for i in 0..all {
+            let (k, p) = (0u64, (mine * all / threads + i) % all)
+            while p >= load(l.chain_pieces[k]) {
+                p = p - load(l.chain_pieces[k])
+                k = k + 1
+            }
+            while l.take(c, mine, at, k, p, room) { any = true }
+        }
+        if w.looks % 256 == 255 { let _ = c.is_stopped(mine) }
+        if any { w.looks = 0 } else { c.wait_in_list(mine, mut w) }
+    }
+    c.record_working(mine, false)
+}
+
+priv fn Chains.take(
+    l: Chains,
+    c: witness.cpu.Cpu,
+    mine: u64,
+    at: u64,
+    k: u64,
+    piece: u64,
+    room: u64,
+) -> bool
+    needs { witness.device.Processor }
+{
+    let (pieces, blocks) = (load(l.chain_pieces[k]), load(l.blocks_of_a_piece[k]))
+    let place = k * MOST_PIECES + piece
+    let next = load_acquire(l.units_taken[place])
+    let step = next / blocks
+    if step >= load(l.chain_lengths[k]) { return false }
+    let need = step * blocks
+    if load_acquire(l.done[place]) < need
+        || (piece > 0 && load_acquire(l.done[place - 1]) < need)
+        || (piece + 1 < pieces && load_acquire(l.done[place + 1]) < need)
+    {
+        return false
+    }
+    c.record_working(mine, true)
+    if !exchange(l.units_taken[place], next, next + 1) { return true }
+    let j = witness.cpu.job_at(
+        at
+            + load(l.chain_launches[k * MOST_LAUNCHES + step])
+                * witness.cpu.launch_list.LAUNCH_BYTES,
+    )
+    if l.launches_are_units.load(std.sync.Ordering.Relaxed) {
+        for u in 0..witness.cpu.vocoder.units(j) {
+            if !c.is_stopped(mine) { witness.cpu.vocoder.run(j, u, room) }
+        }
+    } else if !c.is_stopped(mine) {
+        witness.cpu.vocoder.run(j, next % blocks * pieces + piece, room)
+    }
+    let _ = add(l.done[place], 1)
+    let _ = l.units_left.fetch_sub(1, std.sync.Ordering.AcqRel)
+    c.notify_waiters()
+    true
+}

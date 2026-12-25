@@ -1,0 +1,157 @@
+namespace witness.serve
+
+fn heard_request(text: str, model: str, language: str) -> TakeRequest {
+    TakeRequest {
+        kind: .Speak,
+        text: text.clone(),
+        model: model.clone(),
+        language: language.clone(),
+        voice: "",
+        seed: "",
+        settings: [],
+        source: "",
+    }
+}
+
+fn waiting(id: str) -> Take {
+    Take { id: id.clone(), wish: heard_request("Hi", "english", ""), state: .Waiting }
+}
+
+test "page.blood is page.html" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read_text("src/serve/page.html")?
+        assert witness.serve.page.TEXT == file
+        assert !inside(file, "script").is_empty() && !inside(file, "style").is_empty()
+    }
+}
+
+test "peaks take the farthest sample on both sides" {
+    let samples: Vec<i64> = Vec.filled(500, 0)
+    for (at, v) in [(0u64, 5i64), (239, -7), (240, -32768), (479, 32767), (499, -1)] {
+        samples[at] = v
+    }
+    let bytes = std.bytes.Bytes.new()
+    for v in samples {
+        bytes.push_u16_le((if v < 0 { v + 65536 } else { v }).to_u16())
+    }
+    assert peaks_of(bytes.view_of()).view_of().to_vec() == [7, 0, 0, 128, 1, 0]
+    assert peaks_of([]).is_empty()
+}
+
+test "command line options" {
+    let o = options(["--port", "8000", "--device=cpu", "--no-open"])?
+    assert o.port == 8000 && o.device == "cpu" && !o.opens_browser
+    for args in [["--port=65536"], ["--port=x"], ["--device=toaster"], ["--verbose"], ["--port"]] {
+        let code = try {
+            let _ = options(args.to_vec())?
+            0
+        } catch { Stop { code, .. } => code }
+        assert code == WRONG_USAGE
+    }
+}
+
+test "the page offers every language, English first" {
+    assert LANGUAGES[0].0 == "en"
+    let codes: Vec<str> = [l.0.clone() for l in LANGUAGES]
+    codes.sort()
+    assert codes == [n.clone() for n in witness.speech.lang.NAMES]
+}
+
+test "sentences follow the language of the model" {
+    for (model, language, text, want) in [
+        ("english", "", "It was the old Dr. Damadian himself.", 1u64),
+        ("turbo", "", "It was the old Dr. Damadian himself.", 1),
+        ("v3", "", "It was the old Dr. Damadian himself.", 1),
+        ("v3", "en", "It was the old Dr. Damadian himself.", 1),
+        ("v3", "es", "Vino el doctor Dr. Damadian ayer.", 2),
+        ("es-es", "", "Vino el doctor Dr. Damadian ayer.", 2),
+        ("zh-cmn", "", "今天天气很好！我们去公园吧？", 2),
+    ] {
+        assert sentences_of(heard_request(text, model, language)).len() == want
+    }
+}
+
+test "one take runs and the others wait" {
+    let l = TakeList.of([], "")
+    let ids = ["1766500000001", "1766500000002", "1766500000003"]
+    for id in ids { l.insert(waiting(id)) }
+    assert l.start(ids[0], 1) is .Some(_) && l.start(ids[0], 1) is .None
+    assert l.stop(ids[1]) is .WasWaiting && l.stop("1766500000009") is .NotThere
+    assert l.start(ids[1], 1) is .None
+    let seen = l.as_seen_at(5)
+    assert seen[0].state == .Running
+        && seen[0].since == 4
+        && seen[1].state == .Stopped
+        && seen[2].state == .Waiting
+        && seen[2].ahead == 1
+    assert !l.stop_requested && l.stop(ids[0]) is .Requested && l.stop_requested
+}
+
+test "a running take cannot be removed" {
+    let l = TakeList.of([waiting("1766500000001"), waiting("1766500000002")], "")
+    let _ = l.start("1766500000001", 1)
+    assert l.detach("1766500000001") is .IsRunning
+    l.finish("1766500000001", Outcome { state: .Done })
+    assert l.detach("1766500000001") is .Take { .. } && l.takes.len() == 1
+    assert l.detach("1766500000001") is .NotThere
+    l.insert(waiting("1766500000001"))
+    assert l.takes[0].id == "1766500000001" && l.takes[1].id == "1766500000002"
+}
+
+test "ids go on after the kept takes" {
+    let l = TakeList.of([waiting("1766500000005-00000000000000aa")], "0123456789abcdef")
+    assert l.next_id(1766500000001) == "1766500000006-0123456789abcdef"
+    assert l.next_id(1766500000009) == "1766500000009-0123456789abcdef"
+}
+
+test "the waiting list has an end" {
+    let l = TakeList.of([waiting("${1766500000000 + i}") for i in 0..MOST_WAITING - 1], "")
+    assert !l.is_full()
+    l.insert(waiting("1766500001000"))
+    assert l.is_full()
+}
+
+fn exit(code: u8) -> std.sys.Exit { .Code { code: code } }
+
+test "outcomes of the program" {
+    let silent = Report { error: "Sentence 2 stayed silent" }
+    assert Report {}.outcome(exit(0), []).state == .Done
+    assert silent.outcome(exit(LEFT_OUT_A_SENTENCE), []).state == .Done
+        && silent.outcome(exit(LEFT_OUT_A_SENTENCE), []).note == "Sentence 2 stayed silent"
+    assert silent.outcome(exit(1), []).state == .Failed
+    assert Report { is_stopped: true }.outcome(exit(1), []).state == .Stopped
+}
+
+test "new files never replace others" {
+    provide { std.sys.Host } {
+        let path = "${std.sys.temp_dir()}/witness-new-${now_ms()}"
+        write_new(path, [1, 2])?
+        let kind: Option<std.sys.IoKind> = try {
+            write_new(path, [3])?
+            .None
+        } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+        assert kind == .Some(.Exists)
+        assert has_content(path, [1, 2]) && !has_content(path, [1, 3])
+        remove_if_there(path)
+        assert !exists(path)
+    }
+}
+
+test "every connection has a worker" { assert CONNECTIONS_AT_ONCE <= MOST_WORKERS_OF_PARALLEL_FOR }
+
+fn take_with_voice(state: State) -> Take {
+    let t = waiting("1766500000001")
+    t.wish.voice = "own/Anna.wav"
+    t.state = state
+    t
+}
+
+test "a voice stays while a speech needs it" {
+    for (state, is_needed) in [(State.Waiting, true), (State.Running, true), (State.Done, false), (
+        State.Stopped,
+        false,
+    )] {
+        let l = TakeList.of([take_with_voice(state)], "")
+        assert l.is_voice_needed("own/Anna.wav") == is_needed && !l.is_voice_needed("own/Ben.wav")
+    }
+}

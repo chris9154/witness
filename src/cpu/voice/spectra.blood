@@ -1,0 +1,376 @@
+namespace witness.cpu.voice
+
+fn frames_body(mut out: [f32], x: [f32], window: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (frame_start, reflected) = (p[0], p[1])
+    let n = x.len()
+    for i in 0..out.len() {
+        let s = if frame_start + i < reflected {
+            reflected - frame_start - i
+        } else {
+            frame_start + i - reflected
+        }
+        out[i] = x[if s >= n { 2 * (n - 1) - s } else { s }] * window[i]
+    }
+}
+
+fn kaldi_body(mut out: [f32], x: [f32], mean: [f32], window: [f32], d: [f32], p: [u64]) -> () {
+    let m = mean[0]
+    for i in 0..512 {
+        out[i] = if i < 400 {
+            ((x[i] - m) - (x[if i > 0 { i - 1 } else { 0 }] - m) * 0.97) * window[i]
+        } else {
+            0.0
+        }
+    }
+}
+
+fn spectrum_body(mut out: [f32], z: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let is_squared = p[0]
+    for i in 0..out.len() {
+        let (x, y) = (z[2 * i], z[2 * i + 1])
+        out[i] = if is_squared == 0 {
+            std.f32.sqrt((x * x + y * y) + 0.000000001)
+        } else {
+            let h = hypot(x, y)
+            h * h
+        }
+    }
+}
+
+fn hypot(x: f32, y: f32) -> f32 {
+    let top = std.num.max(std.f32.to_bits(x) & 2147483647, std.f32.to_bits(y) & 2147483647) >> 23
+    if top == 0 { return 0.0 }
+    let up = std.f32.from_bits((253 - top) << 23)
+    let (a, b) = (x * up, y * up)
+    witness.cpu.reference.sqrt_one(std.f32.fma(a, a, b * b)) * std.f32.from_bits((top + 1) << 23)
+}
+
+@derive(Copy)
+struct Complex { x: simd<f32, 8>, y: simd<f32, 8> }
+
+@inline(always)
+fn complex(x: simd<f32, 8>, y: simd<f32, 8>) -> Complex { Complex { x: x, y: y } }
+
+@inline(always)
+fn sum(a: Complex, b: Complex) -> Complex { complex(a.x + b.x, a.y + b.y) }
+
+@inline(always)
+fn less(a: Complex, b: Complex) -> Complex { complex(a.x - b.x, a.y - b.y) }
+
+@inline(always)
+fn twice_less(a: Complex, b: Complex) -> Complex {
+    complex(fma(a.x, c(2.0), b.x.neg()), fma(a.y, c(2.0), b.y.neg()))
+}
+
+@inline(always)
+fn times_i(a: Complex) -> Complex { complex(a.y.neg(), a.x) }
+
+@inline(always)
+fn plus_scaled_and_turned(a: Complex, p: f32, q: f32, b: Complex) -> Complex {
+    complex(fma(c(-q), b.y, fma(c(p), b.x, a.x)), fma(c(q), b.x, fma(c(p), b.y, a.y)))
+}
+
+@inline(always)
+fn load(v: [f32], i: u64) -> Complex { complex(at(v, i * 16), at(v, i * 16 + 8)) }
+
+@inline(always)
+fn store(mut v: [f32], i: u64, a: Complex) -> () {
+    a.x.store_slice(mut v, i * 16)
+    a.y.store_slice(mut v, i * 16 + 8)
+}
+
+priv const SIN_60: f32 = 0.8660254
+priv const COS_72: f32 = 0.309017
+priv const SIN_72: f32 = 0.95105654
+priv const SIN_36: f32 = 0.58778524
+priv const COS_36: f32 = 0.809017
+priv const COS_45: f32 = 0.70710677
+priv const COS_22_5: f32 = 0.9238795
+priv const SIN_22_5: f32 = 0.38268343
+
+@inline(always)
+fn pair(mut r: [Complex; 16], i: u64, k: u64) -> () {
+    let d = less(r[i], r[k])
+    r[i] = twice_less(r[i], d)
+    r[k] = d
+}
+
+@inline(always)
+fn pair_i(mut r: [Complex; 16], i: u64, k: u64) -> () {
+    let d = sum(r[i], times_i(r[k]))
+    r[i] = twice_less(r[i], d)
+    r[k] = d
+}
+
+@inline(always)
+fn pair_w(mut r: [Complex; 16], i: u64, k: u64, p: f32, q: f32) -> () {
+    let d = plus_scaled_and_turned(r[i], p, q, r[k])
+    r[i] = twice_less(r[i], d)
+    r[k] = d
+}
+
+fn radix4(mut r: [Complex; 16]) -> () {
+    pair(mut r, 0, 2)
+    pair(mut r, 1, 3)
+    pair(mut r, 0, 1)
+    pair_i(mut r, 2, 3)
+    let b = r[1]
+    r[1] = r[2]
+    r[2] = b
+}
+
+fn radix16(mut r: [Complex; 16]) -> () {
+    for i in 0..8 { pair(mut r, i, i + 8) }
+    for i in 0..4 {
+        pair(mut r, i, i + 4)
+        pair_i(mut r, i + 8, i + 12)
+    }
+    for i in 0..2 {
+        pair(mut r, i, i + 2)
+        pair_w(mut r, i + 8, i + 10, -COS_45, COS_45)
+        pair_i(mut r, i + 4, i + 6)
+        pair_w(mut r, i + 12, i + 14, COS_45, COS_45)
+    }
+    pair(mut r, 0, 1)
+    pair_w(mut r, 8, 9, -COS_22_5, SIN_22_5)
+    pair_w(mut r, 4, 5, -COS_45, COS_45)
+    pair_w(mut r, 12, 13, -SIN_22_5, COS_22_5)
+    pair_i(mut r, 2, 3)
+    pair_w(mut r, 10, 11, SIN_22_5, COS_22_5)
+    pair_w(mut r, 6, 7, COS_45, COS_45)
+    pair_w(mut r, 14, 15, COS_22_5, SIN_22_5)
+    let s = r
+    let to = [0u64, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
+    for i in 0..16 { r[to[i]] = s[i] }
+}
+
+@inline(always)
+fn three_points(a: Complex, b: Complex, d: Complex) -> [Complex; 3] {
+    let s = sum(b, d)
+    let t = less(b, d)
+    let m = complex(fma(c(-0.5), s.x, a.x), fma(c(-0.5), s.y, a.y))
+    [
+        sum(sum(a, b), d),
+        complex(fma(c(SIN_60), t.y, m.x), fma(c(-SIN_60), t.x, m.y)),
+        complex(fma(c(-SIN_60), t.y, m.x), fma(c(SIN_60), t.x, m.y)),
+    ]
+}
+
+fn radix6(mut r: [Complex; 16]) -> () {
+    let a = three_points(r[0], r[2], r[4])
+    let b = three_points(r[1], r[3], r[5])
+    let h = c(0.5)
+    let s = c(SIN_60)
+    let p = complex(fma(h, b[1].x, s * b[1].y), fma(h, b[1].y, c(-SIN_60) * b[1].x))
+    let q = complex(fma(s, b[2].y, c(-0.5) * b[2].x), fma(c(-SIN_60), b[2].x, c(-0.5) * b[2].y))
+    r[0] = sum(a[0], b[0])
+    r[1] = sum(a[1], p)
+    r[2] = sum(a[2], q)
+    r[3] = less(a[0], b[0])
+    r[4] = less(a[1], p)
+    r[5] = less(a[2], q)
+}
+
+@inline(always)
+fn crossed(s: Complex, p: f32, a: Complex, q: f32, b: Complex, d: Complex) -> Complex {
+    complex(
+        fma(c(COS_72), d.x, fma(c(q), b.y, fma(c(p), a.y, s.x))),
+        fma(c(COS_72), d.y, fma(c(-q), b.x, fma(c(-p), a.x, s.y))),
+    )
+}
+
+@inline(always)
+fn five_points(a: Complex, b: Complex, d: Complex, e: Complex, f: Complex) -> [Complex; 5] {
+    let bf = less(b, f)
+    let de = less(d, e)
+    let m = sum(d, e)
+    let n = sum(b, f)
+    let u = sum(less(b, d), less(f, e))
+    let v = sum(less(d, b), less(e, f))
+    let half = c(-0.5)
+    let g = complex(fma(half, m.x, a.x), fma(half, m.y, a.y))
+    let h = complex(fma(half, n.x, a.x), fma(half, n.y, a.y))
+    [
+        sum(sum(sum(sum(a, b), d), e), f),
+        crossed(g, SIN_72, bf, SIN_36, de, u),
+        crossed(h, -SIN_72, de, SIN_36, bf, v),
+        crossed(h, SIN_72, de, -SIN_36, bf, v),
+        crossed(g, -SIN_72, bf, -SIN_36, de, u),
+    ]
+}
+
+fn radix10(mut r: [Complex; 16], angles: bool) -> () {
+    let a = five_points(r[0], r[2], r[4], r[6], r[8])
+    let b = five_points(r[1], r[3], r[5], r[7], r[9])
+    let p = complex(
+        if angles {
+            fma(c(COS_36), b[1].x, c(SIN_36) * b[1].y)
+        } else {
+            fma(c(SIN_36), b[1].y, c(COS_36) * b[1].x)
+        },
+        fma(c(COS_36), b[1].y, c(-SIN_36) * b[1].x),
+    )
+    let q = complex(
+        fma(c(COS_72), b[2].x, c(SIN_72) * b[2].y), fma(c(COS_72), b[2].y, c(-SIN_72) * b[2].x)
+    )
+    let s = complex(
+        fma(c(SIN_72), b[3].y, (c(COS_72) * b[3].x).neg()),
+        fma(c(-SIN_72), b[3].x, (c(COS_72) * b[3].y).neg()),
+    )
+    let t = complex(
+        fma(c(SIN_36), b[4].y, (c(COS_36) * b[4].x).neg()),
+        fma(c(-SIN_36), b[4].x, (c(COS_36) * b[4].y).neg()),
+    )
+    r[0] = sum(a[0], b[0])
+    r[1] = sum(a[1], p)
+    r[2] = sum(a[2], q)
+    r[3] = sum(a[3], s)
+    r[4] = sum(a[4], t)
+    r[5] = less(a[0], b[0])
+    r[6] = less(a[1], p)
+    r[7] = less(a[2], q)
+    r[8] = less(a[3], s)
+    r[9] = less(a[4], t)
+}
+
+fn stockham_pass(mut v: [f32], from: u64, to: u64, w: [f32], n: u64, by: u64, l: u64) -> () {
+    let step = n / by
+    for j in 0..step {
+        let m = j % l
+        let r: [Complex; 16] = [complex(c(0.0), c(0.0)); 16]
+        for k in 0..by {
+            let a = load(v, from + j + k * step)
+            if l > 1 && k > 0 {
+                let i = 2 * ((by - 1) * m + k - 1)
+                let (x, y) = (c(w[i]), c(w[i + 1]))
+                a = complex(fma(a.x, x, (a.y * y).neg()), fma(a.y, x, a.x * y))
+            }
+            r[k] = a
+        }
+        if by == 16 {
+            radix16(mut r)
+        } else if by == 10 {
+            radix10(mut r, l > 1)
+        } else if by == 6 {
+            radix6(mut r)
+        } else if by == 4 {
+            radix4(mut r)
+        } else {
+            pair(mut r, 0, 1)
+        }
+        for k in 0..by { store(mut v, to + j / l * l * by + m + k * l, r[k]) }
+    }
+}
+
+fn fft_body(mut v: [f32], x: [f32], w: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (n, transforms) = (p[0], p[1])
+    for f in 0..8 {
+        for i in 0..n {
+            v[i * 16 + f] = if f < transforms { x[(f * n + i) * 2] } else { 0.0 }
+            v[i * 16 + 8 + f] = if f < transforms { x[(f * n + i) * 2 + 1] } else { 0.0 }
+        }
+    }
+    let (z, other, l, t) = (0u64, n, 1u64, 0u64)
+    for q in 0..4 {
+        let by = p[2 + q]
+        if by == 1 { break }
+        stockham_pass(mut v, z, other, w[t..], n, by, l)
+        if q > 0 { t = t + 2 * l * (by - 1) }
+        l = l * by
+        let s = z
+        z = other
+        other = s
+    }
+    let to = 2 * n
+    let first = load(v, z)
+    let zero = c(0.0)
+    store(mut v, to, complex(first.x + first.y, zero))
+    store(mut v, to + n, complex(first.x - first.y, zero))
+    let half = load(v, z + n / 2)
+    store(mut v, to + n / 2, complex(half.x, half.y.neg()))
+    for i in 1..n / 2 {
+        let (a, b, cosine, sine) =
+            (load(v, z + i), load(v, z + n - i), c(w[t + 2 * i]), c(w[t + 2 * i + 1]))
+        let u = sum(a, b)
+        let s = less(a, b)
+        let h = c(0.5)
+        let (uy, dx, dy) = (h * u.y, h * s.x, h * s.y)
+        let r = dx * sine
+        store(
+            mut v,
+            to + i,
+            complex(fma(cosine, uy, fma(h, u.x, r)), fma(cosine.neg(), dx, fma(sine, uy, dy))),
+        )
+        store(
+            mut v,
+            to + n - i,
+            complex(
+                fma(cosine.neg(), uy, fma(h, u.x, r.neg())),
+                fma(cosine.neg(), dx, fma(sine, uy, dy.neg())),
+            ),
+        )
+    }
+}
+
+fn bins_body(mut out: [f32], v: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let transform = p[0]
+    for i in 0..out.len() / 2 {
+        out[2 * i] = v[i * 16 + transform]
+        out[2 * i + 1] = v[i * 16 + 8 + transform]
+    }
+}
+
+fn spectra(a: witness.cpu.raw.Words, by: [u64; 4], n: u64, u: u64, transforms: u64, room: u64) -> ()
+    needs { witness.cpu.raw.Raw }
+{
+    let first = u * 8
+    let some = std.num.min(transforms - first, 8)
+    let tables = (if n == 960 {
+        1424
+    } else if n == 256 {
+        380
+    } else {
+        290
+    }) * 2
+    write(room, (3 * n + 1) * 16)
+        .read(a.ptr(2) + first * n * 8, some * n * 2)
+        .read(a.ptr(4), tables)
+        .run(witness.cpu.raw.Raw.entry(fft_body, b"\0", NOTHING), [
+            n,
+            some,
+            by[0],
+            by[1],
+            by[2],
+            by[3],
+        ])
+    for f in 0..some {
+        write(a.ptr(0) + (first + f) * (n + 1) * 8, 2 * (n + 1))
+            .read(room + n * 128, (n + 1) * 16)
+            .run(witness.cpu.raw.Raw.entry(bins_body, b"\0", NOTHING), [f])
+    }
+}
+
+fn angles_body(mut w: [f32], a: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (points, l) = (p[0], p[1])
+    let turn = -6.283185307179586
+    let i = 0u64
+    for q in 2..5 {
+        l = l * p[q]
+        if p[q] > 1 {
+            for k in 0..l / p[q] {
+                for j in 1..p[q] {
+                    put_angle(mut w, i, j.to_f64() * (turn * k.to_f64() / l.to_f64()))
+                    i = i + 2
+                }
+            }
+        }
+    }
+    for k in 0..points / 2 {
+        put_angle(mut w, i + 2 * k, turn * k.to_f64() / (2 * points).to_f64())
+    }
+}
+
+fn put_angle(mut w: [f32], i: u64, x: f64) -> () {
+    w[i] = std.f64.to_f32(std.f64.cos(x))
+    w[i + 1] = std.f64.to_f32(std.f64.sin(x))
+}

@@ -1,0 +1,160 @@
+namespace witness.sound.opus.silk
+
+const UNIT_PREDICTION_GAIN: i32 = 1073741824
+const LEAST_PREDICTION_GAIN: i32 = 107374
+const MOST_REFLECTION: i64 = 16773022
+const LIMITING_ROUNDS: u64 = 10
+const STABILIZING_ROUNDS: u64 = 16
+const WIDE_ORDER: [u64; 16] = [0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1]
+const NARROW_ORDER: [u64; 10] = [0, 9, 6, 3, 4, 5, 8, 1, 2, 7]
+
+@overflow(wrap)
+fn expand_bandwidth(mut a: [i32; 16], n: u64, factor: i32) {
+    let w = factor
+    for i in 0..n {
+        a[i] = witness.sound.opus.fixed.times_q16(w, a[i])
+        if i + 1 < n { w += witness.sound.opus.fixed.round_shift(w * (factor - 65536), 16) }
+    }
+}
+
+@overflow(wrap)
+fn expand_bandwidth_16(mut a: [i32; 16], n: u64, factor: i32) {
+    let w = factor
+    for i in 0..n {
+        a[i] = witness.sound.opus.fixed.round_shift(w * a[i], 16).to_i16().to_i32()
+        if i + 1 < n { w += witness.sound.opus.fixed.round_shift(w * (factor - 65536), 16) }
+    }
+}
+
+@overflow(wrap)
+fn predictor_of_spectrum(x: [i32; 16], n: u64) -> [i32; 16] {
+    let cosines = cosines_of_lines(x, n)
+    let half = n / 2
+    let p = polynomial(cosines, 0, half)
+    let q = polynomial(cosines, 1, half)
+    let a: [i32; 16] = [0; 16]
+    for k in 0..half {
+        let sum = p[k + 1] + p[k]
+        let difference = q[k + 1] - q[k]
+        a[k] = -difference - sum
+        a[n - 1 - k] = difference - sum
+    }
+    let fits = limit_to_16_bits(mut a, n)
+    let out: [i32; 16] = [0; 16]
+    for k in 0..n {
+        let v = witness.sound.opus.fixed.round_shift(a[k], 5)
+        out[k] = if fits { v } else { witness.sound.opus.fixed.saturate_16(v) }
+        if !fits { a[k] = out[k] << 5 }
+    }
+    for i in 0..STABILIZING_ROUNDS {
+        if inverse_prediction_gain(out, n) != 0 { break }
+        expand_bandwidth(mut a, n, 65536 - (2i32 << i.to_i32()))
+        for k in 0..n { out[k] = witness.sound.opus.fixed.round_shift(a[k], 5).to_i16().to_i32() }
+    }
+    out
+}
+
+@overflow(wrap)
+fn cosines_of_lines(x: [i32; 16], n: u64) -> [i32; 16] {
+    let cosines: [i32; 16] = [0; 16]
+    for k in 0..n {
+        let whole = x[k] >> 8
+        let v = witness.sound.opus.tables.COSINE[whole.to_u64()]
+        let slope = witness.sound.opus.tables.COSINE[whole.to_u64() + 1] - v
+        let place = if n == 16 { WIDE_ORDER[k] } else { NARROW_ORDER[k] }
+        cosines[place] = witness.sound.opus.fixed.round_shift(
+            (v << 8) + slope * (x[k] - (whole << 8)), 4
+        )
+    }
+    cosines
+}
+
+@overflow(wrap)
+fn limit_to_16_bits(mut a: [i32; 16], n: u64) -> bool {
+    for _ in 0..LIMITING_ROUNDS {
+        let largest = 0i32
+        let at = 0u64
+        for k in 0..n {
+            let v = witness.sound.opus.fixed.magnitude(a[k])
+            if v > largest {
+                largest = v
+                at = k
+            }
+        }
+        largest = witness.sound.opus.fixed.round_shift(largest, 5)
+        if largest <= 32767 { return true }
+        largest = std.num.min(largest, 163838)
+        let excess = ((largest - 32767) << 14) / ((largest * (at.to_i32() + 1)) >> 2)
+        expand_bandwidth(mut a, n, 65470 - excess)
+    }
+    false
+}
+
+@overflow(wrap)
+fn polynomial(cosines: [i32; 16], from: u64, n: u64) -> [i32; 9] {
+    let y: [i32; 9] = [0; 9]
+    y[0] = 65536
+    y[1] = -cosines[from]
+    for k in 1..n {
+        let f = cosines[from + 2 * k].to_i64()
+        y[k + 1] = (y[k - 1] << 1)
+            - witness.sound.opus.fixed.round_shift_64(f * y[k].to_i64(), 16).to_i32()
+        let i = k
+        while i > 1 {
+            y[i] += y[i - 2]
+                - witness.sound.opus.fixed.round_shift_64(f * y[i - 1].to_i64(), 16).to_i32()
+            i -= 1
+        }
+        y[1] -= f.to_i32()
+    }
+    y
+}
+
+@overflow(wrap)
+fn inverse_prediction_gain(predictor: [i32; 16], n: u64) -> i32 {
+    let a: [i64; 16] = [0; 16]
+    let sum = 0i32
+    for i in 0..n {
+        sum += predictor[i]
+        a[i] = (predictor[i] << 12).to_i64()
+    }
+    if sum >= 4096 { return 0 }
+    let gain = UNIT_PREDICTION_GAIN
+    for j in 0..n {
+        let k = n - 1 - j
+        if a[k] > MOST_REFLECTION || a[k] < -MOST_REFLECTION { return 0 }
+        let reflection = (-(a[k] << 7)).to_i32()
+        let kept = UNIT_PREDICTION_GAIN - witness.sound.opus.fixed.times_q32(reflection, reflection)
+        gain = witness.sound.opus.fixed.times_q32(gain, kept) << 2
+        if gain < LEAST_PREDICTION_GAIN { return 0 }
+        if k > 0 && !lower_order(mut a, k, reflection, kept) { return 0 }
+    }
+    gain
+}
+
+@overflow(wrap)
+fn lower_order(mut a: [i64; 16], k: u64, reflection: i32, kept: i32) -> bool {
+    let bits = 32 - witness.sound.opus.fixed.leading_zeros(witness.sound.opus.fixed.magnitude(kept))
+    let scale = witness.sound.opus.fixed.reciprocal(kept, bits + 30).to_i64()
+    for i in 0..(k + 1) / 2 {
+        let x = a[i]
+        let y = a[k - 1 - i]
+        a[i] = witness.sound.opus.fixed.round_shift_64(
+            without_reflection(x, y, reflection) * scale, bits.to_i64()
+        )
+        a[k - 1 - i] = witness.sound.opus.fixed.round_shift_64(
+            without_reflection(y, x, reflection) * scale, bits.to_i64()
+        )
+        if a[i] != a[i].to_i32().to_i64() || a[k - 1 - i] != a[k - 1 - i].to_i32().to_i64() {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+fn without_reflection(x: i64, y: i64, reflection: i32) -> i64 {
+    let reflected =
+        witness.sound.opus.fixed.round_shift_64(y * reflection.to_i64(), 31).to_i32().to_i64()
+    witness.sound.opus.fixed.saturate_32(x - reflected).to_i64()
+}

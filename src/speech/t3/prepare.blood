@@ -1,0 +1,310 @@
+namespace witness.speech.t3
+
+@derive(Copy)
+struct FirstPassKernels { run: witness.device.Function, keep: witness.device.Function }
+
+pub struct T3 {
+    priv unit: u64,
+    sixteen: bool,
+    layers: Layers,
+    step: Step,
+    priv text_rows: u64,
+    priv speech_emb: witness.device.DevPtr,
+    priv speech_pos: witness.device.DevPtr,
+    priv text_emb: witness.device.DevPtr,
+    priv text_pos: witness.device.DevPtr,
+    priv rope_freq: witness.device.DevPtr,
+    priv speaker: Matrix,
+    priv emotion: witness.device.DevPtr,
+    priv query: witness.device.DevPtr,
+    priv norm: witness.device.DevPtr,
+    priv to_q: Matrix,
+    priv to_k: Matrix,
+    priv to_v: Matrix,
+    priv proj_out: Matrix,
+    priv cond_small: witness.device.Function,
+    priv cond_embed: witness.device.Function,
+    priv cond_norm: witness.device.Function,
+    priv cond_linear: witness.device.Function,
+    priv cond_attention: witness.device.Function,
+    priv pre_embed: witness.device.Function,
+    priv pre_norm: witness.device.Function,
+    priv pre_qkv: witness.device.Function,
+    priv pre_attention: witness.device.Function,
+    priv pre_out: witness.device.Function,
+    priv pre_gate_up: witness.device.Function,
+    priv pre_down: witness.device.Function,
+    priv pre_head: witness.device.Function,
+    priv at_once: Option<FirstPassKernels>,
+    priv voice_cache: witness.device.DevPtr,
+    priv begin: witness.device.Function,
+    priv rank: witness.device.Function,
+}
+
+enum StepPlan { Plain, Draft { limit: f32 }, Small { small: SmallLayers } }
+
+enum Step { Layers { kernels: LayerKernels }, Small { small: SmallLayers } }
+
+@derive(Copy)
+struct LayerKernels {
+    attend: witness.device.Function,
+    project: witness.device.Function,
+    expand: witness.device.Function,
+    contract: witness.device.Function,
+    head: witness.device.Function,
+    sample: witness.device.Function,
+    limit: Option<f32>,
+}
+
+struct SmallLayers {
+    weights: witness.device.DevPtr,
+    map: Vec<u32>,
+    room: witness.device.DevPtr,
+    step: witness.device.Function,
+    keep: witness.device.Function,
+}
+
+const CLOSE_RATIO: f32 = 0.9965
+const CLOSEST_RATIO: f32 = 0.998
+
+fn T3.bits(t: T3) -> u64 {
+    if t.sixteen { witness.cpu.t3.SCALED_INTEGERS } else { 1 }
+}
+
+pub fn prepare(gpu: witness.device.Device, pack: witness.pack.Pack) -> T3
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let m = gpu.load_kernels(kernels(unit(pack)?))?
+    prepare_with(gpu, pack, m, whole_layers(pack)?, .Plain)?
+}
+
+fn prepare_with(
+    gpu: witness.device.Device,
+    pack: witness.pack.Pack,
+    m: witness.device.Module,
+    move layers: Layers,
+    move plan: StepPlan,
+) -> T3
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let restored = layers.weights is .Restored { .. }
+    let halved: Option<Halved> = match layers.weights {
+        .Joined { halved, .. } => halved,
+        _ => .None,
+    }
+    T3 {
+        unit: if halved is .Some(_) { 2 } else { unit(pack)? },
+        sixteen: is_sixteen(pack),
+        layers: move layers,
+        text_rows: pack.tensors[pack.find("t3.text_emb")?].shape[0],
+        speech_emb: table_at(pack, halved, "t3.speech_emb")?,
+        speech_pos: table_at(pack, halved, "t3.speech_pos")?,
+        text_emb: table_at(pack, halved, "t3.text_emb")?,
+        text_pos: table_at(pack, halved, "t3.text_pos")?,
+        rope_freq: pack.tensor("t3.rope_freq")?,
+        speaker: matrix(pack, halved, "speaker")?,
+        emotion: table_at(pack, halved, "t3.cond.emotion")?,
+        query: table_at(pack, halved, "t3.cond.query")?,
+        norm: table_at(pack, halved, "t3.cond.norm")?,
+        to_q: matrix(pack, halved, "to_q")?,
+        to_k: matrix(pack, halved, "to_k")?,
+        to_v: matrix(pack, halved, "to_v")?,
+        proj_out: matrix(pack, halved, "proj_out")?,
+        cond_small: gpu.function(m, "cond_small")?,
+        cond_embed: gpu.function(m, "cond_embed")?,
+        cond_norm: gpu.function(m, "cond_norm")?,
+        cond_linear: gpu.function(m, "cond_linear")?,
+        cond_attention: gpu.function(m, "cond_attention")?,
+        pre_embed: gpu.function(m, "pre_embed")?,
+        pre_norm: gpu.function(m, "pre_norm")?,
+        pre_qkv: gpu.function(m, "pre_qkv")?,
+        pre_attention: gpu.function(m, "pre_attention")?,
+        pre_out: gpu.function(m, "pre_out")?,
+        pre_gate_up: gpu.function(m, "pre_gate_up")?,
+        pre_down: gpu.function(m, "pre_down")?,
+        pre_head: gpu.function(m, if restored { "draft_pre_head" } else { "pre_head" })?,
+        at_once: if !restored && gpu.kind == .Cpu {
+            .Some(FirstPassKernels {
+                run: gpu.function(m, "first_pass")?,
+                keep: gpu.function(m, "keep_past")?,
+            })
+        } else {
+            .None
+        },
+        voice_cache: witness.device.DevPtr.null(),
+        begin: gpu.function(m, "begin")?,
+        step: step_of(gpu, m, move plan)?,
+        rank: gpu.function(m, "rank")?,
+    }
+}
+
+priv fn step_of(gpu: witness.device.Device, m: witness.device.Module, move plan: StepPlan) -> Step
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    match move plan {
+        .Plain => .Layers { kernels: kernels_named(gpu, m, "", .None)? },
+        .Draft { limit } => .Layers { kernels: kernels_named(gpu, m, "draft_", .Some(limit))? },
+        .Small { small } => .Small { small: move small },
+    }
+}
+
+priv fn kernels_named(
+    gpu: witness.device.Device,
+    m: witness.device.Module,
+    prefix: str,
+    limit: Option<f32>,
+) -> LayerKernels
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    LayerKernels {
+        attend: gpu.function(m, "${prefix}attend")?,
+        project: gpu.function(m, "${prefix}project")?,
+        expand: gpu.function(m, "${prefix}expand")?,
+        contract: gpu.function(m, "${prefix}contract")?,
+        head: gpu.function(m, "${prefix}head")?,
+        sample: gpu.function(m, "${prefix}sample")?,
+        limit: limit,
+    }
+}
+
+fn whole_layers(pack: witness.pack.Pack) -> Layers fails { witness.pack.PackError } {
+    Layers {
+        at: [pack.tensor(name_of_whole(i))? for i in 0..LAYERS + 1],
+        stride: pack.tensors[pack.find("t3.layer.0")?].bytes,
+        weights: .Whole,
+    }
+}
+
+fn restored_layers(
+    gpu: witness.device.Device,
+    pack: witness.pack.Pack,
+    m: witness.device.Module,
+    names: Vec<str>,
+    room: witness.device.DevPtr,
+) -> Layers
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    Layers {
+        at: [pack.tensor("t3.draft.${i}")? for i in 0..LAYERS + 1],
+        stride: pack.tensors[pack.find("t3.draft.0")?].bytes,
+        weights: .Restored {
+            parts: parts_named(pack, names, gpu.function(m, "restore")?)?,
+            room: room,
+        },
+    }
+}
+
+priv fn joined_layers(gpu: witness.device.Device, pack: witness.pack.Pack, half: bool) -> Layers
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let m = gpu.load_kernels("draft")?
+    let stride = joined_room(half)
+    let first = first_layer(gpu, pack, half)?
+    let halved: Option<Halved> = if half {
+        .Some(Halved { tables: half_tables(gpu, pack)?, halve: gpu.function(m, "halve")? })
+    } else {
+        .None
+    }
+    let restore = gpu.function(m, if half { "restore_half" } else { "restore" })?
+    Layers {
+        at: [witness.device.DevPtr.from_u64(first + i * stride) for i in 0..LAYERS + 1],
+        stride: stride,
+        weights: .Joined {
+            parts: parts_named(pack, joined_parts(pack, half), restore)?,
+            halved: halved,
+        },
+    }
+}
+
+priv fn parts_named(
+    pack: witness.pack.Pack,
+    names: Vec<str>,
+    restore: witness.device.Function,
+) -> Parts
+    fails { witness.pack.PackError }
+{
+    Parts {
+        names: names.clone(),
+        tensors: [[pack.tensor("t3.${name}.${i}")? for i in 0..LAYERS + 1] for name in names],
+        rest_bytes: if names.contains("rest") {
+            [pack.tensors[pack.find("t3.rest.${i}")?].bytes for i in 0..LAYERS + 1]
+        } else {
+            []
+        },
+        restore: restore,
+    }
+}
+
+priv fn first_layer(gpu: witness.device.Device, pack: witness.pack.Pack, half: bool) -> u64
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    if gpu.kind.is_card() && pack.is_put("t3.draft.0")? {
+        return pack.tensor("t3.draft.0")?.raw - joined_room(half)
+    }
+    gpu.allocate_from(witness.device.OF_T3)
+    defer { gpu.allocate_from(0) }
+    gpu.alloc(joined_layers_bytes(half))?.raw
+}
+
+priv fn half_tables(gpu: witness.device.Device, pack: witness.pack.Pack) -> Tables
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let bytes = bytes_of_tables(pack)?
+    let from = pack.tensor("t3.speech_emb")?
+    Tables { from: from, to: gpu.alloc(bytes / 2)?, bytes: bytes }
+}
+
+fn prepare_small(
+    gpu: witness.device.Device,
+    small: witness.pack.Pack,
+    exact: witness.pack.Pack,
+    room: witness.device.DevPtr,
+) -> T3
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let own = gpu.load_kernels(kernels(unit(exact)?))?
+    let m = gpu.load_kernels("draft")?
+    let plan: StepPlan = .Small {
+        small: SmallLayers {
+            weights: small.tensor("t3.small.0")?,
+            map: witness.cpu.t3.map_of(small_bits(small)?.view_of()),
+            room: room,
+            step: gpu.function(m, "small_step")?,
+            keep: gpu.function(m, "small_keep")?,
+        },
+    }
+    prepare_with(gpu, exact, own, whole_layers(exact)?, move plan)?
+}
+
+pub fn prepare_half(gpu: witness.device.Device, pack: witness.pack.Pack) -> T3
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let m = gpu.load_kernels("t3")?
+    prepare_with(gpu, pack, m, joined_layers(gpu, pack, true)?, .Plain)?
+}
+
+pub fn prepare_draft(gpu: witness.device.Device, pack: witness.pack.Pack) -> T3
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let m = gpu.load_kernels("draft")?
+    let layers = restored_layers(gpu, pack, m, ["draft"], gpu.alloc(ROOM)?)?
+    let limit = if gpu.kind.is_card() { CLOSE_RATIO } else { CLOSEST_RATIO }
+    prepare_with(gpu, pack, m, move layers, .Draft { limit: limit })?
+}
+
+pub fn prepare_joined(gpu: witness.device.Device, pack: witness.pack.Pack) -> T3
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let m = gpu.load_kernels("draft")?
+    prepare_with(gpu, pack, m, joined_layers(gpu, pack, false)?, .Plain)?
+}

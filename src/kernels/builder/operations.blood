@@ -1,0 +1,335 @@
+namespace witness.kernels
+
+fn Kernel.emit_chunks(
+    mut k: Kernel,
+    t: Type,
+    op: u32,
+    glsl: u32,
+    from: [V],
+    exact: bool = false,
+) -> V {
+    let out: [u32; 4] = [0; 4]
+    for c in 0..chunks(t.n) {
+        let args: Vec<u32> = if op == OP_EXT_INST { [k.glsl_import, glsl] } else { [] }
+        for v in from { args.push(v.ids[c.to_u64()]) }
+        let i = k.emit(chunk_type(t, c), op, args)
+        if exact { k.forbid_contraction(i) }
+        out[c.to_u64()] = i
+    }
+    V { ids: out, t: t }
+}
+
+fn Kernel.expect_same_type(mut k: Kernel, what: str, a: V, b: V) -> () {
+    if a.t != b.t { k.bad("${what} of ${a.t.name()} and ${b.t.name()}") }
+}
+
+fn Kernel.expect_type(mut k: Kernel, what: str, v: V, fits: bool) -> () {
+    if !fits { k.bad("${what} of ${v.t.name()}") }
+    if v.t.num is .F16 && !k.can.float16 { k.bad("${what} of F16, and this card only converts it") }
+    if v.t.bytes() / v.t.n < 4 && v.t.is_int() {
+        k.need_capability(if v.t.num.bytes() == 1 { CAP_INT8 } else { CAP_INT16 })
+    }
+}
+
+fn Kernel.const_of(mut k: Kernel, t: Type, words: [u32]) -> V {
+    let of = k.type_id(t)
+    let i = k.made_once("const ${of} ${[x for x in words]}") { k =>
+        let i = k.id()
+        let all: Vec<u32> = [of, i]
+        for x in words { all.push(x) }
+        put_op(mut k.words.globals, OP_CONSTANT, all)
+        i
+    }
+    scalar(i, t)
+}
+
+pub fn Kernel.i(mut k: Kernel, n: i32) -> V { k.const_of(I32, [n.to_u32()]) }
+
+pub fn Kernel.u(mut k: Kernel, n: u32) -> V { k.const_of(U32, [n]) }
+
+pub fn Kernel.f(mut k: Kernel, x: f32) -> V { k.const_of(F32, [std.f32.to_bits(x)]) }
+
+pub fn Kernel.yes(mut k: Kernel) -> V {
+    let of = k.type_id(BOOL)
+    scalar(
+        k.made_once("yes") { k =>
+            let i = k.id()
+            put_op(mut k.words.globals, OP_CONSTANT_TRUE, [of, i])
+            i
+        },
+        BOOL,
+    )
+}
+
+pub fn Kernel.no(mut k: Kernel) -> V {
+    let of = k.type_id(BOOL)
+    scalar(
+        k.made_once("no") { k =>
+            let i = k.id()
+            put_op(mut k.words.globals, OP_CONSTANT_FALSE, [of, i])
+            i
+        },
+        BOOL,
+    )
+}
+
+pub fn Kernel.constant(mut k: Kernel, t: Type, x: f32) -> V {
+    if !t.is_float() { k.bad("constant of ${t.name()}") }
+    k.may_take_apart(t)
+    let v = if t.num is .F16 {
+        k.const_of(F16, [std.f16.to_bits(x.to_f16()).to_u32()])
+    } else {
+        k.f(x)
+    }
+    k.fill(t, v)
+}
+
+fn Kernel.whole(mut k: Kernel, t: Type, n: i32) -> V {
+    let bits = n.to_i64().to_u64()
+    let v = match t.num {
+        .I8 | .I16 | .I32 => k.const_of(t.by(1), [bits.to_u32()]),
+        .U8 | .U16 | .U32 => {
+            if n < 0 { k.bad("${n} as ${t.name()}") }
+            k.const_of(t.by(1), [bits.to_u32()])
+        },
+        .I64 | .U64 => k.const_of(t.by(1), [(bits & 0xffffffff).to_u32(), (bits >> 32).to_u32()]),
+        _ => {
+            k.bad("a whole number as ${t.name()}")
+            k.i(n)
+        },
+    }
+    k.fill(t, v)
+}
+
+priv fn Kernel.arithmetic(mut k: Kernel, what: str, a: V, b: V, float: u32, int: u32) -> V {
+    k.expect_same_type(what, a, b)
+    k.expect_type(what, a, !(a.t.num is .Bool))
+    if a.t.is_float() {
+        k.emit_chunks(a.t, float, 0, [a, b], true)
+    } else {
+        k.emit_chunks(a.t, int, 0, [a, b])
+    }
+}
+
+pub fn Kernel.add(mut k: Kernel, a: V, b: V) -> V { k.arithmetic("add", a, b, OP_F_ADD, OP_I_ADD) }
+
+pub fn Kernel.sub(mut k: Kernel, a: V, b: V) -> V { k.arithmetic("sub", a, b, OP_F_SUB, OP_I_SUB) }
+
+pub fn Kernel.mul(mut k: Kernel, a: V, b: V) -> V { k.arithmetic("mul", a, b, OP_F_MUL, OP_I_MUL) }
+
+pub fn Kernel.div(mut k: Kernel, a: V, b: V) -> V {
+    if a.t.is_float() {
+        k.div_f32(a, b)
+    } else {
+        k.arithmetic("div", a, b, 0, if a.t.is_signed() { OP_S_DIV } else { OP_U_DIV })
+    }
+}
+
+pub fn Kernel.rem(mut k: Kernel, a: V, b: V) -> V {
+    if a.t.is_float() {
+        k.bad("rem of ${a.t.name()}")
+        return a
+    }
+    k.arithmetic("rem", a, b, 0, if a.t.is_signed() { OP_S_REM } else { OP_U_MOD })
+}
+
+pub fn Kernel.neg(mut k: Kernel, a: V) -> V {
+    k.expect_type("neg", a, !(a.t.num is .Bool))
+    k.emit_chunks(a.t, if a.t.is_float() { OP_F_NEGATE } else { OP_S_NEGATE }, 0, [a])
+}
+
+pub fn Kernel.abs(mut k: Kernel, a: V) -> V {
+    k.expect_type("abs", a, a.t.is_float() || a.t.is_signed())
+    k.emit_chunks(a.t, OP_EXT_INST, if a.t.is_float() { F_ABS } else { S_ABS }, [a])
+}
+
+priv fn Kernel.minimum_or_maximum(
+    mut k: Kernel,
+    what: str,
+    a: V,
+    b: V,
+    float: u32,
+    signed: u32,
+    unsigned: u32,
+) -> V {
+    k.expect_same_type(what, a, b)
+    k.expect_type(what, a, !(a.t.num is .Bool))
+    k.emit_chunks(
+        a.t,
+        OP_EXT_INST,
+        if a.t.is_float() {
+            float
+        } else if a.t.is_signed() {
+            signed
+        } else {
+            unsigned
+        },
+        [a, b],
+    )
+}
+
+pub fn Kernel.min(mut k: Kernel, a: V, b: V) -> V {
+    k.minimum_or_maximum("min", a, b, F_MIN, S_MIN, U_MIN)
+}
+
+pub fn Kernel.max(mut k: Kernel, a: V, b: V) -> V {
+    k.minimum_or_maximum("max", a, b, F_MAX, S_MAX, U_MAX)
+}
+
+pub fn Kernel.plus(mut k: Kernel, a: V, n: i32) -> V {
+    if n == 0 { a } else { k.add(a, k.whole(a.t, n)) }
+}
+
+pub fn Kernel.times(mut k: Kernel, a: V, n: i32) -> V {
+    if n == 1 { a } else { k.mul(a, k.whole(a.t, n)) }
+}
+
+pub fn Kernel.fma(mut k: Kernel, a: V, b: V, c: V) -> V {
+    k.expect_same_type("fma", a, b)
+    k.expect_same_type("fma", a, c)
+    k.expect_type("fma", a, a.t.is_float())
+    if k.can.fused {
+        k.need_capability(CAP_FMA)
+        k.emit_chunks(a.t, OP_FMA_KHR, 0, [a, b, c])
+    } else {
+        k.emit_chunks(a.t, OP_EXT_INST, F_FMA, [a, b, c], true)
+    }
+}
+
+fn Kernel.glsl(mut k: Kernel, t: Type, number: u32, from: [V]) -> V {
+    k.emit_chunks(t, OP_EXT_INST, number, from)
+}
+
+fn Kernel.own_div(mut k: Kernel, a: V, b: V) -> V {
+    k.expect_same_type("div", a, b)
+    k.expect_type("div", a, a.t.is_float())
+    k.emit_chunks(a.t, OP_F_DIV, 0, [a, b])
+}
+
+fn Kernel.own_exp2(mut k: Kernel, a: V) -> V { k.glsl(a.t, F_EXP2, [a]) }
+
+fn Kernel.own_sqrt(mut k: Kernel, a: V) -> V { k.glsl(a.t, F_SQRT, [a]) }
+
+fn Kernel.own_rsqrt(mut k: Kernel, a: V) -> V { k.glsl(a.t, F_INVERSE_SQRT, [a]) }
+
+fn Kernel.ldexp(mut k: Kernel, a: V, by: V) -> V { k.glsl(a.t, F_LDEXP, [a, by]) }
+
+fn Kernel.floor(mut k: Kernel, a: V) -> V {
+    k.expect_type("floor", a, a.t.is_float())
+    k.glsl(a.t, F_FLOOR, [a])
+}
+
+fn Kernel.ceil(mut k: Kernel, a: V) -> V {
+    k.expect_type("ceil", a, a.t.is_float())
+    k.glsl(a.t, F_CEIL, [a])
+}
+
+fn Kernel.round(mut k: Kernel, a: V) -> V {
+    k.expect_type("round", a, a.t.is_float())
+    k.glsl(a.t, F_ROUND_EVEN, [a])
+}
+
+priv fn Kernel.bitwise(mut k: Kernel, what: str, a: V, b: V, op: u32) -> V {
+    k.expect_same_type(what, a, b)
+    k.expect_type(what, a, a.t.is_int())
+    k.emit_chunks(a.t, op, 0, [a, b])
+}
+
+pub fn Kernel.and(mut k: Kernel, a: V, b: V) -> V { k.bitwise("and", a, b, OP_BIT_AND) }
+
+pub fn Kernel.or(mut k: Kernel, a: V, b: V) -> V { k.bitwise("or", a, b, OP_BIT_OR) }
+
+pub fn Kernel.xor(mut k: Kernel, a: V, b: V) -> V { k.bitwise("xor", a, b, OP_BIT_XOR) }
+
+pub fn Kernel.not(mut k: Kernel, a: V) -> V {
+    k.expect_type("not", a, a.t.is_int())
+    k.emit_chunks(a.t, OP_BIT_NOT, 0, [a])
+}
+
+pub fn Kernel.shl(mut k: Kernel, a: V, b: V) -> V { k.bitwise("shl", a, b, OP_SHIFT_LEFT) }
+
+pub fn Kernel.shr(mut k: Kernel, a: V, b: V) -> V {
+    k.bitwise("shr", a, b, if a.t.is_signed() { OP_SHIFT_RIGHT_SIGNED } else { OP_SHIFT_RIGHT })
+}
+
+pub fn Kernel.field(mut k: Kernel, a: V, from: u32, count: u32) -> V {
+    if !(a.t == I32 || a.t == U32) || from + count > 32 {
+        k.bad("field ${from}, ${count} of ${a.t.name()}")
+    }
+    let v = k.same_bits(I32, a)
+    let (f, n) = (k.u(from).ids[0], k.u(count).ids[0])
+    scalar(k.emit(I32, OP_FIELD_SIGNED, [v.ids[0], f, n]), I32)
+}
+
+priv fn Kernel.compare(
+    mut k: Kernel,
+    what: str,
+    a: V,
+    b: V,
+    float: u32,
+    signed: u32,
+    unsigned: u32,
+) -> V {
+    k.expect_same_type(what, a, b)
+    k.expect_type(what, a, !(a.t.num is .Bool))
+    k.emit_chunks(
+        BOOL.by(a.t.n),
+        if a.t.is_float() {
+            float
+        } else if a.t.is_signed() {
+            signed
+        } else {
+            unsigned
+        },
+        0,
+        [a, b],
+    )
+}
+
+pub fn Kernel.eq(mut k: Kernel, a: V, b: V) -> V {
+    k.compare("eq", a, b, OP_F_EQUAL, OP_I_EQUAL, OP_I_EQUAL)
+}
+
+pub fn Kernel.ne(mut k: Kernel, a: V, b: V) -> V {
+    k.compare("ne", a, b, OP_F_NOT_EQUAL, OP_I_NOT_EQUAL, OP_I_NOT_EQUAL)
+}
+
+pub fn Kernel.lt(mut k: Kernel, a: V, b: V) -> V {
+    k.compare("lt", a, b, OP_F_LESS, OP_S_LESS, OP_U_LESS)
+}
+
+pub fn Kernel.le(mut k: Kernel, a: V, b: V) -> V {
+    k.compare("le", a, b, OP_F_LESS_EQUAL, OP_S_LESS_EQUAL, OP_U_LESS_EQUAL)
+}
+
+pub fn Kernel.gt(mut k: Kernel, a: V, b: V) -> V {
+    k.compare("gt", a, b, OP_F_GREATER, OP_S_GREATER, OP_U_GREATER)
+}
+
+pub fn Kernel.ge(mut k: Kernel, a: V, b: V) -> V {
+    k.compare("ge", a, b, OP_F_GREATER_EQUAL, OP_S_GREATER_EQUAL, OP_U_GREATER_EQUAL)
+}
+
+priv fn Kernel.logical(mut k: Kernel, what: str, a: V, b: V, op: u32) -> V {
+    k.expect_same_type(what, a, b)
+    if !(a.t.num is .Bool) { k.bad("${what} of ${a.t.name()}") }
+    k.emit_chunks(a.t, op, 0, [a, b])
+}
+
+pub fn Kernel.both(mut k: Kernel, a: V, b: V) -> V { k.logical("both", a, b, OP_LOGICAL_AND) }
+
+pub fn Kernel.either(mut k: Kernel, a: V, b: V) -> V { k.logical("either", a, b, OP_LOGICAL_OR) }
+
+pub fn Kernel.isnt(mut k: Kernel, a: V) -> V {
+    if !(a.t.num is .Bool) { k.bad("isnt of ${a.t.name()}") }
+    k.emit_chunks(a.t, OP_LOGICAL_NOT, 0, [a])
+}
+
+pub fn Kernel.pick(mut k: Kernel, q: V, a: V, b: V) -> V {
+    k.expect_same_type("pick", a, b)
+    if !(q.t.num is .Bool) || (q.t.n != 1 && q.t.n != a.t.n) {
+        k.bad("pick by ${q.t.name()} of ${a.t.name()}")
+    }
+    let all = if q.t.n == a.t.n { q } else { k.fill(BOOL.by(a.t.n), q) }
+    k.emit_chunks(a.t, OP_SELECT, 0, [all, a, b])
+}

@@ -1,0 +1,158 @@
+namespace witness.sound.opus.silk
+
+const EIGHT_EQUAL_SHARES: [u8; 8] = [224, 192, 160, 128, 96, 64, 32, 0]
+const RESIDUAL_EXTENSION: [u8; 7] = [100, 40, 16, 7, 3, 1, 0]
+
+@derive(Copy)
+enum Coding { Independent, IndependentAfterMidOnly, FromBlockBefore }
+
+struct Indices {
+    signal: i32,
+    offset: i32,
+    gains: [i32; 4],
+    spectrum: [i32; 17],
+    interpolation: i32,
+    lag: i32,
+    contour: u64,
+    tap_book: u64,
+    taps: [u64; 4],
+    scale: u64,
+    seed: i32,
+}
+
+fn Indices.new() -> Indices {
+    Indices {
+        signal: SILENT,
+        offset: 0,
+        gains: [0; 4],
+        spectrum: [0; 17],
+        interpolation: 0,
+        lag: 0,
+        contour: 0,
+        tap_book: 0,
+        taps: [0; 4],
+        scale: 0,
+        seed: 0,
+    }
+}
+
+fn Channel.read_indices(
+    mut c: Channel,
+    mut r: witness.sound.opus.range.Range,
+    has_speech: bool,
+    coding: Coding,
+) {
+    let signal_and_offset = if has_speech {
+        r.read_symbol([232u8, 158, 10, 0][0..]).to_i32() + 2
+    } else {
+        r.read_symbol([230u8, 0][0..]).to_i32()
+    }
+    c.indices.signal = signal_and_offset >> 1
+    c.indices.offset = signal_and_offset & 1
+    c.read_gain_indices(mut r, coding)
+    c.read_spectrum_indices(mut r)
+    if c.indices.signal == VOICED {
+        c.read_lag_index(mut r, coding)
+        c.read_contour_index(mut r)
+        c.read_tap_indices(mut r)
+        c.indices.scale = if coding is .Independent {
+            r.read_symbol([128u8, 64, 0][0..])
+        } else {
+            0
+        }
+    }
+    c.signal_before = c.indices.signal
+    c.indices.seed = r.read_symbol([192u8, 128, 64, 0][0..]).to_i32()
+}
+
+fn Channel.read_gain_indices(
+    mut c: Channel,
+    mut r: witness.sound.opus.range.Range,
+    coding: Coding,
+) {
+    let row = 8 * c.indices.signal.to_u64()
+    for i in 0..c.quarters {
+        c.indices.gains[i] = if i > 0 || coding is .FromBlockBefore {
+            r.read_symbol(witness.sound.opus.tables.GAIN_CHANGE[0..]).to_i32()
+        } else {
+            let high = r.read_symbol(witness.sound.opus.tables.GAIN_HIGH[row..row + 8]).to_i32()
+            8 * high + r.read_symbol(EIGHT_EQUAL_SHARES[0..]).to_i32()
+        }
+    }
+}
+
+fn Channel.read_spectrum_indices(mut c: Channel, mut r: witness.sound.opus.range.Range) {
+    let row = if c.indices.signal == VOICED { 32 } else { 0 }
+    let entry = r.read_symbol(
+        if c.is_wide() {
+            witness.sound.opus.tables.SPECTRUM_ENTRY_WIDE[row..row + 32]
+        } else {
+            witness.sound.opus.tables.SPECTRUM_ENTRY_NARROW[row..row + 32]
+        },
+    )
+    c.indices.spectrum[0] = entry.to_i32()
+    for i in 0..c.order {
+        let book = 9 * residual_coding(c.is_wide(), entry, i).book
+        let residual = r.read_symbol(
+            if c.is_wide() {
+                witness.sound.opus.tables.SPECTRUM_RESIDUAL_WIDE[book..book + 9]
+            } else {
+                witness.sound.opus.tables.SPECTRUM_RESIDUAL_NARROW[book..book + 9]
+            },
+        ).to_i32()
+        if residual == 0 {
+            residual -= r.read_symbol(RESIDUAL_EXTENSION[0..]).to_i32()
+        } else if residual == 8 {
+            residual += r.read_symbol(RESIDUAL_EXTENSION[0..]).to_i32()
+        }
+        c.indices.spectrum[i + 1] = residual - 4
+    }
+    c.indices.interpolation = if c.quarters == 4 {
+        r.read_symbol([243u8, 221, 192, 181, 0][0..]).to_i32()
+    } else {
+        NO_INTERPOLATION
+    }
+}
+
+fn Channel.read_lag_index(mut c: Channel, mut r: witness.sound.opus.range.Range, coding: Coding) {
+    let change = if coding is .FromBlockBefore && c.signal_before == VOICED {
+        r.read_symbol(witness.sound.opus.tables.LAG_CHANGE[0..]).to_i32()
+    } else {
+        0
+    }
+    if change > 0 {
+        c.indices.lag = c.lag_index_before + change - 9
+    } else {
+        let high =
+            r.read_symbol(witness.sound.opus.tables.LAG_HIGH[0..]).to_i32() * (c.khz / 2).to_i32()
+        let low = if c.khz == 16 {
+            r.read_symbol(EIGHT_EQUAL_SHARES[0..])
+        } else if c.khz == 12 {
+            r.read_symbol([213u8, 171, 128, 85, 43, 0][0..])
+        } else {
+            r.read_symbol([192u8, 128, 64, 0][0..])
+        }
+        c.indices.lag = high + low.to_i32()
+    }
+    c.lag_index_before = c.indices.lag
+}
+
+fn Channel.read_contour_index(mut c: Channel, mut r: witness.sound.opus.range.Range) {
+    c.indices.contour = r.read_symbol(match (c.khz == 8, c.quarters == 4) {
+        (true, true) => witness.sound.opus.tables.LAG_CONTOUR_8K[0..],
+        (true, false) => witness.sound.opus.tables.LAG_CONTOUR_SHORT_8K[0..],
+        (false, true) => witness.sound.opus.tables.LAG_CONTOUR[0..],
+        (false, false) => witness.sound.opus.tables.LAG_CONTOUR_SHORT[0..],
+    })
+}
+
+fn Channel.read_tap_indices(mut c: Channel, mut r: witness.sound.opus.range.Range) {
+    c.indices.tap_book = r.read_symbol(witness.sound.opus.tables.TAP_BOOK[0..])
+    for i in 0..c.quarters {
+        c.indices.taps[i] = r.read_symbol(match c.indices.tap_book {
+            0 => witness.sound.opus.tables.TAP_ENTRY_0[0..],
+            1 => witness.sound.opus.tables.TAP_ENTRY_1[0..],
+            _ => witness.sound.opus.tables.TAP_ENTRY_2[0..],
+        })
+    }
+}

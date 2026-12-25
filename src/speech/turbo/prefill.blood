@@ -1,0 +1,221 @@
+namespace witness.speech.turbo.t3
+
+priv const NONE: i32 = -2
+priv const VOICE: i32 = -1
+
+@derive(Copy)
+struct Seat { line: u64, row: u64 }
+
+struct Batch { ids: Vec<i32>, row_and_position: Vec<i32>, text: Vec<i32>, last: Vec<u64> }
+
+fn Batch.add(mut b: Batch, id: i32, row: i32, pos: u64) -> () {
+    b.ids.push(id)
+    b.row_and_position.push(row)
+    b.row_and_position.push(pos.to_i32())
+}
+
+fn Batch.fill(mut b: Batch) -> () {
+    while b.ids.len() % 16 != 0 { b.add(0, NONE, 0) }
+}
+
+priv fn batch(j: Job, voice: Option<Voice>, lines: Vec<Line>, seats: Vec<Seat>) -> Batch {
+    let b = Batch { ids: [], row_and_position: [], text: [], last: [] }
+    if voice is .Some(v) {
+        b.add(-1, VOICE, 0)
+        for i in 0..v.prompt.len() { b.add(v.prompt[i], VOICE, i + 1) }
+        b.fill()
+    }
+    for s in seats {
+        let ids: view Vec<i32> = lines[s.line].ids
+        for i in 0..ids.len() {
+            b.text.push(ids[i])
+            b.add(-1 - b.text.len().to_i32(), s.row.to_i32(), j.prefix + i)
+        }
+        b.last.push(b.ids.len())
+        b.add(START, s.row.to_i32(), j.prefix + ids.len())
+        b.fill()
+    }
+    b
+}
+
+priv const SHORT_PREFILL: u64 = 1024
+priv const TOKENS_A_BUFFER: u64 = 16384
+
+priv fn embed(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    words: witness.pack.Pack,
+    j: Job,
+    voice: Option<Voice>,
+    b: Batch,
+) -> ()
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let dim = j.size.dim
+    let rows: Vec<f32> = Vec.filled(b.text.len() * dim, 0.0)
+    for i in 0..b.text.len() {
+        words.read_row_f32(
+            mut rows.items.slice_mut(i * dim, (i + 1) * dim), "t3.text_emb", b.text[i].to_u64()
+        )?
+    }
+    gpu.upload_i32(j.ids, b.ids.view_of())?
+    gpu.upload_i32(j.row_and_position, b.row_and_position.view_of())?
+    gpu.upload_f32(j.given_rows.add(dim * 4), rows.view_of())?
+    pack.wait_through(gpu, "t3.speaker_bias")?
+    if voice is .Some(v) {
+        gpu.upload_f32(j.speaker, v.speaker.view_of())?
+        gpu.launch_grid(
+            t.speaker,
+            dim / 128,
+            1,
+            128,
+            pointers([j.given_rows, j.speaker, t.speaker_w, t.speaker_bias]),
+        )?
+    }
+    gpu.launch_grid(
+        t.embed,
+        b.ids.len(),
+        1,
+        256,
+        pointers([j.x, j.ids, j.row_and_position, j.given_rows, t.speech_emb, t.positions]),
+    )?
+}
+
+priv fn prefill(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    words: witness.pack.Pack,
+    j: Job,
+    voice: Option<Voice>,
+    lines: Vec<Line>,
+    seats: Vec<Seat>,
+    b: Batch,
+) -> ()
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let n = b.ids.len()
+    if n > SHORT_PREFILL { gpu.pace(TOKENS_A_BUFFER / n) }
+    defer { gpu.pace(0) }
+    let blocks = n / 16
+    if n > j.most_tokens { fail fault("${n} tokens in a prefill for ${j.most_tokens}") }
+    let list: Vec<i32> = [i.to_i32() for i in 0..blocks]
+    for end in b.last {
+        if list.len() == blocks || list[list.len() - 1] != (end / 16).to_i32() {
+            list.push((end / 16).to_i32())
+        }
+    }
+    gpu.upload_i32(j.list, list.view_of())?
+    embed(gpu, t, pack, words, j, voice, b)?
+    let longest: u64 = 0
+    for s in seats { longest = std.num.max(longest, j.prefix + lines[s.line].ids.len() + 1) }
+    let wide = std.num.max(longest, j.prefix) <= 960
+    let some = list.len() - blocks
+    for i in 0..j.size.layers {
+        pack.wait_through(gpu, "t3.layer.${i}")?
+        if voice is .Some(_) { cut_layer(gpu, t, j, i)? }
+        prefill_layer(gpu, t, j, i, blocks, some, wide)?
+    }
+    gpu.checkpoint()?
+}
+
+priv fn prefill_layer(
+    gpu: witness.device.Device,
+    t: T3,
+    j: Job,
+    i: u64,
+    blocks: u64,
+    some: u64,
+    wide: bool,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let w = t.layers[i]
+    let dim = j.size.dim
+    gpu.launch_grid(
+        t.norm, 2 * blocks, 1, 256, pointers([j.normed, j.x, w, j.list, j.prefill_live])
+    )?
+    let a = pointers([
+        w,
+        j.normed,
+        j.q,
+        j.layer_voice(i),
+        j.layer_kv(i),
+        j.row_and_position,
+        j.list,
+        j.prefill_live,
+    ])
+    cache(mut a, j)
+    a.int(j.rows)
+    gpu.launch_grid(t.qkv, blocks, 3 * j.size.heads() / 4, 128, a)?
+    let last = i + 1 == j.size.layers
+    if last && some == 0 { return () }
+    let on = if last { j.list.add(blocks * 4) } else { j.list }
+    let count = if last { some } else { blocks }
+    a = pointers([j.a, j.q, j.layer_voice(i), j.layer_kv(i), j.row_and_position, on])
+    cache(mut a, j)
+    gpu.launch_grid(
+        if wide { t.attention16 } else { t.attention8 },
+        if wide { count } else { 2 * count },
+        j.size.heads(),
+        256,
+        a,
+    )?
+    gpu.launch_grid(t.out, count, dim / 256, 128, pointers([w, j.a, j.x, on]))?
+    gpu.launch_grid(
+        t.norm, 2 * count, 1, 256, pointers([j.normed, j.x, w.add(8 * dim), on, j.prefill_live])
+    )?
+    gpu.launch_grid(t.up, count, dim / 128, 128, pointers([w, j.normed, j.h, on]))?
+    gpu.launch_grid(t.down, count, dim / 256, 128, pointers([w, j.h, j.x, on]))?
+}
+
+priv fn cut_matrix(
+    gpu: witness.device.Device,
+    c: CutKernels,
+    from: witness.device.DevPtr,
+    to: witness.device.DevPtr,
+    outputs: u64,
+    inputs: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = pointers([from, to])
+    a.int(inputs)
+    gpu.launch_grid(c.cut, outputs / 32, inputs / 256, 128, a)?
+}
+
+priv fn cut_layer(gpu: witness.device.Device, t: T3, j: Job, i: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let .Some(c) = t.cut else { return () }
+    let d = j.size.dim
+    let (from, to) = (t.layers[i].add(64 * d), j.cut.add(i * j.size.cut_layer()))
+    let done = 0u64
+    for (outputs, inputs) in [(3 * d, d), (d, d), (4 * d, d), (d, 4 * d)] {
+        cut_matrix(
+            gpu, c, from.add(done * d * d * 4), to.add(done * cut_bytes(d, d)), outputs, inputs
+        )?
+        done = done + outputs * inputs / (d * d)
+    }
+}
+
+priv fn cut_head(gpu: witness.device.Device, t: T3, j: Job) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let .Some(c) = t.cut else { return () }
+    cut_matrix(
+        gpu,
+        c,
+        t.tail.add((2 * j.size.dim + LOGITS) * 4),
+        j.cut.add(j.size.layers * j.size.cut_layer()),
+        LOGITS,
+        j.size.dim,
+    )?
+}

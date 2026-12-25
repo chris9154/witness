@@ -1,0 +1,49 @@
+namespace witness.kernels
+
+pub fn t3_begin_kernel(name: str, can: Can, weight: Type) -> Option<Program> {
+    match name {
+        "begin" => .Some(t3b_begin(can, name, weight)),
+        "cond_small" => .Some(t3b_cond_small(can, name, weight)),
+        "cond_embed" => .Some(t3b_cond_embed(can, name, weight)),
+        "cond_norm" => .Some(t3b_cond_norm(can, name, weight)),
+        "cond_linear" => .Some(t3b_cond_linear(can, name, weight)),
+        "cond_attention" => .Some(t3b_cond_attention(can, name)),
+        "pre_embed" => .Some(t3b_embed(can, name, weight)),
+        "pre_norm" => .Some(t3b_norm(can, name, weight)),
+        "pre_qkv" => .Some(t3b_qkv(can, name, weight)),
+        "pre_attention" => .Some(t3b_pre_attention(can, name)),
+        "pre_out" => .Some(t3b_add(can, name, weight, 1024, 64, T3_NORMS + T3_QKV)),
+        "pre_down" => .Some(t3b_add(
+            can,
+            name,
+            weight,
+            4096,
+            128,
+            T3_NORMS + T3_QKV + T3_OUT + T3_GATE_UP,
+        )),
+        "pre_gate_up" => .Some(t3b_gate_up(can, name, weight)),
+        "pre_head" => .Some(t3b_head(can, name, weight, false)),
+        "draft_pre_head" => .Some(t3b_head(can, name, weight, true)),
+        "restore" => .Some(t3b_restore(can, name, F32)),
+        "restore_half" => .Some(t3b_restore(can, name, F16)),
+        "halve" => .Some(t3b_halve(can, name)),
+        _ => .None,
+    }
+}
+
+pub fn t3_all(name: str, can: Can, threads: u32, weights: Weights) -> Option<Program> {
+    match t3_begin_kernel(name, can, if weights is .Halves { F16 } else { F32 }) {
+        .Some(p) => .Some(p),
+        .None => t3_kernel(name, can, threads, weights),
+    }
+}
+
+pub fn t3_begin_many_kernel(name: str, can: Can, form: T3mForm) -> Option<Program> {
+    match name {
+        "batch_pre_embed" => .Some(t3b_many_embed(can, name, form)),
+        "batch_pre_qkv" => .Some(t3b_many_qkv(can, name, form)),
+        "batch_pre_attention" => .Some(t3b_many_attention(can, name, form)),
+        "batch_pre_head" => .Some(t3b_many_head(can, name, form)),
+        _ => .None,
+    }
+}

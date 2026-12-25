@@ -1,0 +1,201 @@
+namespace witness.metal
+
+priv const READ_WRITE: u64 = 3
+priv const COMPLETED: u64 = 4
+priv const FAILED: u64 = 5
+const UNDER_WAY: u64 = 60
+const MOST_LANES: u64 = 16
+priv const MOST_ARGUMENTS: u64 = 512
+priv const PATIENCE_MS: u64 = 60000
+const PAUSE_US: u64 = 50
+
+fn Gpu.usable(g: Gpu) -> () fails { witness.device.Error } {
+    if g.lost.load(std.sync.Ordering.Acquire) { fail gave_up("it failed at earlier work") }
+}
+
+priv fn Gpu.command_buffer(g: Gpu) -> u64
+    needs { Lib, witness.os.Libc }
+    fails { witness.device.Error }
+{
+    let open = get(g.buffer)
+    if open != 0 { return open }
+    g.wait_for(g.under_way[get(g.next) % UNDER_WAY])?
+    let made = g.api.just(g.api.just(g.queue, g.api.buffer), g.api.retain)
+    if made == 0 { fail failed("commandBuffer", "Metal makes no command buffer") }
+    put(g.buffer, made)
+    made
+}
+
+priv fn Gpu.compute_encoder(g: Gpu) -> u64
+    needs { Lib, witness.os.Libc }
+    fails { witness.device.Error }
+{
+    let open = get(g.encoder)
+    if open != 0 { return open }
+    let made = g.api.just(g.api.just(g.command_buffer()?, g.api.encoder), g.api.retain)
+    if made == 0 { fail failed("computeCommandEncoder", "Metal makes no encoder") }
+    let _ = Lib.send(g.api.send, made, g.api.use_buffer, g.store, READ_WRITE, 0, 0)
+    g.show_tables(made)
+    put(g.encoder, made)
+    made
+}
+
+priv fn Gpu.close_encoder(g: Gpu) -> () needs { Lib } {
+    let e = g.encoder.swap(0, std.sync.Ordering.AcqRel)
+    if e == 0 { return () }
+    let _ = g.api.just(e, g.api.done)
+    g.api.free(e)
+}
+
+priv fn Gpu.submit(g: Gpu) -> () needs { Lib } {
+    g.close_encoder()
+    let b = g.buffer.swap(0, std.sync.Ordering.AcqRel)
+    if b == 0 { return () }
+    put(g.count, 0)
+    let _ = g.api.just(b, g.api.commit)
+    put(g.under_way[g.next.fetch_add(1, std.sync.Ordering.AcqRel) % UNDER_WAY], b)
+}
+
+fn Gpu.forget(g: Gpu) -> () needs { Lib } {
+    g.close_encoder()
+    g.api.free(g.buffer.swap(0, std.sync.Ordering.AcqRel))
+    put(g.count, 0)
+}
+
+pub fn Gpu.pace(g: Gpu, launches: u64) -> () { put(g.full, std.num.max(launches / get(g.slow), 1)) }
+
+pub fn Gpu.slower(g: Gpu, times: u64) -> () {
+    put(g.slow, std.num.max(times, 1))
+    g.pace(MOST_LAUNCHES)
+}
+
+priv fn Gpu.wait_for(g: Gpu, slot: std.sync.Atomic<u64>) -> ()
+    needs { Lib, witness.os.Libc }
+    fails { witness.device.Error }
+{
+    let b = slot.swap(0, std.sync.Ordering.AcqRel)
+    if b == 0 { return () }
+    defer g.api.free(b)
+    let _ = g.api.just(b, g.api.wait)
+    if g.api.just(b, g.api.status) != COMPLETED {
+        g.lost.store(true, std.sync.Ordering.Release)
+        fail gave_up(g.api.why(g.api.just(b, g.api.error)))
+    }
+}
+
+pub fn Gpu.sync(g: Gpu) -> () needs { Lib, witness.os.Libc } fails { witness.device.Error } {
+    let pool = g.api.pool()
+    defer g.api.drain(pool)
+    g.submit()
+    let from = get(g.next)
+    for i in 0..UNDER_WAY { g.wait_for(g.under_way[(from + i) % UNDER_WAY])? }
+}
+
+pub fn Gpu.tick(g: Gpu) -> u64 needs { Lib } {
+    let pool = g.api.pool()
+    defer g.api.drain(pool)
+    g.submit()
+    get(g.next)
+}
+
+priv fn Gpu.oldest(g: Gpu) -> u64 { get(g.next).saturating_sub(UNDER_WAY) }
+
+pub fn Gpu.wait_tick(g: Gpu, tick: u64) -> ()
+    needs { Lib, witness.os.Libc }
+    fails { witness.device.Error }
+{
+    let pool = g.api.pool()
+    defer g.api.drain(pool)
+    for i in g.oldest()..std.num.min(tick, get(g.next)) { g.wait_for(g.under_way[i % UNDER_WAY])? }
+}
+
+pub fn Gpu.ticks_done(g: Gpu) -> u64 needs { Lib } {
+    for i in g.oldest()..get(g.next) {
+        let b = get(g.under_way[i % UNDER_WAY])
+        if b == 0 { continue }
+        let status = g.api.just(b, g.api.status)
+        if status != COMPLETED && status != FAILED { return i }
+    }
+    get(g.next)
+}
+
+pub fn Gpu.lane(g: Gpu) -> u64 { g.lanes.fetch_add(1, std.sync.Ordering.AcqRel) % MOST_LANES }
+
+pub fn Gpu.flag(g: Gpu, lane: u64) -> () needs { Lib } { put(g.flags[lane], g.tick()) }
+
+pub fn Gpu.ended(g: Gpu, lane: u64) -> bool
+    needs { Lib, witness.os.Libc }
+    fails { witness.device.Error }
+{
+    let flag = get(g.flags[lane])
+    if g.ticks_done() < flag { return false }
+    g.wait_tick(flag)?
+    true
+}
+
+pub fn Gpu.pause(g: Gpu, since: u64) -> ()
+    needs { witness.os.Machine }
+    fails { witness.device.Error }
+{
+    witness.device.go_on(g.held)?
+    if g.patience.waited(since) > PATIENCE_MS {
+        fail failed("a wait", "the GPU has finished nothing for a minute")
+    }
+    witness.os.Machine.sleep_us(PAUSE_US)
+}
+
+pub fn Gpu.launch(
+    g: Gpu,
+    f: witness.device.Function,
+    groups: witness.device.Dim3,
+    group_size: witness.device.Dim3,
+    shared: u64,
+    args: [u8],
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.usable()?
+    witness.device.go_on(g.held)?
+    let pool = g.api.pool()
+    defer g.api.drain(pool)
+    let threads = group_size.x.to_u64() * group_size.y.to_u64() * group_size.z.to_u64()
+    let pipeline = if f.raw == SIZED { g.of_size(threads)? } else { f.raw }
+    let most = g.api.just(pipeline, g.api.threads)
+    if threads > most {
+        fail unfit(
+            "",
+            "one of them needs groups of ${threads} threads, and this chip has room for ${most}",
+        )
+    }
+    if args.len() > MOST_ARGUMENTS {
+        fail failed("a launch", "more than ${MOST_ARGUMENTS} bytes of arguments")
+    }
+    let whole: [u8; 512] = [0; 512]
+    let _ = std.slice.copy_from(mut whole, args)
+    let bytes = (args.len() + 7) / 8 * 8
+    let e = g.compute_encoder()?
+    let _ = Lib.send(g.api.send, e, g.api.pipeline, pipeline, 0, 0, 0)
+    let _ = Lib.send_bytes(g.api.send, e, g.api.bytes, whole[0..bytes], bytes, 0)
+    if shared > 0 { let _ = Lib.send(g.api.send, e, g.api.shared, shared, 0, 0, 0) }
+    let n: [u64; 3] = [groups.x.to_u64(), groups.y.to_u64(), groups.z.to_u64()]
+    let s: [u64; 3] = [group_size.x.to_u64(), group_size.y.to_u64(), group_size.z.to_u64()]
+    let _ = Lib.send_sizes(g.api.send, e, g.api.dispatch, n, s)
+    if g.count.fetch_add(1, std.sync.Ordering.AcqRel) + 1 >= get(g.full) { g.submit() }
+}
+
+pub fn Gpu.zero(g: Gpu, to: witness.device.DevPtr, bytes: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if bytes == 0 { return () }
+    g.usable()?
+    let from = g.offset_of(to, bytes)?
+    let pool = g.api.pool()
+    defer g.api.drain(pool)
+    g.close_encoder()
+    let e = g.api.just(g.command_buffer()?, g.api.blit)
+    if e == 0 { fail failed("blitCommandEncoder", "Metal makes no encoder") }
+    let _ = Lib.send(g.api.send, e, g.api.fill, g.store, from, bytes, 0)
+    let _ = g.api.just(e, g.api.done)
+}

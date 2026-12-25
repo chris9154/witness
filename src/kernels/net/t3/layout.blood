@@ -1,0 +1,119 @@
+namespace witness.kernels
+
+@derive(Copy, Eq)
+pub enum Weights { Words, Halves, Floats }
+
+fn Weights.plain(w: Weights) -> Type {
+    if w is .Halves { F16 } else { F32 }
+}
+
+fn Weights.kept(w: Weights, can: Can) -> Type {
+    if w is .Halves && can.float16 { F16 } else { F32 }
+}
+
+const T3_DIM: i32 = 1024
+const T3_VOCAB: i32 = 8194
+const T3_LAYERS: i32 = 30
+const T3_HEADS: i32 = 16
+const T3_MAXPOS: i32 = 1536
+const T3_EOS: i32 = 6562
+const T3_SCALE: f32 = 0.35355338454246520996
+const T3_STOPPED: i32 = 32
+const T3_NEXT_STEP: i32 = 64
+const T3_CLOSE: i32 = 96
+const T3_HAS_ENDED: i32 = 1
+const T3_HAS_FAILED: i32 = 2
+const T3_MOST_CLOSE: i32 = 31
+
+const T3_NORMS: i32 = 2048
+
+const T3_QKV: i32 = 3145728
+const T3_OUT: i32 = 1048576
+const T3_GATE_UP: i32 = 8388608
+const T3_LAYER: i32 = 16779264
+
+const T3_PLAIN: u64 = 8192
+
+const T3_PLAIN_HEAD: u64 = 12288
+priv const T3_WORDS_LAYER: i32 = 25698304
+const T3_SCALES: u64 = 262144
+const T3_SCALES_HEAD: u64 = 131072
+
+@derive(Copy)
+struct T3 {
+    w: Ptr,
+    speech_emb: Ptr,
+    speech_pos: Ptr,
+    kv: Ptr,
+    x: Ptr,
+    att: Ptr,
+    hidden: Ptr,
+    rope: Ptr,
+    z: Ptr,
+    seen: Ptr,
+    tokens: Ptr,
+    state: Ptr,
+    kept_logits: Ptr,
+    seed: V,
+    cap: V,
+    prompt: V,
+    cfg: V,
+    penalty: V,
+    per_penalty: V,
+    per_temperature: V,
+    min_p: V,
+    tail: V,
+    ranked: Ptr,
+    step: V,
+}
+
+fn t3_job(mut k: Kernel, w: Weights, tells: bool = false) -> T3 {
+    let c = t3_context(mut k, w, tells)
+    let stopped = k.at(c.state, k.i(T3_STOPPED))
+    k.leave_if(k.ne(stopped, k.i(0)))
+    c
+}
+
+fn t3_context(mut k: Kernel, w: Weights, tells: bool) -> T3 {
+    let t = w.plain()
+    T3 {
+        w: k.table(t),
+        speech_emb: k.table(t),
+        speech_pos: k.table(t),
+        kv: k.arg(F32),
+        x: k.arg(F32),
+        att: k.arg(F32),
+        hidden: k.arg(F32),
+        rope: k.table(F32),
+        z: k.arg(F32),
+        seen: k.arg(I32),
+        tokens: k.arg(I32),
+        state: t3_state(mut k, tells),
+        kept_logits: k.arg(F32),
+        seed: k.arg_u64(),
+        cap: k.arg_i32(),
+        prompt: k.arg_i32(),
+        cfg: k.arg_f32(),
+        penalty: k.arg_f32(),
+        per_penalty: k.arg_f32(),
+        per_temperature: k.arg_f32(),
+        min_p: k.arg_f32(),
+        tail: k.arg_f32(),
+        ranked: k.arg(I32),
+        step: k.arg_i32(),
+    }
+}
+
+priv fn t3_state(mut k: Kernel, tells: bool) -> Ptr {
+    let p = k.arg(I32)
+    if tells { k.seen_by_all(p) } else { p }
+}
+
+fn t3_layer(mut k: Kernel, c: T3, w: Weights, i: V) -> Ptr {
+    if w is .Words {
+        let b = k.skip(k.seen_as(c.w, U8), k.mul(k.to(I64, i), k.to(I64, k.i(T3_WORDS_LAYER))))
+        k.seen_as(b, F32)
+    } else {
+        k.skip(c.w, k.mul(k.to(I64, i), k.to(I64, k.i(T3_LAYER))))
+    }
+}

@@ -1,0 +1,28 @@
+namespace witness.cli
+
+@derive(Copy)
+pub struct Verdict {
+    pub slowdown: u64 = 1,
+    pub one_at_a_time: bool = false,
+    pub needs_exact_sound: bool = false,
+}
+
+priv fn verdict_of(job: Job, p: Plan, progress: Progress, held: witness.os.Held) -> Verdict
+    needs { SpeakingOnDevice }
+    fails { Stop, witness.device.Error }
+{
+    let lines = open_lines(job, progress).len()
+    match p.kind() {
+        .Metal => {
+            let batches = batches_to_compare(job.request, p, lines)
+            let is_fast = p.way.name == witness.speech.flow.fast().name
+            let looks = chip_looks(job.request, is_fast, batches)
+            verdict_of_chip(job.request, p, looks, batches, held)?
+        },
+        .Vulkan => Verdict {
+            slowdown: progress.slowdown,
+            one_at_a_time: !card_gives_original(job.request, p, progress, lines, held)?,
+        },
+        .Cpu => Verdict {},
+    }
+}

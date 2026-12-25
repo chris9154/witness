@@ -1,0 +1,17 @@
+namespace witness.cli.version
+
+pub const NUMBER: str = "0.1.0"
+
+pub fn text() -> str {
+    let commit = if witness.cli.commit.COMMIT.is_empty() {
+        "unknown: not built with tools/build.sh, or not from a git repository"
+    } else {
+        witness.cli.commit.COMMIT
+    }
+    let kernels = if witness.device.proof.is_stamped() {
+        witness.kernels.stamp.KERNELS[0..12]
+    } else {
+        "unknown: not built with tools/build.sh"
+    }
+    "witness ${NUMBER}\ncommit ${commit}\nkernels ${kernels}\n"
+}

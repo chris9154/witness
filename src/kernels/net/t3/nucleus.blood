@@ -1,0 +1,224 @@
+namespace witness.kernels
+
+priv const T3_RANKED_AT_ONCE: i32 = 4096
+
+fn t3_rank(can: Can, name: str, w: Weights) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let c = t3_job(mut k, w)
+    let spots = k.shared(F32, 16)
+    let half = k.shared(F32, T3_RANKED_AT_ONCE.to_u32() + 4)
+    let l = k.me()
+    let least = t3_least(mut k)
+    let me = k.add(k.times(k.group_x(), 512), l)
+    let is_one = k.lt(me, k.i(T3_VOCAB))
+    let own = k.at(c.z, k.min(me, k.i(T3_VOCAB - 1)))
+    let (_, z, has) = t3_share(mut k, c.z)
+    let p = t3_softmax(mut k, spots, z.view_of(), has.view_of(), c.min_p)
+    let shown = [k.pick(k.lt(p.chances[i], p.cut), least, z[i]) for i in 0..17]
+    let own_p = k.mul(k.exp_native(k.sub(own, p.top)), p.per_sum)
+    let mine = k.pick(k.lt(own_p, p.cut), least, own)
+    let real = t3_is_number(mut k, mine)
+    let before = k.var(k.i(0))
+    for turn in 0i32..2 {
+        for m in 0i32..2 {
+            let at = k.times(k.plus(l, m * 512), 4)
+            let i = (turn * 8 + m * 4).to_u64()
+            k.put(half, at, k.vec(shown[i..i + 4]))
+        }
+        if turn == 1 {
+            k.when(has[16]) { k => k.put(half, k.plus(l, T3_RANKED_AT_ONCE), shown[16]) }
+        }
+        k.wait()
+        let first = turn * T3_RANKED_AT_ONCE
+        k.when(is_one) { k =>
+            k.loop_to(k.i(0), k.i(T3_RANKED_AT_ONCE), 4) { k, i =>
+                let v = k.at_many(half, i, 4)
+                let n = k.get(before)
+                for j in 0u32..4 {
+                    n = k.add(
+                        n,
+                        t3_comes_before(
+                            mut k, k.part(v, j), k.plus(i, first + j.to_i32()), mine, me, real
+                        ),
+                    )
+                }
+                k.set(before, n)
+            }
+            if turn == 1 {
+                let n = k.get(before)
+                for j in 0i32..2 {
+                    let v = k.at(half, k.i(T3_RANKED_AT_ONCE + j))
+                    n = k.add(
+                        n,
+                        t3_comes_before(mut k, v, k.i(2 * T3_RANKED_AT_ONCE + j), mine, me, real),
+                    )
+                }
+                k.set(before, n)
+            }
+        }
+        k.wait()
+    }
+    k.when(is_one) { k =>
+        let n = k.get(before)
+        k.put(c.ranked, me, n)
+        k.put(k.seen_as(c.ranked, F32), k.plus(n, T3_VOCAB), mine)
+    }
+    k.done()
+}
+
+fn t3_is_number(mut k: Kernel, v: V) -> V {
+    k.le(k.and(k.same_bits(U32, v), k.u(0x7fffffff)), k.u(0x7f800000))
+}
+
+priv fn t3_comes_before(mut k: Kernel, v: V, i: V, mine: V, me: V, real: V) -> V {
+    let lower = k.lt(i, me)
+    let among = k.either(k.lt(v, mine), k.both(k.eq(v, mine), lower))
+    let last = k.either(t3_is_number(mut k, v), lower)
+    k.pick(k.pick(real, among, last), k.i(1), k.i(0))
+}
+
+priv const T3_SCAN_VALUES_OF_THREAD: i32 = 14
+const T3_SCAN_BLOCKS: u32 = 3
+const T3_SCAN_STEPS: u32 = 6
+
+fn t3_top_p(
+    mut k: Kernel,
+    c: T3,
+    spots: Ptr,
+    stays: Ptr,
+    sums: Ptr,
+    steps: Ptr,
+    dropped: Var,
+) -> () {
+    let sorted = k.skip(k.seen_as(c.ranked, F32), k.i(T3_VOCAB))
+    let l = k.me()
+    let t = k.and(l, k.i(255))
+    let side = k.shr(l, k.i(8))
+    let zero = k.f(0.0)
+    let (ids, z, has) = t3_share(mut k, sorted)
+    let top = t3_least(mut k)
+    for v in z { top = k.max(top, v) }
+    top = t3_group_max(mut k, spots, top)
+    let e = [k.exp_native(k.sub(v, top)) for v in z]
+    let per = t3_inverse(mut k, spots, e.view_of(), has.view_of())
+    let sum_of_two_blocks = k.var(zero)
+    for round in 0i32..2 {
+        let mine = if round == 0 { k.yes() } else { k.isnt(k.eq(side, k.i(1))) }
+        let block = k.plus(side, 2 * round)
+        let at = k.times(k.add(k.times(block, 256), t), T3_SCAN_VALUES_OF_THREAD)
+        let late_sorted = k.address_after(sorted, k.at(spots, k.team()))
+        let x = t3_sorted_chances(mut k, late_sorted, at, top, per)
+        let all = x[0]
+        for i in 1..14 { all = k.add(all, x[i]) }
+        k.put(sums, l, all)
+        k.wait()
+        t3_scan(mut k, sums, steps, t, side, k.times(side, 256))
+        let with_first = k.var(x[0])
+        k.when(k.gt(t, k.i(0))) { k =>
+            let before = k.at(sums, k.plus(l, -1))
+            k.set(with_first, k.add(before, x[0]))
+        }
+        let running = if round == 0 {
+            t3_join_blocks(mut k, spots, sums, x, k.get(with_first), sum_of_two_blocks)
+        } else {
+            k.add(k.get(sum_of_two_blocks), k.get(with_first))
+        }
+        let bits = k.u(0)
+        for i in 0..14 {
+            if i > 0 { running = k.add(running, x[i]) }
+            let is_last = k.eq(k.plus(at, i.to_i32()), k.i(T3_VOCAB - 1))
+            let stay = k.either(k.isnt(k.le(running, c.tail)), is_last)
+            bits = k.or(bits, k.pick(stay, k.u(1u32 << i.to_u32()), k.u(0)))
+        }
+        k.when(mine) { k => k.put(stays, k.add(k.times(block, 256), t), bits) }
+        k.wait()
+    }
+    k.set(dropped, t3_dropped_tokens(mut k, c, ids, stays))
+}
+
+priv fn t3_sorted_chances(mut k: Kernel, sorted: Ptr, first: V, top: V, per_sum: V) -> Vec<V> {
+    let chances: Vec<V> = []
+    for i in 0..T3_SCAN_VALUES_OF_THREAD {
+        let place = k.plus(first, i)
+        let v = k.at(sorted, k.min(place, k.i(T3_VOCAB - 1)))
+        let p = k.mul(k.exp_native(k.sub(v, top)), per_sum)
+        chances.push(k.pick(k.lt(place, k.i(T3_VOCAB)), p, k.f(0.0)))
+    }
+    chances
+}
+
+priv fn t3_join_blocks(
+    mut k: Kernel,
+    spots: Ptr,
+    sums: Ptr,
+    x: Vec<V>,
+    with_first: V,
+    sum_of_two_blocks: Var,
+) -> V {
+    let l = k.me()
+    let last_of_first_block = with_first
+    for i in 1..14 { last_of_first_block = k.add(last_of_first_block, x[i]) }
+    let second_block = k.at(sums, k.i(511))
+    k.wait()
+    k.when(k.eq(l, k.i(255))) { k => k.put(spots, k.i(0), last_of_first_block) }
+    k.when(k.eq(l, k.i(511))) { k => k.put(spots, k.i(1), second_block) }
+    k.wait()
+    let (a, b) = (k.at(spots, k.i(0)), k.at(spots, k.i(1)))
+    let in_second_block = k.eq(k.shr(l, k.i(8)), k.i(1))
+    let running = k.pick(in_second_block, k.add(a, with_first), with_first)
+    k.set(sum_of_two_blocks, k.add(a, b))
+    k.wait()
+    running
+}
+
+priv fn t3_dropped_tokens(mut k: Kernel, c: T3, tokens: Vec<V>, stays: Ptr) -> V {
+    let dropped = k.u(0)
+    let ranked = k.address_after(c.ranked, k.at(stays, k.me()))
+    for i in 0..tokens.len() {
+        let place = k.at(ranked, k.min(tokens[i], k.i(T3_VOCAB - 1)))
+        let place_div_14 = k.shr(k.times(place, 9363), k.i(17))
+        let bit = k.sub(place, k.times(place_div_14, T3_SCAN_VALUES_OF_THREAD))
+        let stay = k.and(k.shr(k.at(stays, place_div_14), k.to(U32, bit)), k.u(1))
+        let bit_of_token = k.u(1u32 << i.to_u32())
+        dropped = k.or(dropped, k.pick(k.eq(stay, k.u(0)), bit_of_token, k.u(0)))
+    }
+    dropped
+}
+
+priv fn t3_scan(mut k: Kernel, sums: Ptr, steps: Ptr, t: V, side: V, of_side: V) -> () {
+    let works = k.lt(t, k.i(32))
+    let row = k.add(of_side, k.times(k.and(t, k.i(31)), 8))
+    let p = [k.at(sums, k.plus(row, i)) for i in 0i32..8]
+    let r = p[0]
+    for i in 1..8 { r = k.add(r, p[i]) }
+    let spot = k.add(k.times(side, 32), k.and(t, k.i(31)))
+    let within = k.and(t, k.i(15))
+    let show = 0i32
+    for d in [1i32, 2, 4, 8] {
+        let now = r
+        k.when(works) { k => k.put(steps, k.plus(spot, show * 64), now) }
+        k.wait()
+        let v = k.at(steps, k.max(k.plus(spot, show * 64 - d), k.i(0)))
+        r = k.pick(k.ge(within, k.i(d)), k.add(v, r), r)
+        show = show + 1
+    }
+    let now = r
+    k.when(works) { k => k.put(steps, k.plus(spot, show * 64), now) }
+    k.wait()
+    let v = k.at(steps, k.plus(k.times(side, 32), show * 64 + 15))
+    r = k.pick(k.ge(t, k.i(16)), k.add(v, r), r)
+    show = show + 1
+    let then = r
+    k.when(works) { k => k.put(steps, k.plus(spot, show * 64), then) }
+    k.wait()
+    let left = k.at(steps, k.max(k.plus(spot, show * 64 - 1), k.i(0)))
+    let sum = k.pick(k.gt(t, k.i(0)), k.add(left, p[0]), p[0])
+    k.when(works) { k =>
+        k.put(sums, row, sum)
+        for i in 1..8 {
+            sum = k.add(sum, p[i])
+            k.put(sums, k.plus(row, i.to_i32()), sum)
+        }
+    }
+    k.wait()
+}

@@ -1,0 +1,216 @@
+namespace witness.metal
+
+const PAGE: u64 = 16384
+const MIB: u64 = 1048576
+pub const MOST_LAUNCHES: u64 = 16
+
+pub struct Gpu {
+    api: Api,
+    held: witness.os.Held,
+    patience: witness.device.guard.Patience,
+    device: u64,
+    queue: u64,
+    resident: u64,
+    store: u64,
+    host: u64,
+    kernels: witness.device.guard.Kernels,
+    type_name: str,
+    owned: u64,
+    libraries: u64,
+    archives: u64,
+    sized: Vec<std.sync.Atomic<u64>>,
+    tables: std.sync.Atomic<u64>,
+    pub arena: witness.device.Arena,
+    buffer: std.sync.Atomic<u64>,
+    encoder: std.sync.Atomic<u64>,
+    count: std.sync.Atomic<u64>,
+    full: std.sync.Atomic<u64>,
+    slow: std.sync.Atomic<u64>,
+    under_way: Vec<std.sync.Atomic<u64>>,
+    next: std.sync.Atomic<u64>,
+    lost: std.sync.Atomic<bool>,
+    flags: Vec<std.sync.Atomic<u64>>,
+    lanes: std.sync.Atomic<u64>,
+    parts: Parts,
+    mappings: Mappings,
+}
+
+fn get(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Acquire) }
+
+fn put(a: std.sync.Atomic<u64>, v: u64) -> () { a.store(v, std.sync.Ordering.Release) }
+
+fn failed(op: str, msg: str) -> witness.device.Error {
+    witness.device.Error { op: op.clone(), code: -1, msg: msg.clone() }
+}
+
+fn gave_up(why: str) -> witness.device.Error {
+    witness.device.refused(
+        "The GPU ended its work in the middle: ${why.replace("\n", " ")}", witness.os.GAVE_UP
+    )
+}
+
+fn unfit(name: str, why: str) -> witness.device.Error {
+    witness.device.refused_as(
+        "The GPU ${witness.device.guard.UNFIT}: ${if name.is_empty() { "" } else { "${name}, " }}${why}",
+        witness.os.NOT_HERE,
+        .UnfitKernel,
+    )
+}
+
+fn none(held: witness.os.Held) -> Gpu {
+    Gpu {
+        api: Api.none(),
+        held: held,
+        patience: witness.device.guard.patience(),
+        device: 0,
+        queue: 0,
+        resident: 0,
+        store: 0,
+        host: 0,
+        kernels: witness.device.guard.Kernels { dir: "", manifest: "" },
+        type_name: "",
+        owned: 0,
+        libraries: 0,
+        archives: 0,
+        sized: std.Vec.zeroed_atomic_u64(SIZES),
+        tables: std.sync.Atomic.new(0),
+        arena: witness.device.Arena.over(0, 0),
+        buffer: std.sync.Atomic.new(0),
+        encoder: std.sync.Atomic.new(0),
+        count: std.sync.Atomic.new(0),
+        full: std.sync.Atomic.new(MOST_LAUNCHES),
+        slow: std.sync.Atomic.new(1),
+        under_way: std.Vec.zeroed_atomic_u64(UNDER_WAY),
+        next: std.sync.Atomic.new(0),
+        lost: std.sync.Atomic.new(false),
+        flags: std.Vec.zeroed_atomic_u64(MOST_LANES),
+        lanes: std.sync.Atomic.new(0),
+        parts: Parts.none(),
+        mappings: Mappings.none(),
+    }
+}
+
+pub fn open_between(held: witness.os.Held, least: u64, most: u64, weights: u64 = 0) -> Gpu
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    open_below(held, least, most, weights, .None)?
+}
+
+pub fn room_of(
+    least: u64,
+    most: u64,
+    working_set: u64,
+    weights: u64 = 0,
+    largest_buffer: u64 = std.u64.MAX,
+) -> u64 {
+    let left = if weights > 0 { working_set.saturating_sub(weights) } else { working_set / 2 }
+    std.num.max(least, std.num.min(std.num.min(most, largest_buffer), left))
+}
+
+fn open_below(
+    held: witness.os.Held,
+    least: u64,
+    most: u64,
+    weights: u64,
+    allowed: Option<u64>,
+) -> Gpu
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let kernels = kernels()?
+    let api = Api.open()?
+    let pool = api.pool()
+    defer api.drain(pool)
+    let device = api.device()?
+    if device == 0 { fail witness.device.refused("Metal finds no GPU", witness.os.NOT_HERE) }
+    errdefer api.free(device)
+    let queue = api.tell(device, c"newCommandQueue")
+    if queue == 0 { fail failed("newCommandQueue", "Metal makes no queue") }
+    errdefer api.free(queue)
+    let resident = api.residency_set(device)?
+    errdefer api.free(resident)
+    let _ = api.tell_with(queue, c"addResidencySet:", resident)
+    let working_set = allowed ?? api.tell(device, c"recommendedMaxWorkingSetSize")
+    let largest_buffer = api.tell(device, c"maxBufferLength")
+    let arena_bytes = if least < most {
+        room_of(least, most, working_set, weights, largest_buffer)
+    } else {
+        least
+    }
+    if weights > 0 && arena_bytes + weights > working_set {
+        fail witness.device.refused(
+            "This Mac's GPU may use ${working_set / MIB} MiB of memory, and ${(arena_bytes + weights) / MIB} are needed",
+            witness.os.NOT_HERE,
+        )
+    }
+    if arena_bytes > largest_buffer {
+        fail witness.device.refused(
+            "This Mac's GPU gives at most ${largest_buffer / MIB} MiB of memory in one piece, and ${arena_bytes / MIB} are needed",
+            witness.os.NOT_HERE,
+        )
+    }
+    let store = api.tell_with(
+        device, c"newBufferWithLength:options:", std.num.max(arena_bytes, PAGE)
+    )
+    if store == 0 {
+        fail witness.device.refused(
+            "The GPU gets no memory: ${arena_bytes / MIB} MiB are needed", witness.os.NOT_HERE
+        )
+    }
+    api.reside(resident, store)
+    Gpu {
+        device: device,
+        queue: queue,
+        resident: resident,
+        store: store,
+        host: api.tell(store, c"contents"),
+        kernels: move kernels,
+        type_name: witness.os.text_at(api.just(
+            api.tell(api.tell(device, c"architecture"), c"name"),
+            api.text,
+        )),
+        owned: api.tell(api.class_of(c"NSMutableArray"), c"new"),
+        libraries: api.tell(api.class_of(c"NSMutableDictionary"), c"new"),
+        archives: api.tell(api.class_of(c"NSMutableDictionary"), c"new"),
+        arena: witness.device.Arena.over(api.tell(store, c"gpuAddress"), arena_bytes),
+        api: api.clone(),
+        ..none(held),
+    }
+}
+
+fn Gpu.keep(g: Gpu, object: u64) -> u64 needs { Lib } {
+    if object != 0 {
+        let _ = g.api.tell_with(g.owned, c"addObject:", object)
+        g.api.free(object)
+    }
+    object
+}
+
+pub fn Gpu.end(move g: Gpu) -> witness.device.End needs { witness.device.Drivers } {
+    let first: Option<witness.device.Error> = .None
+    let heard = g.lost.load(std.sync.Ordering.Acquire)
+    if heard { g.forget() }
+    for _ in 0..=UNDER_WAY {
+        try {
+            g.sync()?
+            break
+        } catch {
+            witness.device.Error { op, code, msg, kind } => {
+                if first is .None && !heard {
+                    first = .Some(witness.device.Error { op, code, msg, kind })
+                }
+            },
+        }
+    }
+    g.parts.release(g.api)
+    g.mappings.release(g.api)
+    for one in [g.archives, g.libraries, g.owned, g.store, g.resident, g.queue, g.device] {
+        g.api.free(one)
+    }
+    g.mappings.unmap()
+    match first {
+        .None => .Clean,
+        .Some(e) => .Kept { first: e.clone() },
+    }
+}

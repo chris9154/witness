@@ -1,0 +1,202 @@
+namespace program_tests.draft
+
+const SEVEN: str = "One is here now. Two are here, and it is longer. Three are here. Four are here. Five are here now. Six are here. Seven is the last one of them."
+const TWO: str = "One is here now. Two are here."
+
+const SOME: u64 = 600
+
+const SMALL: u64 = 16777216
+
+const BESIDE: u64 = 96
+
+const ALL: u64 = 8176
+
+const LARGEST_BLOCK: str = "STANDIN_LARGEST_ALLOCATION_MIB"
+const WITH_DRAFTS: (str, str) = (LARGEST_BLOCK, "2048")
+const ALL_LINES_AT_ONCE: (str, str) = (LARGEST_BLOCK, "4096")
+
+fn least(d: str, name: str) -> u64
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, program_tests.proc.Failed }
+{
+    needed(run_with_models(name, d, ["--check"], [program_tests.stage.card_with(ALL)])?) + 1
+}
+
+fn start_with_models(
+    name: str,
+    d: str,
+    text: str,
+    free: u64,
+    more: Vec<(str, str)>,
+    sound: Vec<str> = [],
+) -> program_tests.program.Run
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, program_tests.proc.Failed }
+{
+    let env: Vec<(str, str)> = [
+        ("WITNESS_MODELS", d.clone()),
+        program_tests.stage.card_with(free),
+        ("WITNESS_DEVICE", "vulkan"),
+        WITH_DRAFTS,
+        ("STANDIN_TOKENS", "30"),
+        ("STANDIN_EXTRA_TOKENS", "9"),
+        ("STANDIN_LAUNCH_US", "0"),
+        ("STANDIN_READ_AHEAD_US", "0"),
+    ]
+    for (k, v) in more { env.push((k.clone(), v.clone())) }
+    let args: Vec<str> = [
+        "--model",
+        "multilingual-v3",
+        "--language",
+        "en",
+        "--seed",
+        "1",
+        "-o",
+        program_tests.stage.out(name),
+        text.clone(),
+    ]
+    for a in sound { args.push(a.clone()) }
+    program_tests.program.start(name, program_tests.program.Options { args: args, env: env })?
+}
+
+fn slowly(more: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("STANDIN_READ_AHEAD_US", "100"), ("STANDIN_LAUNCH_US", "5")]
+    for (k, v) in more { out.push((k.clone(), v.clone())) }
+    out
+}
+
+fn ahead(r: program_tests.program.Outcome) -> (u64, u64, u64) {
+    let (drafts, late, sounds) = (0u64, 0u64, 0u64)
+    for l in r.lines {
+        match l.what {
+            "sound" => { sounds = sounds + 1 },
+            "launch" => {
+                if sounds == 0 { drafts = drafts + 1 }
+            },
+            "to-card" => {
+                if sounds > 0 { late = late + 1 }
+            },
+            _ => (),
+        }
+    }
+    (drafts, late, sounds)
+}
+
+fn without(d: str, name: str, more: Vec<str>) -> u64
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, program_tests.proc.Failed }
+{
+    let args: Vec<str> = ["--check"]
+    for a in more { args.push(a.clone()) }
+    let drafts = needed(run_with_models(name, d, args, [program_tests.stage.card_with(ALL)])?)
+    needed(run_with_models("${name}-less", d, args, [program_tests.stage.card_with(drafts - 16)])?)
+        + 1
+}
+
+fn parted(name: str, want: Vec<u8>) -> str
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError }
+{
+    let got = std.sys.Fs.read(program_tests.stage.out(name))?
+    if got == want { "" } else { program_tests.wav.difference(got.view_of(), want.view_of()) }
+}
+
+fn ten() -> str {
+    std.text.join(
+        [
+            "Number ${n} goes on for a good while before it comes to its end, as it should."
+            for n in 1..11
+        ],
+        " ",
+    )
+}
+
+fn behind(end: str) -> u64 {
+    let sum: u64 = 0
+    let on = false
+    for t in program_tests.packs.split_pack(program_tests.packs.FORM) {
+        on = on || t.name == end
+        if on { sum = sum + (t.bytes() + 4095) / 4096 * 4096 }
+    }
+    sum
+}
+
+pub fn models(name: str, form: str) -> str
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let d = "${program_tests.stage.dir()}/draft-${name}"
+    std.sys.Fs.make_dir_all(d)?
+    for f in ["flow.cbw", "vocoder.cbw", "watermark.cbw", "voices"] {
+        std.os.symlink("${program_tests.stage.dir()}/models/${f}", "${d}/${f}")?
+    }
+    let pack = "${d}/t3-v3-split.cbw"
+    if form == program_tests.packs.FORM {
+        std.os.symlink("${program_tests.stage.dir()}/drafts/t3-v3-split.cbw", pack)?
+    } else {
+        program_tests.packs.write_pack(pack, program_tests.packs.split_pack(form))?
+    }
+    d
+}
+
+fn corrections_in(timeline: str) -> Option<(u64, u64)> {
+    for line in timeline.lines() {
+        if !line.starts_with("drafted ") || !line.contains(", corrected ") { continue }
+        let words = line.split(", corrected ")[1].split(" ")
+        if words.len() < 7 { return .None }
+        return try {
+            Option.Some((std.num.parse_u64(words[0])?, std.num.parse_u64(words[6])?))
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    }
+    .None
+}
+
+fn run_with_models(
+    name: str,
+    models: str,
+    args: Vec<str>,
+    env: Vec<(str, str)>,
+) -> program_tests.program.Outcome
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, program_tests.proc.Failed }
+{
+    let a: Vec<str> = ["--model", "multilingual-v3", "--language", "en", "--seed", "1"]
+    for x in args { a.push(x.clone()) }
+    let e: Vec<(str, str)> = [("WITNESS_MODELS", models.clone())]
+    for (k, v) in env { e.push((k.clone(), v.clone())) }
+    program_tests.program.run(name, a, e)?
+}
+
+fn needed(r: program_tests.program.Outcome) -> u64 {
+    let parts = r.err.split("memory      ")
+    assert parts.len() == 2
+    (try { std.num.parse_u64(parts[1].split(" MiB on the card")[0])? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }) + 512
+}
+
+fn taken(r: program_tests.program.Outcome) -> u64 { (r.sum("AllocateMemory") >> 20) + 512 }
+
+fn takes(r: program_tests.program.Outcome, need: u64) -> bool {
+    taken(r) >= need && taken(r) <= need + BESIDE
+}
+
+fn two_ways(name: str) -> (str, u64, u64)
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, std.os.Errno, program_tests.proc.Failed }
+{
+    let d = models(name, program_tests.packs.FORM)?
+    let fast = needed(run_with_models("${name}-a", d, ["--check"], [program_tests.stage.card_with(
+        ALL,
+    )])?)
+    let r = run_with_models("${name}-b", d, ["--check"], [program_tests.stage.card_with(
+        fast - 16,
+    )])?
+    let less = needed(r)
+    assert r.code == 0 && less + 1024 < fast && r.err.contains("so this one takes longer")
+    (d, fast, less)
+}

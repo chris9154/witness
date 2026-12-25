@@ -1,0 +1,37 @@
+# Changelog
+
+The form is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [0.1.0] - 2026-12-24
+
+The first version.
+
+### Added
+
+- Speech in 23 languages with Chatterbox's models: Multilingual V3 and V2, English, Turbo, Nano, and six models for a single language.
+- `--exact`, which gives Chatterbox's own bytes with the built-in voices, and `--fast`, which speaks English with less computation.
+- Voices from a short recording, `convert` for the words of a recording in another voice, and `voice` for a file that Chatterbox reads too.
+- Fine-tuned models with `--weights` and `get --from`.
+- Graphics cards through Vulkan, the GPU of a Mac through Metal, and processors: Apple silicon and x86-64-v3.
+- `serve`: a page in the browser, and a server for programs that use OpenAI's speech request.
+- A Python package with Chatterbox's classes.
+- Resemble AI's watermark in all speech, and `watermark` to look for it.
+
+### Verified
+
+The [reference cases](https://github.com/chris9154/witness/tree/main/tests/golden) compare whole WAV files by their SHA-256. For this version they passed on:
+
+| Device | Passed |
+|---|---:|
+| Apple M4 Pro, processor | 196 of 196 |
+| Apple M4 Pro, GPU with Metal | 195 of 195 |
+| x86-64 processor, Linux | 196 of 196 |
+| AMD graphics card with Vulkan, Linux | 196 of 196 |
+
+Metal has fewer cases because it does not run `convert`.
+
+### Known limits
+
+- The Windows program has not been tested on Windows itself. No NVIDIA or Intel graphics card has been tested.
+
+[0.1.0]: https://github.com/chris9154/witness/releases/tag/v0.1.0

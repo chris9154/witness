@@ -1,0 +1,178 @@
+namespace witness.serve
+
+const PROGRESS_INTERVAL_NS: u64 = 50000000
+const NOT_RECORDED: str = "This speech could not be listed, so download it before the program ends"
+const MOST_UNEXPECTED_LINES: u64 = 40
+const LEFT_OUT_A_SENTENCE: u8 = 3
+const SECONDS_TO_WAIT_FOR_THE_CARD: str = "3600"
+const LOCK_WAIT: str = "WITNESS_LOCK_WAIT"
+
+fn Server.make_takes(server: Server) -> ()
+    needs { witness.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    loop {
+        let id = try {
+            server.waiting_ids.recv()?
+        } catch {
+            std.sync.ChannelClosed { .. } => return (),
+        }
+        if server.ending.load(.SeqCst) { return () }
+        let now = now_ms()
+        if server.takes.with({ mut l => l.start(id, now) }) is .Some(take) {
+            server.make(take)
+            server.discard_oldest()
+        }
+    }
+}
+
+fn Server.make(server: Server, take: Take) -> ()
+    needs { witness.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    let outcome = server.run_program(take)
+    remove_if_there(server.config.input_file(take.id))
+    if outcome.state == .Done && !take.temporary {
+        if server.takes.with({ mut l => l.find(take.id) }) is .Some(t) {
+            if !server.config.record(outcome.applied_to(t)) {
+                outcome.note = "${outcome.note} ${NOT_RECORDED}".trim().clone()
+            }
+        }
+    }
+    server.takes.with { mut l => l.finish(take.id, outcome) }
+}
+
+fn failed(note: str) -> Outcome { Outcome { state: .Failed, note: note.clone() } }
+
+fn Server.run_program(server: Server, take: Take) -> Outcome
+    needs { witness.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process }
+{
+    let voice = ""
+    if !take.wish.voice.is_empty() {
+        voice = server.config.voice_path(take.wish.voice) ?? return failed(
+            "This voice is not there any more",
+        )
+    }
+    let input = server.config.input_file(take.id)
+    let files = Files {
+        text: input.clone(),
+        source: input.clone(),
+        voice: voice.clone(),
+        out: server.config.sound_file(take.id),
+    }
+    let .Some(child) = server.config.spawn(take.wish.arguments(
+        files,
+        server.config.hardware,
+    )) else { return failed("Cannot start ${server.config.program}") }
+    let pid = child.pid().to_u64()
+    server.takes.with { mut l => l.pid = pid }
+    let report = server.follow(mut child, take.id, pid)
+    let exit = try {
+        std.sys.IoChild.wait(move child)?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Exit.Unknown,
+    }
+    let input_name = if take.wish.kind == .Convert { take.wish.source.clone() } else { "the text" }
+    let names: Vec<(str, str)> = [(input, input_name), (voice, voice_name(take.wish.voice))]
+    let outcome = report.outcome(exit, names)
+    if outcome.state != .Done { server.config.remove_unpublished(take.id, pid) }
+    outcome
+}
+
+struct Report { error: str = "", unexpected: Vec<str> = [], is_stopped: bool = false }
+
+fn Report.outcome(r: Report, exit: std.sys.Exit, names: Vec<(str, str)>) -> Outcome {
+    if exit is .Code { code } {
+        if code == 0 { return Outcome { state: .Done } }
+        if code == LEFT_OUT_A_SENTENCE {
+            return Outcome { state: .Done, note: failure_reason(r.error, r.unexpected, names) }
+        }
+    }
+    if r.is_stopped { return Outcome { state: .Stopped } }
+    match exit {
+        .Code { .. } => failed(failure_reason(r.error, r.unexpected, names)),
+        .Signal { number } => failed("The program was ended by signal ${number}"),
+        .Unknown => failed("The program ended for an unknown reason"),
+    }
+}
+
+fn Server.follow(server: Server, mut child: std.sys.IoChild, id: str, pid: u64) -> Report
+    needs { witness.os.Libc, std.sys.Clock, std.sys.Process }
+{
+    let report = Report {}
+    let unread = std.bytes.Bytes.new()
+    loop {
+        let wants_stop = server.takes.with { mut l => l.stop_requested }
+        if !report.is_stopped && (wants_stop || server.ending.load(.SeqCst)) {
+            report.is_stopped = witness.os.stop_other(pid)
+        }
+        let received: Option<u64> = try {
+            .Some(child.read_stderr_within(mut unread, PROGRESS_INTERVAL_NS)?)
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) },
+        }
+        if received is .Some(0) {
+            server.take_in(std.text.from_utf8_lossy(unread.view_of()), id, mut report)
+            return report
+        }
+        let end = end_of_last_line(unread.view_of())
+        if end > 0 {
+            server.take_in(std.text.from_utf8_lossy(unread.view_of()[0..end]), id, mut report)
+            unread.consume(end)
+        }
+    }
+}
+
+const NEWLINE: u8 = 10
+
+fn end_of_last_line(bytes: [u8]) -> u64 {
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] != NEWLINE { end -= 1 }
+    end
+}
+
+fn Server.take_in(server: Server, lines: str, id: str, mut report: Report) -> ()
+    needs { std.sys.Clock }
+{
+    let now = now_ms()
+    for said in lines.split("\n") {
+        let line = said.trim()
+        if line.is_empty() { continue }
+        let .Some(e) = event_of(line) else {
+            if report.unexpected.len() < MOST_UNEXPECTED_LINES {
+                report.unexpected.push(line.clone())
+            }
+            continue
+        }
+        if e.event == "error" {
+            report.error = e.message.clone()
+            continue
+        }
+        server.takes.with { mut l =>
+            if l.index_of(id) is .Some(i) { note(mut l.takes[i], e, now) }
+        }
+    }
+}
+
+fn environment_of_the_program() -> Vec<str> needs { std.sys.Env } {
+    let env = ["${v.0}=${v.1}" for v in std.sys.Env.vars() if v.0 != LOCK_WAIT]
+    env.push("${LOCK_WAIT}=${std.sys.Env.var(LOCK_WAIT) ?? SECONDS_TO_WAIT_FOR_THE_CARD}")
+    env
+}
+
+fn Config.spawn(s: Config, move arguments: Vec<str>) -> Option<std.sys.IoChild>
+    needs { std.sys.Process }
+{
+    let cmd = std.sys.command(s.program)
+    cmd.args = move arguments
+    cmd.env = .Some(s.env.clone())
+    try {
+        .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+        })?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}

@@ -1,0 +1,82 @@
+namespace witness.kernels
+
+fn turbo_speaker(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let out = k.arg(F32)
+    let (given, w, bias) = (k.table(F32), k.table(F32), k.table(F32))
+    let strip = k.add(k.times(k.group_x(), 4), k.team())
+    let l = k.lane()
+    let o = turbo_order(256, 12)
+    let start = k.turbo_start(o, strip)
+    let s = k.var(k.f(0.0))
+    k.loop_to(k.i(0), k.i(64), 1) { k, i =>
+        let at = k.turbo_four(o, 256, start, i)
+        let v = k.at_many(k.skip(w, k.times(k.add(k.times(strip, 64), at), 128)), k.times(l, 4), 4)
+        let x = k.at_many(given, k.times(at, 4), 4)
+        for j in 0u32..4 { k.set(s, k.fma(k.part(v, j), k.part(x, j), k.get(s))) }
+    }
+    let to = k.add(k.times(strip, 32), l)
+    k.put(out, to, k.add(k.get(s), k.at(bias, to)))
+    k.done()
+}
+
+fn turbo_embed(can: Can, name: str, s: TurboSize) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let x = k.arg(F32)
+    let (ids, place) = (k.table(I32), k.table(I32))
+    let (given, speech, positions) = (k.table(F32), k.table(F32), k.table(F32))
+    let (l, t) = (k.me(), k.group_x())
+    k.leave_if(k.ge(l, k.i(s.units())))
+    let l4 = k.times(l, 4)
+    let sum = k.var(k.constant(F32.by(4), 0.0))
+    k.when(k.ne(k.at(place, k.times(t, 2)), k.i(TURBO_NONE))) { k =>
+        let id = k.at(ids, t)
+        let said = k.ge(id, k.i(0))
+        let table = k.pick_at(said, speech, given)
+        let from = k.pick(said, id, k.sub(k.i(-1), id))
+        let e = k.at_many(k.skip(table, k.times(from, s.dim)), l4, 4)
+        let p = k.at_many(
+            k.skip(positions, k.times(k.at(place, k.plus(k.times(t, 2), 1)), s.dim)), l4, 4
+        )
+        k.set(sum, k.add(e, p))
+    }
+    k.put(k.skip(x, k.times(t, s.dim)), l4, k.get(sum))
+    k.done()
+}
+
+fn turbo_seat(can: Can, name: str, s: TurboSize) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let step_x = k.arg(F32)
+    let (place, state, seen, live) = (k.arg(I32), k.arg(I32), k.arg(I32), k.arg(I32))
+    let places = k.table(I32)
+    let x = k.table(F32)
+    let (l, t) = (k.me(), k.group_x())
+    let p = [k.at(places, k.plus(k.times(t, 6), i)) for i in 0i32..6]
+    k.leave_if(k.lt(p[0], k.i(0)))
+    k.when(k.lt(l, k.i(s.units()))) { k =>
+        let l4 = k.times(l, 4)
+        k.put(
+            k.skip(step_x, k.times(t, s.dim)),
+            l4,
+            k.at_many(k.skip(x, k.times(p[0], s.dim)), l4, 4),
+        )
+    }
+    k.loop_to(l, k.i(32 * TURBO_STRIPS), 256) { k, i =>
+        k.put(
+            k.skip(seen, k.times(t, 32 * TURBO_STRIPS)),
+            i,
+            k.pick(k.eq(i, k.i(TURBO_START)), k.i(1), k.i(0)),
+        )
+    }
+    k.when(k.eq(l, k.i(0))) { k =>
+        k.put(place, k.times(t, 2), p[1])
+        k.put(place, k.plus(k.times(t, 2), 1), p[2])
+        let mine = k.times(t, 4)
+        for (i, v) in [(0i32, k.i(0)), (1, k.i(0)), (2, p[4]), (3, p[5])] {
+            k.put(state, k.plus(mine, i), v)
+        }
+        k.add_to(live, k.i(0), k.i(1))
+        if can.is_metal { k.add_to(live, k.i(1), k.shl(k.i(1), t)) }
+    }
+    k.done()
+}

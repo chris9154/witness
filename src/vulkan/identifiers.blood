@@ -1,0 +1,122 @@
+namespace witness.vulkan
+
+const MAX_IDENTIFIER_BYTES: u64 = 32
+const RECORD_WORDS: u64 = 9
+priv const RECORD_EMPTY: u64 = 0
+priv const RECORD_READY: u64 = 1
+priv const RECORD_BEING_WRITTEN: u64 = 2
+priv const MAX_FILE_BYTES: u64 = 0x10_0000
+
+struct KernelRecord {
+    name: str,
+    threads: u64,
+    argument_bytes: u64,
+    address_mask: u64,
+    identifier_bytes: u64,
+    identifier: Vec<u64>,
+}
+
+fn Gpu.read_identifiers(mut g: Gpu) -> () needs { witness.device.Drivers } {
+    if !witness.device.proof.is_stamped() { return () }
+    if g.api.shader_module_identifier == 0 || g.cache_file.is_empty() { return () }
+    let c = g.card.can
+    let abilities = [
+        if x { "1" } else { "0" }
+        for x in [
+            c.subgroups_of_32, c.float16, c.fused, c.own_exp2, c.own_rsqrt, c.preserves_denormals,
+            c.rounds_even, c.preserves_nan,
+        ]
+    ]
+    g.identifier_key = "${witness.kernels.stamp.KERNELS} ${std.text.join(abilities, "")} ${c.shared_bytes} ${c.threads}"
+    let file = witness.os.Machine.read(g.identifier_file(), MAX_FILE_BYTES) ?? return ()
+    let .Some(contents) = checked_contents(file.view_of()) else { return () }
+    let text = std.text.from_utf8_lossy(contents)
+    let lines = text.lines()
+    if lines.is_empty() || lines[0] != g.identifier_key { return () }
+    for i in 1..lines.len() {
+        if parse_record(lines[i], c.threads.to_u64()) is .Some(r) { g.known_identifiers.push(r) }
+    }
+}
+
+priv fn Gpu.identifier_file(g: Gpu) -> str { "${g.cache_file}-kernels" }
+
+fn parse_record(line: str, most_threads: u64) -> Option<KernelRecord> {
+    let columns = line.split("|")
+    if columns.len() != 9 || columns[0].is_empty() { return .None }
+    let n: Vec<u64> = []
+    for i in 1..9 { n.push(std.num.parse_u64(columns[i]) ?? return .None) }
+    let r = KernelRecord {
+        name: columns[0].clone(),
+        threads: n[0],
+        argument_bytes: n[1],
+        address_mask: n[2],
+        identifier_bytes: n[3],
+        identifier: [n[4 + i] for i in 0..4],
+    }
+    if r.is_possible(most_threads) { .Some(move r) } else { .None }
+}
+
+priv fn KernelRecord.is_possible(r: KernelRecord, most_threads: u64) -> bool {
+    let address_words = 64 - r.address_mask.leading_zeros()
+    r.threads > 0
+        && r.threads <= most_threads
+        && r.argument_bytes <= ARGUMENT_BYTES
+        && 8 * address_words <= r.argument_bytes
+        && r.identifier_bytes > 0
+        && r.identifier_bytes <= MAX_IDENTIFIER_BYTES
+}
+
+priv fn KernelRecord.line(r: KernelRecord) -> str {
+    let identifier = std.text.join(["${x}" for x in r.identifier], "|")
+    "${r.name}|${r.threads}|${r.argument_bytes}|${r.address_mask}|${r.identifier_bytes}|${identifier}\n"
+}
+
+fn Gpu.store_identifier(
+    g: Gpu,
+    f: u64,
+    p: witness.kernels.Program,
+    bytes: u64,
+    identifier: [u64; 4],
+) -> () {
+    let state = f * RECORD_WORDS
+    if !exchange(g.new_identifiers[state], RECORD_EMPTY, RECORD_BEING_WRITTEN) { return () }
+    let first = state + 1
+    put(g.new_identifiers[first], p.threads.to_u64())
+    put(g.new_identifiers[first + 1], p.argument_bytes.to_u64())
+    put(g.new_identifiers[first + 2], p.address_mask)
+    put(g.new_identifiers[first + 3], bytes)
+    for i in 0..4 { put(g.new_identifiers[first + 4 + i], identifier[i]) }
+    store_shared(g.new_identifiers[state], RECORD_READY)
+}
+
+priv fn Gpu.new_record(g: Gpu, f: u64) -> Option<KernelRecord> needs { witness.os.Libc } {
+    if load_shared(g.new_identifiers[f * RECORD_WORDS]) != RECORD_READY { return .None }
+    let first = f * RECORD_WORDS + 1u64
+    .Some(KernelRecord {
+        name: g.name_of(f),
+        threads: get(g.new_identifiers[first]),
+        argument_bytes: get(g.new_identifiers[first + 1]),
+        address_mask: get(g.new_identifiers[first + 2]),
+        identifier_bytes: get(g.new_identifiers[first + 3]),
+        identifier: [get(g.new_identifiers[first + 4 + i]) for i in 0..4],
+    })
+}
+
+fn Gpu.save_identifiers(g: Gpu) -> () needs { witness.device.Drivers } {
+    if g.identifier_key.is_empty() { return () }
+    let records: Vec<KernelRecord> = []
+    for f in 0..load_shared(g.name_count) {
+        if g.new_record(f) is .Some(r) { records.push(r) }
+    }
+    if records.is_empty() { return () }
+    for old in g.known_identifiers {
+        if !records.any({ r => r.name == old.name }) { records.push(old.clone()) }
+    }
+    let text = "${g.identifier_key}\n"
+    for r in records { text.push(r.line()) }
+    let contents = std.bytes.of_str(text)
+    let checksum = std.bytes.of_str(checksum_line(contents.view_of()))
+    let _ = witness.device.guard.keep_file(
+        g.identifier_file(), checksum.view_of(), contents.view_of()
+    )
+}

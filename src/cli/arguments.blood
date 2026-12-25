@@ -1,0 +1,372 @@
+namespace witness.cli
+
+priv const COMMANDS: [(str, Command); 6] = [
+    ("convert", .Convert), ("voice", .Voice), ("watermark", .Watermark), ("get", .Get),
+    ("devices", .Devices), ("serve", .Serve),
+]
+
+priv const FLAGS: str = "--timeline --events --first-soon --load-only --check --whole --exact --fast --no-norm-loudness"
+priv const VALUED: str = "-o --output --voice --seed --file --model --language --vocoder --sound --pace --device --card --threads --weights --from --temperature --top-k --top-p --repetition-penalty --min-p --cfg-weight --exaggeration"
+
+priv struct CommandLine {
+    command: Command,
+    options: Vec<Given>,
+    texts: Vec<str>,
+}
+
+priv fn command_of(args: Vec<str>) -> Command {
+    if args.is_empty() { return .Speak }
+    for (word, command) in COMMANDS {
+        if args[0] == word { return command }
+    }
+    .Speak
+}
+
+pub fn Command.options(c: Command) -> str {
+    match c {
+        .Convert => "--voice --seed --device --card --threads -o --output --timeline --events",
+        .Voice => "--model --exaggeration --device --card --threads -o --output --no-norm-loudness --events",
+        .Watermark => "",
+        .Get => "--device --from --fast --events",
+        .Devices => "--device --card --events",
+        .Speak | .Load | .Check | .Serve => "${FLAGS} ${VALUED}".replace(" --from", ""),
+    }
+}
+
+pub fn Command.refusal(c: Command, option: str) -> Stop {
+    let stop = usage(match c {
+        .Convert =>
+            "convert takes --voice, --seed, --device, --card, --threads and -o, not ${option}",
+        .Voice => "voice takes --model, --exaggeration, --device, --card, --threads and -o, not ${option}",
+        .Watermark => "watermark takes no ${option}",
+        .Get => "get takes --device, --from and --fast, not ${option}",
+        .Devices => "devices takes --device and --card, not ${option}",
+        .Speak | .Load | .Check | .Serve =>
+            "unknown option ${option}. If it is the text to speak, put -- before it",
+    })
+    stop.option = option.replace("--", "")
+    stop
+}
+
+priv fn has_word(words: str, word: str) -> bool { words.split(" ").contains(word) }
+
+priv fn command_line(args: Vec<str>) -> CommandLine fails { Stop } {
+    let command = command_of(args)
+    let line = CommandLine { command: command, options: [], texts: [] }
+    let i = if command == .Speak { 0 } else { 1 }
+    let only_text = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i = i + 1
+        if only_text || !a.starts_with("-") || a == "-" {
+            line.texts.push(a)
+            continue
+        }
+        if a == "--" {
+            only_text = true
+            continue
+        }
+        if a == "-h" || a == "--help" { fail help() }
+        let name = a.split("=")[0].clone()
+        let is_flag = has_word(FLAGS, name)
+        let takes_value = has_word(VALUED, name)
+        if !is_flag && !takes_value && is_text(a) {
+            line.texts.push(a)
+            continue
+        }
+        if !has_word(command.options(), name) { fail command.refusal(name) }
+        let value = ""
+        if name.len() < a.len() {
+            if is_flag { fail usage("${name} takes no value") }
+            value = a[name.len() + 1..a.len()].clone()
+        } else if takes_value {
+            if i >= args.len() { fail usage("${name} needs a value") }
+            value = args[i].clone()
+            i = i + 1
+        }
+        line.options.push(Given { name: name, value: value })
+    }
+    line
+}
+
+priv fn is_text(a: str) -> bool {
+    if a.contains(" ") || a.contains("\n") { return true }
+    let digits: u64 = 0
+    let points: u64 = 0
+    let bytes = std.bytes.of_str(a)
+    for i in 1..bytes.len() {
+        if bytes[i] == '.' {
+            points = points + 1
+        } else if is_digit(bytes[i]) {
+            digits = digits + 1
+        } else {
+            return false
+        }
+    }
+    digits > 0 && points <= 1 && !a.ends_with(".")
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn seed_of(s: str) -> u64 fails { Stop } {
+    let negative = s.starts_with("-")
+    let digits: str = if negative || s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }
+    if digits.is_empty() { fail usage("--seed needs a whole number, not ${s}") }
+    for b in std.bytes.of_str(digits) {
+        if !is_digit(b) { fail usage("--seed needs a whole number, not ${s}") }
+    }
+    let out_of_range = "--seed ${s} is out of range: -9223372036854775808 to 18446744073709551615"
+    let n = try { std.num.parse_u64(digits)? } catch {
+        std.Malformed { .. } => fail usage("--seed needs a whole number, not ${s}"),
+        std.Overflow { .. } => fail usage(out_of_range),
+    }
+    if !negative { return n }
+    if n > 9223372036854775808 { fail usage(out_of_range) }
+    0u64.wrapping_sub(n)
+}
+
+priv fn device_named(value: str) -> str fails { Stop } {
+    if witness.device.named(value) is .None {
+        fail usage("--device is vulkan, metal or cpu, not ${value}")
+    }
+    value.clone()
+}
+
+priv fn card_named(value: str) -> str fails { Stop } {
+    if value.trim().is_empty() {
+        fail usage("--card needs a part of a card's name; witness devices shows them")
+    }
+    value.clone()
+}
+
+priv fn threads_named(value: str) -> u64 fails { Stop } {
+    let n = std.num.parse_u64(value) ?? 0
+    let most = witness.cpu.MOST_THREADS
+    if n == 0 || n > most { fail usage("--threads is a number from 1 to ${most}, not ${value}") }
+    n
+}
+
+priv fn sound_named(value: str) -> str fails { Stop } {
+    if witness.speech.flow.way(value) is .None {
+        fail usage("--sound is ${witness.speech.flow.WAYS}, not ${value}")
+    }
+    value.clone()
+}
+
+priv fn pace_named(value: str) -> f64 fails { Stop } {
+    let pace = try {
+        std.num.parse_f64(value)?
+    } catch {
+        std.Malformed { .. } => fail usage("--pace needs a number, not ${value}"),
+    }
+    if !(pace >= witness.speech.text.pace.SLOWEST && pace <= witness.speech.text.pace.FASTEST) {
+        fail usage(
+            "--pace has to be from ${witness.speech.text.pace.SLOWEST} (slow) to ${witness.speech.text.pace.FASTEST} (fast); 1 is the original's pace",
+        )
+    }
+    pace
+}
+
+priv const BYTE_ORDER_MARK: str = "\u{feff}"
+
+priv const STANDARD_INPUT: str = "-"
+
+priv fn text_file(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let name = if path == STANDARD_INPUT { "the standard input" } else { path }
+    let text = try {
+        if path == STANDARD_INPUT { text_from_input()? } else { std.sys.Fs.read_text(path)? }
+    } catch {
+        std.sys.IoError { .. } => fail Stop { msg: "Cannot read ${name}" },
+        std.Malformed { .. } => fail Stop { msg: "${name} is not UTF-8 text" },
+    }
+    if text.starts_with(BYTE_ORDER_MARK) { text = text[BYTE_ORDER_MARK.len()..text.len()].clone() }
+    text
+}
+
+priv fn text_from_input() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut bytes)? > 0 {}
+    std.bytes.to_str(bytes.view_of())?
+}
+
+priv fn request_of(args: Vec<str>, models: Models) -> Request
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Stop }
+{
+    let line = command_line(args)?
+    let r = Request { command: line.command, models: models.clone() }
+    let texts = line.texts.clone()
+    let names = [o.name.clone() for o in line.options]
+    set_options(mut r, line.options, mut texts)?
+    if names.contains("--exact") && names.contains("--fast") {
+        fail usage("--exact and --fast are the two ways to speak, so take one of them")
+    }
+    if r.asked_way == .Some(witness.speech.mode.Way.Exact) && r.names_other_sound() {
+        fail usage("--exact is the original's sound, so --sound ${r.sound} does not go with it")
+    }
+    check_model(mut r)?
+    if r.command == .Load || r.command == .Check {
+        r.text = texts.pop() ?? ""
+        return r
+    }
+    if texts.len() != 1 { fail usage(not_one_text(r.command, texts.len())) }
+    match r.command {
+        .Convert | .Watermark => { r.recording = texts[0].clone() },
+        .Voice => { r.voice = texts[0].clone() },
+        _ => { r.text = texts[0].clone() },
+    }
+    if r.output.is_empty() && r.command != .Watermark {
+        let example = if r.command == .Voice { "voice.pt" } else { "speech.wav" }
+        fail usage("say which file to make: -o ${example}")
+    }
+    r
+}
+
+priv fn set_options(mut r: Request, options: Vec<Given>, mut texts: Vec<str>) -> ()
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Stop }
+{
+    for o in options {
+        try {
+            set_option(mut r, o, mut texts)?
+        } catch {
+            Stop { msg, code, .. } => fail Stop {
+                msg: msg,
+                code: code,
+                option: o.name.replace("--", ""),
+            },
+        }
+    }
+}
+
+priv fn set_option(mut r: Request, o: Given, mut texts: Vec<str>) -> ()
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Stop }
+{
+    let value = o.value.clone()
+    match o.name {
+        "--timeline" => { r.timeline = true },
+        "--events" => { r.sends_events = true },
+        "--first-soon" => { r.wants_first_soon = true },
+        "--load-only" => {
+            if r.command != .Check { r.command = .Load }
+        },
+        "--check" => { r.command = .Check },
+        "--whole" => { r.in_one_piece = true },
+        "--exact" => { r.asked_way = .Some(.Exact) },
+        "--fast" => { r.asked_way = .Some(.Fast) },
+        "--no-norm-loudness" => { r.evens_loudness = false },
+        "-o" | "--output" => { r.output = witness.os.slashes(value) },
+        "--voice" => { r.voice = witness.os.slashes(value) },
+        "--model" => {
+            r.model = std.text.lower(value)
+            r.model_named = true
+        },
+        "--language" => { r.language = std.text.lower(value) },
+        "--vocoder" => { r.vocoder = value },
+        "--weights" => { r.weights = witness.os.slashes(value) },
+        "--sound" => {
+            r.sound = sound_named(value)?
+            r.sound_named = true
+        },
+        "--pace" => { r.pace = .Some(pace_named(value)?) },
+        "--device" => { r.device = device_named(value)? },
+        "--card" => { r.card = card_named(value)? },
+        "--from" => { r.source = witness.os.slashes(value) },
+        "--threads" => { r.threads = threads_named(value)? },
+        "--seed" => {
+            r.seed = Seed {
+                value: seed_of(value)?,
+                was_given: true,
+                was_negative: value.starts_with("-"),
+            }
+        },
+        "--file" => { texts.push(text_file(value)?) },
+        _ => { r.given_settings.push(o.clone()) },
+    }
+}
+
+priv fn not_one_text(command: Command, texts: u64) -> str {
+    match command {
+        .Convert => "give one recording to convert",
+        .Voice => "give one recording to make a voice of",
+        .Watermark => "give one recording to look for the watermark in",
+        _ => if texts == 0 {
+            "there is no text to speak. It goes like this: ${EXAMPLE}"
+        } else {
+            "these are ${texts} texts, and it takes one. A text of several words needs quotation marks around it: ${EXAMPLE}"
+        },
+    }
+}
+
+priv fn check_model(mut r: Request) -> () fails { Stop } {
+    if r.is_small() { check_small_model(mut r)? } else { check_large_model(mut r)? }
+}
+
+priv fn check_small_model(mut r: Request) -> () fails { Stop } {
+    let _ = try {
+        turbo_settings(r.given_settings)?
+    } catch {
+        WrongSetting { why } => fail usage(why),
+    }
+    for g in r.given_settings {
+        if g.name != "--exaggeration" { continue }
+        let _ = try {
+            take_setting(mut r.settings, g.name, g.value)?
+        } catch {
+            std.Malformed { .. } => false,
+        }
+    }
+    if !wrong_setting(r.settings).is_empty() { fail usage(wrong_setting(r.settings)) }
+    if r.language != "" && r.language != "en" {
+        fail usage("--model ${r.model} speaks English only")
+    }
+    if !r.vocoder.is_empty() {
+        fail usage("--model ${r.model} has one vocoder, so --vocoder is not for it")
+    }
+    if r.sound_named {
+        fail usage("--model ${r.model} has one way to make the sound, so --sound is not for it")
+    }
+    r.language = ""
+}
+
+priv fn check_large_model(mut r: Request) -> () fails { Stop } {
+    for g in r.given_settings {
+        let is_known = try {
+            take_setting(mut r.settings, g.name, g.value)?
+        } catch {
+            std.Malformed { .. } => fail usage("${g.name} needs a number, not ${g.value}"),
+        }
+        if !is_known { fail usage("${g.name} is a setting of --model turbo and nano") }
+        if !wrong_setting(r.settings).is_empty() { fail usage(wrong_setting(r.settings)) }
+    }
+    if !r.evens_loudness { fail usage("--no-norm-loudness is a setting of --model turbo and nano") }
+    if r.vocoder != "" && r.vocoder != "v1" && r.vocoder != "v3" {
+        fail usage("--vocoder is v1 or v3, not ${r.vocoder}")
+    }
+    if r.model == "english" {
+        if r.language != "" && r.language != "en" {
+            fail usage(
+                "--model english speaks English only. Without --model, ${witness.get.list.DEFAULT} speaks 23 languages",
+            )
+        }
+        r.language = ""
+        return ()
+    }
+    let .Some(model) = witness.speech.text.multilingual.model(r.model) else {
+        fail usage(
+            "--model ${r.model} is not one of ${witness.speech.text.multilingual.MODELS}, english, ${witness.speech.turbo.MODELS}",
+        )
+    }
+    if r.language.is_empty() {
+        r.language = if model.language.is_empty() { "en" } else { model.language.clone() }
+    }
+    if r.language != witness.speech.lang.NONE && !witness.speech.lang.known(r.language) {
+        fail usage(
+            "--language is one of ${std.text.join([n.clone() for n in witness.speech.lang.NAMES], " ")}, not ${r.language}",
+        )
+    }
+    if !model.language.is_empty() && model.language != r.language {
+        fail usage("--model ${r.model} does not speak ${r.language}")
+    }
+}

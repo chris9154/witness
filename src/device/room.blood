@@ -1,0 +1,57 @@
+namespace witness.device.guard
+
+pub const HEADROOM: u64 = 536870912
+pub const ROOM_WAIT_MS: u64 = 5000
+pub const ROOM_SOON_MS: u64 = 100
+priv const ROOM_POLL_US: u64 = 100000
+priv const ROOM_FAST_POLL_US: u64 = 10000
+priv const MIB: u64 = 1048576
+
+@derive(Copy)
+pub struct Vram { pub total: u64, pub free: u64 }
+
+pub fn room_when(bytes: u64, wait_ms: u64, held: witness.os.Held, look: () -> Vram) -> ()
+    needs { witness.os.Notices, witness.os.Machine }
+    fails { witness.os.Refused }
+{
+    let needed = bytes + HEADROOM
+    let began = witness.os.Machine.now_ms()
+    let has_told = false
+    loop {
+        let memory = look()
+        if memory.free >= needed { return }
+        let waited = witness.os.Machine.now_ms().saturating_sub(began)
+        let shortage = "${needed / MIB} MiB of free video memory are needed, ${memory.free / MIB} of ${memory.total / MIB} are free"
+        if waited >= wait_ms {
+            fail witness.os.Refused {
+                why: "${shortage}. Close a program that uses the GPU and try again. ${WITHOUT}",
+                code: witness.os.NO_ROOM,
+            }
+        }
+        if waited >= ROOM_SOON_MS && !has_told {
+            has_told = true
+            witness.os.Notices.say_waiting(
+                .Memory, "", "${shortage}. Waiting up to ${wait_ms / 1000} s"
+            )
+        }
+        go_on(held)?
+        witness.os.Machine.sleep_us(
+            if waited < ROOM_SOON_MS { ROOM_FAST_POLL_US } else { ROOM_POLL_US }
+        )
+    }
+}
+
+pub fn between_when(least: u64, most: u64, held: witness.os.Held, look: () -> Vram) -> u64
+    needs { witness.os.Machine }
+    fails { witness.os.Refused }
+{
+    let began = witness.os.Machine.now_ms()
+    loop {
+        let free = look().free.saturating_sub(HEADROOM)
+        if free >= most || witness.os.Machine.now_ms().saturating_sub(began) >= ROOM_SOON_MS {
+            return std.num.max(least, std.num.min(most, free))
+        }
+        go_on(held)?
+        witness.os.Machine.sleep_us(ROOM_FAST_POLL_US)
+    }
+}

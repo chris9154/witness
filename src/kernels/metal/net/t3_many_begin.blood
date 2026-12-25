@@ -1,0 +1,167 @@
+namespace witness.kernels
+
+fn mac_many_pre_qkv(can: Can, name: str, form: T3mForm) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let c = t3m_batch(mut k, form, [.Pool])
+    let (tokens, x, q, layer) = (k.table(I32), k.table(F32), k.arg(F32), k.arg_i32())
+    let box = k.shared(F32, 256)
+    let (b, team, lane) = (k.group_x(), k.team(), k.lane())
+    let h = k.add(k.times(k.group_y(), 4), team)
+    let w = k.skip(mac_many_layer(mut k, c, layer), k.plus(k.times(h, 196608), T3_NORMS))
+    mac_t3_pairs(
+        mut k,
+        k.skip(x, k.times(b, 16384)),
+        w,
+        k.skip(box, k.times(team, 64)),
+        k.times(k.shr(h, k.i(1)), 64),
+    ) { k, half, pair, v, u =>
+        let t = k.plus(k.shr(lane, k.i(2)), half * 8)
+        let i = k.div(pair, k.i(3))
+        let kind = k.sub(pair, k.times(i, 3))
+        let two = k.at_many(tokens, k.times(k.add(k.times(b, 16), t), 3), 2)
+        let (row, pos) = (k.part(two, 0), k.part(two, 1))
+        let (none, zero) = (k.i(0), k.f(0.0))
+        let there = k.ge(row, none)
+        let turned = mac_t3_rotated(
+            mut k,
+            v,
+            u,
+            k.at_many(c.rope, k.times(k.add(k.times(k.pick(there, pos, none), 32), i), 2), 2),
+        )
+        k.when_else(k.eq(kind, none), { k =>
+            let to = k.skip(
+                q, k.add(k.times(k.add(k.add(k.times(b, 1024), k.times(h, 64)), i), 16), t)
+            )
+            k.put(to, none, k.pick(there, turned.0, zero))
+            k.put(to, k.i(512), k.pick(there, turned.1, zero))
+        }) { k =>
+            k.when(there) { k =>
+                let is_key = k.eq(kind, k.i(1))
+                let page = t3m_page(mut k, c, row, k.shr(pos, k.i(5)), layer, h)
+                let to = k.add(
+                    k.pick(is_key, none, k.i(2048)), k.add(k.times(k.and(pos, k.i(31)), 64), i)
+                )
+                k.put(page, to, k.pick(is_key, turned.0, v))
+                k.put(page, k.plus(to, 32), k.pick(is_key, turned.1, u))
+            }
+        }
+    }
+    k.done()
+}
+
+@derive(Copy)
+struct MacToken { row: V, pos: V, sees: V }
+
+priv fn mac_many_token(mut k: Kernel, these: Ptr, t: V) -> MacToken {
+    let two = k.at_many(these, k.times(t, 3), 2)
+    let (row, seven) = (k.part(two, 0), k.i(7))
+    let next = k.at(these, k.times(k.min(k.plus(t, 1), seven), 3))
+    MacToken {
+        row: row,
+        pos: k.part(two, 1),
+        sees: k.both(k.ge(row, k.i(0)), k.either(k.eq(t, seven), k.ne(next, row))),
+    }
+}
+
+fn mac_many_pre_attention(can: Can, name: str, form: T3mForm) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let c = t3m_batch(mut k, form, [])
+    let (tokens, out, q, layer) = (k.table(I32), k.arg(F32), k.table(F32), k.arg_i32())
+    let p = k.shared(F32, (8 * MAC_T3_LINE).to_u32())
+    let (b, h, team, lane, none) = (k.group_x(), k.group_y(), k.team(), k.lane(), k.i(0))
+    let (at, c16) = (mac_at(mut k), k.i(16))
+    k.loop_to(none, k.i(2), 1) { k, half =>
+        let these = k.skip(tokens, k.times(k.add(k.times(b, 16), k.times(half, 8)), 3))
+        k.wait()
+        let length = k.i(1)
+        for t in 0i32..8 {
+            let two = k.at_many(these, k.i(t * 3), 2)
+            length = k.pick(
+                k.ge(k.part(two, 0), none), k.max(length, k.plus(k.part(two, 1), 1)), length
+            )
+        }
+        let pad = k.and(k.plus(length, 31), k.i(-32))
+        let mine = mac_many_token(mut k, these, at.row)
+        let my_line = k.mul(at.row, pad)
+        let place = k.add(k.times(k.add(k.times(b, 1024), k.times(h, 64)), 16), k.times(half, 8))
+        let from = k.skip(q, place)
+        let x = [k.square_at(k.skip_bytes(from, d * 512), none, c16, true) for d in 0..8]
+        k.loop_to(none, k.i(8), 1) { k, g =>
+            let one = mac_many_token(mut k, these, g)
+            k.when(one.sees) { k =>
+                mac_many_scores(mut k, c, layer, x, p, one, mine, my_line, pad)
+            }
+        }
+        k.wait()
+        k.when(k.ge(k.at(these, k.times(team, 3)), none)) { k =>
+            let e = k.skip(p, k.add(k.mul(team, pad), lane))
+            mac_turbo_softmax(mut k, e, pad)
+        }
+        k.wait()
+        k.loop_to(none, k.i(8), 1) { k, g =>
+            let one = mac_many_token(mut k, these, g)
+            k.when(one.sees) { k =>
+                let count = k.plus(one.pos, 1)
+                let a = k.square_zeros()
+                k.loop_to(none, count, 8) { k, i =>
+                    let v = k.skip(
+                        k.skip_bytes(t3m_page(mut k, c, one.row, k.shr(i, k.i(5)), layer, h), 8192),
+                        k.add(k.times(k.and(i, k.i(31)), 64), k.times(team, 8)),
+                    )
+                    let now = mac_written(mut k, v, i, count)
+                    let e = k.square_at(p, i, pad)
+                    k.square_add(a, e, now)
+                }
+                k.when(k.eq(mine.row, one.row)) { k =>
+                    let to = k.skip(out, k.add(place, k.times(team, 128)))
+                    for j in 0u32..2 {
+                        k.put(
+                            to,
+                            k.add(k.times(k.plus(at.column, j.to_i32()), 16), at.row),
+                            k.square_get(a, j),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    k.done()
+}
+
+priv fn mac_many_scores(
+    mut k: Kernel,
+    c: T3mBatch,
+    layer: V,
+    x: Vec<Square>,
+    p: Ptr,
+    one: MacToken,
+    mine: MacToken,
+    my_line: V,
+    pad: V,
+) -> () {
+    let (h, team, none) = (k.group_y(), k.team(), k.i(0))
+    let (at, c64) = (mac_at(mut k), k.i(64))
+    k.loop_to(k.times(team, 8), pad, 64) { k, pos =>
+        let s = k.square_zeros()
+        k.when(k.le(pos, one.pos)) { k =>
+            let key = k.skip(
+                t3m_page(mut k, c, one.row, k.shr(pos, k.i(5)), layer, h),
+                k.times(k.and(pos, k.i(31)), 64),
+            )
+            for d in 0..8 {
+                let y = k.square_at(k.skip_bytes(key, d * 32), none, c64, true)
+                k.square_add(s, x[d], y)
+            }
+        }
+        k.when(k.eq(mine.row, one.row)) { k =>
+            for e in 0u32..2 {
+                let i = k.add(pos, k.plus(at.column, e.to_i32()))
+                k.put(
+                    p,
+                    k.add(my_line, i),
+                    k.pick(k.gt(i, mine.pos), t3_least(mut k), k.square_get(s, e)),
+                )
+            }
+        }
+    }
+}

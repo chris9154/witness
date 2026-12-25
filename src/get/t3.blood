@@ -1,0 +1,215 @@
+namespace witness.get.t3
+
+pub const LAYERS: u64 = 30
+pub const LAYER: u64 = 16779264
+pub const HEAD: u64 = 8392704
+const WIDTH: u64 = 1024
+const HIDDEN: u64 = 4096
+const SPEECH_TOKENS: u64 = 8194
+const TILED_TOKENS: u64 = 8192
+const POSITIONS: u64 = 1024
+const SPEAKER: u64 = 256
+const QUERIES: u64 = 32
+
+fn put(mut o: witness.get.file.Out, x: [f32], half: bool) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    if half { o.put_half(x)? } else { o.put(x)? }
+}
+
+pub fn tiles(w: [f32], out: u64, inner: u64) -> Vec<f32> {
+    let k = w.len() / out
+    let r: Vec<f32> = std.Vec.filled(w.len(), 0.0)
+    let at = 0u64
+    for i in 0..k / inner {
+        for t in 0..out / 256 {
+            for j in 0..inner {
+                for x in 0..256 {
+                    r[at] = w[(t * 256 + x) * k + i * inner + j]
+                    at += 1
+                }
+            }
+        }
+    }
+    r
+}
+
+fn interleaved_heads(q: [f32], k: [f32], v: [f32]) -> Vec<f32> {
+    let r: Vec<f32> = std.Vec.filled(3 * WIDTH * WIDTH, 0.0)
+    let at = 0u64
+    for h in 0..16 {
+        for i in 0..WIDTH {
+            for l in 0..32 {
+                let a = (h * 64 + l) * WIDTH + i
+                let b = a + 32 * WIDTH
+                r[at] = q[a]
+                r[at + 1] = q[b]
+                r[at + 2] = k[a]
+                r[at + 3] = k[b]
+                r[at + 4] = v[a]
+                r[at + 5] = v[b]
+                at += 6
+            }
+        }
+    }
+    r
+}
+
+fn interleaved_gates(gate: [f32], up: [f32]) -> Vec<f32> {
+    let r: Vec<f32> = std.Vec.filled(2 * HIDDEN * WIDTH, 0.0)
+    let at = 0u64
+    for s in 0..32 {
+        for i in 0..WIDTH {
+            for l in 0..32 {
+                let a = (s * 128 + l * 4) * WIDTH + i
+                for x in 0..4 {
+                    r[at + x] = gate[a + x * WIDTH]
+                    r[at + 4 + x] = up[a + x * WIDTH]
+                }
+                at += 8
+            }
+        }
+    }
+    r
+}
+
+pub fn front(s: witness.get.file.Safe, mut o: witness.get.file.Out, half: bool) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    if s.has("t3.layer.0") { return front_of_pack(s, mut o)? }
+    let kind = if half { "f16" } else { "f32" }
+    let (words, _) = s.matrix_shape("text_emb.weight")?
+    o.begin("t3.speech_emb", kind, [SPEECH_TOKENS, WIDTH])
+    put(mut o, s.matrix("speech_emb.weight", SPEECH_TOKENS, WIDTH)?, half)?
+    o.begin("t3.speech_pos", kind, [POSITIONS, WIDTH])
+    put(mut o, s.first_values("speech_pos_emb.emb.weight", POSITIONS * WIDTH)?, half)?
+    o.begin("t3.text_emb", kind, [words, WIDTH])
+    put(mut o, s.matrix("text_emb.weight", words, WIDTH)?, half)?
+    o.begin("t3.text_pos", kind, [POSITIONS, WIDTH])
+    put(mut o, s.first_values("text_pos_emb.emb.weight", POSITIONS * WIDTH)?, half)?
+    o.begin("t3.cond.speaker", kind, [WIDTH, SPEAKER])
+    put(mut o, s.matrix("cond_enc.spkr_enc.weight", WIDTH, SPEAKER)?, half)?
+    o.begin("t3.cond.speaker_bias", kind, [WIDTH])
+    put(mut o, s.values("cond_enc.spkr_enc.bias", WIDTH)?, half)?
+    o.begin("t3.cond.emotion", kind, [WIDTH])
+    put(mut o, s.values("cond_enc.emotion_adv_fc.weight", WIDTH)?, half)?
+    o.begin("t3.cond.query", kind, [QUERIES, WIDTH])
+    put(mut o, s.values("cond_enc.perceiver.pre_attention_query", QUERIES * WIDTH)?, half)?
+    perceiver(s, mut o, kind, half)?
+    o.begin("t3.rope_freq", "f32", [32])
+    o.put(witness.get.file.table(witness.get.tables.ROPE, 32))?
+}
+
+fn front_of_pack(s: witness.get.file.Safe, mut o: witness.get.file.Out) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    for name in s.names {
+        if name == "t3.layer.0" { break }
+        o.begin(name, "f32", s.shape(name)?)
+        o.put(s.f32(name)?)?
+    }
+}
+
+fn perceiver(s: witness.get.file.Safe, mut o: witness.get.file.Out, kind: str, half: bool) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let attention = "cond_enc.perceiver.attn."
+    o.begin("t3.cond.norm", kind, [2, WIDTH])
+    put(mut o, s.values("${attention}norm.weight", WIDTH)?, half)?
+    put(mut o, s.values("${attention}norm.bias", WIDTH)?, half)?
+    for n in ["to_q", "to_k", "to_v", "proj_out"] {
+        o.begin("t3.cond.${n}", kind, [1, 4, WIDTH, 256])
+        put(mut o, tiles(s.matrix("${attention}${n}.weight", WIDTH, WIDTH)?, WIDTH, WIDTH), half)?
+        o.begin("t3.cond.${n}_bias", kind, [WIDTH])
+        put(mut o, s.values("${attention}${n}.bias", WIDTH)?, half)?
+    }
+}
+
+pub fn layer(s: witness.get.file.Safe, i: u64) -> Vec<Vec<f32>>
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    if s.has("t3.layer.${i}") {
+        return cut(s.values("t3.layer.${i}", LAYER)?, [
+            2 * WIDTH,
+            3 * WIDTH * WIDTH,
+            WIDTH * WIDTH,
+            2 * HIDDEN * WIDTH,
+            WIDTH * HIDDEN,
+        ])
+    }
+    let p = "tfmr.layers.${i}."
+    let norms = s.values("${p}input_layernorm.weight", WIDTH)?
+    norms.append_move(s.values("${p}post_attention_layernorm.weight", WIDTH)?)
+    [
+        norms,
+        interleaved_heads(
+            s.matrix("${p}self_attn.q_proj.weight", WIDTH, WIDTH)?,
+            s.matrix("${p}self_attn.k_proj.weight", WIDTH, WIDTH)?,
+            s.matrix("${p}self_attn.v_proj.weight", WIDTH, WIDTH)?,
+        ),
+        tiles(s.matrix("${p}self_attn.o_proj.weight", WIDTH, WIDTH)?, WIDTH, 64),
+        interleaved_gates(
+            s.matrix("${p}mlp.gate_proj.weight", HIDDEN, WIDTH)?,
+            s.matrix("${p}mlp.up_proj.weight", HIDDEN, WIDTH)?,
+        ),
+        tiles(s.matrix("${p}mlp.down_proj.weight", WIDTH, HIDDEN)?, WIDTH, 128),
+    ]
+}
+
+pub fn head(s: witness.get.file.Safe) -> Vec<Vec<f32>>
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    if s.has("t3.head") {
+        return cut(s.values("t3.head", HEAD)?, [2 * WIDTH, TILED_TOKENS * WIDTH, 2 * WIDTH])
+    }
+    let norm = s.values("tfmr.norm.weight", WIDTH)?
+    norm.append_move(std.Vec.filled(2 * WIDTH - norm.len(), 0.0))
+    let h = s.matrix("speech_head.weight", SPEECH_TOKENS, WIDTH)?
+    [norm, tiles(h.view_of()[0..TILED_TOKENS * WIDTH], TILED_TOKENS, WIDTH), last_two_rows(h)]
+}
+
+pub fn last_two_rows(head: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(2 * WIDTH)
+    for i in 0..WIDTH {
+        out.push(head[TILED_TOKENS * WIDTH + i])
+        out.push(head[(TILED_TOKENS + 1) * WIDTH + i])
+    }
+    out
+}
+
+fn cut(all: Vec<f32>, sizes: [u64]) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    let at = 0u64
+    for n in sizes {
+        out.push(all.view_of()[at..at + n].to_vec())
+        at += n
+    }
+    out
+}
+
+pub fn pack(
+    s: witness.get.file.Safe,
+    mut o: witness.get.file.Out,
+    half: bool,
+    tokenizer: [u8],
+) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let kind = if half { "f16" } else { "f32" }
+    front(s, mut o, half)?
+    for i in 0..LAYERS {
+        o.begin("t3.layer.${i}", kind, [LAYER])
+        for m in layer(s, i)? { put(mut o, m, half)? }
+    }
+    o.begin("t3.head", kind, [HEAD])
+    for m in head(s)? { put(mut o, m, half)? }
+    o.begin("tokenizer.json", "u8", [tokenizer.len()])
+    o.put_u8(tokenizer)?
+}

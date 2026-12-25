@@ -1,0 +1,253 @@
+namespace witness.cpu.t3
+
+pub const SCALED_INTEGERS: u64 = 16
+pub const SCALED_LAYER_BYTES: u64 = 34086912
+
+priv const QKV_SCALES_AT: u64 = 16779264
+priv const OUT_SCALES_AT: u64 = 16828416
+priv const GATE_SCALES_AT: u64 = 16844800
+priv const DOWN_SCALES_AT: u64 = 16975872
+priv const HEAD_SCALES_AT: u64 = 8390656
+
+fn width(size: u64) -> u64 {
+    if size == SCALED_INTEGERS { 2 } else { size }
+}
+
+fn plain(size: u64) -> u64 {
+    if size == 2 { 2 } else { 4 }
+}
+
+fn layer_at(w: u64, layer: u64, size: u64) -> u64 {
+    w + layer * if size == SCALED_INTEGERS { SCALED_LAYER_BYTES } else { LAYER_VALUES * size }
+}
+
+fn numbers_at(layer: u64, size: u64) -> u64 {
+    if size == SCALED_INTEGERS { layer + 4096 } else { layer }
+}
+
+fn last_two_at(head: u64, size: u64) -> u64 {
+    if size == SCALED_INTEGERS { head + 17047552 } else { head + 8390656 * size }
+}
+
+fn lines_in(at: u64, from: u64, scales: u64, pitch: u64, run: u64, gap: u64, size: u64) -> Lines {
+    let n = numbers_at(at, size)
+    Lines {
+        at: n + from * width(size),
+        pitch: pitch,
+        run: run,
+        gap: gap,
+        scales: if size == SCALED_INTEGERS { n + scales * 2 } else { 0 },
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn two_wide(w: [f32], i: u64, s: [f32], j: u64) -> (simd<f32, 8>, simd<f32, 8>) {
+    let (n, by) = (witness.cpu.math.bits(at(w, i)), witness.cpu.math.bits(at(s, j)))
+    (
+        witness.cpu.math.floats(signed(n << 16)) * witness.cpu.math.float(by << 16),
+        witness.cpu.math.floats(signed(n)) * witness.cpu.math.float(by >> 16 << 16),
+    )
+}
+
+@inline(always)
+fn signed(x: simd<u32, 8>) -> simd<i32, 8> {
+    let b: [u8; 32] = [0; 32]
+    x.store(mut b, 0)
+    std.simd.i32x8.load(b, 0) >> 16
+}
+
+@inline(always) @overflow(wrap)
+fn scale_row(i: u64) -> u64 { i / 1024 * 16 + i / 4 % 16 }
+
+fn floats(from: u64, n: u64, to: u64, size: u64) -> u64 needs { witness.cpu.raw.Raw } {
+    if size != 2 { return from }
+    write(to, n).read(from, n).run(witness.cpu.raw.Raw.entry_half(widen_body, b"\0", NOTHING), [])
+    to
+}
+
+fn widen_body(mut out: [f32], w: [f16], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let i = 0u64
+    while i + 8 <= w.len() {
+        half(w, i).store_slice(mut out, i)
+        i = i + 8
+    }
+    while i < w.len() {
+        out[i] = w[i].to_f32()
+        i = i + 1
+    }
+}
+
+@derive(Copy)
+struct Lines { at: u64, pitch: u64, run: u64, gap: u64, scales: u64 = 0 }
+
+fn Lines.scale_words(w: Lines, k: u64) -> u64 { (scale_row(k - 1) + 1) * w.pitch / 2 }
+
+fn unpack(to: u64, w: Lines, k: u64, panels: u64, size: u64) -> () needs { witness.cpu.raw.Raw } {
+    let n = (k - 1 + (k - 1) / w.run * w.gap) * w.pitch + panels * 16
+    if w.scales != 0 {
+        let s = std.num.max(scale_row(k - 1), if k >= 64 { 15 } else { 0 }) * w.pitch + panels * 16
+        write(to, panels * k * 16)
+            .read(w.at, n / 2)
+            .read(w.scales, s / 2)
+            .run(witness.cpu.raw.Raw.entry(unpack_sixteen, b"\0", NOTHING), [
+                k, panels, w.pitch, w.run, w.gap,
+            ])
+        return
+    }
+    let f = if size == 2 {
+        witness.cpu.raw.Raw.entry_half(unpack_half, b"\0", NOTHING)
+    } else {
+        witness.cpu.raw.Raw.entry(unpack_full, b"\0", NOTHING)
+    }
+    write(to, panels * k * 16).read(w.at, n).run(f, [k, panels, w.pitch, w.run, w.gap])
+}
+
+@inline(always) @overflow(wrap)
+fn unpacked(mut out: [f32], p: [u64], load: |u64| -> simd<f32, 8>) -> () {
+    let (k, panels, pitch, run, gap) = (p[0], p[1], p[2], p[3], p[4])
+    for i in 0..k {
+        let from = (i + i / run * gap) * pitch
+        for q in 0..panels {
+            for l in [0u64, 8] {
+                load(from + q * 16 + l).store_slice(mut out, (q * k + i) * 16 + l)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn unpack_sixteen(mut out: [f32], w: [f32], s: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (k, panels, pitch, run, gap) = (p[0], p[1], p[2], p[3], p[4])
+    for i in 0..k {
+        let (from, by) = ((i + i / run * gap) * pitch / 2, scale_row(i) * pitch / 2)
+        for q in 0..panels {
+            let (a, b) = two_wide(w, from + q * 8, s, by + q * 8)
+            a.store_slice(mut out, (q * k + i) * 16)
+            b.store_slice(mut out, (q * k + i) * 16 + 8)
+        }
+    }
+}
+
+@overflow(wrap)
+fn unpack_half(mut out: [f32], w: [f16], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    unpacked(mut out, p, { i => half(w, i) })
+}
+
+@overflow(wrap)
+fn unpack_full(mut out: [f32], w: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    unpacked(mut out, p, { i => at(w, i) })
+}
+
+fn vectors(out: u64, x: u64, w: Lines, k: u64, outputs: u64, room: u64, size: u64) -> ()
+    needs { witness.cpu.raw.Raw }
+{
+    let n = (k - 1 + (k - 1) / w.run * w.gap) * w.pitch + outputs
+    let f = if size == 2 {
+        if outputs == 64 {
+            witness.cpu.raw.Raw.entry_half(half_64, b"\0", NOTHING)
+        } else if outputs == 192 {
+            witness.cpu.raw.Raw.entry_half(half_192, b"\0", NOTHING)
+        } else {
+            witness.cpu.raw.Raw.entry_half(half_256, b"\0", NOTHING)
+        }
+    } else if outputs == 64 {
+        witness.cpu.raw.Raw.entry(full_64, b"\0", NOTHING)
+    } else if outputs == 192 {
+        witness.cpu.raw.Raw.entry(full_192, b"\0", NOTHING)
+    } else {
+        witness.cpu.raw.Raw.entry(full_256, b"\0", NOTHING)
+    }
+    write(room, 32 * outputs)
+        .read(w.at, n)
+        .read(x, 2 * k)
+        .run(f, [k / 64, outputs, w.pitch, w.run, w.gap])
+    write(out, 2 * outputs)
+        .read(room, 32 * outputs)
+        .run(witness.cpu.raw.Raw.entry(add_chains, b"\0", NOTHING), [])
+}
+
+@inline(always) @overflow(wrap)
+fn add_four_inputs(mut s: [f32], x: [f32], n: u64, load: |u64, u64| -> simd<f32, 8>) -> () {
+    for o in 0..n / 8 {
+        let a = at(s, o * 8)
+        let b = at(s, n + o * 8)
+        for u in 0..4 {
+            let w = load(u, o * 8)
+            a = fma(w, c(x[u * 2]), a)
+            b = fma(w, c(x[u * 2 + 1]), b)
+        }
+        a.store_slice(mut s, o * 8)
+        b.store_slice(mut s, n + o * 8)
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn line_of_four(p: [u64], i: u64) -> u64 { (i * 4 + i / 16 * 64 / p[3] * p[4]) * p[2] }
+
+@inline(always) @overflow(wrap)
+fn half_chains(mut acc: [f32], w: [f16], x: [f32], p: [u64], n: u64) -> () {
+    let (blocks, pitch) = (p[0], p[2])
+    for v in mut acc { v = 0.0 }
+    for i in 0..blocks * 16 {
+        let t = i % 16 * 2 * n
+        let l = w[line_of_four(p, i)..line_of_four(p, i) + 3 * pitch + n]
+        add_four_inputs(mut acc[t..t + 2 * n], x[i * 8..i * 8 + 8], n, { u, o =>
+            half(l, u * pitch + o)
+        })
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn full_chains(mut acc: [f32], w: [f32], x: [f32], p: [u64], n: u64) -> () {
+    let (blocks, pitch) = (p[0], p[2])
+    for v in mut acc { v = 0.0 }
+    for i in 0..blocks * 16 {
+        let t = i % 16 * 2 * n
+        let l = w[line_of_four(p, i)..line_of_four(p, i) + 3 * pitch + n]
+        add_four_inputs(mut acc[t..t + 2 * n], x[i * 8..i * 8 + 8], n, { u, o =>
+            at(l, u * pitch + o)
+        })
+    }
+}
+
+@overflow(wrap)
+fn half_64(mut acc: [f32], w: [f16], x: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    half_chains(mut acc, w, x, p, 64)
+}
+
+@overflow(wrap)
+fn half_192(mut acc: [f32], w: [f16], x: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    half_chains(mut acc, w, x, p, 192)
+}
+
+@overflow(wrap)
+fn half_256(mut acc: [f32], w: [f16], x: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    half_chains(mut acc, w, x, p, 256)
+}
+
+@overflow(wrap)
+fn full_64(mut acc: [f32], w: [f32], x: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    full_chains(mut acc, w, x, p, 64)
+}
+
+@overflow(wrap)
+fn full_192(mut acc: [f32], w: [f32], x: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    full_chains(mut acc, w, x, p, 192)
+}
+
+@overflow(wrap)
+fn full_256(mut acc: [f32], w: [f32], x: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    full_chains(mut acc, w, x, p, 256)
+}
+
+@overflow(wrap)
+fn add_chains(mut out: [f32], acc: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let n = out.len()
+    let o = 0u64
+    while o < n {
+        let s = at(acc, o)
+        for t in 1..16 { s = s + at(acc, t * n + o) }
+        s.store_slice(mut out, o)
+        o = o + 8
+    }
+}

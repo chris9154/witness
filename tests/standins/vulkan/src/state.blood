@@ -1,0 +1,169 @@
+namespace vulkan_standin
+
+const BLOCK: u64 = 0x5000_0000_0000
+const BLOCK_BYTES: u64 = 0x1_0000_0000
+const PAGE: u64 = 16384
+const CARD_MEMORY: u64 = 0x4000_0000_0000
+const OURS: u64 = 0x4b_4e_41_4c_42_44_4f_42
+
+const MARK: u64 = 0
+const LOG: u64 = 1
+const TAPE: u64 = 2
+const RECORDS_END: u64 = 3
+const LIBRARY: u64 = 4
+const FAIL_NTH: u64 = 5
+const FAIL_CODE: u64 = 6
+const FAIL_SEEN: u64 = 7
+const FAIL_AFTER: u64 = 8
+const HANG_AT: u64 = 9
+const LAUNCH_US: u64 = 10
+const TOKENS: u64 = 11
+const EXTRA_TOKENS: u64 = 12
+const LOST: u64 = 13
+const LAUNCHED: u64 = 14
+const SUBMITS: u64 = 15
+const BUSY_UNTIL: u64 = 16
+const OLDEST_SUBMIT: u64 = 17
+const NEWEST_SUBMIT: u64 = 18
+const CARD_MEMORY_END: u64 = 19
+const WORK_HASH: u64 = 20
+const SOUNDS: u64 = 21
+const HAS_DRAFT: u64 = 22
+const MAKES_VOICE: u64 = 23
+const BUFFERS: u64 = 24
+const CARDS: u64 = 25
+const FEATURES: u64 = 26
+const CARD_BYTES_USED: u64 = 27
+const BEGAN: u64 = 28
+const SAMPLER_HASH: u64 = 29
+const NOT_YET: u64 = 30
+const SIGTERM_AT: u64 = 31
+const RECORDS: u64 = 4096
+
+const HASH_START: u64 = 14695981039346656037
+
+const CARD_KIND: u64 = 0
+const CARD_MIB: u64 = 8
+const CARD_NEXT: u64 = 16
+const CARD_NAME: u64 = 32
+const CARD_BYTES: u64 = 288
+
+fn get(k: u64) -> u64 needs { std.Unsafe } { r64(BLOCK + 8 * k) }
+
+fn set(k: u64, v: u64) -> () needs { std.Unsafe } { w64(BLOCK + 8 * k, v) }
+
+fn add(k: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let v = get(k) + n
+    set(k, v)
+    v
+}
+
+fn made(bytes: u64) -> u64 needs { Host } {
+    let at = get(RECORDS_END)
+    let end = at + (bytes + 15) / 16 * 16
+    if end > BLOCK + BLOCK_BYTES { stop("has used all of its memory for records") }
+    set(RECORDS_END, end)
+    at
+}
+
+fn made_on_any_thread() -> u64 needs { Host } {
+    let at = mapped_at(0, PAGE)
+    if at == std.u64.MAX { stop("gets no memory for a kernel") }
+    at
+}
+
+fn give_back(page: u64) -> () needs { Host } {
+    if page != 0 { let _ = Sys.munmap(page, size(PAGE)) }
+}
+
+fn setting(name: std.ffi.CStr) -> str needs { Host } { text_at(Sys.getenv(name)) }
+
+fn number(s: str) -> i64 {
+    try { std.num.parse_i64(s.trim())? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+}
+
+fn count(name: std.ffi.CStr) -> u64 needs { Host } {
+    std.num.max(number(setting(name)), 0).to_u64()
+}
+
+fn among(list: str, n: u64) -> bool {
+    for v in list.split(",") {
+        if !v.is_empty() && number(v) == n.to_i64() { return true }
+    }
+    false
+}
+
+priv fn opened(name: std.ffi.CStr, flags: i32) -> u64 needs { Host } {
+    let path = Sys.getenv(name)
+    if path == 0 { return 0 }
+    (Sys.open(path, flags, 420) + 1).to_u64()
+}
+
+priv const APPEND: i32 = if std.os.linux() { 0x80441 } else { 0x1000209 }
+priv const TRUNCATE: i32 = if std.os.linux() { 0x80241 } else { 0x1000601 }
+
+priv fn kind_of(card: str) -> u64 {
+    match card {
+        "integrated" => 1,
+        "discrete" => 2,
+        "virtual" => 3,
+        "cpu" => 4,
+        _ => 0,
+    }
+}
+
+priv fn make_cards() -> () needs { Host } {
+    let cards = setting(c"STANDIN_CARDS")
+    if cards.is_empty() { cards = "discrete:Stand-in:8176" }
+    let before = 0u64
+    for card in cards.split(",") {
+        let parts = card.split(":")
+        let at = made(CARD_BYTES)
+        w64(at + CARD_KIND, kind_of(parts[0]))
+        put_text(at + CARD_NAME, if parts.len() > 1 { parts[1] } else { "Stand-in" }, 256)
+        w64(at + CARD_MIB, if parts.len() > 2 { number(parts[2]).to_u64() } else { 8176 })
+        if before == 0 { set(CARDS, at) } else { w64(before + CARD_NEXT, at) }
+        before = at
+    }
+}
+
+priv fn choose_failure() -> () needs { Host } {
+    let parts = setting(c"STANDIN_FAIL").split(":")
+    set(FAIL_NTH, if parts.len() > 1 { number(parts[1]).to_u64() } else { 1 })
+    let code = if parts.len() > 2 { number(parts[2]) } else { OUT_OF_DEVICE_MEMORY.to_i64() }
+    set(FAIL_CODE, (0 - code).to_u64())
+    set(FAIL_AFTER, count(c"STANDIN_FAIL_AFTER_LAUNCHES"))
+}
+
+priv fn begin() -> () needs { Host } {
+    if mapped_at(BLOCK, BLOCK_BYTES) != BLOCK { stop("cannot have its place in memory") }
+    set(RECORDS_END, BLOCK + RECORDS)
+    set(CARD_MEMORY_END, CARD_MEMORY)
+    set(BEGAN, std.perf.now_ns())
+    set(WORK_HASH, HASH_START)
+    set(LOG, opened(c"STANDIN_LOG", APPEND))
+    set(TAPE, opened(c"STANDIN_TAPE", TRUNCATE))
+    choose_failure()
+    set(HANG_AT, count(c"STANDIN_HANG_AT_SUBMIT"))
+    set(SIGTERM_AT, count(c"STANDIN_SIGTERM_AT_LAUNCH"))
+    set(LAUNCH_US, count(c"STANDIN_LAUNCH_US"))
+    set(TOKENS, count(c"STANDIN_TOKENS"))
+    set(EXTRA_TOKENS, count(c"STANDIN_EXTRA_TOKENS"))
+    set(LIBRARY, Sys.dlopen(Sys.getenv(c"WITNESS_VULKAN_LIB"), 1))
+    make_cards()
+    set(MARK, OURS)
+}
+
+fn ready() -> () needs { Host } {
+    let page = mapped_at(BLOCK, PAGE)
+    if page == std.u64.MAX { stop("gets no memory") }
+    let _ = Sys.munmap(page, size(PAGE))
+    if page == BLOCK {
+        begin()
+    } else if get(MARK) != OURS {
+        stop("finds something else in its place in memory")
+    }
+}

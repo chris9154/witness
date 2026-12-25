@@ -1,0 +1,76 @@
+namespace program_tests.work
+
+priv const OF_VOICE: str = "product conv fsmn lstm frames kaldi_frames fft1920 fft512 fft400 fft_tables spectrum map scale add gate mean_rows norm_rows std_rows maximum center_columns batch_norm context divide_rows layer_norm rotary transpose quantize softmax"
+
+pub fn is_of_voice(kernel: str) -> bool { OF_VOICE.split(" ").contains(kernel) }
+
+fn recording(l: program_tests.tape.Launch) -> Option<Work> {
+    let (x, y) = (l.x, l.y)
+    match l.kernel {
+        "product" => {
+            let (m, n, k) = (l.at(32), l.at(36), l.at(40))
+            .Some(Work {
+                adds: l.z * m * n * k,
+                read: (l.z * m * k + (if l.at(72) == 0 { 1 } else { l.z }) * k * n) * F,
+                written: l.z * m * n * F,
+            })
+        },
+        "conv" => {
+            let (inputs, out) = (l.at(32) * l.at(44) * l.at(48), l.at(72))
+            let places = l.at(76) * l.at(80)
+            .Some(Work {
+                adds: places * out * inputs,
+                read: (l.at(32) * l.at(36) * l.at(40) + out * inputs) * F,
+                written: places * out * F,
+            })
+        },
+        "fsmn" => .Some(Work {
+            adds: x * 32 * y * 31,
+            read: x * 32 * (y + 31) * F,
+            written: x * 32 * y * F,
+        }),
+        "lstm" => {
+            let (steps, d) = (l.at(48), l.at(52))
+            .Some(Work {
+                adds: x * steps * (d + 256) * 1024,
+                read: (x * steps * d + (d + 256) * 1024) * F,
+                written: x * steps * 256 * F,
+            })
+        },
+        _ => transform(l),
+    }
+}
+
+fn transform(l: program_tests.tape.Launch) -> Option<Work> {
+    let (x, y) = (l.x, l.y)
+    match l.kernel {
+        "frames" => .Some(each(x * l.at(28), 1)),
+        "kaldi_frames" => .Some(each(x * 512, 1)),
+        "fft1920" => .Some(moved(x * 1920 * F, x * 961 * 2 * F)),
+        "fft512" => .Some(moved(x * 512 * F, x * 257 * 2 * F)),
+        "fft400" => .Some(moved(x * 400 * F, x * 201 * 2 * F)),
+        "fft_tables" => .Some(moved(0, 2094 * 2 * F)),
+        "spectrum" => .Some(each(l.at(16), 2)),
+        "map" | "scale" => .Some(each(l.at(16), 1)),
+        "add" => .Some(each(l.at(24), 2)),
+        "gate" => .Some(each(l.at(16), 2)),
+        "mean_rows" | "norm_rows" | "std_rows" => .Some(moved(x * l.at(16) * F, x * F)),
+        "maximum" => .Some(moved(l.at(16) * F, F)),
+        "center_columns" => .Some(each(l.at(8) * l.at(12), 1)),
+        "batch_norm" => .Some(each(l.at(48) * l.at(52), 1)),
+        "context" => .Some(each(l.at(24) * y, 1)),
+        "divide_rows" => .Some(each(x * l.at(24), 1)),
+        "layer_norm" => .Some(each(x * l.at(32), 1)),
+        "rotary" => .Some(each(x * y * 64, 1)),
+        "transpose" => .Some(each(l.at(16) * l.at(20), 1)),
+        "quantize" => .Some(each(l.at(16), 8)),
+        "softmax" => .Some(Work {
+            read: x * l.at(8) * F,
+            written: x * l.at(8) * F,
+            exps: x * l.at(12),
+        }),
+        _ => .None,
+    }
+}
+
+fn each(n: u64, from: u64) -> Work { moved(n * from * F, n * F) }

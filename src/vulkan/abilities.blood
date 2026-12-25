@@ -1,0 +1,386 @@
+namespace witness.vulkan
+
+priv const PROPERTIES_SLOT: u64 = 0
+priv const VULKAN_1_1_SLOT: u64 = 1
+priv const VULKAN_1_2_SLOT: u64 = 2
+priv const SUBGROUP_SIZES_SLOT: u64 = 3
+priv const FEATURES_SLOT: u64 = 4
+priv const FEATURES_1_1_SLOT: u64 = 5
+priv const FEATURES_1_2_SLOT: u64 = 6
+priv const SUBGROUP_FEATURES_SLOT: u64 = 7
+priv const FMA_FEATURES_SLOT: u64 = 8
+priv const MAINTENANCE_4_SLOT: u64 = 10
+priv const IDENTIFIER_FEATURES_SLOT: u64 = 11
+priv const CACHE_CONTROL_FEATURES_SLOT: u64 = 12
+
+priv const API_VERSION: u64 = 16
+priv const VENDOR_ID: u64 = 24
+priv const DEVICE_ID: u64 = 28
+priv const DEVICE_TYPE: u64 = 32
+priv const DEVICE_NAME: u64 = 36
+priv const PIPELINE_CACHE_UUID: u64 = 292
+priv const LIMITS: u64 = 312
+priv const MAX_SHARED_MEMORY: u64 = LIMITS + 216
+priv const MAX_GROUP_COUNT: u64 = LIMITS + 220
+priv const MAX_GROUP_INVOCATIONS: u64 = LIMITS + 232
+priv const MAX_GROUP_SIZE_X: u64 = LIMITS + 236
+
+priv const DEVICE_UUID: u64 = 16
+priv const SUBGROUP_STAGES: u64 = 68
+priv const SUBGROUP_OPERATIONS: u64 = 72
+priv const MAX_ALLOCATION_SIZE: u64 = 104
+
+priv const DENORM_INDEPENDENCE: u64 = 536
+priv const ROUNDING_INDEPENDENCE: u64 = 540
+priv const PRESERVES_NAN_FLOAT32: u64 = 548
+priv const PRESERVES_DENORM_FLOAT32: u64 = 560
+priv const ROUNDS_TO_EVEN_FLOAT32: u64 = 584
+priv const INDEPENDENCE_NONE: u32 = 2
+
+priv const MIN_SUBGROUP_SIZE: u64 = 16
+priv const MAX_SUBGROUP_SIZE: u64 = 20
+priv const MAX_SUBGROUPS_IN_GROUP: u64 = 24
+priv const REQUIRED_SIZE_STAGES: u64 = 28
+
+priv const MAX_BUFFER_SIZE: u64 = 16
+
+priv const FUSED_FLOAT32: u64 = 20
+priv const FIRST_FEATURE: u64 = 16
+
+priv const SUBGROUP_BASIC: u32 = 1
+priv const SUBGROUP_BALLOT: u32 = 8
+priv const SUBGROUP_SHUFFLE: u32 = 16
+
+struct Feature { slot: u64, at: u64, missing: str }
+
+priv const SMALL_FLOATS: Feature = Feature { slot: FEATURES_1_2_SLOT, at: 44, missing: "" }
+priv const SUBGROUP_SIZE_CONTROL: Feature = Feature {
+    slot: SUBGROUP_FEATURES_SLOT,
+    at: 16,
+    missing: "",
+}
+priv const FULL_SUBGROUPS: Feature = Feature { slot: SUBGROUP_FEATURES_SLOT, at: 20, missing: "" }
+
+priv const FEATURES: [Feature; 11] = [
+    Feature { slot: FEATURES_SLOT, at: 176, missing: "integers of 64 bits" },
+    Feature { slot: FEATURES_SLOT, at: 180, missing: "" },
+    Feature { slot: FEATURES_1_1_SLOT, at: 16, missing: "memory with numbers of 16 bits" },
+    Feature { slot: FEATURES_1_2_SLOT, at: 24, missing: "memory with numbers of 8 bits" },
+    Feature { slot: FEATURES_1_2_SLOT, at: 48, missing: "" },
+    Feature { slot: FEATURES_1_2_SLOT, at: 164, missing: "timeline semaphores" },
+    Feature { slot: FEATURES_1_2_SLOT, at: 168, missing: "addresses of buffers" },
+    SMALL_FLOATS,
+    Feature { slot: FEATURES_1_2_SLOT, at: 152, missing: "" },
+    SUBGROUP_SIZE_CONTROL,
+    FULL_SUBGROUPS,
+]
+
+priv const MEMORY_BUDGET: str = "VK_EXT_memory_budget"
+priv const SIZE_CONTROL: str = "VK_EXT_subgroup_size_control"
+priv const SHADER_FMA: str = "VK_KHR_shader_fma"
+const MODULE_IDENTIFIER: str = "VK_EXT_shader_module_identifier"
+
+fn Gpu.on(g: Gpu, f: Feature) -> bool needs { witness.cpu.Memory } {
+    read_u32(g.slot(f.slot) + f.at) != 0
+}
+
+priv fn Gpu.supported_features(g: Gpu, raw: u64, version: u32, extensions: Vec<str>) -> u64
+    needs { Lib, witness.cpu.Memory }
+{
+    let chain = g.feature_chain(version, extensions)
+    Lib.describe(g.root.physical_device_features, raw, chain)
+    chain
+}
+
+fn Gpu.features_to_enable(g: Gpu) -> u64 needs { Lib, witness.cpu.Memory } {
+    let c = g.card.clone()
+    let _ = g.supported_features(c.raw, c.version, c.extensions)
+    let on = [g.on(f) for f in FEATURES]
+    let chain = g.feature_chain(c.version, c.extensions)
+    for i in 0..FEATURES.len() {
+        if on[i] { write_u32(g.slot(FEATURES[i].slot) + FEATURES[i].at, 1) }
+    }
+    if c.can.fused { write_u32(g.slot(FMA_FEATURES_SLOT) + FUSED_FLOAT32, 1) }
+    if c.extensions.contains(MODULE_IDENTIFIER) {
+        write_u32(g.slot(IDENTIFIER_FEATURES_SLOT) + FIRST_FEATURE, 1)
+        write_u32(g.slot(CACHE_CONTROL_FEATURES_SLOT) + FIRST_FEATURE, 1)
+    }
+    chain
+}
+
+priv fn Gpu.feature_chain(g: Gpu, version: u32, extensions: Vec<str>) -> u64
+    needs { witness.cpu.Memory }
+{
+    let next = 0u64
+    if extensions.contains(MODULE_IDENTIFIER) {
+        next = g.link(IDENTIFIER_FEATURES_SLOT, SHADER_MODULE_IDENTIFIER_FEATURES, next)
+        next = g.link(CACHE_CONTROL_FEATURES_SLOT, PIPELINE_CREATION_CACHE_CONTROL_FEATURES, next)
+    }
+    if extensions.contains(SHADER_FMA) {
+        next = g.link(FMA_FEATURES_SLOT, SHADER_FMA_FEATURES, next)
+    }
+    if version >= API_VERSION_1_3 || extensions.contains(SIZE_CONTROL) {
+        next = g.link(SUBGROUP_FEATURES_SLOT, SUBGROUP_SIZE_CONTROL_FEATURES, next)
+    } else {
+        let _ = cleared(g.slot(SUBGROUP_FEATURES_SLOT), SLOT_BYTES)
+    }
+    next = g.link(FEATURES_1_2_SLOT, VULKAN_1_2_FEATURES, next)
+    next = g.link(FEATURES_1_1_SLOT, VULKAN_1_1_FEATURES, next)
+    g.link(FEATURES_SLOT, FEATURES_2, next)
+}
+
+priv fn Gpu.link(g: Gpu, slot: u64, structure: u64, next: u64) -> u64 needs { witness.cpu.Memory } {
+    write_words(cleared(g.slot(slot), SLOT_BYTES), [structure, next])
+}
+
+fn Gpu.look_at(g: Gpu, raw: u64) -> Found
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let f = no_card()
+    f.raw = raw
+    let known = g.known_extensions(raw)?
+    g.identify(mut f)
+    if f.version < API_VERSION_1_2 {
+        f.lacks = "Vulkan 1.2"
+        return f
+    }
+    g.read_limits(mut f, known)
+    g.choose_extensions(mut f, known)
+    let _ = g.supported_features(raw, f.version, f.extensions)
+    f.lacks = g.missing_feature(f)
+    f.can = g.abilities(f, f.version >= API_VERSION_1_3 || known.contains(SIZE_CONTROL))
+    g.drop_unsupported_extensions(mut f)
+    g.choose_queue_family(mut f)
+    g.choose_memory(mut f)
+    f
+}
+
+priv fn Gpu.identify(g: Gpu, mut f: Found) -> () needs { witness.device.Drivers } {
+    let properties = g.link(PROPERTIES_SLOT, PROPERTIES_2, 0)
+    Lib.describe(g.root.physical_device_properties, f.raw, properties)
+    f.version = read_u32(properties + API_VERSION)
+    f.kind = read_u32(properties + DEVICE_TYPE)
+    f.name = witness.os.text_at(properties + DEVICE_NAME)
+}
+
+priv fn Gpu.read_limits(g: Gpu, mut f: Found, known: Vec<str>) -> ()
+    needs { Lib, witness.cpu.Memory }
+{
+    let is_1_3 = f.version >= API_VERSION_1_3
+    for slot in [SUBGROUP_SIZES_SLOT, MAINTENANCE_4_SLOT] {
+        let _ = cleared(g.slot(slot), SLOT_BYTES)
+    }
+    let next = 0u64
+    if is_1_3 || known.contains(SIZE_CONTROL) {
+        next = g.link(SUBGROUP_SIZES_SLOT, SUBGROUP_SIZE_CONTROL_PROPERTIES, next)
+    }
+    if is_1_3 { next = g.link(MAINTENANCE_4_SLOT, MAINTENANCE_4_PROPERTIES, next) }
+    next = g.link(VULKAN_1_2_SLOT, VULKAN_1_2_PROPERTIES, next)
+    next = g.link(VULKAN_1_1_SLOT, VULKAN_1_1_PROPERTIES, next)
+    let properties = g.link(PROPERTIES_SLOT, PROPERTIES_2, next)
+    Lib.describe(g.root.physical_device_properties, f.raw, properties)
+
+    let largest_allocation = read_u64(g.slot(VULKAN_1_1_SLOT) + MAX_ALLOCATION_SIZE)
+    let largest_buffer = read_u64(g.slot(MAINTENANCE_4_SLOT) + MAX_BUFFER_SIZE)
+    let largest = if largest_buffer == 0 {
+        largest_allocation
+    } else {
+        std.num.min(largest_buffer, largest_allocation)
+    }
+    f.largest_block = largest / BLOCK_STEP * BLOCK_STEP
+    for axis in 0..3 { f.groups[axis] = read_u32(properties + MAX_GROUP_COUNT + 4 * axis) }
+    f.id = "${read_u32(properties + VENDOR_ID)}-${read_u32(properties + DEVICE_ID)}"
+    for i in 0..4 { f.id.push("-${read_u32(properties + PIPELINE_CACHE_UUID + 4 * i)}") }
+    let device_uuid = g.slot(VULKAN_1_1_SLOT) + DEVICE_UUID
+    f.uuid = std.text.join(["${read_u32(device_uuid + 4 * i)}" for i in 0..4], "-")
+}
+
+priv fn Gpu.choose_extensions(g: Gpu, mut f: Found, known: Vec<str>) -> () {
+    let is_1_3 = f.version >= API_VERSION_1_3
+    for (extension, wanted) in [
+        (MEMORY_BUDGET, true), (SHADER_FMA, true), (MODULE_IDENTIFIER, is_1_3),
+        (SIZE_CONTROL, !is_1_3),
+    ] {
+        if wanted && known.contains(extension) { f.extensions.push(extension.clone()) }
+    }
+}
+
+priv fn Gpu.drop_unsupported_extensions(g: Gpu, mut f: Found) -> () needs { witness.cpu.Memory } {
+    let has_identifiers = read_u32(g.slot(IDENTIFIER_FEATURES_SLOT) + FIRST_FEATURE) != 0
+        && read_u32(g.slot(CACHE_CONTROL_FEATURES_SLOT) + FIRST_FEATURE) != 0
+    f.extensions = [
+        e.clone()
+        for e in f.extensions
+        if (e != MODULE_IDENTIFIER || has_identifiers) && (e != SHADER_FMA || f.can.fused)
+    ]
+}
+
+priv fn Gpu.missing_feature(g: Gpu, f: Found) -> str needs { witness.cpu.Memory } {
+    for feature in FEATURES {
+        if !feature.missing.is_empty() && !g.on(feature) { return feature.missing.clone() }
+    }
+    let least = witness.kernels.Can.least()
+    let (shared, threads) = g.group_limits()
+    if shared < least.shared_bytes {
+        return "${least.shared_bytes / 1024} KB of shared memory for a group (it has ${shared / 1024})"
+    }
+    if threads < least.threads { return "groups of ${least.threads} threads (it has ${threads})" }
+    ""
+}
+
+priv fn Gpu.group_limits(g: Gpu) -> (u32, u32) needs { witness.cpu.Memory } {
+    let properties = g.slot(PROPERTIES_SLOT)
+    let threads = std.num.min(
+        read_u32(properties + MAX_GROUP_INVOCATIONS), read_u32(properties + MAX_GROUP_SIZE_X)
+    )
+    (read_u32(properties + MAX_SHARED_MEMORY), threads)
+}
+
+priv fn Gpu.abilities(g: Gpu, f: Found, has_subgroup_sizes: bool) -> witness.kernels.Can
+    needs { witness.cpu.Memory }
+{
+    let floats = g.slot(VULKAN_1_2_SLOT)
+    let (shared, threads) = g.group_limits()
+    let independent_denorms = read_u32(floats + DENORM_INDEPENDENCE) != INDEPENDENCE_NONE
+    let independent_rounding = read_u32(floats + ROUNDING_INDEPENDENCE) != INDEPENDENCE_NONE
+    witness.kernels.Can {
+        subgroups_of_32: f.kind != SOFTWARE_DEVICE && has_subgroup_sizes && g.has_subgroups_of_32(),
+        float16: g.on(SMALL_FLOATS),
+        fused: f.extensions.contains(SHADER_FMA)
+            && read_u32(g.slot(FMA_FEATURES_SLOT) + FUSED_FLOAT32) != 0,
+        preserves_denormals: read_u32(floats + PRESERVES_DENORM_FLOAT32) != 0
+            && independent_denorms,
+        rounds_even: read_u32(floats + ROUNDS_TO_EVEN_FLOAT32) != 0 && independent_rounding,
+        preserves_nan: read_u32(floats + PRESERVES_NAN_FLOAT32) != 0,
+        shared_bytes: shared,
+        threads: threads,
+    }
+}
+
+priv fn Gpu.has_subgroups_of_32(g: Gpu) -> bool needs { witness.cpu.Memory } {
+    let (subgroups, sizes) = (g.slot(VULKAN_1_1_SLOT), g.slot(SUBGROUP_SIZES_SLOT))
+    let needed = SUBGROUP_BASIC | SUBGROUP_BALLOT | SUBGROUP_SHUFFLE
+    read_u32(subgroups + SUBGROUP_OPERATIONS) & needed == needed
+        && read_u32(subgroups + SUBGROUP_STAGES) & SHADER_STAGE_COMPUTE != 0
+        && g.on(SUBGROUP_SIZE_CONTROL)
+        && g.on(FULL_SUBGROUPS)
+        && read_u32(sizes + MIN_SUBGROUP_SIZE) <= 32
+        && read_u32(sizes + MAX_SUBGROUP_SIZE) >= 32
+        && read_u32(sizes + REQUIRED_SIZE_STAGES) & SHADER_STAGE_COMPUTE != 0
+        && read_u32(sizes + MAX_SUBGROUPS_IN_GROUP) >= witness.kernels.Can.least().threads / 32
+}
+
+priv const EXTENSION_BYTES: u64 = 260
+
+priv fn Gpu.known_extensions(g: Gpu, raw: u64) -> Vec<str>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let count = g.answer()
+    check(
+        "vkEnumerateDeviceExtensionProperties",
+        Lib.list_extensions(g.root.enumerate_extensions, raw, 0, count, 0),
+    )?
+    let most = read_u32(count).to_u64()
+    if most == 0 { return [] }
+    let list = witness.os.map(EXTENSION_BYTES * most)
+    if list == 0 { fail refused("No memory to look at the graphics card with", INTERNAL_ERROR) }
+    defer witness.os.unmap(list, EXTENSION_BYTES * most)
+    let rc = Lib.list_extensions(g.root.enumerate_extensions, raw, 0, count, list)
+    if rc != VK_INCOMPLETE { check("vkEnumerateDeviceExtensionProperties", rc)? }
+    let known: Vec<str> = [
+        MEMORY_BUDGET.clone(),
+        SIZE_CONTROL.clone(),
+        SHADER_FMA.clone(),
+        MODULE_IDENTIFIER.clone(),
+    ]
+    let out: Vec<str> = []
+    for i in 0..std.num.min(read_u32(count).to_u64(), most) {
+        let name = witness.os.text_at(list + EXTENSION_BYTES * i)
+        if known.contains(name) { out.push(name) }
+    }
+    out
+}
+
+priv const MAX_QUEUE_FAMILIES: u32 = 16
+priv const QUEUE_FAMILY_BYTES: u64 = 24
+priv const QUEUE_GRAPHICS: u32 = 1
+priv const QUEUE_COMPUTE: u32 = 2
+
+priv fn Gpu.choose_queue_family(g: Gpu, mut f: Found) -> () needs { Lib, witness.cpu.Memory } {
+    let count = g.answer()
+    write_u32(count, MAX_QUEUE_FAMILIES)
+    let list = cleared(g.slot(0), QUEUE_FAMILY_BYTES * MAX_QUEUE_FAMILIES.to_u64())
+    Lib.list_queue_families(g.root.queue_family_properties, f.raw, count, list)
+    let shared_with_graphics: Option<u32> = .None
+    for i in 0..read_u32(count) {
+        let flags = read_u32(list + QUEUE_FAMILY_BYTES * i.to_u64())
+        if flags & QUEUE_COMPUTE == 0 { continue }
+        if flags & QUEUE_GRAPHICS == 0 {
+            f.family = i
+            return ()
+        }
+        if shared_with_graphics is .None { shared_with_graphics = .Some(i) }
+    }
+    match shared_with_graphics {
+        .Some(i) => { f.family = i },
+        .None => if f.lacks.is_empty() { f.lacks = "a queue for computing" },
+    }
+}
+
+const MEMORY_TYPE_COUNT: u64 = 16
+priv const MEMORY_TYPES: u64 = 20
+priv const MEMORY_HEAPS: u64 = 280
+priv const MEMORY_BYTES: u64 = 536
+
+fn memory_type_flags(memory: u64, t: u32) -> u32 needs { witness.cpu.Memory } {
+    read_u32(memory + MEMORY_TYPES + 8 * t.to_u64())
+}
+
+priv fn memory_type_heap(memory: u64, t: u32) -> u32 needs { witness.cpu.Memory } {
+    read_u32(memory + MEMORY_TYPES + 8 * t.to_u64() + 4)
+}
+
+fn memory_flags_known(flags: u32) -> bool { flags <= MEMORY_FLAGS_KNOWN }
+
+priv fn Gpu.choose_memory(g: Gpu, mut f: Found) -> () needs { Lib, witness.cpu.Memory } {
+    let memory = g.memory_of(f.raw)
+    for t in 0..read_u32(memory + MEMORY_TYPE_COUNT) {
+        let flags = memory_type_flags(memory, t)
+        let heap = memory_type_heap(memory, t)
+        let bytes = read_u64(memory + MEMORY_HEAPS + 16 * heap.to_u64())
+        if flags & DEVICE_LOCAL != 0 && memory_flags_known(flags) && bytes > f.total {
+            f.total = bytes
+            f.memory_type = t
+            f.heap = heap
+        }
+    }
+    if f.total == 0 && f.lacks.is_empty() { f.lacks = "memory of its own" }
+}
+
+fn Gpu.memory_of(g: Gpu, raw: u64) -> u64 needs { Lib, witness.cpu.Memory } { g.ask_memory(raw, 0) }
+
+priv fn Gpu.ask_memory(g: Gpu, raw: u64, next: u64) -> u64 needs { Lib, witness.cpu.Memory } {
+    let memory = write_words(cleared(g.slot(0), MEMORY_BYTES), [MEMORY_PROPERTIES_2, next])
+    Lib.describe(g.root.physical_device_memory, raw, memory)
+    memory
+}
+
+priv const HEAP_BUDGET: u64 = 16
+priv const HEAP_USAGE: u64 = 144
+
+fn Gpu.vram(g: Gpu) -> witness.device.guard.Vram needs { witness.device.Drivers } {
+    if !g.card.extensions.contains(MEMORY_BUDGET) {
+        return witness.device.guard.Vram { total: g.card.total, free: g.card.total }
+    }
+    let budget = g.link(1, MEMORY_BUDGET_PROPERTIES, 0)
+    let _ = g.ask_memory(g.card.raw, budget)
+    let heap = 8 * g.card.heap.to_u64()
+    witness.device.guard.Vram {
+        total: g.card.total,
+        free: read_u64(budget + HEAP_BUDGET + heap).saturating_sub(read_u64(
+            budget + HEAP_USAGE + heap,
+        )),
+    }
+}

@@ -1,0 +1,20 @@
+namespace witness.device
+
+pub fn has_weights(files: [str]) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let folder = witness.os.places.models()
+    for file in files {
+        if std.sys.Fs.exists("${folder}/${file}") ?? false { continue }
+        let name = if file.ends_with(".cbw") {
+            file.replace(".cbw", "")
+        } else if file.contains("/turbo/") {
+            "turbo"
+        } else {
+            "english"
+        }
+        std.sys.Stdio.eprintln(
+            "SKIPPED: this test needs ${file} in ${folder}. witness get ${name} makes it"
+        )
+        return false
+    }
+    true
+}

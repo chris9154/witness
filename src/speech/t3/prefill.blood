@@ -1,0 +1,189 @@
+namespace witness.speech.t3
+
+@derive(Copy)
+struct Blocks { first: u64, stride: u64, count: u64 }
+
+fn begin(gpu: witness.device.Device, t: T3, j: Job) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = context(t, j)
+    a.ptr(j.rope)
+    a.ptr(t.rope_freq)
+    gpu.launch_grid(
+        t.begin, witness.device.round_up(std.num.max(j.capacity * 32, VOCAB), 256) / 256, 1, 256, a
+    )?
+}
+
+priv fn prefill(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    j: Job,
+    cache: VoiceCache,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    prefill_embed(gpu, t, j, 2)?
+    if t.at_once is .Some(whole) {
+        pack.wait_through(gpu, last_of(t, LAYERS))?
+        layers_at_once(gpu, t, whole, j, cache)?
+        return prefill_head(gpu, t, j, weights_of(gpu, t, LAYERS)?)?
+    }
+    for i in 0..LAYERS {
+        pack.wait_through(gpu, last_of(t, i))?
+        prefill_layer(gpu, t, j, 2, i, first_weights(gpu, t, pack, i)?)?
+    }
+    pack.wait_through(gpu, last_of(t, LAYERS))?
+    prefill_head(gpu, t, j, first_weights(gpu, t, pack, LAYERS)?)?
+}
+
+fn prefill_embed(gpu: witness.device.Device, t: T3, j: Job, rows: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let n = COND + rows * j.row
+    let a = witness.device.Args.with_capacity(160)
+    a.ptr(j.x)
+    a.ptr(j.cond)
+    a.ptr(j.text)
+    a.ptr(t.text_emb)
+    a.ptr(t.text_pos)
+    a.ptr(t.speech_emb)
+    a.ptr(t.speech_pos)
+    a.int(n)
+    a.int(j.row)
+    gpu.launch_grid(t.pre_embed, witness.device.round_up(n, 16), 1, 256, a)?
+}
+
+fn prefill_layer(
+    gpu: witness.device.Device,
+    t: T3,
+    j: Job,
+    rows: u64,
+    i: u64,
+    w: witness.device.DevPtr,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let n = COND + rows * j.row
+    let every = Blocks { first: 0, stride: 1, count: witness.device.round_up(n, 16) / 16 }
+    let first = (COND + j.row - 1) / 16
+    let second = (n - 1) / 16
+    let ends = Blocks {
+        first: first,
+        stride: second - first,
+        count: if second > first { 2 } else { 1 },
+    }
+    let kv = j.kv.add(i * layer_bytes(j.capacity))
+    product(gpu, t.pre_norm, j.normed, j.x, w, every, 2, 1, 256)?
+    let a = witness.device.Args.with_capacity(160)
+    a.ptr(w)
+    a.ptr(j.normed)
+    a.ptr(j.q)
+    a.ptr(kv)
+    a.ptr(j.rope)
+    a.int(j.capacity)
+    a.int(n)
+    a.int(j.row)
+    a.int(every.first)
+    a.int(every.stride)
+    gpu.launch_grid(t.pre_qkv, every.count, 4, 128, a)?
+    let b = if i == LAYERS - 1 { ends } else { every }
+    a.clear()
+    a.ptr(j.a)
+    a.ptr(j.q)
+    a.ptr(kv)
+    a.int(j.capacity)
+    a.int(n)
+    a.int(j.row)
+    a.int(b.first)
+    a.int(b.stride)
+    gpu.launch_grid(t.pre_attention, b.count, 16, 256, a)?
+    product(gpu, t.pre_out, w, j.a, j.x, b, 1, 4, 128)?
+    product(gpu, t.pre_norm, j.normed, j.x, w.add(1024 * t.unit), b, 2, 1, 256)?
+    product(gpu, t.pre_gate_up, w, j.normed, j.h, b, 1, 8, 128)?
+    product(gpu, t.pre_down, w, j.h, j.x, b, 1, 4, 128)?
+}
+
+fn prefill_head(gpu: witness.device.Device, t: T3, j: Job, w: witness.device.DevPtr) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let c = context(t, j)
+    if t.layers.weights is .Restored { .. } { c.ptr(w) }
+    c.ptr(j.x)
+    c.int(COND + 2 * j.row)
+    c.int(j.row)
+    gpu.launch_grid(t.pre_head, 17, t.bits(), 128, c)?
+}
+
+priv fn product(
+    gpu: witness.device.Device,
+    f: witness.device.Function,
+    p: witness.device.DevPtr,
+    q: witness.device.DevPtr,
+    r: witness.device.DevPtr,
+    b: Blocks,
+    per_block: u64,
+    y: u64,
+    size: u32,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.new()
+    a.ptr(p)
+    a.ptr(q)
+    a.ptr(r)
+    a.int(b.first)
+    a.int(b.stride)
+    gpu.launch_grid(f, b.count * per_block, y, size, a)?
+}
+
+fn fits(t: T3, voice: Voice, ids: Vec<i32>) -> () fails { witness.device.Error } {
+    if positions(ids.len()) > POSITIONS {
+        fail witness.device.Error {
+            op: "t3.run",
+            code: -1,
+            msg: "a line of ${ids.len()} text tokens is too long; split it",
+        }
+    }
+    if ids.is_empty() || !inside(ids.view_of(), t.text_rows) {
+        fail witness.device.Error {
+            op: "t3.run",
+            code: -1,
+            msg: "the tokenizer gave ids outside the text table",
+        }
+    }
+    if !is_voice(voice.speaker, voice.prompt) {
+        fail witness.device.Error { op: "t3.run", code: -1, msg: "not a T3 voice" }
+    }
+}
+
+fn first_pass(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    j: Job,
+    voice: Voice,
+    ids: Vec<i32>,
+    how: witness.speech.settings.Settings,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    gpu.upload_f32(j.speaker, voice.speaker.view_of())?
+    gpu.upload_i32(j.ids, voice.prompt.view_of())?
+    gpu.upload_i32(j.text, ids.view_of())?
+    tables_there(gpu, t, pack)?
+    begin(gpu, t, j)?
+    let emotion = how.exaggeration.to_f32()
+    let cache = voice_cache_of(gpu, t, voice, emotion)?
+    if cache.known == 0 { condition(gpu, t, j, voice.prompt.len(), emotion)? }
+    prefill(gpu, t, pack, j, cache)?
+    update_voice_cache(gpu, t, j, cache, voice, emotion)?
+    gpu.checkpoint()?
+}

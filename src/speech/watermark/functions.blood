@@ -1,0 +1,234 @@
+namespace witness.speech.watermark
+
+priv const HALF_PI: f32 = 1.57079637
+priv const LOG2_OF_10: f64 = 3.3219280948890373
+priv const ROUNDS_TO_32NDS: f64 = 211106232532992.0
+
+@inline(always)
+fn atan2(y: simd<f32, 8>, x: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = spl(0.0)
+    let k = pick(std.simd.f32x8.abs(x) < spl(2.93873728e-39), spl(16777216.0), spl(1.0))
+    let u = std.simd.f32x8.abs(x * k)
+    let v = std.simd.f32x8.abs(y * k)
+    let q = pick(x < zero, spl(-2.0), zero) + pick(u < v, spl(1.0), zero)
+    let s = div(one(pick(u < v, -u, v)), one(pick(u < v, v, u)))
+    let t = square(s)
+    let t = add(one(t.hi), one(t.lo))
+    let p = horner(t.hi, [
+        -0.00176397909, 0.0107900901, -0.0309564602, 0.0577365085, -0.0838950723, 0.109463558,
+        -0.142626822, 0.199983194,
+    ])
+    let t = mul(t, add(one(spl(-0.333332866)), one(p * t.hi)))
+    let t = mul(s, add(one(spl(1.0)), t))
+    let t = add(mul(Pair { hi: spl(HALF_PI), lo: spl(-4.37113883e-08) }, one(q)), t)
+    let r = flip(t.hi + t.lo, negative(x))
+    let r = pick(x == zero, spl(HALF_PI), r)
+    let r = pick(v == spl(std.f32.INFINITY), spl(HALF_PI), r)
+    let r = pick(y == zero, pick(negative(x), spl(3.14159274), zero), r)
+    flip(r, negative(y))
+}
+
+@inline(always)
+fn hypot(x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.abs(x)
+    let y = std.simd.f32x8.abs(y)
+    let lo = pick(x < y, x, y)
+    let hi = pick(x > y, x, y)
+    let k = pick(hi < spl(1.17549435e-38), spl(16777216.0), spl(1.0))
+    let d = add_any(square(div(one(lo * k), one(hi * k))), one(spl(1.0)))
+    let t = std.simd.f32x8.sqrt(d.hi + d.lo)
+    let r = mul(add_any(d, mul(one(t), one(t))), div(one(spl(1.0)), one(t)))
+    let r = mul(Pair { hi: r.hi * spl(0.5), lo: r.lo * spl(0.5) }, one(hi))
+    let r = r.hi + r.lo
+    let r = pick(r == r, r, spl(std.f32.INFINITY))
+    pick(lo == spl(0.0), hi, r)
+}
+
+@overflow(wrap) @inline(always)
+fn log10(x: simd<f32, 8>) -> simd<f32, 8> {
+    let m = std.simd.f32x8.to_array(x)
+    let e = std.simd.f32x8.to_array(x * spl(1.33333337))
+    for i in 0..8 {
+        let n = (e[i].to_bits() >> 23) - 127
+        m[i] = std.f32.from_bits(m[i].to_bits() - (n << 23))
+        e[i] = n.to_i32().to_f32()
+    }
+    let m = one(std.simd.f32x8.from_array(m))
+    let e = one(std.simd.f32x8.from_array(e))
+    let x = div(add_any(one(spl(-1.0)), m), add_any(one(spl(1.0)), m))
+    let z = x.hi * x.hi
+    let t = horner(z, [0.131428987, 0.173549354, 0.289530963])
+    let s = mul(Pair { hi: spl(0.30103001), lo: spl(-1.43209888e-08) }, e)
+    let s = add(s, mul(x, Pair { hi: spl(0.868588984), lo: spl(-2.17075726e-08) }))
+    let s = add(s, one(z * x.hi * t))
+    s.hi + s.lo
+}
+
+@overflow(wrap)
+fn cis(x: f32) -> (f32, f32) {
+    if std.f32.abs(x) < 0.000244140625 { return (1.0, x) }
+    let y = x.to_f64()
+    let n = ((y * 10680707.430881744).to_i32() + 8388608) >> 24
+    let y = std.f64.fma(-n.to_f64(), 1.5707963267948966, y)
+    let z = y * y
+    let w = z * z
+    let y = if (n + 1) & 2 == 0 { y } else { -y }
+    let y3 = y * z
+    let s = std.f64.fma(y3, -0.16666654943701084, y)
+    let s = std.f64.fma(std.f64.fma(z, -0.00019517298981385725, 0.0083321781461388536), y3 * z, s)
+    let c = std.f64.fma(w, 0.041666623324344516, std.f64.fma(z, -0.49999999725108224, 1.0))
+    let c = std.f64.fma(std.f64.fma(z, 2.4390450703564542e-05, -0.0013886763794376041), w * z, c)
+    let c = if n & 2 == 0 { c } else { -c }
+    if n & 1 == 0 { (c.to_f32(), s.to_f32()) } else { (s.to_f32(), c.to_f32()) }
+}
+
+const EXP2: [u64; 32] = [
+    0x3ff0000000000000, 0x3fefd9b0d3158574, 0x3fefb5586cf9890f, 0x3fef9301d0125b51,
+    0x3fef72b83c7d517b, 0x3fef54873168b9aa, 0x3fef387a6e756238, 0x3fef1e9df51fdee1,
+    0x3fef06fe0a31b715, 0x3feef1a7373aa9cb, 0x3feedea64c123422, 0x3feece086061892d,
+    0x3feebfdad5362a27, 0x3feeb42b569d4f82, 0x3feeab07dd485429, 0x3feea47eb03a5585,
+    0x3feea09e667f3bcd, 0x3fee9f75e8ec5f74, 0x3feea11473eb0187, 0x3feea589994cce13,
+    0x3feeace5422aa0db, 0x3feeb737b0cdc5e5, 0x3feec49182a3f090, 0x3feed503b23e255d,
+    0x3feee89f995ad3ad, 0x3feeff76f2fb5e47, 0x3fef199bdd85529c, 0x3fef3720dcef9069,
+    0x3fef5818dcfba487, 0x3fef7c97337b9b5f, 0x3fefa4afa2a490da, 0x3fefd0765b6e4540,
+]
+
+@overflow(wrap)
+fn pow10(x: f32) -> f32 {
+    let y = x.to_f64() * LOG2_OF_10
+    let k = y + ROUNDS_TO_32NDS
+    let r = y - (k - ROUNDS_TO_32NDS)
+    let i = k.to_bits()
+    let s = std.f64.from_bits(EXP2[i % 32] + (i << 47))
+    let z = std.f64.fma(0.055503615593415351, r, 0.2402284522445722)
+    let p = std.f64.fma(0.69314718069162029, r, 1.0)
+    (std.f64.fma(z, r * r, p) * s).to_f32()
+}
+
+fn scalars(n: u64) -> Vec<u64> {
+    let threads = std.num.min(8, (n + 32767) / 32768)
+    let share = (n + threads - 1) / threads
+    let v = Vec.new<u64>()
+    for t in 0..threads {
+        let end = std.num.min(n, (t + 1) * share)
+        for i in end - (end - t * share) % 8..end { v.push(i) }
+    }
+    v
+}
+
+fn hypot_scalar(x: f32, y: f32) -> f32 {
+    let x = x.to_f64()
+    let y = y.to_f64()
+    std.f64.sqrt(x * x + y * y).to_f32()
+}
+
+fn mul64(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let p = b.0 * a.0
+    let e = std.f64.fma(b.0, a.0, -p) + (b.1 * a.0 + b.0 * a.1)
+    let s = p + e
+    (s, (p - s) + e)
+}
+
+const ATAN: [[f64; 2]; 32] = [
+    [1.0, -9.9993713909802762e-27],
+    [-0.33333333333333331, -1.8503696081891694e-17],
+    [0.20000000000000001, -1.1109570448589454e-17],
+    [-0.14285714285714285, -6.906377603268134e-18],
+    [0.11111111111111104, -6.0498620754704096e-19],
+    [-0.090909090909087401, -4.813186107306423e-18],
+    [0.07692307692296789, 6.0635784048294865e-18],
+    [-0.066666666664230045, 5.3573683924228454e-19],
+    [0.058823529370947883, -3.0234229312063074e-18],
+    [-0.052631578418319884, 7.1219063142300131e-19],
+    [0.047619042181978474, 3.2606056478649954e-18],
+    [-0.043478215705419529, 2.1474249882470664e-18],
+    [0.039999692056834395, -1.4496021955960109e-18],
+    [-0.037035291887394496, 8.3946147130053678e-19],
+    [0.034474453317332822, 3.5732167404770099e-19],
+    [-0.032224585930579239, -6.0591993063025197e-19],
+    [0.030187892413408284, 8.5503597778482721e-19],
+    [-0.028231467664296316, 8.6457562390298748e-19],
+    [0.026160406443643782, -1.1013132206776929e-18],
+    [-0.023723636947114012, 5.8205312635420101e-19],
+    [0.0206884675894418, 8.7895316349397806e-19],
+    [-0.016981732349686016, 9.5194871038492798e-19],
+    [0.012817485672589527, -7.7422393466476828e-19],
+    [-0.0086873139633617431, -5.6307156457055604e-19],
+    [0.0051636184396118149, 3.2806307955849715e-19],
+    [-0.0026269189247960299, -1.3737775104430079e-19],
+    [0.0011135875725313154, -6.6187460764317516e-20],
+    [-0.00038080882644929778, 1.5620808802045265e-20],
+    [0.00010056717515235685, -5.1946273311009068e-21],
+    [-1.919552508092125e-05, 8.2028906555295314e-22],
+    [2.3516721065233102e-06, -1.3883775330103416e-22],
+    [-1.3863591848022874e-07, -1.0947593470915086e-23],
+]
+
+fn atan2_scalar(y: f32, x: f32) -> f32 {
+    let ax = std.f32.abs(x).to_f64()
+    let ay = std.f32.abs(y).to_f64()
+    let left = x.to_bits() >> 31 == 1
+    let sign = if y.to_bits() >> 31 == 1 { -1.0 } else { 1.0 }
+    if ay == 0.0 {
+        return if left { sign * 3.14159274 } else { sign * 0.0 }
+    }
+    let swap = ay > ax
+    let (a, b) = if swap { (ax, ay) } else { (ay, ax) }
+    let turn = if swap {
+        1.0
+    } else if left {
+        2.0
+    } else {
+        0.0
+    }
+    let down = swap != left
+    let z = if down { -(a / b) } else { a / b }
+    let u = z * z
+    let p = 1.0f64
+    let q = 1.0f64
+    if a > b * 7.450580596923828e-09 {
+        p = 8.1162663838090543e-05
+        for c in [
+            0.0093982071883745005f64, 0.15965700667756133, 0.92275406111120506, 2.2855336234350774,
+            2.5068485213355651, 1.0,
+        ] {
+            p = p * u + c
+        }
+        q = 0.00083070468185660116
+        for c in [
+            0.03311601651598859f64, 0.35061013533424623, 1.5083284691366383, 3.0322609083249099,
+            2.8401818546688959, 1.0,
+        ] {
+            q = q * u + c
+        }
+    }
+    let r = turn * 1.5707963267948966 + z * (p / q)
+    if (r.to_bits() + 64) & 0xfffffff <= 128 { r = atan2_exact(a, b, turn, down) }
+    sign * r.to_f32()
+}
+
+fn atan2_exact(a: f64, b: f64, turn: f64, down: bool) -> f64 {
+    let h = a / b
+    let z = (h, std.f64.fma(-h, b, a) / b)
+    let u = mul64(z, z)
+    let s = (ATAN[31][0], ATAN[31][1])
+    for i in 1..32 {
+        let c = ATAN[31 - i]
+        let m = mul64(u, s)
+        let t = m.0 + c[0]
+        s = (t, m.1 + ((c[0] - t) + m.0 + c[1]))
+    }
+    let s = mul64(if down { (-z.0, -z.1) } else { z }, s)
+    let off = turn * 1.5707963267948966
+    let t = off + s.0
+    let e = if off == 0.0 { s.1 } else { (off - t) + s.0 + s.1 + turn * 6.123233995736766e-17 }
+    let r = t + e
+    let rest = (t - r) + e
+    if r.to_bits() & 0xfffffff != 0 || rest == 0.0 {
+        r
+    } else if (rest > 0.0) == (r > 0.0) {
+        std.f64.from_bits(r.to_bits() + 1)
+    } else {
+        std.f64.from_bits(r.to_bits() - 1)
+    }
+}

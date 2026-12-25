@@ -1,0 +1,47 @@
+namespace witness.device
+
+pub const ARENA_ALIGN: u64 = 256
+
+pub struct Arena {
+    pub base: u64,
+    pub cap: u64,
+    priv used: std.sync.Atomic<u64>,
+    priv end: std.sync.Atomic<u64>,
+}
+
+pub fn Arena.over(base: u64, cap: u64) -> Arena {
+    Arena { base: base, cap: cap, used: std.sync.Atomic.new(0), end: std.sync.Atomic.new(cap) }
+}
+
+pub fn Arena.alloc(a: Arena, bytes: u64) -> DevPtr fails { Error } {
+    if bytes > a.cap {
+        fail Error {
+            op: "arena.alloc",
+            code: -2,
+            msg: "requested ${bytes} bytes from an arena of ${a.cap}",
+        }
+    }
+    let size = (bytes + ARENA_ALIGN - 1) / ARENA_ALIGN * ARENA_ALIGN
+    let at = a.used.fetch_add(size, std.sync.Ordering.Relaxed)
+    let end = a.end.load(std.sync.Ordering.Relaxed)
+    if at + size > end {
+        let _ = a.used.fetch_sub(size, std.sync.Ordering.Relaxed)
+        fail Error {
+            op: "arena.alloc",
+            code: -2,
+            msg: "arena exhausted: requested ${bytes} bytes at offset ${at} of ${end}",
+        }
+    }
+    DevPtr { raw: a.base + at }
+}
+
+pub fn Arena.mark(a: Arena) -> u64 { a.used.load(std.sync.Ordering.Relaxed) }
+
+pub fn Arena.within(a: Arena, from: u64, bytes: u64) -> () {
+    a.used.store(from, std.sync.Ordering.Relaxed)
+    a.end.store(std.num.min(from + bytes, a.cap), std.sync.Ordering.Relaxed)
+}
+
+pub fn Arena.reset(a: Arena, mark: u64) -> () {
+    if mark <= a.mark() { a.used.store(mark, std.sync.Ordering.Relaxed) }
+}

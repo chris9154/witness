@@ -1,0 +1,427 @@
+namespace witness.speech.voice
+
+@inline
+fn ceil_div(n: u64, d: u64) -> u64 { (n + d - 1) / d }
+
+fn Voice.run(
+    v: Voice,
+    gpu: witness.device.Device,
+    kernel: witness.device.Function,
+    groups: [u64; 3],
+    threads: u64,
+    a: witness.device.Args,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    gpu.launch(
+        kernel,
+        witness.device.Dim3.d3(groups[0].to_u32(), groups[1].to_u32(), groups[2].to_u32()),
+        witness.device.Dim3.d1(threads.to_u32()),
+        a.bytes(),
+    )?
+}
+
+fn Voice.floats(v: Voice, gpu: witness.device.Device, n: u64) -> witness.device.DevPtr
+    fails { witness.device.Error }
+{
+    gpu.alloc(n * 4)?
+}
+
+fn Voice.w(v: Voice, name: str) -> witness.device.DevPtr fails { witness.pack.PackError } {
+    v.at.get_cloned_str(name) ?? fail witness.pack.PackError {
+        path: "voice.cbw",
+        msg: "no tensor ${name}",
+    }
+}
+
+fn Voice.if_any(v: Voice, name: str) -> witness.device.DevPtr {
+    v.at.get_cloned_str(name) ?? witness.device.DevPtr.null()
+}
+
+pub fn Voice.window(mut v: Voice, gpu: witness.device.Device, w: [f32]) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if w.len() != TOKENIZER_FFT { fail witness.device.refused("a window of ${w.len()} values", -1) }
+    let p = v.upload(gpu, w)?
+    v.at.insert("window.400", p)
+}
+
+fn Voice.upload(v: Voice, gpu: witness.device.Device, x: [f32]) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let p = v.floats(gpu, x.len())?
+    gpu.upload_f32(p, x)?
+    p
+}
+
+fn Voice.download(
+    v: Voice,
+    gpu: witness.device.Device,
+    p: witness.device.DevPtr,
+    n: u64,
+) -> Vec<f32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let out = Vec.filled(n, 0.0)
+    gpu.download_f32(mut out.items.slice_mut(0, n), p)?
+    out
+}
+
+fn args(p: [witness.device.DevPtr], n: [u64]) -> witness.device.Args {
+    let a = witness.device.Args.with_capacity(160)
+    for q in p { a.ptr(q) }
+    for i in n { a.i32(i.to_i32()) }
+    a
+}
+
+const RELU: u64 = 0
+const GELU: u64 = 1
+const LOG: u64 = 2
+const LOG10: u64 = 3
+const WHISPER: u64 = 4
+
+fn Voice.map(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    count: u64,
+    op: u64,
+    least: f32,
+    top: witness.device.DevPtr,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let out = v.floats(gpu, count)?
+    let a = args([out, x], [count, op])
+    a.f32(least)
+    a.ptr(top)
+    v.run(gpu, v.kernels.map, [ceil_div(count, 256), 1, 1], 256, a)?
+    out
+}
+
+fn Voice.add(
+    v: Voice,
+    gpu: witness.device.Device,
+    out: witness.device.DevPtr,
+    x: witness.device.DevPtr,
+    y: witness.device.DevPtr,
+    count: u64,
+    relu: bool,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    v.run(
+        gpu,
+        v.kernels.add,
+        [ceil_div(count, 256), 1, 1],
+        256,
+        args([out, x, y], [count, if relu { 1 } else { 0 }]),
+    )?
+}
+
+fn Voice.spectrum(
+    v: Voice,
+    gpu: witness.device.Device,
+    z: witness.device.DevPtr,
+    count: u64,
+    kind: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let out = v.floats(gpu, count)?
+    v.run(
+        gpu, v.kernels.spectrum, [ceil_div(count, 256), 1, 1], 256, args([out, z], [count, kind])
+    )?
+    out
+}
+
+fn Voice.transpose(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    rows: u64,
+    cols: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let out = v.floats(gpu, rows * cols)?
+    v.run(
+        gpu, v.kernels.transpose, [ceil_div(cols, 256), rows, 1], 256, args([out, x], [rows, cols])
+    )?
+    out
+}
+
+struct Dot {
+    rows: u64,
+    columns: u64,
+    terms: u64,
+    left_row: u64,
+    left_term: u64,
+    right_term: u64,
+    right_column: u64,
+    out_row: u64,
+    out_column: u64,
+    left_batch: u64 = 0,
+    right_batch: u64 = 0,
+    out_batch: u64 = 0,
+    unroll: u64,
+    batch: u64 = 1,
+}
+
+fn Voice.product(
+    v: Voice,
+    gpu: witness.device.Device,
+    size: u64,
+    x: witness.device.DevPtr,
+    y: witness.device.DevPtr,
+    bias: witness.device.DevPtr,
+    d: Dot,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let out = v.floats(gpu, size)?
+    v.run(
+        gpu,
+        v.kernels.product,
+        [ceil_div(d.columns, 32), ceil_div(d.rows, 8), d.batch],
+        32,
+        args([out, x, y, bias], [
+            d.rows, d.columns, d.terms, d.left_row, d.left_term, d.right_term, d.right_column,
+            d.out_row, d.out_column, d.left_batch, d.right_batch, d.out_batch, d.unroll,
+        ]),
+    )?
+    out
+}
+
+fn Voice.linear(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    name: str,
+    rows: u64,
+    k: u64,
+    n: u64,
+    stride: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let bias = v.if_any("${name}.bias")
+    v.product(gpu, rows * n, x, v.w("${name}.weight")?, bias, Dot {
+        rows: rows,
+        columns: n,
+        terms: k,
+        left_row: stride,
+        left_term: 1,
+        right_term: n,
+        right_column: 1,
+        out_row: n,
+        out_column: 1,
+        unroll: 12,
+    })?
+}
+
+fn Voice.filter(
+    v: Voice,
+    gpu: witness.device.Device,
+    name: str,
+    power: witness.device.DevPtr,
+    mels: u64,
+    bins: u64,
+    frames: u64,
+    unroll: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    v.product(gpu, mels * frames, v.w(name)?, power, witness.device.DevPtr.null(), Dot {
+        rows: mels,
+        columns: frames,
+        terms: bins,
+        left_row: bins,
+        left_term: 1,
+        right_term: 1,
+        right_column: bins,
+        out_row: frames,
+        out_column: 1,
+        unroll: unroll,
+    })?
+}
+
+struct Conv {
+    channels: u64,
+    height: u64 = 1,
+    width: u64,
+    kernel_height: u64 = 1,
+    kernel_width: u64,
+    stride_height: u64 = 1,
+    stride_width: u64 = 1,
+    padding_height: u64 = 0,
+    padding_width: u64 = 0,
+    dilation: u64 = 1,
+    out_channels: u64,
+    out_height: u64 = 1,
+    out_width: u64,
+    valid_width: u64 = std.u64.MAX,
+}
+
+@derive(Copy)
+enum Order { ChannelsFirst, ChannelsLast }
+
+fn Voice.conv(
+    v: Voice,
+    gpu: witness.device.Device,
+    out: witness.device.DevPtr,
+    x: witness.device.DevPtr,
+    weight: witness.device.DevPtr,
+    bias: witness.device.DevPtr,
+    c: Conv,
+    order: Order,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let n = c.out_height * c.out_width
+    let (channel_step, place_step) = match order {
+        .ChannelsFirst => (n, 1u64),
+        .ChannelsLast => (1u64, c.out_channels),
+    }
+    v.run(
+        gpu,
+        v.kernels.conv,
+        [ceil_div(n, 32), ceil_div(c.out_channels, 8), 1],
+        32,
+        args([out, x, weight, bias], [
+            c.channels,
+            c.height,
+            c.width,
+            c.kernel_height,
+            c.kernel_width,
+            c.stride_height,
+            c.stride_width,
+            c.padding_height,
+            c.padding_width,
+            c.dilation,
+            c.out_channels,
+            c.out_height,
+            c.out_width,
+            channel_step,
+            place_step,
+            std.num.min(c.valid_width, c.width),
+        ]),
+    )?
+}
+
+fn Voice.convolved(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    name: str,
+    c: Conv,
+    order: Order = .ChannelsFirst,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let out = v.floats(gpu, c.out_channels * c.out_height * c.out_width)?
+    v.conv(gpu, out, x, v.w("${name}.weight")?, v.if_any("${name}.bias"), c, order)?
+    out
+}
+
+fn Voice.conv1(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    name: str,
+    c: u64,
+    t: u64,
+    oc: u64,
+    k: u64,
+    dilation: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    v.convolved(gpu, x, name, Conv {
+        channels: c,
+        width: t,
+        kernel_width: k,
+        padding_width: k / 2 * dilation,
+        dilation: dilation,
+        out_channels: oc,
+        out_width: t,
+    })?
+}
+
+fn Voice.norm(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    name: str,
+    c: u64,
+    n: u64,
+    relu: bool,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let out = v.floats(gpu, c * n)?
+    v.run(
+        gpu,
+        v.kernels.batch_norm,
+        [ceil_div(n, 256), c, 1],
+        256,
+        args(
+            [
+                out,
+                x,
+                v.w("${name}.mean")?,
+                v.w("${name}.var")?,
+                v.if_any("${name}.weight"),
+                v.if_any("${name}.bias"),
+            ],
+            [c, n, if relu { 1 } else { 0 }],
+        ),
+    )?
+    out
+}
+
+fn block_width(k: u64, rows: u64, lanes: u64) -> u64 {
+    let a = power_below(if k >= 128 { k / lanes } else { k })
+    let b = power_below(rows)
+    let most = 512 / (if a < 32 { a } else { 32 })
+    let wide = 512 / (if b < most { b } else { most })
+    if a < wide { a } else { wide }
+}
+
+fn power_below(n: u64) -> u64 {
+    let p = 1u64
+    while p * 2 <= n && p < 512 { p = p * 2 }
+    p
+}
+
+fn Voice.reduce(
+    v: Voice,
+    gpu: witness.device.Device,
+    kernel: witness.device.Function,
+    out: witness.device.DevPtr,
+    x: witness.device.DevPtr,
+    rows: u64,
+    k: u64,
+    stride: u64,
+    lanes: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    v.run(gpu, kernel, [rows, 1, 1], block_width(k, rows, lanes), args([out, x], [k, stride]))?
+}

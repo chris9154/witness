@@ -1,0 +1,46 @@
+namespace witness.cpu.x86
+
+const FUNCTIONS: u64 = 20
+
+pub fn function(i: u64) -> Code {
+    if i < SHAPES.len() { rows_shape(i) } else { exps_shape(i - SHAPES.len()) }
+}
+
+struct Table { start: [u64; 21], bytes: [u8; 40960] }
+
+fn table() -> Table {
+    let t = Table { start: [0; 21], bytes: [204; 40960] }
+    for i in 0..FUNCTIONS {
+        let one = bytes_of(function(i))
+        for j in 0..one.n { t.bytes[t.start[i] + j] = one.b[j] }
+        t.start[i + 1] = t.start[i] + one.n
+    }
+    t
+}
+
+const TABLE: Table = table()
+pub const CODE: Vec<u8> = TABLE.bytes.to_vec()
+pub const START: [u64; 21] = TABLE.start
+
+priv const PAGE: u64 = 4096
+priv const READ_EXECUTE: i32 = 5
+priv const PAGE_EXECUTE_READ: u32 = 32
+
+fn place() -> u64 needs { witness.cpu.raw.Raw } { witness.cpu.raw.address_of_bytes(CODE) }
+
+pub fn ready() -> bool needs { witness.cpu.product.Matrix, witness.cpu.raw.Raw } {
+    if std.os.target() is .Linux {
+        let from = place()
+        let page = from / PAGE * PAGE
+        witness.cpu.product.Matrix.protect(
+            page, std.ffi.CSize.from_u64(from + CODE.len() - page), READ_EXECUTE
+        )
+            == 0
+    } else if std.os.target() is .Windows {
+        let before: [u32; 1] = [0; 1]
+        witness.cpu.product.Matrix.win_protect(place(), CODE.len(), PAGE_EXECUTE_READ, mut before)
+            != 0
+    } else {
+        true
+    }
+}

@@ -1,0 +1,530 @@
+namespace witness.kernels
+
+test "draft check: arguments and group shapes" {
+    for (name, args, threads) in [
+        ("check_embed", 44u32, 256u32), ("check_norm", 24, 256), ("check_qkv", 56, 512),
+        ("check_attention", 40, 256), ("check_project", 24, 512), ("check_expand", 24, 512),
+        ("check_contract", 24, 512), ("check_logits", 44, 512), ("check_sample", 168, 512),
+        ("draft_resume", 156, 256),
+    ] {
+        for can in [Can.least(), Can.most()] {
+            let .Some(p) = kernel("draft", name, can, threads) else {
+                dbg("no ${name}")
+                assert false
+                return ()
+            }
+            if !p.wrong.is_empty()
+                || p.argument_bytes != args
+                || p.threads != threads
+                || p.shared_bytes > can.shared_bytes
+            {
+                dbg(
+                    "${name}: ${p.wrong}, ${p.argument_bytes} bytes of arguments, ${p.threads} threads, ${p.shared_bytes} bytes shared",
+                )
+            }
+            assert p.wrong.is_empty()
+                && p.argument_bytes == args
+                && p.threads == threads
+                && p.shared_bytes <= can.shared_bytes
+        }
+    }
+}
+
+priv fn dc_summed(inputs: u64, x: [f32], t: u64, w: (u64) -> f32) -> f32 {
+    let sum = 0.0f32
+    for c in 0..16 {
+        let a = 0.0f32
+        for i in 0..inputs / 16 {
+            let n = i / 4 * 64 + c * 4 + i % 4
+            a = std.f32.fma(w(n), x[n * 16 + t], a)
+        }
+        sum = if c == 0 { a } else { sum + a }
+    }
+    sum
+}
+
+priv fn dc_who(start: u64, count: u64) -> Vec<T3bWho> {
+    let all: Vec<T3bWho> = []
+    for r in 0i32..2 {
+        for i in 0..(count + 15) / 16 * 16 {
+            all.push(
+                if i < count {
+                    T3bWho { row: r, pos: start + i, both: false }
+                } else {
+                    T3bWho { row: -1, pos: 0, both: false }
+                },
+            )
+        }
+    }
+    all
+}
+
+@tag("gpu")
+test "draft check: check_project and check_contract" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            for (name, inputs, inner, from) in [("check_project", 1024u64, 64u64, 3147776u64), (
+                "check_contract",
+                4096,
+                128,
+                12584960,
+            )] {
+                let w = t3m_random(inputs * 1024, 71, 0.1)
+                let given = t3m_random(2 * inputs * 16, 72, 0.5)
+                let x = t3m_random(2 * 16384, 73, 2.0)
+                let out = launched(
+                    t3b_program("draft", name, witness.vulkan.abilities_for_tests()?),
+                    [2, 8, 1],
+                    [
+                        Given.In(t3b_behind(from * 4, floats(w))),
+                        Given.In(floats(given)),
+                        Given.InOut(floats(x)),
+                    ],
+                )?
+                let got = as_floats(out[0])
+                let (bad, of, o) = (0u64, 0u64, 0u64)
+                while o < 1024 {
+                    for (b, t) in [(0u64, 0u64), (0, 6), (1, 11), (1, 15)] {
+                        let sum = dc_summed(
+                            inputs, given.view_of()[b * inputs * 16..(b + 1) * inputs * 16], t
+                        ) { k =>
+                            w[((k / inner * 4 + o / 256) * inner + k % inner) * 256 + o % 256]
+                        }
+                        let i = (b * 16 + t) * 1024 + o
+                        of = of + 1
+                        if got[i].to_bits() != (x[i] + sum).to_bits() { bad = bad + 1 }
+                    }
+                    o = o + 13
+                }
+                assert t3b_ids(name, bad, of)
+            }
+        }
+    }
+}
+
+@tag("gpu")
+test "draft check: check_expand" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let w = t3m_random(3 * 262144, 74, 0.1)
+            let x = t3m_random(16384, 75, 0.5)
+            let out = launched(
+                t3b_program("draft", "check_expand", witness.vulkan.abilities_for_tests()?),
+                [1, 3, 1],
+                [
+                    Given.In(t3b_behind(4196352 * 4, floats(w))),
+                    Given.In(floats(x)),
+                    Given.InOut(floats(t3m_zeros(65536))),
+                ],
+            )?
+            let got = as_floats(out[0])
+            let (bad, of, unit) = (0u64, 0u64, 0u64)
+            while unit < 384 {
+                let (slice, line) = (unit / 128, unit % 128 / 4 * 8 + unit % 4)
+                for t in [0u64, 9, 15] {
+                    let g = dc_summed(1024, x.view_of(), t) { k =>
+                        w[slice * 262144 + k * 256 + line]
+                    }
+                    let u = dc_summed(1024, x.view_of(), t) { k =>
+                        w[slice * 262144 + k * 256 + line + 4]
+                    }
+                    of = of + 1
+                    if !t3b_close(
+                        got[unit * 16 + t],
+                        g.to_f64() / (1.0 + std.f64.exp(-g.to_f64())) * u.to_f64(),
+                        0.0000004,
+                        0.0,
+                    ) {
+                        bad = bad + 1
+                    }
+                }
+                unit = unit + 5
+            }
+            assert t3b_ids("check_expand", bad, of)
+        }
+    }
+}
+
+@tag("gpu")
+test "draft check: check_logits with padding rows" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let vocab = 8194u64
+            let tiles = t3m_random(8388608, 76, 0.1)
+            let tail = t3m_random(2048, 77, 0.1)
+            let x = t3m_random(4 * 16384, 78, 0.5)
+            let out = launched(
+                t3b_program("draft", "check_logits", witness.vulkan.abilities_for_tests()?),
+                [4, 65, 1],
+                [
+                    Given.In(floats(tiles)),
+                    Given.In(floats(tail)),
+                    Given.In(floats(x)),
+                    Given.InOut(floats(t3m_zeros(22 * 2 * vocab))),
+                    Given.I32(1),
+                    Given.I32(20),
+                    Given.I32(2),
+                ],
+            )?
+            let got = as_floats(out[0])
+            let (bad, of) = (0u64, 0u64)
+            for step in [0u64, 21] {
+                for i in step * 2 * vocab..(step + 1) * 2 * vocab {
+                    if got[i] != 0.0 { bad = bad + 1 }
+                }
+            }
+            for r in 0..2 {
+                for i in [0u64, 7, 16, 19] {
+                    let b = r * 2 + i / 16
+                    let mine = x.view_of()[b * 16384..(b + 1) * 16384]
+                    let line = ((1 + i) * 2 + r) * vocab
+                    let o = 0u64
+                    while o < 8192 {
+                        of = of + 1
+                        if got[line + o].to_bits()
+                            != (dc_summed(1024, mine, i % 16) { k =>
+                                tiles[(o / 256 * 1024 + k) * 256 + o % 256]
+                            }).to_bits()
+                        {
+                            bad = bad + 1
+                        }
+                        o = o + 109
+                    }
+                    for o in 0..2 {
+                        of = of + 1
+                        if got[line + 8192 + o].to_bits()
+                            != (dc_summed(1024, mine, i % 16) { k => tail[k * 2 + o] }).to_bits()
+                        {
+                            bad = bad + 1
+                        }
+                    }
+                }
+            }
+            assert t3b_ids("check_logits", bad, of)
+        }
+    }
+}
+
+@tag("gpu")
+test "draft check: check_qkv" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let (cap, start, count) = (64u64, 30u64, 20u64)
+            let w = t3m_random(2 * 196608, 81, 0.1)
+            let x = t3m_random(4 * 16384, 82, 0.5)
+            let rope = t3b_rope()
+            let out = launched(
+                t3b_program("draft", "check_qkv", witness.vulkan.abilities_for_tests()?),
+                [4, 2, 1],
+                [
+                    Given.In(t3b_behind(8192, floats(w))),
+                    Given.In(floats(x)),
+                    Given.InOut(floats(t3m_zeros(65536))),
+                    Given.InOut(floats(t3m_zeros(4 * cap * 128))),
+                    Given.In(floats(rope)),
+                    Given.I32(64),
+                    Given.I32(30),
+                    Given.I32(20),
+                    Given.I32(2),
+                ],
+            )?
+            let (q, kv) = (as_floats(out[0]), as_floats(out[1]))
+            let (bad, of) = (0u64, 0u64)
+            let who = dc_who(start, count)
+            for token in 0..64 {
+                for h in 0..2 {
+                    for l in [0u64, 13, 31] {
+                        let (b, t, here) = (token / 16, token % 16, who[token])
+                        let to = (b * 1024 + h * 64 + l) * 16 + t
+                        if here.row < 0 {
+                            of = of + 1
+                            if q[to] != 0.0 || q[to + 512] != 0.0 { bad = bad + 1 }
+                            continue
+                        }
+                        let mine = x.view_of()[b * 16384..(b + 1) * 16384]
+                        let (c, s) =
+                            (rope[(here.pos * 32 + l) * 2], rope[(here.pos * 32 + l) * 2 + 1])
+                        let (keys, values) = t3b_at(cap, here.row.to_u64(), h, here.pos)
+                        for kind in 0..3 {
+                            let v = [0.0f32, 0.0]
+                            for e in 0..2 {
+                                v[e] = dc_summed(1024, mine, t) { k =>
+                                    w[h * 196608 + k * 192 + l * 6 + kind * 2 + e]
+                                }
+                            }
+                            if kind < 2 {
+                                v = [
+                                    (v[0] * c - v[1] * s) * T3_SCALE,
+                                    (v[1] * c + v[0] * s) * T3_SCALE,
+                                ]
+                            }
+                            for e in 0..2 {
+                                let (d, p) = (l + 32 * e, here.pos % 32)
+                                let is = if kind == 0 {
+                                    q[to + 512 * e]
+                                } else if kind == 1 {
+                                    kv[keys + d / 4 * 128 + p * 4 + d % 4]
+                                } else {
+                                    kv[values + (p / 4 * 64 + d) * 4 + p % 4]
+                                }
+                                of = of + 1
+                                if is.to_bits() != v[e].to_bits() { bad = bad + 1 }
+                            }
+                        }
+                    }
+                }
+            }
+            for p in [29u64, 50, 61] {
+                for r in 0..2 {
+                    let (keys, values) = t3b_at(cap, r, 1, p)
+                    if kv[keys + p % 32 * 4] != 0.0
+                        || kv[values + p % 32 / 4 * 256 + p % 4] != 0.0
+                    {
+                        bad = bad + 1
+                    }
+                }
+            }
+            assert t3b_ids("check_qkv", bad, of)
+        }
+    }
+}
+
+@tag("gpu")
+test "draft check: check_attention" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            for (cap, start) in [(64u64, 30u64), (1056, 980)] {
+                let q = t3m_random(4 * 16384, 83, 0.4)
+                let kv = t3m_random(2 * cap * 128, 84, 0.4)
+                let out = launched(
+                    t3b_program("draft", "check_attention", witness.vulkan.abilities_for_tests()?),
+                    [8, 1, 1],
+                    [
+                        Given.InOut(Vec.filled(4 * 65536, 255)),
+                        Given.In(floats(q)),
+                        Given.In(floats(kv)),
+                        Given.I32(cap.to_i32()),
+                        Given.I32(start.to_i32()),
+                        Given.I32(20),
+                        Given.I32(2),
+                    ],
+                )?
+                let got = as_floats(out[0])
+                let who = dc_who(start, 20)
+                assert t3b_attention_wrong(
+                    "check_attention from ${start}",
+                    who,
+                    0,
+                    1,
+                    q.view_of(),
+                    kv.view_of(),
+                    got.view_of(),
+                    cap,
+                )
+                for token in 0..64 {
+                    if who[token].row < 0 {
+                        for d in 0..64 {
+                            assert got[(token / 16 * 1024 + d) * 16 + token % 16].to_bits() == 0
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@tag("gpu")
+test "draft check: check_norm" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let x = t3m_random(2 * 16384, 85, 3.0)
+            let norm = t3m_random(1024, 86, 1.0)
+            let out = launched(
+                t3b_program("draft", "check_norm", witness.vulkan.abilities_for_tests()?),
+                [4, 1, 1],
+                [
+                    Given.InOut(floats(t3m_zeros(2 * 16384))),
+                    Given.In(floats(x)),
+                    Given.In(floats(norm)),
+                ],
+            )?
+            let got = as_floats(out[0])
+            let bad = 0u64
+            for t in 0..32 {
+                let v = x.view_of()[t * 1024..(t + 1) * 1024]
+                let s: Vec<f32> = []
+                for lane in 0..32 {
+                    let p: Vec<f32> = []
+                    for i in 0..8 {
+                        let at = (i * 32 + lane) * 4
+                        p.push(
+                            ((v[at] * v[at] + v[at + 1] * v[at + 1]) + v[at + 2] * v[at + 2])
+                                + v[at + 3] * v[at + 3],
+                        )
+                    }
+                    s.push(((p[0] + p[4]) + (p[2] + p[6])) + ((p[1] + p[5]) + (p[3] + p[7])))
+                }
+                for n in [16u64, 8, 4, 2, 1] { s = [s[2 * i] + s[2 * i + 1] for i in 0..n] }
+                let scale = (1.0 / std.f64.sqrt((s[0] * 0.0009765625 + 0.00001).to_f64())).to_f32()
+                for i in 0..1024 {
+                    if got[t / 16 * 16384 + i * 16 + t % 16].to_bits()
+                        != (norm[i] * (v[i] * scale)).to_bits()
+                    {
+                        bad = bad + 1
+                    }
+                }
+            }
+            assert t3b_ids("check_norm", bad, 32768)
+        }
+    }
+}
+
+priv fn dc_context(
+    table: Vec<f32>,
+    places: Vec<f32>,
+    seen: Vec<i32>,
+    tokens: Vec<i32>,
+    state: Vec<i32>,
+    tail: f32,
+    move ranked: Vec<u8>,
+    step: i32,
+) -> Vec<Given> {
+    [
+        Given.Null,
+        Given.In(floats(table)),
+        Given.In(floats(places)),
+        Given.Null,
+        Given.InOut(Vec.filled(8192, 1)),
+        Given.Null,
+        Given.Null,
+        Given.Null,
+        Given.InOut(Vec.filled(32776, 0)),
+        Given.InOut(ints(seen)),
+        Given.InOut(ints(tokens)),
+        Given.InOut(ints(state)),
+        Given.Null,
+        Given.U64(81985529216486895),
+        Given.I32(352),
+        Given.I32(325),
+        Given.F32(0.5),
+        Given.F32(1.2),
+        Given.F32(0.8333),
+        Given.F32(1.25),
+        Given.F32(0.05),
+        Given.F32(tail),
+        Given.InOut(move ranked),
+        Given.I32(step),
+    ].to_vec()
+}
+
+priv fn dc_tokens() -> Vec<i32> { [(i * 131 % 8194).to_i32() for i in 0..64] }
+
+@tag("gpu")
+test "draft check: check_embed" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let given = [
+                Given.InOut(Vec.filled(64 * 4096, 1)),
+                Given.In(ints(dc_tokens())),
+                Given.In(floats(t3m_random(8194 * 1024, 87, 0.5))),
+                Given.In(floats(t3m_random(65536, 88, 0.5))),
+                Given.I32(3),
+                Given.I32(20),
+                Given.I32(2),
+            ].to_vec()
+            let bad = against_cpu("draft", "check_embed", [32, 1, 1], 256, given)?
+            assert bad == 0
+        }
+    }
+}
+
+priv fn dc_sample_wrong(tail: f32, stopped: i32) -> u64
+    needs { std.sys.Stdio, witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let seen: Vec<i32> = [(if i % 5 == 0 { 1 } else { 0 }) for i in 0..8194]
+    let state = Vec.filled(128, 0i32)
+    state[32] = stopped
+    let given = dc_context(
+        t3m_random(8194 * 1024, 87, 0.5),
+        t3m_random(65536, 88, 0.5),
+        seen,
+        dc_tokens(),
+        state,
+        tail,
+        Vec.filled(65552, 0),
+        9,
+    )
+    given.push(Given.In(floats(voc_noise(20 * 8194, 89, 6.0))))
+    against_cpu("draft", "check_sample", [1, 1, 1], 512, given)?
+}
+
+@tag("gpu")
+test "draft check: check_sample" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert dc_sample_wrong(0.0, 0)? == 0
+        }
+    }
+}
+
+@tag("gpu")
+test "draft check: check_sample with top_p" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert dc_sample_wrong(0.1, 0)? == 0
+        }
+    }
+}
+
+@tag("gpu")
+test "draft check: check_sample after the stop token" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert dc_sample_wrong(0.0, 1)? == 0
+        }
+    }
+}
+
+@tag("gpu")
+test "draft check: draft_resume" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let (table, places, tokens) =
+                (t3m_random(8194 * 1024, 87, 0.5), t3m_random(65536, 88, 0.5), dc_tokens())
+            let out = launched(
+                t3b_program("draft", "draft_resume", witness.vulkan.abilities_for_tests()?),
+                [1, 1, 1],
+                dc_context(
+                    table,
+                    places,
+                    Vec.filled(8194, 0),
+                    tokens,
+                    Vec.filled(128, 7),
+                    0.0,
+                    Vec.filled(65552, 0),
+                    9,
+                ),
+            )?
+            let (x, state) = (as_floats(out[0]), as_ints(out[4]))
+            for i in 0..2048 {
+                assert x[i]
+                    == table[tokens[8].to_u64() * 1024 + i % 1024] + places[9 * 1024 + i % 1024]
+            }
+            for i in 0..128 {
+                assert state[i] == if i == 64 { 9 } else { 0 }
+            }
+        }
+    }
+}

@@ -1,0 +1,260 @@
+namespace program_tests.texts
+
+priv fn many(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+priv fn sentences(name: str, args: Vec<str>) -> str
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    let all: Vec<str> = ["--seed", "1", "-o", program_tests.stage.out(name)]
+    for a in args { all.push(a.clone()) }
+    let r = program_tests.program.run(name, all, program_tests.program.short_speech())?
+    if r.code != 0 {
+        if program_tests.stage.exists(program_tests.stage.out(name)) { return "it left a file" }
+        return "${r.code} ${r.err.trim()}"
+    }
+    let fault = program_tests.wav.fault(std.sys.Fs.read(program_tests.stage.out(name))?.view_of())
+    if !fault.is_empty() { return fault }
+    r.err.lines()[0].replace("Speaking 1/", "")
+}
+
+test "text: empty" {
+    provide { program_tests.stage.Host } {
+        for (i, text) in [(0u64, ""), (1, " "), (2, " \t\n\r\n "), (3, "\u{a0}\u{3000}")] {
+            let r = program_tests.program.run(
+                "nothing-${i}", [text.clone(), "-o", program_tests.stage.out("nothing")], []
+            )?
+            assert r.code == 1 && r.err == "Provide some text to speak\n" && r.lines.is_empty()
+        }
+        assert !program_tests.stage.exists(program_tests.stage.out("nothing"))
+    }
+}
+
+test "text: odd characters and endless words" {
+    provide { program_tests.stage.Host } {
+        for (name, text, want) in [
+            ("dots", "...", "1"),
+            ("marks", "?!;,:-", "1"),
+            ("emoji", "🎉👩‍👩‍👧 🇩🇪", "1"),
+            ("scripts", "你好，世界。 Привет, мир. مرحبا नमस्ते こんにちは", "2"),
+            ("accents", "Comment ça va? Ærø, naïve façade, Straße, İstanbul", "2"),
+            ("bell", "a\u{7}b\u{1b}[31mred", "1"),
+            ("tags", "[UNK][STOP] [SPACE] <s>", "1"),
+            ("lines", "The first one\nThe second one\r\n\r\n\tThe third one", "3"),
+            ("short", "One\nTwo\r\n\r\n\tThree", "1"),
+            ("one", "a", "1"),
+        ] {
+            assert sentences("odd-${name}", [text.clone()])? == want
+        }
+        assert sentences("odd-word", [many("Donaudampfschiff", 63)])? == "5"
+        assert sentences("odd-dashes", ["--", many("-", 600)])? == "3"
+    }
+}
+
+test "text: the longest line" {
+    provide { program_tests.stage.Host } {
+        assert sentences("longest", ["${many("q;", 117)}q"])? == "1"
+    }
+}
+
+test "text: --whole with more than 40 seconds" {
+    provide { program_tests.stage.Host } {
+        let long = many("Nobody had seen the ship since the storm. ", 16)
+        for (name, model, text, mode, want) in [
+            ("fits", "english", many("Nobody had seen the ship. ", 6), "", "1"),
+            ("default", "english", long.clone(), "", "16"),
+            ("fast", "english", long.clone(), "0", "16"),
+            ("exact", "english", long.clone(), "1", ""),
+            ("near", "english", many("Nobody had seen the ship since the storm. ", 8), "", "8"),
+            (
+                "near-exact",
+                "english",
+                many("Nobody had seen the ship since the storm. ", 8),
+                "1",
+                "1",
+            ),
+            ("turbo", "turbo", long.clone(), "", "16"),
+            ("turbo-exact", "turbo", long, "1", "1"),
+        ] {
+            let o = program_tests.stage.out("whole-${name}")
+            let r = program_tests.program.run(
+                "whole-${name}",
+                [text.clone(), "--whole", "--model", model.clone(), "--seed", "1", "-o", o.clone()],
+                program_tests.stage.with(
+                    program_tests.program.short_speech(), "WITNESS_EXACT", mode
+                ),
+            )?
+            if want.is_empty() {
+                assert r.code == 1
+                    && r.err.starts_with("This text is too long for one piece: ")
+                    && r.err.contains(
+                        " text tokens, and the most is 500, about 40 seconds of speech"
+                    )
+                    && r.started_no_device()
+                    && !program_tests.stage.exists(o)
+                continue
+            }
+            assert r.code == 0
+                && program_tests.wav.fault(std.sys.Fs.read(o)?.view_of()) == ""
+                && r.err.contains("spoken sentence by sentence") == (want != "1")
+            assert r.err.contains(
+                if model == "turbo" { "Speaking ${want} line" } else { "Speaking 1/${want}\n" }
+            )
+        }
+    }
+}
+
+priv fn exact_cases(somebody: str) -> Vec<(str, str, str, str, str, str)> {
+    let two = "One is here now. Two are here now."
+    let long = many("Nobody had seen the ship since the storm. ", 26)
+    let parts = "so it is spoken in "
+    let cloned = "Exact is for the built-in voices. With a voice from a recording the speech is as good, but not byte for byte Chatterbox's\n"
+    [
+        ("two", two.clone(), "24", "--model english", "Speaking 1/1\n", ""),
+        (
+            "too-long",
+            long.clone(),
+            "24",
+            "--model english",
+            "Speaking 1/26\n",
+            "This text is longer than one piece can be, ${parts}26 parts, each exactly as Chatterbox would\n",
+        ),
+        (
+            "no-end",
+            two.clone(),
+            "1000",
+            "--model english",
+            "Speaking 1/2\n",
+            "Chatterbox stops after 40 seconds, ${parts}2 parts, each exactly as Chatterbox would\n",
+        ),
+        (
+            "no-end-turbo",
+            two.clone(),
+            "1001",
+            "--model nano",
+            "Speaking 2 lines",
+            "Chatterbox stops after 40 seconds, ${parts}2 parts",
+        ),
+        (
+            "pace",
+            two.clone(),
+            "24",
+            "--model english --pace 0.9",
+            "Speaking 1/1\n",
+            "Exact is for Chatterbox's own pace. At the pace 0.9 ",
+        ),
+        (
+            "voice",
+            two.clone(),
+            "24",
+            "--model english --voice ${somebody}",
+            "Speaking 1/1\n",
+            cloned,
+        ),
+    ]
+}
+
+test "text: --exact speaks in one piece where it can" {
+    provide { program_tests.stage.Host } {
+        let somebody = "${program_tests.stage.dir()}/somebody.wav"
+        std.sys.Fs.write(somebody, program_tests.stage.recording(24000, 77).view_of().to_vec())?
+        for (name, text, tokens, more, lines, says) in exact_cases(somebody) {
+            let args: Vec<str> = [
+                text.clone(),
+                "--exact",
+                "--seed",
+                "1",
+                "-o",
+                program_tests.stage.out("piece-${name}"),
+            ]
+            for a in more.split(" ") { args.push(a.clone()) }
+            let r = program_tests.program.run(
+                "piece-${name}",
+                args,
+                program_tests.stage.with(
+                    program_tests.stage.with(
+                        program_tests.program.short_speech(), "WITNESS_WHOLE", ""
+                    ),
+                    "STANDIN_TOKENS",
+                    tokens,
+                ),
+            )?
+            let right = r.code == 0
+                && r.err.contains(lines)
+                && (if says.is_empty() {
+                    !r.err.contains("Exact is for ") && !r.err.contains("so it is spoken in ")
+                } else {
+                    r.err.split(says).len() == 2
+                })
+            assert right
+                && program_tests.wav.fault(
+                    std.sys.Fs.read(program_tests.stage.out("piece-${name}"))?.view_of()
+                )
+                    == ""
+        }
+    }
+}
+
+test "text: a file is read whole" {
+    provide { program_tests.stage.Host } {
+        let d = program_tests.stage.dir()
+        for (name, text) in [("plain", "Hello there.\nThis is a file.\n"), (
+            "windows",
+            "\u{feff}Hello there.\r\nThis is a file.\r\n",
+        )] {
+            program_tests.stage.write("${d}/file-${name}.txt", text)?
+            assert sentences("file-${name}", ["--file", "${d}/file-${name}.txt"])? == "2"
+        }
+        assert std.sys.Fs.read(program_tests.stage.out("file-plain"))?
+            == std.sys.Fs.read(program_tests.stage.out("file-windows"))?
+    }
+}
+
+test "text: a missing or invalid file" {
+    provide { program_tests.stage.Host } {
+        let d = program_tests.stage.dir()
+        std.sys.Fs.write("${d}/latin.txt", [99u8, 97, 102, 233].to_vec())?
+        program_tests.stage.write("${d}/no-text.txt", "\n")?
+        program_tests.stage.write("${d}/secret.txt", "Hello.")?
+        program_tests.proc.chmod("${d}/secret.txt", 0)
+        for (name, said) in [
+            ("nowhere.txt", "Cannot read ${d}/nowhere.txt"),
+            ("models", "Cannot read ${d}/models"),
+            ("latin.txt", "${d}/latin.txt is not UTF-8 text"),
+            ("no-text.txt", "Provide some text to speak"),
+            ("secret.txt", "Cannot read ${d}/secret.txt"),
+        ] {
+            assert sentences("bad-${name}", ["--file", "${d}/${name}"])? == "1 ${said}"
+        }
+    }
+}
+
+test "text: 100,000 letters" {
+    provide { program_tests.stage.Host } {
+        let line = "${many("The harbor was quiet and the lamps along the wall ", 4)}burned low. "
+        program_tests.stage.write("${program_tests.stage.dir()}/long.txt", many(line, 472))?
+        let r = program_tests.program.run(
+            "long",
+            [
+                "--file",
+                "${program_tests.stage.dir()}/long.txt",
+                "--seed",
+                "1",
+                "-o",
+                program_tests.stage.out("long"),
+            ],
+            [("STANDIN_TOKENS", "8"), ("STANDIN_LOG", "/dev/null")],
+        )?
+        assert r.code == 0
+            && r.err.contains("Speaking 1/472\n")
+            && r.err.contains("Speaking 472/472\n")
+        let wav = std.sys.Fs.read(program_tests.stage.out("long"))?
+        assert program_tests.wav.fault(wav.view_of()) == ""
+        assert program_tests.wav.samples(wav.view_of())
+            == 472 * 8 * program_tests.wav.SAMPLES_A_TOKEN + 471 * program_tests.wav.SENTENCE_PAUSE
+    }
+}

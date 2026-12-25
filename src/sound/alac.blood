@@ -1,0 +1,368 @@
+namespace witness.sound.alac
+
+fn damaged(msg: str) -> witness.sound.Refused { witness.sound.damaged(msg) }
+
+@derive(Copy)
+struct Broken {}
+
+pub struct Sound {
+    pub rate: u64,
+    pub channels: u64,
+    pub bits: u64,
+    pub samples: Vec<i32>,
+}
+
+@inline
+fn lowest_bits(v: i64, n: u64) -> i64 {
+    witness.sound.sign_extended((v & ((1u64 << n) - 1).to_i64()).to_u64(), n)
+}
+
+@derive(Copy)
+struct Header {
+    frame: u64,
+    bits: u64,
+    mean_weight: u64,
+    first_mean: u64,
+    most_bits: u64,
+    channels: u64,
+    rate: u64,
+}
+
+const MOST_SAMPLES_IN_A_FRAME: u64 = 65536
+const MOST_CHANNELS: u64 = 8
+
+fn header(cookie: [u8]) -> Header fails { witness.sound.Refused } {
+    let at = 0u64
+    for wrapping_box in ["frma", "alac"] {
+        if witness.sound.has(cookie, at + 4, wrapping_box) { at += 12 }
+    }
+    if at + 24 > cookie.len() { fail damaged("an ALAC file with a damaged header") }
+    let h = Header {
+        frame: witness.sound.be(cookie, at, 4),
+        bits: witness.sound.be(cookie, at + 5, 1),
+        mean_weight: witness.sound.be(cookie, at + 6, 1),
+        first_mean: witness.sound.be(cookie, at + 7, 1),
+        most_bits: witness.sound.be(cookie, at + 8, 1),
+        channels: witness.sound.be(cookie, at + 9, 1),
+        rate: witness.sound.be(cookie, at + 20, 4),
+    }
+    let version = cookie[at + 4]
+    if h.bits != 16 && h.bits != 20 && h.bits != 24 && h.bits != 32
+        || h.frame == 0
+        || h.frame > MOST_SAMPLES_IN_A_FRAME
+        || h.rate == 0
+        || version != 0
+    {
+        fail damaged("an ALAC file with a damaged header")
+    }
+    if h.channels == 0 || h.channels > MOST_CHANNELS {
+        fail witness.sound.unsupported("an ALAC file with ${h.channels} channels")
+    }
+    h
+}
+
+const ESCAPE_ONES: u64 = 9
+
+fn rice_value(mut r: witness.sound.Bits, b: [u8], divisor: u64, k: u64, escaped_bits: u64) -> u64 {
+    let ones = 0u64
+    while ones < ESCAPE_ONES && r.flag(b) { ones += 1 }
+    if ones == ESCAPE_ONES { return r.read(b, escaped_bits) }
+    if k <= 1 { return ones * divisor }
+    let v = r.read(b, k)
+    if v < 2 {
+        r.at = r.at - 1
+        return ones * divisor
+    }
+    ones * divisor + v - 1
+}
+
+fn leading_zeros_of_32(v: u64) -> u64 { v.leading_zeros() - 32 }
+
+const MOST_MEAN: u64 = 65535
+const MEAN_OF_SILENCE: u64 = 128
+const MOST_ZERO_RUN: u64 = 65535
+
+fn unfolded(v: u64) -> i64 {
+    let is_negative = v & 1 == 1
+    if is_negative { -((v + 1) >> 1).to_i64() } else { (v >> 1).to_i64() }
+}
+
+fn residual(
+    mut r: witness.sound.Bits,
+    b: [u8],
+    h: Header,
+    factor: u64,
+    n: u64,
+    bits: u64,
+) -> Vec<i64>
+    fails { Broken }
+{
+    let out: Vec<i64> = Vec.with_capacity(n)
+    let weight = h.mean_weight * factor / 4
+    let mean = h.first_mean
+    let follows_zeros = 0u64
+    while out.len() < n {
+        if r.at >= r.end { fail Broken {} }
+        let k = std.num.min(31 - leading_zeros_of_32((mean >> 9) + 3), h.most_bits)
+        let v = rice_value(mut r, b, (1u64 << k) - 1, k, bits)
+        let magnitude = v + follows_zeros
+        out.push(unfolded(magnitude))
+        mean = if v > MOST_MEAN {
+            MOST_MEAN
+        } else {
+            (weight * magnitude + mean).saturating_sub((weight * mean) >> 9)
+        }
+        follows_zeros = 0
+        if mean < MEAN_OF_SILENCE && out.len() < n {
+            let zeros = zero_run(mut r, b, h, mean)
+            if zeros > n - out.len() { fail Broken {} }
+            for _ in 0..zeros { out.push(0) }
+            follows_zeros = if zeros >= MOST_ZERO_RUN { 0 } else { 1 }
+            mean = 0
+        }
+    }
+    out
+}
+
+fn zero_run(mut r: witness.sound.Bits, b: [u8], h: Header, mean: u64) -> u64 {
+    let k = leading_zeros_of_32(mean) - 24 + ((mean + 16) >> 6)
+    let most = (1u64 << std.num.min(h.most_bits, 32)) - 1
+    rice_value(mut r, b, ((1u64 << k) - 1) & most, k, 16)
+}
+
+@inline
+fn sign(v: i64) -> i64 {
+    if v > 0 {
+        1
+    } else if v < 0 {
+        -1
+    } else {
+        0
+    }
+}
+
+fn predicted(
+    x: Vec<i64>,
+    first_coefficients: [i64],
+    order: u64,
+    bits: u64,
+    shift: u64,
+) -> Vec<i64> {
+    if order == 0 || x.is_empty() { return x.clone() }
+    let out: Vec<i64> = Vec.with_capacity(x.len())
+    let c = first_coefficients.to_vec()
+    out.push(x[0])
+    let half = if shift == 0 { 0 } else { (1u64 << (shift - 1)).to_i64() }
+    for j in 1..x.len() {
+        if order == PLAIN_SUM || j <= order {
+            out.push(lowest_bits(x[j] + out[j - 1], bits))
+            continue
+        }
+        let base = out[j - order - 1]
+        let sum = half
+        for k in 0..order { sum += c[k] * (out[j - 1 - k] - base) }
+        let expected = base + (lowest_bits(sum, 32) >> shift.to_i64())
+        out.push(lowest_bits(x[j] + expected, bits))
+        let error = x[j]
+        let direction = sign(error)
+        for i in 0..order {
+            if direction == 0 || error * direction <= 0 { break }
+            let k = order - 1 - i
+            let difference = base - out[j - 1 - k]
+            let s = direction * sign(difference)
+            c[k] = lowest_bits(c[k] - s, 16)
+            error = error - (i + 1).to_i64() * ((s * difference) >> shift.to_i64())
+        }
+    }
+    out
+}
+
+struct Predictor { mode: u64, shift: u64, factor: u64, coefficients: Vec<i64> }
+
+fn predictor(mut r: witness.sound.Bits, b: [u8]) -> Predictor {
+    let p = Predictor {
+        mode: r.read(b, 4),
+        shift: r.read(b, 4),
+        factor: r.read(b, 3),
+        coefficients: [],
+    }
+    let order = r.read(b, 5)
+    for _ in 0..order { p.coefficients.push(witness.sound.sign_extended(r.read(b, 16), 16)) }
+    p
+}
+
+const LOST_PACKETS_ALWAYS_FORGIVEN: u64 = 20
+const PAIR: u64 = 1
+const COUPLING: u64 = 2
+const DATA: u64 = 4
+const PROGRAM_CONFIG: u64 = 5
+const FILL: u64 = 6
+const END: u64 = 7
+const PLAIN_SUM: u64 = 31
+const MOST_MIX_SHIFT: u64 = 31
+
+fn skip_fill(mut r: witness.sound.Bits, b: [u8]) {
+    let bytes = r.read(b, 4)
+    if bytes == 15 { bytes = 14 + r.read(b, 8) }
+    r.at += 8 * bytes
+}
+
+fn skip_data(mut r: witness.sound.Bits, b: [u8]) {
+    let _ = r.read(b, 4)
+    let is_aligned = r.flag(b)
+    let bytes = r.read(b, 8)
+    if bytes == 255 { bytes += r.read(b, 8) }
+    if is_aligned { r.align() }
+    r.at += 8 * bytes
+}
+
+@derive(Copy)
+struct Element { samples: u64, channels: u64, low_bits: u64, is_plain: bool }
+
+fn element(channels: u64, samples: u64, mut r: witness.sound.Bits, b: [u8], h: Header) -> Element
+    fails { Broken }
+{
+    let _ = r.read(b, 4)
+    let reserved = r.read(b, 12)
+    if reserved != 0 { fail Broken {} }
+    let has_own_length = r.flag(b)
+    let low_bits = 8 * r.read(b, 2)
+    let is_plain = r.flag(b)
+    if low_bits == 24 || low_bits >= h.bits { fail Broken {} }
+    let n = if has_own_length { r.read(b, 32) } else { samples }
+    if n > h.frame { fail Broken {} }
+    Element { samples: n, channels: channels, low_bits: low_bits, is_plain: is_plain }
+}
+
+fn Element.plain_samples(e: Element, mut r: witness.sound.Bits, b: [u8], h: Header) -> Vec<Vec<i64>>
+    fails { Broken }
+{
+    if r.at + e.samples * h.bits * e.channels > r.end { fail Broken {} }
+    let out: Vec<Vec<i64>> = [[] for _ in 0..e.channels]
+    for _ in 0..e.samples {
+        for c in 0..e.channels {
+            out[c].push(witness.sound.sign_extended(r.read(b, h.bits), h.bits))
+        }
+    }
+    out
+}
+
+fn Element.predicted_samples(
+    e: Element,
+    mut r: witness.sound.Bits,
+    b: [u8],
+    h: Header,
+) -> Vec<Vec<i64>>
+    fails { Broken }
+{
+    let bits = h.bits - e.low_bits + e.channels - 1
+    let mix_shift = r.read(b, 8)
+    let mix_factor = witness.sound.sign_extended(r.read(b, 8), 8)
+    if mix_shift > MOST_MIX_SHIFT { fail Broken {} }
+    let predictors = [predictor(mut r, b) for _ in 0..e.channels]
+    let low_parts = witness.sound.Bits { at: r.at, end: r.end }
+    r.at += e.low_bits * e.samples * e.channels
+    let out: Vec<Vec<i64>> = []
+    for p in predictors {
+        let x = residual(mut r, b, h, p.factor, e.samples, bits)?
+        if p.mode != 0 { x = predicted(x, [], PLAIN_SUM, bits, 0) }
+        out.push(predicted(x, p.coefficients, p.coefficients.len(), bits, p.shift))
+    }
+    if e.channels == 2 && mix_factor != 0 {
+        for i in 0..e.samples {
+            let side = out[1][i]
+            let left = out[0][i] + side - ((mix_factor * side) >> mix_shift.to_i64())
+            out[0][i] = left
+            out[1][i] = left - side
+        }
+    }
+    if e.low_bits > 0 {
+        let size = (1u64 << e.low_bits).to_i64()
+        for i in 0..e.samples {
+            for c in 0..e.channels {
+                out[c][i] = out[c][i] * size + low_parts.read(b, e.low_bits).to_i64()
+            }
+        }
+    }
+    out
+}
+
+fn packet(mut r: witness.sound.Bits, b: [u8], h: Header) -> Vec<Vec<i64>> fails { Broken } {
+    let out: Vec<Vec<i64>> = []
+    let samples = h.frame
+    while out.len() < h.channels {
+        let kind = r.read(b, 3)
+        if r.at > r.end { fail Broken {} }
+        match kind {
+            END => break,
+            FILL => {
+                skip_fill(mut r, b)
+                continue
+            },
+            DATA => {
+                skip_data(mut r, b)
+                continue
+            },
+            COUPLING | PROGRAM_CONFIG => fail Broken {},
+            _ => (),
+        }
+        let channels = if kind == PAIR { 2 } else { 1 }
+        if out.len() + channels > h.channels { break }
+        let e = element(channels, samples, mut r, b, h)?
+        samples = e.samples
+        let decoded = if e.is_plain {
+            e.plain_samples(mut r, b, h)?
+        } else {
+            e.predicted_samples(mut r, b, h)?
+        }
+        if r.at > r.end { fail Broken {} }
+        for c in move decoded { out.push(move c) }
+    }
+    if out.is_empty() { fail Broken {} }
+    for c in out {
+        if c.len() != samples { fail Broken {} }
+    }
+    while out.len() < h.channels { out.push(Vec.filled(samples, 0)) }
+    out
+}
+
+pub fn decode(
+    b: [u8],
+    cookie: [u8],
+    packets: [witness.sound.Packet],
+    limit: witness.sound.Limit,
+) -> Sound
+    fails { witness.sound.Refused }
+{
+    let h = header(cookie)?
+    let s = Sound { rate: h.rate, channels: h.channels, bits: h.bits, samples: [] }
+    let lost_packets = 0u64
+    let good_packets = 0u64
+    for p in packets {
+        if !p.is_inside(b) { break }
+        let r = witness.sound.Bits.of(p)
+        let got: Option<Vec<Vec<i64>>> = try {
+            .Some(packet(mut r, b, h)?)
+        } catch {
+            Broken { .. } => .None,
+        }
+        match got {
+            .Some(all) => {
+                good_packets += 1
+                for i in 0..all[0].len() {
+                    for c in all { s.samples.push(lowest_bits(c[i], h.bits).to_i32()) }
+                }
+            },
+            .None => {
+                lost_packets += 1
+                if lost_packets > LOST_PACKETS_ALWAYS_FORGIVEN && lost_packets > good_packets {
+                    fail damaged("a damaged ALAC file")
+                }
+                for _ in 0..h.frame * h.channels { s.samples.push(0) }
+            },
+        }
+        limit.check_decoded(s.samples.len())?
+    }
+    if good_packets == 0 || lost_packets > good_packets { fail damaged("a damaged ALAC file") }
+    s
+}

@@ -1,0 +1,79 @@
+namespace vulkan_standin
+
+const VULKAN_1_3: u32 = 4206592
+
+fn proc(name: u64) -> u64 needs { Host } {
+    ready()
+    let f = Sys.dlsym(get(LIBRARY), name)
+    if f == 0 {
+        note("unknown-${text_at(name)}", 0)
+        stop("does not know ${text_at(name)}")
+    }
+    f
+}
+
+@export("vkGetInstanceProcAddr")
+pub fn instance_proc(i: u64, name: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Sys } { proc(name) }
+    }
+}
+
+@export("vkGetDeviceProcAddr")
+pub fn device_proc(d: u64, name: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Sys } { proc(name) }
+    }
+}
+
+fn version(to: u64) -> i32 needs { Host } {
+    ready()
+    let r = call("vkEnumerateInstanceVersion", 0)
+    if r == 0 { w32(to, VULKAN_1_3) }
+    r
+}
+
+@export("vkEnumerateInstanceVersion")
+pub fn vk_version(to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { version(to) }
+    }
+}
+
+@export("vkCreateInstance")
+pub fn vk_instance(info: u64, how: u64, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            ready()
+            new("vkCreateInstance", to, 16)
+        }
+    }
+}
+
+@export("vkDestroyInstance")
+pub fn vk_no_instance(i: u64, how: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { gone("vkDestroyInstance", i) }
+    }
+}
+
+fn cards(n: u64, to: u64) -> i32 needs { Host } {
+    let r = call("vkEnumeratePhysicalDevices", 0)
+    if r != 0 { return r }
+    let (c, seen, room) = (get(CARDS), 0u32, r32(n))
+    while c != 0 {
+        if to != 0 && seen < room { w64(to + 8 * seen.to_u64(), c) }
+        seen = seen + 1
+        c = r64(c + CARD_NEXT)
+    }
+    if to != 0 && seen > room { return INCOMPLETE }
+    w32(n, seen)
+    0
+}
+
+@export("vkEnumeratePhysicalDevices")
+pub fn vk_cards(i: u64, n: u64, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { cards(n, to) }
+    }
+}

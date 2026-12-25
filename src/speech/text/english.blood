@@ -1,0 +1,77 @@
+namespace witness.speech.text.sentences
+
+const TITLES: str = " Mr Mrs Ms Dr Prof Gen Col Capt Lt Sgt Rev Hon Gov Sen Rep "
+const ABBREVIATIONS_THAT_MAY_END: str = " St Sr Jr "
+const FIRST_WORDS: [str; 89] = [
+    "A", "After", "All", "Also", "An", "And", "Are", "As", "At", "Because", "Before", "But", "By",
+    "Can", "Did", "Do", "Does", "For", "From", "Had", "Has", "Have", "He", "Her", "Here", "His",
+    "How", "However", "I", "If", "In", "Is", "It", "Its", "Later", "Let", "Many", "Maybe", "Most",
+    "My", "Next", "No", "Not", "Now", "Of", "On", "Once", "One", "Only", "Or", "Our", "People",
+    "Perhaps", "Please", "She", "Since", "So", "Some", "Soon", "Still", "That", "The", "Their",
+    "Then", "There", "These", "They", "This", "Those", "Though", "To", "Today", "Was", "We", "Were",
+    "What", "When", "Where", "Which", "While", "Who", "Why", "Will", "With", "Would", "Yes", "Yet",
+    "You", "Your",
+]
+const UNITS: str = " lb lbs oz pt qt gal ft in yd mi hr hrs min sec tbsp tsp vol pp "
+
+fn listed(table: str, word: str) -> bool { table.contains(" ${word} ") }
+
+fn is_initials(word: [u32]) -> bool {
+    for i in 0..word.len() {
+        let fits = if i % 2 == 0 { is_capital(word[i]) } else { word[i] == FULL_STOP }
+        if !fits { return false }
+    }
+    word.len() % 2 == 1
+}
+
+fn last_word_start(t: [u32]) -> u64 {
+    let at = t.len()
+    while at > 0 && (is_small(t[at - 1]) || is_capital(t[at - 1]) || t[at - 1] == FULL_STOP) {
+        at = at - 1
+    }
+    at
+}
+
+fn follows_space_or_mark(t: [u32], at: u64, is_hour: bool) -> bool {
+    if at == 0 { return true }
+    let before = t[at - 1]
+    witness.speech.lang.unicode.is_space(before) || opens(before) || is_hour && is_figure(before)
+}
+
+fn follows_amount(t: [u32], at: u64) -> bool {
+    at > 1 && witness.speech.lang.unicode.is_space(t[at - 1]) && is_figure_or_fraction(t[at - 2])
+}
+
+fn continues_after_stop(before: [u32], after: [u32]) -> bool {
+    let at = last_word_start(before)
+    let word = witness.speech.lang.unicode.text(before[at..])
+    let is_hour = word == "a.m" || word == "p.m"
+    if !follows_space_or_mark(before, at, is_hour) { return false }
+
+    let i = 0u64
+    while i < after.len() && opens(after[i]) { i = i + 1 }
+    let e = i
+    while e < after.len() && is_letter(after[e]) { e = e + 1 }
+    let next = witness.speech.lang.unicode.text(after[i..e])
+    let next_is_abbreviated = e < after.len() && after[e] == FULL_STOP
+    let c = if i < after.len() { after[i] } else { 0 }
+
+    if is_hour { return is_small(c) || !is_letter(c) }
+    if listed(UNITS, word) && is_small(c) && follows_amount(before, at) { return true }
+    if listed(TITLES, word) { return true }
+    match word {
+        "vs" | "e.g" | "i.e" => is_letter(c) || is_figure(c),
+        "etc" | "No" => is_small(c) || is_figure(c),
+        "no" => is_figure(c),
+        "I" => next_is_abbreviated && e == i + 1,
+        _ => (is_initials(before[at..]) || listed(ABBREVIATIONS_THAT_MAY_END, word))
+            && (next_is_abbreviated || !starts_a_sentence(next)),
+    }
+}
+
+fn starts_a_sentence(word: str) -> bool {
+    for w in FIRST_WORDS {
+        if w == word { return true }
+    }
+    false
+}

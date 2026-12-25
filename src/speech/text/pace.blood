@@ -1,0 +1,73 @@
+namespace witness.speech.text.pace
+
+const SAMPLES_PER_MILLISECOND: u64 = 24
+pub const GAP: u64 = 190 * SAMPLES_PER_MILLISECOND
+pub const PARAGRAPH: u64 = 400 * SAMPLES_PER_MILLISECOND
+
+pub const SLOWEST: f64 = 0.6
+pub const FASTEST: f64 = 1.5
+
+pub const NORMAL: f64 = 0.9
+const ORIGINAL: f64 = 1.0
+const FRAMES_PER_TOKEN: u64 = 2
+const LONG_ROW_FRAMES: f64 = 2048.0
+const LONG_ROW_STEP: u64 = 4
+const SAMPLES_PER_FRAME: u64 = 480
+const TILE: u64 = 32
+
+pub fn usual(exact: bool) -> f64 {
+    if exact { ORIGINAL } else { NORMAL }
+}
+
+pub fn frames(old: u64, before: u64, pace: f64) -> u64 {
+    if pace == ORIGINAL { return old }
+    let all = before.to_f64() + old.to_f64() / pace
+    let by = if all > LONG_ROW_FRAMES { LONG_ROW_STEP } else { FRAMES_PER_TOKEN }
+    std.num.max((all / by.to_f64() + 0.5).to_u64() * by, before + 1) - before
+}
+
+pub fn most(old: u64, pace: f64) -> u64 {
+    if pace < ORIGINAL { (old.to_f64() / pace).to_u64() + LONG_ROW_STEP } else { old }
+}
+
+pub fn samples(n: u64, pace: f64) -> u64 {
+    if pace == ORIGINAL {
+        n
+    } else {
+        (n.to_f64() / pace / SAMPLES_PER_FRAME.to_f64() + 0.5).to_u64() * SAMPLES_PER_FRAME
+    }
+}
+
+pub fn spread(x: [f32], channels: u64, before: u64, old: u64, new: u64) -> Vec<f32> {
+    let all = before + new
+    let y: Vec<f32> = Vec.filled((all + TILE - 1) / TILE * TILE * channels, 0.0)
+    for f in 0..all {
+        let (a, b, w) = (f, f, 0.0f32)
+        if f >= before {
+            let p = place(f - before, old, new)
+            a = p.to_u64()
+            w = p - a.to_f32()
+            b = std.num.min(a + 1, old - 1) + before
+            a = a + before
+        }
+        for c in 0..channels {
+            let (m, n) = (at(x, channels, a, c), at(x, channels, b, c))
+            y[index(channels, f, c)] = m + w * (n - m)
+        }
+    }
+    y
+}
+
+priv fn place(n: u64, old: u64, new: u64) -> f32 {
+    std.num.clamp(
+        ((n.to_f64() + 0.5) * old.to_f64() / new.to_f64() - 0.5).to_f32(), 0.0, (old - 1).to_f32()
+    )
+}
+
+pub fn places(old: u64, new: u64) -> Vec<f32> { [place(n, old, new) for n in 0..new] }
+
+fn index(channels: u64, frame: u64, channel: u64) -> u64 {
+    (frame / TILE * channels + channel) * TILE + frame % TILE
+}
+
+fn at(x: [f32], channels: u64, f: u64, c: u64) -> f32 { x[index(channels, f, c)] }

@@ -1,0 +1,63 @@
+namespace witness.cpu
+
+priv const MMAP_FIRST_ERROR: u64 = 18446744073709547521
+priv const BELOW_NORMAL_PRIORITY_CLASS: u32 = 16384
+priv const WORDS_PER_PROCESSOR: u64 = 4
+priv const BYTES_PER_PROCESSOR: u64 = 32
+priv const MOST_PROCESSOR_RECORDS: u64 = 512
+priv const RELATION_PROCESSOR_CORE: u64 = 0
+
+priv fn file_as_memory(fd: i32, bytes: u64) -> u64 needs { Memory } {
+    if std.os.target() is .Windows {
+        let section = Memory.win_section(witness.os.handle(fd), 0, witness.os.PAGES_READ, 0, 0, 0)
+        if section == 0 { return 0 }
+        let address = Memory.win_view(section, witness.os.VIEW_READ, 0, 0, bytes)
+        let _ = Memory.win_close(section)
+        address
+    } else {
+        let address = Memory.mmap(0, size(bytes), PROT_READ, MAP_SHARED, fd, 0)
+        if address >= MMAP_FIRST_ERROR { 0 } else { address }
+    }
+}
+
+priv fn soon(address: u64, bytes: u64) -> () needs { Memory } {
+    if !(std.os.target() is .Windows) { let _ = Memory.madvise(address, size(bytes), WILL_NEED) }
+}
+
+priv fn no_longer(address: u64, bytes: u64) -> () needs { Memory } {
+    if !(std.os.target() is .Windows) { let _ = Memory.madvise(address, size(bytes), DONT_NEED) }
+}
+
+pub fn give_core() -> () needs { Memory } {
+    if std.os.target() is .Windows {
+        let _ = Memory.win_switch()
+    } else {
+        let _ = Memory.sched_yield()
+    }
+}
+
+priv fn windows_gives_way() -> () needs { Memory } {
+    if std.os.target() is .Windows {
+        let _ = Memory.win_class(witness.os.NONE, BELOW_NORMAL_PRIORITY_CLASS)
+    }
+}
+
+priv fn windows_cores() -> u64 needs { Memory } {
+    if std.os.target() is .Windows {
+        let process_mask = [0u64]
+        let system_mask = [0u64]
+        if Memory.win_mask(witness.os.NONE, mut process_mask, mut system_mask) == 0 { return 0 }
+        let records = [0u64; 2048]
+        let bytes = [(MOST_PROCESSOR_RECORDS * BYTES_PER_PROCESSOR).to_u32()]
+        if Memory.win_processors(mut records, mut bytes) == 0 { return 0 }
+        let cores = 0u64
+        for i in 0..bytes[0].to_u64() / BYTES_PER_PROCESSOR {
+            let threads = records[i * WORDS_PER_PROCESSOR]
+            let relation = records[i * WORDS_PER_PROCESSOR + 1] & std.u32.MAX.to_u64()
+            if relation == RELATION_PROCESSOR_CORE && threads & process_mask[0] != 0 { cores += 1 }
+        }
+        cores
+    } else {
+        0
+    }
+}

@@ -1,0 +1,115 @@
+namespace witness.sound.encode.masking
+
+pub struct Masking { bark: Vec<f64>, noise_in_quiet: Vec<f64>, last_noise: Vec<f64> }
+
+const FULL_SCALE_DECIBELS: f64 = 96.0
+const NOISE_MASKS_BELOW: f64 = 6.0
+const TONE_MASKS_BELOW: f64 = 18.0
+const BELS_LOST_PER_BARK_UPWARDS: f64 = 2.0
+const BELS_LOST_PER_BARK_DOWNWARDS: f64 = 2.7
+const DECIBELS_PER_DOUBLING: f64 = 3.0103
+
+fn bark_by_zwicker_and_terhardt(hz: f64) -> f64 {
+    13.0 * std.f64.atan(0.00076 * hz) + 3.5 * std.f64.atan(hz / 7500.0 * (hz / 7500.0))
+}
+
+fn hearing_threshold_by_terhardt(hz: f64) -> f64 {
+    let khz = std.f64.max(hz, 50.0) / 1000.0
+    3.64 * std.f64.pow(khz, -0.8)
+        - 6.5 * std.f64.exp(-0.6 * (khz - 3.3) * (khz - 3.3))
+        + 0.001 * khz * khz * khz * khz
+}
+
+pub fn Masking.new(starts: [u64], hz_per_line: f64, full_scale_energy: f64) -> Masking {
+    let m = Masking { bark: [], noise_in_quiet: [], last_noise: [] }
+    for b in 0..starts.len() - 1 {
+        let hz = (starts[b] + starts[b + 1]).to_f64() / 2.0 * hz_per_line
+        let threshold = std.f64.min(hearing_threshold_by_terhardt(hz), 60.0)
+        m.bark.push(bark_by_zwicker_and_terhardt(hz))
+        m.noise_in_quiet.push(
+            full_scale_energy
+                * std.f64.pow(10.0, (threshold - FULL_SCALE_DECIBELS) / 10.0)
+                * (starts[b + 1] - starts[b]).to_f64(),
+        )
+    }
+    m
+}
+
+pub fn Masking.forget(mut m: Masking) { m.last_noise.clear() }
+
+@derive(Copy)
+struct Band { energy: f64, decibels_from_flat: f64 }
+
+fn measured(x: [f64], from: u64, to: u64) -> Band {
+    let energy = 0.0f64
+    let sum = 0.0f64
+    let logs = 0.0f64
+    for i in from..to {
+        energy += x[i] * x[i]
+        let below = if i > 0 { x[i - 1] } else { 0.0 }
+        let above = if i + 1 < x.len() { x[i + 1] } else { 0.0 }
+        let phase_free_power = x[i] * x[i] + (above - below) * (above - below) + 1e-20
+        sum += phase_free_power
+        logs += std.f64.log2(phase_free_power)
+    }
+    let width = (to - from).to_f64()
+    Band {
+        energy: energy,
+        decibels_from_flat: DECIBELS_PER_DOUBLING * (std.f64.log2(sum / width) - logs / width),
+    }
+}
+
+fn tonality(band: Band, bark: f64, is_short_block: bool) -> f64 {
+    let least_for_voice_harmonics = std.f64.clamp((14.0 - bark) / 9.0, 0.0, 1.0)
+    if is_short_block { return std.f64.max(0.4, 0.7 * least_for_voice_harmonics) }
+    let decibels_from_flat_of_noise = 2.5
+    let peaks = std.f64.clamp(
+        (band.decibels_from_flat - decibels_from_flat_of_noise) / 5.0, 0.0, 1.0
+    )
+    std.f64.max(peaks, least_for_voice_harmonics)
+}
+
+pub fn Masking.allowed_noise(
+    mut m: Masking,
+    x: [f64],
+    starts: [u64],
+    is_short_block: bool,
+) -> Vec<f64> {
+    let n = starts.len() - 1
+    let noise = Vec.filled(n, 0.0)
+    for b in 0..n {
+        let band = measured(x, starts[b], starts[b + 1])
+        let tone = tonality(band, m.bark[b], is_short_block)
+        let below = tone * (TONE_MASKS_BELOW + 0.7 * m.bark[b]) + (1.0 - tone) * NOISE_MASKS_BELOW
+        noise[b] = band.energy * std.f64.pow(10.0, -below / 10.0)
+    }
+    m.spread(mut noise)
+    m.limit_pre_echo(mut noise, is_short_block)
+    noise
+}
+
+fn Masking.spread(m: Masking, mut noise: [f64]) {
+    let n = noise.len()
+    for b in 1..n {
+        let bark = m.bark[b] - m.bark[b - 1]
+        let from_below = noise[b - 1] * std.f64.pow(10.0, -BELS_LOST_PER_BARK_UPWARDS * bark)
+        noise[b] = std.f64.max(noise[b], from_below)
+    }
+    for k in 1..n {
+        let b = n - 1 - k
+        let bark = m.bark[b + 1] - m.bark[b]
+        let from_above = noise[b + 1] * std.f64.pow(10.0, -BELS_LOST_PER_BARK_DOWNWARDS * bark)
+        noise[b] = std.f64.max(noise[b], from_above)
+    }
+}
+
+fn Masking.limit_pre_echo(mut m: Masking, mut noise: [f64], is_short_block: bool) {
+    let now = noise.to_vec()
+    for b in 0..noise.len() {
+        if !is_short_block && m.last_noise.len() == noise.len() {
+            noise[b] = std.f64.max(std.f64.min(now[b], m.last_noise[b] * 4.0), now[b] * 0.05)
+        }
+        noise[b] = std.f64.max(noise[b], m.noise_in_quiet[b])
+    }
+    if is_short_block { m.last_noise.clear() } else { m.last_noise = move now }
+}

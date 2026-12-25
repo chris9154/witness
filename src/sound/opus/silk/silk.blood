@@ -1,0 +1,175 @@
+namespace witness.sound.opus.silk
+
+pub struct Silk {
+    mid_and_side: Vec<Channel>,
+    coded_channels: u64,
+    stereo: Stereo,
+    was_mid_only: bool,
+}
+
+@derive(Copy)
+pub struct Block {
+    pub is_lost: bool,
+    pub starts_packet: bool,
+    pub packet_ms: u64,
+    pub coded_channels: u64,
+    pub khz: u64,
+    pub channels: u64,
+    pub rate: u64,
+}
+
+pub fn Silk.new() -> Silk {
+    Silk {
+        mid_and_side: [Channel.new(), Channel.new()],
+        coded_channels: 0,
+        stereo: Stereo.new(),
+        was_mid_only: false,
+    }
+}
+
+pub fn Silk.block(mut s: Silk, mut r: witness.sound.opus.range.Range, b: Block) -> Vec<i32> {
+    let folds_side =
+        b.coded_channels == 1 && s.coded_channels == 2 && b.khz == s.mid_and_side[0].khz
+    s.set_format(b)
+    if !b.is_lost && s.mid_and_side[0].blocks_done == 0 { s.read_packet_header(mut r) }
+    let weights = s.stereo.weights
+    let is_mid_only = false
+    if b.coded_channels == 2 && !b.is_lost {
+        weights = read_stereo_weights(mut r)
+        if !s.mid_and_side[1].has_speech[s.mid_and_side[0].blocks_done] {
+            is_mid_only = r.read_symbol([64u8, 0][0..]) == 1
+        }
+    }
+    if b.coded_channels == 2 && !is_mid_only && s.was_mid_only { s.mid_and_side[1].forget_past() }
+    let first = s.decode_channel(mut r, b, 0)
+    let n = first.len() - 2
+    let has_side = if b.is_lost { !s.was_mid_only } else { !is_mid_only }
+    let second: Vec<i32> = []
+    if b.coded_channels == 2 {
+        if has_side {
+            second = s.decode_channel(mut r, b, 1)
+        } else {
+            second = Vec.filled(n + 2, 0)
+            s.mid_and_side[1].blocks_done += 1
+        }
+    }
+    if b.channels == 2 && b.coded_channels == 2 {
+        s.stereo.mid_side_to_left_right(mut first, mut second, weights, b.khz)
+    } else {
+        s.stereo.join_mid(mut first)
+    }
+    if b.is_lost {
+        for c in 0..b.coded_channels { s.mid_and_side[c].level = LEVEL_AFTER_RESET }
+    } else {
+        s.was_mid_only = is_mid_only
+    }
+    s.resample(b, first[1..n + 1], second, folds_side)
+}
+
+fn Silk.set_format(mut s: Silk, b: Block) {
+    if b.starts_packet {
+        for c in 0..b.coded_channels { s.mid_and_side[c].blocks_done = 0 }
+    }
+    if b.coded_channels > s.coded_channels { s.mid_and_side[1] = Channel.new() }
+    if s.mid_and_side[0].blocks_done == 0 {
+        for c in 0..b.coded_channels {
+            s.mid_and_side[c].blocks = std.num.max(1, b.packet_ms / 20)
+            s.mid_and_side[c].quarters = if b.packet_ms <= 10 { 2 } else { 4 }
+            s.mid_and_side[c].set_rates(b.khz, b.rate)
+        }
+    }
+    if b.channels == 2 && b.coded_channels == 2 && s.coded_channels < 2 {
+        s.stereo.weights = [0; 2]
+        s.stereo.side = [0; 2]
+        s.mid_and_side[1].resampler = s.mid_and_side[0].resampler.clone()
+    }
+    s.coded_channels = b.coded_channels
+}
+
+fn Silk.decode_channel(
+    mut s: Silk,
+    mut r: witness.sound.opus.range.Range,
+    b: Block,
+    c: u64,
+) -> Vec<i32> {
+    let coding = if s.mid_and_side[0].blocks_done <= c {
+        Coding.Independent
+    } else if c > 0 && s.was_mid_only {
+        Coding.IndependentAfterMidOnly
+    } else {
+        Coding.FromBlockBefore
+    }
+    let block = if b.is_lost {
+        s.mid_and_side[c].conceal_block()
+    } else {
+        s.mid_and_side[c].read_block(mut r, coding)
+    }
+    s.mid_and_side[c].blocks_done += 1
+    let out: Vec<i32> = [0, 0]
+    for v in block { out.push(v) }
+    out
+}
+
+fn Silk.resample(
+    mut s: Silk,
+    b: Block,
+    first: [i32],
+    second: Vec<i32>,
+    folds_side: bool,
+) -> Vec<i32> {
+    let left: Vec<i32> = []
+    s.mid_and_side[0].resampler.run(first, mut left)
+    if b.channels == 1 { return left }
+    let right: Vec<i32> = []
+    if b.coded_channels == 2 {
+        s.mid_and_side[1].resampler.run(second[1..first.len() + 1], mut right)
+    } else if folds_side {
+        s.mid_and_side[1].resampler.run(first, mut right)
+    } else {
+        right = left.clone()
+    }
+    let out = Vec.with_capacity<i32>(2 * left.len())
+    for i in 0..left.len() {
+        out.push(left[i])
+        out.push(right[i])
+    }
+    out
+}
+
+fn Silk.read_packet_header(mut s: Silk, mut r: witness.sound.opus.range.Range) {
+    for c in 0..s.coded_channels {
+        for i in 0..s.mid_and_side[c].blocks { s.mid_and_side[c].has_speech[i] = r.read_flag(1) }
+        s.mid_and_side[c].has_copy = r.read_flag(1)
+    }
+    for c in 0..s.coded_channels {
+        s.mid_and_side[c].is_block_copied = [false; 3]
+        if !s.mid_and_side[c].has_copy { continue }
+        let copied = match s.mid_and_side[c].blocks {
+            1 => 1,
+            2 => r.read_symbol([203u8, 150, 0][0..]) + 1,
+            _ => r.read_symbol([215u8, 195, 166, 125, 110, 82, 0][0..]) + 1,
+        }
+        for i in 0..s.mid_and_side[c].blocks {
+            s.mid_and_side[c].is_block_copied[i] = (copied >> i) & 1 == 1
+        }
+    }
+    for i in 0..s.mid_and_side[0].blocks {
+        for c in 0..s.coded_channels {
+            if s.mid_and_side[c].is_block_copied[i] { s.skip_copied_block(mut r, i, c) }
+        }
+    }
+}
+
+fn Silk.skip_copied_block(mut s: Silk, mut r: witness.sound.opus.range.Range, i: u64, c: u64) {
+    if s.coded_channels == 2 && c == 0 {
+        let _ = read_stereo_weights(mut r)
+        if !s.mid_and_side[1].is_block_copied[i] { let _ = r.read_symbol([64u8, 0][0..]) }
+    }
+    let coding = if i > 0 && s.mid_and_side[c].is_block_copied[i - 1] {
+        Coding.FromBlockBefore
+    } else {
+        Coding.Independent
+    }
+    s.mid_and_side[c].read_indices(mut r, true, coding)
+    let _ = read_pulses(mut r, s.mid_and_side[c].indices, s.mid_and_side[c].frame)
+}

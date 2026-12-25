@@ -1,0 +1,310 @@
+namespace witness.metal
+
+pub fn open(held: witness.os.Held, arena_bytes: u64) -> Gpu
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    open_between(held, arena_bytes, arena_bytes)?
+}
+
+priv const MATH_SAFE: u64 = 0
+priv const FUNCTIONS_PRECISE: u64 = 1
+priv const METAL_3_2: u64 = 196610
+
+pub fn Gpu.load_text(g: Gpu, text: str) -> witness.device.Module
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let pool = g.api.pool()
+    defer g.api.drain(pool)
+    let how = g.api.tell(g.api.class_of(c"MTLCompileOptions"), c"new")
+    defer g.api.free(how)
+    let _ = g.api.tell_with(how, c"setMathMode:", MATH_SAFE)
+    let _ = g.api.tell_with(how, c"setMathFloatingPointFunctions:", FUNCTIONS_PRECISE)
+    let _ = g.api.tell_with(how, c"setLanguageVersion:", METAL_3_2)
+    let error = witness.os.U64Box { val: 0 }
+    let made = Lib.make_with(
+        g.api.send,
+        g.device,
+        Lib.named(g.api.selector, c"newLibraryWithSource:options:error:"),
+        g.api.string(text)?,
+        how,
+        mut error,
+    )
+    if made == 0 { fail failed("newLibraryWithSource", g.api.why(error.val)) }
+    witness.device.Module { raw: g.keep(made) }
+}
+
+pub fn Gpu.from_program(g: Gpu, p: witness.kernels.Program) -> witness.device.Function
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let t = witness.kernels.metal_text(p)
+    if !t.wrong.is_empty() { fail failed("function", t.wrong) }
+    if p.reads_tables { g.make_tables()? }
+    g.function(g.load_text("${witness.kernels.metal_head()}${t.text}")?, p.name)?
+}
+
+priv fn fma_args(
+    out: witness.device.DevPtr,
+    a: witness.device.DevPtr,
+    b: witness.device.DevPtr,
+    scale: f32,
+    n: u64,
+) -> witness.device.Args {
+    let args = witness.device.Args.new()
+    args.ptr(out)
+    args.ptr(a)
+    args.ptr(b)
+    args.f32(scale)
+    args.i32(n.to_i32())
+    args
+}
+
+priv const PAGE_TEXT: str = "sixteen letters."
+
+priv fn page_file(dir: str) -> i32 needs { witness.os.Io, std.sys.Fs } fails { std.sys.IoError } {
+    let page: Vec<u8> = Vec.filled(PAGE, 0)
+    for i in 0..PAGE_TEXT.len() { page[i] = PAGE_TEXT.byte(i) }
+    let path = "${dir}/page"
+    std.sys.Fs.write(path, page)?
+    provide { std.mem.Arena } {
+        witness.os.Io.open(
+            try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => c"" }, 0
+        )
+    }
+}
+
+priv fn is_mapped(page: u64) -> bool needs { witness.cpu.Memory } {
+    witness.cpu.Memory.madvise(page, size(PAGE), 0) == 0
+}
+
+priv const VALUES: u64 = 100000
+
+priv struct Bench {
+    gpu: Gpu,
+    f: witness.device.Function,
+    x: witness.device.DevPtr,
+    y: witness.device.DevPtr,
+    zero: witness.device.DevPtr,
+}
+
+priv const BENCH_BYTES: u64 = 16777216
+
+priv fn bench() -> Bench needs { witness.device.Drivers } fails { witness.device.Error } {
+    let gpu = open(witness.device.hold()?, BENCH_BYTES)?
+    let b = Bench {
+        f: gpu.from_program(witness.kernels.scale_and_add())?,
+        x: gpu.arena.alloc(VALUES * 4)?,
+        y: gpu.arena.alloc(VALUES * 4)?,
+        zero: gpu.arena.alloc(VALUES * 4)?,
+        gpu: move gpu,
+    }
+    let ones: Vec<f32> = Vec.filled(VALUES, 1.0)
+    b.gpu.upload_f32(b.x, ones)?
+    b.gpu.upload_f32(b.zero, ones)?
+    b.gpu.zero(b.zero, VALUES * 4)?
+    b
+}
+
+priv fn Bench.end(move b: Bench) -> () needs { witness.device.Drivers } {
+    let Bench { gpu, .. } = move b
+    let _ = gpu.end()
+}
+
+priv fn Bench.fma(
+    b: Bench,
+    to: witness.device.DevPtr,
+    from: witness.device.DevPtr,
+    plus: witness.device.DevPtr,
+    scale: f32,
+    n: u64 = VALUES,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    b.gpu.launch(
+        b.f,
+        witness.device.Dim3.d1(((n + 255) / 256).to_u32()),
+        witness.device.Dim3.d1(256),
+        0,
+        fma_args(to, from, plus, scale, n).bytes(),
+    )?
+}
+
+priv fn Bench.all_are(b: Bench, at: witness.device.DevPtr, wanted: f32) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let got: Vec<f32> = Vec.filled(VALUES, 0.0)
+    b.gpu.download_f32(mut got, at)?
+    for v in got {
+        if v != wanted { return false }
+    }
+    true
+}
+
+@tag("gpu")
+test "launches and copies run one after the other" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !witness.device.may_use_graphics_card(.Some(.Metal)) { return () }
+            let b = bench()?
+            defer b.end()
+            for i in 0..200 {
+                let (to, from) = if i % 2 == 0 { (b.y, b.x) } else { (b.x, b.y) }
+                b.fma(to, from, b.zero, if i < 100 { 2.0 } else { 0.5 })?
+            }
+            assert b.all_are(b.x, 1.0)?
+            b.fma(b.y, b.x, b.x, 2.0)?
+            b.gpu.copy_within(b.x, b.y, VALUES * 4)?
+            b.fma(b.y, b.x, b.x, 2.0)?
+            assert b.all_are(b.y, 9.0)?
+        }
+    }
+}
+
+@tag("gpu")
+test "lanes end in order, after their work" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !witness.device.may_use_graphics_card(.Some(.Metal)) { return () }
+            let b = bench()?
+            defer b.end()
+            let lanes = [b.gpu.lane(), b.gpu.lane()]
+            for lane in lanes {
+                for _ in 0..60 { b.fma(b.y, b.x, b.zero, 3.0)? }
+                b.fma(b.x, b.y, b.zero, 1.0)?
+                b.gpu.flag(lane)
+            }
+            assert !b.gpu.ended(lanes[1])? || b.gpu.ended(lanes[0])?
+            let since = witness.os.Machine.now_ms()
+            while !b.gpu.ended(lanes[1])? { b.gpu.pause(since)? }
+            assert b.gpu.ended(lanes[0])? && b.all_are(b.x, 9.0)?
+        }
+    }
+}
+
+@tag("gpu")
+test "writing outside the arena is refused" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !witness.device.may_use_graphics_card(.Some(.Metal)) { return () }
+            let b = bench()?
+            defer b.end()
+            let one: [f32; 1] = [1.0]
+            assert try {
+                b.gpu.upload_f32(b.x.add(BENCH_BYTES), one)?
+                false
+            } catch { witness.device.Error { .. } => true }
+        }
+    }
+}
+
+@tag("gpu")
+test "the matrix instruction adds in the expected order" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !witness.device.may_use_graphics_card(.Some(.Metal)) { return () }
+            let b = bench()?
+            defer b.end()
+            assert b.gpu.adds_in_order()?
+        }
+    }
+}
+
+@tag("gpu")
+test "a kernel reads a mapped file, and the end unmaps it" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io } {
+            if !witness.device.may_use_graphics_card(.Some(.Metal)) { return () }
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let fd = page_file(dir.path())?
+            defer { let _ = witness.os.Io.close(fd) }
+            let g = open(witness.device.hold()?, MIB)?
+            let file = g.map_file(fd, PAGE)?
+            let out = g.arena.alloc(PAGE)?
+            let none = g.arena.alloc(PAGE)?
+            g.zero(none, PAGE)?
+            g.launch(
+                g.from_program(witness.kernels.scale_and_add())?,
+                witness.device.Dim3.d1(1),
+                witness.device.Dim3.d1(256),
+                0,
+                fma_args(out, none, file, 0.0, 256).bytes(),
+            )?
+            let text: [u8; 16] = [0; 16]
+            g.download(mut text, out)?
+            assert std.bytes.cmp(text, PAGE_TEXT) == std.Ordering.Equal
+            let place = (g.host_place(file) ?? witness.device.DevPtr { raw: 0 }).raw
+            assert is_mapped(place) && g.end() is .Clean && !is_mapped(place)
+        }
+    }
+}
+
+@tag("gpu")
+test "a refusal leaves no memory taken" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !witness.device.may_use_graphics_card(.Some(.Metal)) { return () }
+            let held = witness.device.hold()?
+            let code = try {
+                let g = open_below(held, 700 * MIB, 700 * MIB, 400 * MIB, .Some(1000 * MIB))?
+                let _ = g.end()
+                0
+            } catch { witness.device.Error { code, .. } => code }
+            assert code == witness.os.NOT_HERE
+            let g = open(held, MIB)?
+            assert g.api.tell(g.device, c"currentAllocatedSize") <= 300 * MIB
+            assert g.end() is .Clean
+        }
+    }
+}
+
+@tag("gpu")
+test "dropped work never runs" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !witness.device.may_use_graphics_card(.Some(.Metal)) { return () }
+            let g = open(witness.device.hold()?, MIB)?
+            let x = g.arena.alloc(1024)?
+            let ones: [f32; 256] = [1.0; 256]
+            g.upload_f32(x, ones)?
+            g.zero(x, 1024)?
+            let began = get(g.next)
+            g.forget()
+            let got: [f32; 256] = [0.0; 256]
+            g.download_f32(mut got, x)?
+            assert get(g.next) == began && got == ones
+            let _ = g.end()
+        }
+    }
+}
+
+test "arena: grows only into free memory" {
+    let gb: u64 = 1073741824
+    assert room_of(gb, 2 * gb, 40 * gb) == 2 * gb
+    assert room_of(gb, 2 * gb, 3 * gb) == gb + gb / 2
+    assert room_of(gb, 2 * gb, gb) == gb
+    assert room_of(gb, 9 * gb, 5 * gb, 2 * gb) == 3 * gb
+        && room_of(gb, 9 * gb, 5 * gb, 6 * gb) == gb
+    assert room_of(gb, 9 * gb, 40 * gb, 2 * gb, 4 * gb) == 4 * gb
+}
+
+test "a hanging GPU is noticed after a minute" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        let gpu = none(witness.device.hold()?)
+        witness.device.fake.Desk.hurry(20000)
+        let since = witness.os.Machine.now_ms()
+        for _ in 0..30 { gpu.pause(since)? }
+        witness.os.Machine.sleep_us(15000)
+        let on = witness.os.Machine.now_ms()
+        let e = try {
+            for _ in 0..1000 { gpu.pause(since)? }
+            ""
+        } catch { witness.device.Error { msg, .. } => msg }
+        assert e.contains("the GPU has finished nothing for a minute")
+        assert on == 330000 && witness.os.Machine.now_ms() - on == 61000
+    }
+}

@@ -1,0 +1,523 @@
+namespace witness.cpu.arm
+
+priv const LINE_BYTES: u32 = 28
+priv const ZERO: u32 = 31
+
+fn enter_matrix_unit(mut c: Code) -> () {
+    c.begin()
+    c.put(Op.PushAll)
+    c.put(Op.Frame)
+    for i in 0u32..5 { c.put(Op.Keep, 19 + 2 * i, 20 + 2 * i, 16 + 16 * i) }
+    for i in 0u32..4 { c.put(Op.KeepD, 8 + 2 * i, 9 + 2 * i, 96 + 16 * i) }
+}
+
+fn leave_matrix_unit(mut c: Code) -> () {
+    c.put(Op.Unframe)
+    for i in 0u32..5 { c.put(Op.Back, 19 + 2 * i, 20 + 2 * i, 16 + 16 * i) }
+    for i in 0u32..4 { c.put(Op.BackD, 8 + 2 * i, 9 + 2 * i, 96 + 16 * i) }
+    c.put(Op.PopAll)
+    c.put(Op.Ret)
+}
+
+fn enable_vectors(mut c: Code) -> () {
+    c.put(Op.Start)
+    c.put(Op.All)
+    c.put(Op.AllW)
+    c.put(Op.AllH)
+}
+
+fn load_stack_argument(mut c: Code, to: u32, i: u32) -> () { c.put(Op.Ldr, to, 29, 160 + 8 * i) }
+
+fn outer(mut c: Code, tiles: [(u32, u32); 4]) -> () {
+    for t in 0u32..4 {
+        let (p, q) = tiles[t.to_u64()]
+        c.put(Op.Outer, t, p, q)
+    }
+}
+
+fn product_of(mut c: Code) -> () {
+    let (sums, inputs, weights, line) = (0u32, 1u32, 2u32, 3u32)
+    let (panel, panels, times_left, hop) = (4u32, 5u32, 6u32, 7u32)
+    let (steps, start, main, weights_here) = (8u32, 9u32, 10u32, 11u32)
+    let (tile_row, panels_left, sums_here, steps_left) = (12u32, 13u32, 14u32, 15u32)
+    let (input_at, weight_at, to_next_panel) = (16u32, 17u32, 19u32)
+    enter_matrix_unit(mut c)
+    load_stack_argument(mut c, steps, 0)
+    load_stack_argument(mut c, start, 1)
+    load_stack_argument(mut c, main, 2)
+    c.put(Op.Add, line, ZERO, line, 2)
+    enable_vectors(mut c)
+    let time = c.here()
+    c.put(Op.Move, weights_here, weights)
+    c.put(Op.Move, panels_left, panels)
+    c.put(Op.Move, sums_here, sums)
+    let pair = c.here()
+    c.put(Op.CmpN, panels_left, 1)
+    c.put(Op.IfGt, to_next_panel, panel, ZERO)
+    c.put(Op.ZeroTiles)
+    for (from, to) in [(start, main), (ZERO, start), (main, steps)] {
+        let no = c.place()
+        c.put(Op.Subs, steps_left, to, from)
+        c.put(Op.Ble, no)
+        c.put(Op.Add, input_at, inputs, from, 7)
+        c.put(Op.Madd, weight_at, from, line, weights_here)
+        let step = c.here()
+        c.put(Op.Ld2, 16, input_at, 0)
+        c.put(Op.LdZ, 0, weight_at, 0)
+        c.put(Op.LdZAt, 1, weight_at, to_next_panel)
+        c.put(Op.Outer, 0, 0, 16)
+        c.put(Op.Outer, 2, 0, 24)
+        c.put(Op.Outer, 1, 1, 16)
+        c.put(Op.Outer, 3, 1, 24)
+        c.put(Op.Add, weight_at, weight_at, line, 0)
+        c.put(Op.AddN, input_at, input_at, 128)
+        c.put(Op.SubsN, steps_left, steps_left, 1)
+        c.put(Op.Bne, step)
+        c.put(Op.Here, no)
+    }
+    let one = c.place()
+    for t in 0u32..2 {
+        if t == 1 {
+            c.put(Op.CmpN, panels_left, 1)
+            c.put(Op.Ble, one)
+            c.put(Op.AddN, sums_here, sums_here, 2048)
+        }
+        for i in 0u32..8 {
+            if i % 2 == 0 { c.put(Op.Set, tile_row, i * 4) }
+            c.put(Op.Rows, t, i % 2 * 4)
+            c.put(Op.StFourH, sums_here, i * 4)
+        }
+    }
+    c.put(Op.AddN, sums_here, sums_here, 2048)
+    c.put(Op.Add, weights_here, weights_here, panel, 3)
+    c.put(Op.SubsN, panels_left, panels_left, 2)
+    c.put(Op.Bgt, pair)
+    c.put(Op.Here, one)
+    c.put(Op.Add, sums, sums, panels, 11)
+    c.put(Op.Add, weights, weights, hop, 2)
+    c.put(Op.SubsN, times_left, times_left, 1)
+    c.put(Op.Bne, time)
+    c.put(Op.Stop)
+    leave_matrix_unit(mut c)
+}
+
+fn fetch(mut c: Code, k: u32, first: u32, lines: u32, step: u32, outputs: u32, wait: bool) -> () {
+    let (weights, first_of_block, line_number, address) = (2u32, 10u32, 11u32, 12u32)
+    let (values_left, end_of_block) = (13u32, 15u32)
+    let done = c.place()
+    c.put(Op.Move, first_of_block, first)
+    c.put(Op.Cmp, first_of_block, k)
+    c.put(Op.Bge, done)
+    let block = c.here()
+    c.put(Op.Move, line_number, first_of_block)
+    c.put(Op.AddN, end_of_block, first_of_block, lines)
+    let line = c.here()
+    line_at(mut c, address, line_number, weights)
+    c.put(Op.Move, values_left, outputs)
+    let some = c.here()
+    c.put(if wait { Op.Touch } else { Op.Fetch }, address)
+    c.put(Op.AddN, address, address, 128)
+    c.put(Op.SubsN, values_left, values_left, 32)
+    c.put(Op.Bgt, some)
+    c.put(Op.AddN, line_number, line_number, 1)
+    c.put(Op.Cmp, line_number, end_of_block)
+    c.put(Op.Blt, line)
+    c.put(Op.AddN, first_of_block, first_of_block, step)
+    c.put(Op.Cmp, first_of_block, k)
+    c.put(Op.Blt, block)
+    c.put(Op.Here, done)
+}
+
+fn line_at(mut c: Code, to: u32, i: u32, w: u32) -> () {
+    let (run, gap) = (4u32, 5u32)
+    c.put(Op.Sdiv, to, i, run)
+    c.put(Op.Madd, to, to, gap, i)
+    c.put(Op.Madd, to, to, LINE_BYTES, w)
+}
+
+fn chain(mut c: Code, few: bool, w: u32, t: u32) -> () {
+    let (inputs, pitch, input_count, input) = (1u32, 3u32, 6u32, 14u32)
+    let (input_at, line_address) = (15u32, 16u32)
+    let done = c.place()
+    c.put(Op.ZeroTiles)
+    c.put(Op.Add, input, ZERO, t, 2)
+    c.put(Op.Cmp, input, input_count)
+    c.put(Op.Bge, done)
+    c.put(Op.Add, input_at, inputs, input, 7)
+    let four = c.here()
+    line_at(mut c, line_address, input, w)
+    for u in 0u32..4 {
+        if u == 2 { c.put(Op.Add, line_address, line_address, LINE_BYTES, 1) }
+        if few { c.put(Op.LdZ, 0, input_at, 2 * u) } else { c.put(Op.Ld2, 16, input_at, 2 * u) }
+        if u % 2 == 1 {
+            c.put(if few { Op.Ld4At } else { Op.Ld2At }, 17, line_address, pitch)
+        } else if few {
+            c.put(Op.Ld4, 17, line_address)
+        } else {
+            c.put(Op.Ld2, 17, line_address, 0)
+        }
+        if few {
+            outer(mut c, [(0, 17), (0, 21), (0, 25), (0, 29)])
+        } else {
+            outer(mut c, [(16, 17), (16, 25), (24, 17), (24, 25)])
+        }
+    }
+    c.put(Op.AddN, input, input, 64)
+    c.put(Op.AddPages, input_at, input_at, 2)
+    c.put(Op.Cmp, input, input_count)
+    c.put(Op.Blt, four)
+    c.put(Op.Here, done)
+}
+
+fn store_row(mut c: Code, tile: u32, to: u32, more: u32) -> () {
+    c.put(Op.StRow, tile, 0, to, more)
+}
+
+fn chains_of(mut c: Code) -> () {
+    let (out, weights, pitch, input_count) = (0u32, 2u32, 3u32, 6u32)
+    let (lanes, first_chain, hop, tile_row) = (7u32, 8u32, 9u32, 12u32)
+    let (outputs_left, first_input, chains_left) = (19u32, 19u32, 20u32)
+    let (chain_number, chain_out, row_out) = (21u32, 22u32, 23u32)
+    let (lanes_of_second_half, tile_offsets) = (24u32, 24u32)
+    enter_matrix_unit(mut c)
+    load_stack_argument(mut c, first_chain, 0)
+    load_stack_argument(mut c, hop, 1)
+    c.put(Op.Add, hop, ZERO, hop, 2)
+    c.put(Op.Add, LINE_BYTES, ZERO, pitch, 2)
+    c.put(Op.Add, first_input, ZERO, first_chain, 2)
+    fetch(mut c, input_count, first_input, 16, 64, pitch, false)
+    for i in 1u32..4 { c.put(Op.Set, tile_offsets + i, 16 * i) }
+    enable_vectors(mut c)
+    let (wide, end) = (c.place(), c.place())
+    c.put(Op.CmpN, lanes, 16)
+    c.put(Op.Bgt, wide)
+    for few in [true, false] {
+        if !few { c.put(Op.Here, wide) }
+        c.put(Op.Move, outputs_left, pitch)
+        let stripe = c.here()
+        c.put(Op.Move, chain_number, first_chain)
+        c.put(Op.Set, chains_left, 4)
+        c.put(Op.Move, chain_out, out)
+        let one = c.here()
+        chain(mut c, few, weights, chain_number)
+        c.put(Op.Move, row_out, chain_out)
+        c.put(Op.Set, tile_row, 0)
+        if !few { c.put(Op.SubsN, lanes_of_second_half, lanes, 16) }
+        for half in 0..(if few { 1u32 } else { 2 }) {
+            if half == 1 { c.put(Op.Set, tile_row, 0) }
+            let lane = c.here()
+            if few {
+                for t in 0u32..4 {
+                    store_row(mut c, t, row_out, if t == 0 { ZERO } else { tile_offsets + t })
+                }
+            } else {
+                store_row(mut c, 2 * half, row_out, ZERO)
+                store_row(mut c, 2 * half + 1, row_out, tile_offsets + 1)
+            }
+            c.put(Op.Add, row_out, row_out, LINE_BYTES, 0)
+            c.put(Op.AddN, tile_row, tile_row, 1)
+            if few {
+                c.put(Op.Cmp, tile_row, lanes)
+            } else if half == 0 {
+                c.put(Op.CmpN, tile_row, 16)
+            } else {
+                c.put(Op.Cmp, tile_row, lanes_of_second_half)
+            }
+            c.put(Op.Blt, lane)
+        }
+        c.put(Op.Add, chain_out, chain_out, hop, 0)
+        c.put(Op.AddN, chain_number, chain_number, 1)
+        c.put(Op.SubsN, chains_left, chains_left, 1)
+        c.put(Op.Bne, one)
+        next_stripe(mut c, few, out, weights, stripe)
+        if few { c.put(Op.B, end) }
+    }
+    c.put(Op.Here, end)
+    c.put(Op.Stop)
+    leave_matrix_unit(mut c)
+}
+
+fn next_stripe(mut c: Code, few: bool, out: u32, w: u32, stripe: u32) -> () {
+    let outputs_left = 19u32
+    let n = if few { 64 } else { 32 }
+    c.put(Op.AddN, out, out, 4 * n)
+    c.put(Op.AddN, w, w, 4 * n)
+    c.put(Op.SubsN, outputs_left, outputs_left, n)
+    c.put(Op.Bgt, stripe)
+}
+
+fn make_room_page_by_page(mut c: Code) -> () {
+    let bottom = 27u32
+    for i in 0u32..2 {
+        c.put(Op.LessPages, 4)
+        c.put(Op.TouchSp)
+    }
+    c.put(Op.AtSp, bottom, 0)
+    c.put(Op.Down, bottom, bottom)
+    c.put(Op.SpAt, bottom)
+}
+
+fn add_chain_to_sums(mut c: Code, first: u32, next: u32) -> () {
+    let (sums, slice, upper_sums) = (8u32, 10u32, 25u32)
+    for adds in [true, false] {
+        if !adds { c.put(Op.Here, first) }
+        for v in 0u32..16 {
+            let at = if v < 8 { sums } else { upper_sums }
+            if adds {
+                c.put(Op.LdFour, at, v % 8 * 4)
+                c.put(Op.AddTo, slice + v / 8, v % 8)
+            }
+            c.put(Op.From, slice + v / 8, v % 8)
+            c.put(Op.StFour, at, v % 8 * 4)
+        }
+        if adds { c.put(Op.B, next) }
+    }
+}
+
+fn store_lanes(mut c: Code, few: bool) -> () {
+    let (lanes, sums, lane_number, row_out) = (7u32, 8u32, 14u32, 15u32)
+    let (vectors_at, other_vectors_at, out) = (16u32, 17u32, 22u32)
+    c.put(Op.Set, lane_number, 0)
+    c.put(Op.Move, row_out, out)
+    let lane = c.here()
+    c.put(Op.Bits, vectors_at, lane_number, 0, 1)
+    c.put(Op.Add, vectors_at, sums, vectors_at, 10)
+    c.put(Op.Bits, other_vectors_at, lane_number, 2, 3)
+    c.put(Op.Add, vectors_at, vectors_at, other_vectors_at, 6)
+    if few {
+        c.put(Op.AddN, other_vectors_at, vectors_at, 512)
+    } else {
+        c.put(Op.Bits, other_vectors_at, lane_number, 4, 63)
+        c.put(Op.Add, vectors_at, vectors_at, other_vectors_at, 9)
+    }
+    for h in 0..(if few { 4u32 } else { 2 }) { c.put(Op.LdZ, h, vectors_at + h / 2, h % 2 * 4) }
+    for h in 0..(if few { 4u32 } else { 2 }) { c.put(Op.StZ, h, row_out, h) }
+    c.put(Op.Add, row_out, row_out, LINE_BYTES, 0)
+    c.put(Op.AddN, lane_number, lane_number, 1)
+    c.put(Op.Cmp, lane_number, lanes)
+    c.put(Op.Blt, lane)
+}
+
+fn sums_of(mut c: Code) -> () {
+    let (out, weights, pitch, input_count) = (0u32, 2u32, 3u32, 6u32)
+    let (lanes, sums, weights_here, slice) = (7u32, 8u32, 9u32, 10u32)
+    let (upper_slice, outputs_left, first_input) = (11u32, 19u32, 19u32)
+    let (chain_number, out_here, first_chain, end_chain) = (21u32, 22u32, 23u32, 24u32)
+    let (upper_sums, is_fetched, bottom) = (25u32, 26u32, 27u32)
+    enter_matrix_unit(mut c)
+    load_stack_argument(mut c, is_fetched, 0)
+    make_room_page_by_page(mut c)
+    c.put(Op.Add, LINE_BYTES, ZERO, pitch, 2)
+    let all = c.place()
+    c.put(Op.Set, first_chain, 0)
+    c.put(Op.CmpN, input_count, 1024)
+    c.put(Op.Ble, all)
+    let group = c.here()
+    c.put(Op.AddN, end_chain, first_chain, 4)
+    let there = c.place()
+    c.put(Op.Cbnz, is_fetched, there)
+    c.put(Op.Add, first_input, ZERO, first_chain, 2)
+    fetch(mut c, input_count, first_input, 16, 64, pitch, false)
+    c.put(Op.B, there)
+    c.put(Op.Here, all)
+    c.put(Op.Set, end_chain, 16)
+    c.put(Op.Cbnz, is_fetched, there)
+    fetch(mut c, input_count, ZERO, 1, 1, pitch, false)
+    c.put(Op.Here, there)
+    enable_vectors(mut c)
+    c.put(Op.Set, slice, 0)
+    c.put(Op.Set, upper_slice, 8)
+    c.put(Op.Move, outputs_left, pitch)
+    c.put(Op.Move, out_here, out)
+    c.put(Op.Move, weights_here, weights)
+    c.put(Op.Move, sums, bottom)
+    let (wide, over) = (c.place(), c.place())
+    c.put(Op.CmpN, lanes, 16)
+    c.put(Op.Bgt, wide)
+    for few in [true, false] {
+        if !few { c.put(Op.Here, wide) }
+        let stripe = c.here()
+        c.put(Op.Move, chain_number, first_chain)
+        c.put(Op.AddN, upper_sums, sums, 2048)
+        let one = c.here()
+        chain(mut c, few, weights_here, chain_number)
+        let (first, next) = (c.place(), c.place())
+        c.put(Op.Cbz, chain_number, first)
+        add_chain_to_sums(mut c, first, next)
+        c.put(Op.Here, next)
+        c.put(Op.AddN, chain_number, chain_number, 1)
+        c.put(Op.Cmp, chain_number, end_chain)
+        c.put(Op.Blt, one)
+        let not_yet = c.place()
+        c.put(Op.CmpN, end_chain, 16)
+        c.put(Op.Bne, not_yet)
+        store_lanes(mut c, few)
+        c.put(Op.Here, not_yet)
+        c.put(Op.AddPages, sums, sums, 1)
+        next_stripe(mut c, few, out_here, weights_here, stripe)
+        if few { c.put(Op.B, over) }
+    }
+    c.put(Op.Here, over)
+    c.put(Op.Stop)
+    c.put(Op.Move, first_chain, end_chain)
+    c.put(Op.CmpN, first_chain, 16)
+    c.put(Op.Blt, group)
+    leave_matrix_unit(mut c)
+}
+
+fn lines_of(mut c: Code) -> () {
+    let (sums, inputs, weights, pitch) = (0u32, 1u32, 2u32, 3u32)
+    let (outputs, blocks, input_count, start) = (6u32, 7u32, 8u32, 9u32)
+    let (main, pair_bytes, pair_sums, outputs_left) = (10u32, 11u32, 13u32, 19u32)
+    let (blocks_left, inputs_here, weights_here) = (20u32, 21u32, 22u32)
+    let (sums_here, halves_left, tile_offsets) = (23u32, 24u32, 24u32)
+    let (second_tile, third_tile, fourth_tile) = (25u32, 26u32, 27u32)
+    enter_matrix_unit(mut c)
+    load_stack_argument(mut c, input_count, 0)
+    load_stack_argument(mut c, start, 1)
+    c.put(Op.Add, LINE_BYTES, ZERO, pitch, 2)
+    fetch(mut c, input_count, ZERO, 1, 1, outputs, true)
+    load_stack_argument(mut c, main, 2)
+    c.put(Op.Add, pair_bytes, ZERO, outputs, 7)
+    enable_vectors(mut c)
+    c.put(Op.Move, outputs_left, outputs)
+    let stripe = c.here()
+    c.put(Op.Move, blocks_left, blocks)
+    c.put(Op.Move, inputs_here, inputs)
+    c.put(Op.Move, pair_sums, sums)
+    let (pair, alone, next) = (c.here(), c.place(), c.place())
+    c.put(Op.CmpN, blocks_left, 1)
+    c.put(Op.Beq, alone)
+    c.put(Op.Set, second_tile, 16)
+    c.put(Op.Set, third_tile, 512)
+    c.put(Op.Set, fourth_tile, 528)
+    c.put(Op.Move, weights_here, weights)
+    c.put(Op.Move, sums_here, pair_sums)
+    c.put(Op.Set, halves_left, 2)
+    let half = c.here()
+    multiply_lines(mut c, false)
+    c.put(Op.AddN, weights_here, weights_here, 128)
+    c.put(Op.AddN, sums_here, sums_here, 2048)
+    c.put(Op.SubsN, halves_left, halves_left, 1)
+    c.put(Op.Bne, half)
+    c.put(Op.Add, pair_sums, pair_sums, pair_bytes, 0)
+    c.put(Op.Add, inputs_here, inputs_here, input_count, 7)
+    c.put(Op.SubsN, blocks_left, blocks_left, 2)
+    c.put(Op.Bgt, pair)
+    c.put(Op.B, next)
+    c.put(Op.Here, alone)
+    for i in 1u32..4 { c.put(Op.Set, tile_offsets + i, 512 * i) }
+    c.put(Op.Move, weights_here, weights)
+    c.put(Op.Move, sums_here, pair_sums)
+    multiply_lines(mut c, true)
+    c.put(Op.Here, next)
+    c.put(Op.AddPages, sums, sums, 2)
+    c.put(Op.AddN, weights, weights, 256)
+    c.put(Op.SubsN, outputs_left, outputs_left, 64)
+    c.put(Op.Bgt, stripe)
+    c.put(Op.Stop)
+    leave_matrix_unit(mut c)
+}
+
+fn multiply_lines(mut c: Code, few: bool) -> () {
+    let (run_lines, gap, input_count, start) = (4u32, 5u32, 8u32, 9u32)
+    let (main, tile_row, line_number, end_of_run) = (10u32, 12u32, 14u32, 15u32)
+    let (line_address, input_at, inputs_here) = (16u32, 17u32, 21u32)
+    let (weights_here, sums_here, tile_offsets) = (22u32, 23u32, 24u32)
+    c.put(Op.ZeroTiles)
+    for (from, to) in [(start, main), (ZERO, start), (main, input_count)] {
+        let done = c.place()
+        c.put(Op.Move, line_number, from)
+        c.put(Op.Cmp, line_number, to)
+        c.put(Op.Bge, done)
+        let run = c.here()
+        c.put(Op.Sdiv, end_of_run, line_number, run_lines)
+        c.put(Op.Madd, line_address, end_of_run, gap, line_number)
+        c.put(Op.Madd, line_address, line_address, LINE_BYTES, weights_here)
+        c.put(Op.Madd, end_of_run, end_of_run, run_lines, run_lines)
+        c.put(Op.Cmp, end_of_run, to)
+        c.put(Op.IfLt, end_of_run, end_of_run, to)
+        c.put(Op.Add, input_at, inputs_here, line_number, if few { 6 } else { 7 })
+        c.put(Op.Subs, line_number, end_of_run, line_number)
+        let step = c.here()
+        if few {
+            c.put(Op.LdZ, 0, input_at, 0)
+            c.put(Op.Ld4, 16, line_address)
+            outer(mut c, [(16, 0), (20, 0), (24, 0), (28, 0)])
+        } else {
+            c.put(Op.Ld2, 16, input_at, 0)
+            c.put(Op.Ld2, 17, line_address, 0)
+            outer(mut c, [(17, 16), (17, 24), (25, 16), (25, 24)])
+        }
+        c.put(Op.AddN, input_at, input_at, if few { 64 } else { 128 })
+        c.put(Op.Add, line_address, line_address, LINE_BYTES, 0)
+        c.put(Op.SubsN, line_number, line_number, 1)
+        c.put(Op.Bne, step)
+        c.put(Op.Move, line_number, end_of_run)
+        c.put(Op.Cmp, line_number, to)
+        c.put(Op.Blt, run)
+        c.put(Op.Here, done)
+    }
+    c.put(Op.Set, tile_row, 0)
+    let row = c.here()
+    for t in 0u32..4 {
+        store_row(mut c, t, sums_here, if t == 0 { ZERO } else { tile_offsets + t })
+    }
+    c.put(Op.AddN, sums_here, sums_here, 128)
+    c.put(Op.AddN, tile_row, tile_row, 1)
+    c.put(Op.CmpN, tile_row, 16)
+    c.put(Op.Bne, row)
+}
+
+fn blocks_of(mut c: Code) -> () {
+    let (sums, inputs, weights, panel) = (0u32, 1u32, 2u32, 3u32)
+    let (panels, input_count, input_bytes, sum_bytes) = (4u32, 5u32, 6u32, 7u32)
+    let (waves_left, input_at, weight_at, steps_left) = (8u32, 9u32, 10u32, 11u32)
+    let (tile_row, sum_at) = (12u32, 13u32)
+    enter_matrix_unit(mut c)
+    enable_vectors(mut c)
+    c.put(Op.CmpN, panels, 1)
+    c.put(Op.IfGt, panel, panel, ZERO)
+    c.put(Op.Set, input_bytes, 6016)
+    c.put(Op.Set, sum_bytes, 12032)
+    c.put(Op.Set, waves_left, 47)
+    let one = c.here()
+    c.put(Op.ZeroTiles)
+    c.put(Op.Move, input_at, inputs)
+    c.put(Op.Move, weight_at, weights)
+    c.put(Op.Move, steps_left, input_count)
+    let step = c.here()
+    c.put(Op.Ld2, 16, input_at, 0)
+    c.put(Op.LdZ, 0, weight_at, 0)
+    c.put(Op.LdZAt, 1, weight_at, panel)
+    c.put(Op.Outer, 0, 0, 16)
+    c.put(Op.Outer, 2, 0, 24)
+    c.put(Op.Outer, 1, 1, 16)
+    c.put(Op.Outer, 3, 1, 24)
+    c.put(Op.Add, input_at, input_at, input_bytes, 0)
+    c.put(Op.AddN, weight_at, weight_at, 3008)
+    c.put(Op.SubsN, steps_left, steps_left, 1)
+    c.put(Op.Bne, step)
+    let done = c.place()
+    c.put(Op.Move, sum_at, sums)
+    for t in 0u32..2 {
+        if t == 1 {
+            c.put(Op.CmpN, panels, 1)
+            c.put(Op.Ble, done)
+        }
+        for i in 0u32..8 {
+            if i % 2 == 0 { c.put(Op.Set, tile_row, i * 4) }
+            c.put(Op.Rows, t, i % 2 * 4)
+            c.put(Op.StFourH, sum_at, 0)
+            c.put(Op.Add, sum_at, sum_at, sum_bytes, 0)
+        }
+    }
+    c.put(Op.Here, done)
+    c.put(Op.AddN, sums, sums, 256)
+    c.put(Op.AddN, inputs, inputs, 128)
+    c.put(Op.AddN, weights, weights, 64)
+    c.put(Op.SubsN, waves_left, waves_left, 1)
+    c.put(Op.Bne, one)
+    c.put(Op.Stop)
+    leave_matrix_unit(mut c)
+}

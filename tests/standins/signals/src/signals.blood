@@ -1,0 +1,356 @@
+namespace signals_standin
+
+pub shareable extern service Sys {
+    fn state() -> u64 = "standin_state"
+    fn table() -> u64 = "standin_table"
+    fn with_test_at() -> u64 = "standin_with_test_at"
+    fn one_more(at: u64) -> u64 = "standin_one_more"
+    fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn getenv(name: std.ffi.CStr) -> u64 = "getenv"
+    fn block(n: std.ffi.CSize) -> u64 = "malloc"
+    fn strlen(text: u64) -> std.ffi.CSize = "strlen"
+    fn getpid() -> i32 = "getpid"
+    fn getppid() -> i32 = "getppid"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    fn usleep(us: u32) -> i32 = "usleep"
+    fn copy(to: u64, from: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn thread(@ptr mut t: [u64], how: u64, body: u64, with: u64) -> i32 = "pthread_create"
+    @target(os: "linux") fn errno_linux() -> u64 = "__errno_location"
+    @target(os: "macos") fn errno_mac() -> u64 = "__error"
+    @target(os: "macos") fn program(to: u64, @ptr mut size: [u32]) -> i32 = "_NSGetExecutablePath"
+    @indirect fn one(f: u64, a: u64) -> i32
+    @indirect fn mask(f: u64, how: i32, set: u64, old: u64) -> i32
+    @indirect fn hold(f: u64, how: i32, @ptr set: [u64], @ptr mut old: [u64]) -> i32
+    @indirect fn release(f: u64, how: i32, @ptr set: [u64], old: u64) -> i32
+    @indirect fn read(f: u64, fd: i32, to: u64, n: u64, from: i64) -> i64
+    @indirect fn two(f: u64, a: u64, b: u64) -> i32
+    @indirect fn four(f: u64, a: i32, from: u64, b: i32, to: u64) -> i32
+    @indirect fn at(f: u64, dir: i32, path: u64, flags: i32) -> i32
+    @indirect fn clock(f: u64, id: i32, t: u64) -> i32
+    @indirect fn nano(f: u64, id: i32) -> u64
+    @indirect fn link(f: u64, path: u64, to: u64, n: u64) -> i64
+}
+
+bundle Host = { Sys, std.Unsafe }
+
+fn r64(at: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.read_at(std.ffi.Ptr.from_raw<u64>(at), 0)
+}
+
+fn w64(at: u64, v: u64) -> () needs { std.Unsafe } {
+    std.ffi.MutPtr.write_at(std.ffi.MutPtr.from_raw<u64>(at), 0, v)
+}
+
+fn w32(at: u64, v: i32) -> () needs { std.Unsafe } {
+    std.ffi.MutPtr.write_at(std.ffi.MutPtr.from_raw<i32>(at), 0, v)
+}
+
+fn r8(at: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.read_at(std.ffi.Ptr.from_raw<u8>(at), 0) }
+
+fn size(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
+
+priv const CARD_IN_USE: u64 = 0
+priv const SECONDS_SLEPT: u64 = 1
+priv const FAILING_CALL: u64 = 2
+priv const READ_AHEAD_IS_SLOW: u64 = 4
+priv const READ_AHEAD_US: u64 = 5
+priv const RENAME_MS: u64 = 6
+priv const SLEEPS_WHILE_READING: u64 = 7
+priv const READS: u64 = 8
+priv const REAL: u64 = 9
+
+priv const NONE: u64 = 0
+priv const FAILING_SIGMASK: u64 = 1
+priv const FAILING_SIGACTION: u64 = 2
+priv const FAILING_SIGPENDING: u64 = 3
+priv const FAILING_SIGPENDING_WITH_CARD: u64 = 4
+
+priv const LONG_SLEEP_SECONDS: u64 = 300
+priv const READ_BEFORE_LONG_SLEEP: u64 = 300
+
+fn get(k: u64) -> u64 needs { Host } { r64(Sys.state() + 8 * k) }
+
+fn set(k: u64, v: u64) -> () needs { Host } { w64(Sys.state() + 8 * k, v) }
+
+fn slept() -> u64 needs { Host } { get(SECONDS_SLEPT) }
+
+priv const SIGMASK: u64 = 0
+priv const SIGACTION: u64 = 1
+priv const SIGPENDING: u64 = 2
+priv const PREAD: u64 = 3
+priv const RENAME: u64 = 4
+priv const RENAMEAT: u64 = 5
+priv const UNLINK: u64 = 6
+priv const UNLINKAT: u64 = 7
+priv const CLOCK_GETTIME: u64 = 8
+priv const CLOCK_NANOSECONDS: u64 = 9
+priv const READLINK: u64 = 10
+
+priv const NAMES: [std.ffi.CStr; 11] = [
+    c"pthread_sigmask", c"sigaction", c"sigpending", c"pread", c"rename", c"renameat", c"unlink",
+    c"unlinkat", c"clock_gettime", c"clock_gettime_nsec_np", c"readlink",
+]
+
+fn real(k: u64) -> u64 needs { Host } {
+    if !std.os.linux() { return r64(Sys.table() + 16 * k + 8) }
+    let at = get(REAL + k)
+    if at == 0 {
+        at = Sys.dlsym(std.u64.MAX, NAMES[k])
+        set(REAL + k, at)
+    }
+    at
+}
+
+fn fails(code: i32) -> i32 needs { Host } {
+    if std.os.target() is .MacOs { w32(Sys.errno_mac(), code) }
+    if std.os.linux() { w32(Sys.errno_linux(), code) }
+    -1
+}
+
+priv const EINVAL: i32 = 22
+priv const EFAULT: i32 = 14
+priv const SIGTERM: i32 = 15
+
+fn text_at(at: u64) -> str needs { Host } {
+    if at == 0 { return "" }
+    let b = std.bytes.Bytes.new()
+    for i in 0..Sys.strlen(at).to_u64() { b.push_byte(r8(at + i)) }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn number(name: std.ffi.CStr) -> u64 needs { Host } {
+    std.num.parse_u64(text_at(Sys.getenv(name))) ?? 0
+}
+
+fn begin() -> () needs { Host } {
+    set(FAILING_CALL, match text_at(Sys.getenv(c"STANDIN_SIGNAL_CALL_FAILS")) {
+        "sigmask" => FAILING_SIGMASK,
+        "sigaction" => FAILING_SIGACTION,
+        "sigpending" => FAILING_SIGPENDING,
+        "sigpending-later" => FAILING_SIGPENDING_WITH_CARD,
+        _ => NONE,
+    })
+    if Sys.getenv(c"STANDIN_READ_AHEAD_US") != 0 { set(READ_AHEAD_IS_SLOW, 1) }
+    set(READ_AHEAD_US, number(c"STANDIN_READ_AHEAD_US"))
+    set(RENAME_MS, number(c"STANDIN_RENAME_MS"))
+    if text_at(Sys.getenv(c"STANDIN_ASLEEP")) == "disk" { set(SLEEPS_WHILE_READING, 1) }
+    let tester = number(c"STANDIN_END_WITH_PARENT")
+    let started_by_the_test = tester != 0 && tester == Sys.getppid().to_u64()
+    if started_by_the_test { end_with(tester) }
+}
+
+fn end_with(tester: u64) -> () needs { Host } {
+    let all = [std.u64.MAX; 16]
+    let old = [0u64; 16]
+    let thread = [0u64]
+    let set_mask = if std.os.linux() { 2 } else { 3 }
+    let _ = Sys.hold(real(SIGMASK), set_mask, all, mut old)
+    let _ = Sys.thread(mut thread, 0, Sys.with_test_at(), tester)
+    let _ = Sys.release(real(SIGMASK), set_mask, old, 0)
+}
+
+fn with_test(tester: u64) -> () needs { Host } {
+    while Sys.getppid().to_u64() == tester { let _ = Sys.usleep(100000) }
+    let _ = Sys.kill(Sys.getpid(), SIGTERM)
+}
+
+@export("standin_begin")
+pub fn on_load() -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { begin() }
+    }
+}
+
+@export("standin_with_test")
+pub fn beside_the_test(tester: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Sys } { with_test(tester) }
+    }
+    0
+}
+
+fn mask(how: i32, wanted: u64, old: u64) -> i32 needs { Host } {
+    if get(FAILING_CALL) == FAILING_SIGMASK {
+        EINVAL
+    } else {
+        Sys.mask(real(SIGMASK), how, wanted, old)
+    }
+}
+
+fn action(sig: i32, act: u64, old: u64) -> i32 needs { Host } {
+    if act == 0 && get(FAILING_CALL) == FAILING_SIGACTION {
+        fails(EINVAL)
+    } else {
+        Sys.mask(real(SIGACTION), sig, act, old)
+    }
+}
+
+fn pending(to: u64) -> i32 needs { Host } {
+    let failing = get(FAILING_CALL)
+    if failing == FAILING_SIGPENDING
+        || failing == FAILING_SIGPENDING_WITH_CARD && get(CARD_IN_USE) != 0
+    {
+        fails(EFAULT)
+    } else {
+        Sys.one(real(SIGPENDING), to)
+    }
+}
+
+@export("standin_pthread_sigmask")
+pub fn c_mask(how: i32, wanted: u64, old: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { mask(how, wanted, old) }
+    }
+}
+
+@export("standin_sigaction")
+pub fn c_action(sig: i32, act: u64, old: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { action(sig, act, old) }
+    }
+}
+
+@export("standin_sigpending")
+pub fn c_pending(to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { pending(to) }
+    }
+}
+
+@export("standin_started")
+pub fn c_started() -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { set(CARD_IN_USE, 1) }
+    }
+}
+
+@export("standin_sleeps")
+pub fn c_sleeps(seconds: i32) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { set(SECONDS_SLEPT, seconds.to_u64()) }
+    }
+}
+
+fn read(fd: i32, to: u64, n: u64, from: i64) -> i64 needs { Host } {
+    let is_read_ahead = n == 1
+    if is_read_ahead && get(READ_AHEAD_IS_SLOW) != 0 {
+        if get(SLEEPS_WHILE_READING) != 0
+            && Sys.one_more(Sys.state() + 8 * READS) == READ_BEFORE_LONG_SLEEP
+        {
+            set(SECONDS_SLEPT, LONG_SLEEP_SECONDS)
+        }
+        let _ = Sys.usleep(get(READ_AHEAD_US).to_u32())
+    }
+    Sys.read(real(PREAD), fd, to, n, from)
+}
+
+@export("standin_pread")
+pub fn c_read(fd: i32, to: u64, n: u64, from: i64) -> i64 {
+    provide { std.Unsafe } {
+        provide { Sys } { read(fd, to, n, from) }
+    }
+}
+
+fn ends(path: u64, end: str) -> bool needs { Host } {
+    if path == 0 { return false }
+    let (b, n) = (std.bytes.of_str(end), Sys.strlen(path).to_u64())
+    if n <= b.len() { return false }
+    for i in 0..b.len() {
+        if r8(path + n - b.len() + i) != b[i] { return false }
+    }
+    true
+}
+
+fn slowly() -> () needs { Host } {
+    if get(RENAME_MS) != 0 { let _ = Sys.usleep((get(RENAME_MS) * 1000).to_u32()) }
+}
+
+fn named(to: u64) -> () needs { Host } {
+    if ends(to, ".json") { slowly() }
+}
+
+fn gone(path: u64) -> () needs { Host } {
+    if ends(path, ".part") { slowly() }
+}
+
+@export("standin_rename")
+pub fn c_rename(from: u64, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            named(to)
+            Sys.two(real(RENAME), from, to)
+        }
+    }
+}
+
+@export("standin_renameat")
+pub fn c_renameat(a: i32, from: u64, b: i32, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            named(to)
+            Sys.four(real(RENAMEAT), a, from, b, to)
+        }
+    }
+}
+
+@export("standin_unlink")
+pub fn c_unlink(path: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            gone(path)
+            Sys.one(real(UNLINK), path)
+        }
+    }
+}
+
+@export("standin_unlinkat")
+pub fn c_unlinkat(dir: i32, path: u64, flags: i32) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            gone(path)
+            Sys.at(real(UNLINKAT), dir, path, flags)
+        }
+    }
+}
+
+fn clock(id: i32, t: u64) -> i32 needs { Host } {
+    let r = Sys.clock(real(CLOCK_GETTIME), id, t)
+    if r == 0 { w64(t, r64(t) + slept()) }
+    r
+}
+
+@export("standin_clock_gettime")
+pub fn c_clock(id: i32, t: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { clock(id, t) }
+    }
+}
+
+@export("standin_clock_gettime_nsec_np")
+pub fn c_nano(id: i32) -> u64 {
+    provide { std.Unsafe } {
+        provide { Sys } { Sys.nano(real(CLOCK_NANOSECONDS), id) + slept() * 1000000000 }
+    }
+}
+
+fn link(path: u64, to: u64, n: u64) -> i64 needs { Host } {
+    if std.os.target() is .MacOs {
+        if text_at(path) == "/proc/self/exe" {
+            let room = [4096u32]
+            let own = Sys.block(size(4096))
+            if Sys.program(own, mut room) == 0 {
+                let k = std.num.min(Sys.strlen(own).to_u64(), n)
+                let _ = Sys.copy(to, own, size(k))
+                return k.to_i64()
+            }
+        }
+    }
+    Sys.link(real(READLINK), path, to, n)
+}
+
+@export("standin_readlink")
+pub fn c_link(path: u64, to: u64, n: u64) -> i64 {
+    provide { std.Unsafe } {
+        provide { Sys } { link(path, to, n) }
+    }
+}

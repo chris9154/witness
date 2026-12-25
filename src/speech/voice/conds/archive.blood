@@ -1,0 +1,105 @@
+namespace witness.speech.voice.conds
+
+const LOCAL_ENTRY: u64 = 67324752
+const DIRECTORY_ENTRY: u64 = 33639248
+const DIRECTORY_END: u64 = 101010256
+const LOCAL_ENTRY_BYTES: u64 = 30
+const DIRECTORY_ENTRY_BYTES: u64 = 46
+const DIRECTORY_END_BYTES: u64 = 22
+const LONGEST_COMMENT: u64 = 65535
+const ZIP64_MARK: u64 = 4294967295
+const STORED: u64 = 0
+
+pub fn is_archive(b: [u8]) -> bool { b.len() > 3 && std.bytes.load_u32_le(b, 0) == 67324752 }
+
+fn number(b: [u8], at: u64, bytes: u64) -> u64 fails { CondsError } {
+    if at > b.len() || bytes > b.len() - at { fail damaged() }
+    let v = 0u64
+    for i in 0..bytes { v = v | (b[at + i].to_u64() << (8 * i)) }
+    v
+}
+
+fn text(b: [u8], at: u64, bytes: u64) -> str fails { CondsError } {
+    if at > b.len() || bytes > b.len() - at { fail damaged() }
+    try {
+        std.text.from_utf8_slice(b[at..at + bytes])?
+    } catch {
+        std.Malformed { .. } => fail damaged(),
+    }
+}
+
+@derive(Copy)
+struct Part { from: u64, bytes: u64 }
+
+struct Entry { name: str, local: u64, crc: u64, part: Part }
+
+fn directory_end(b: [u8]) -> u64 fails { CondsError } {
+    if b.len() < DIRECTORY_END_BYTES { fail damaged() }
+    let last = b.len() - DIRECTORY_END_BYTES
+    let end = last
+    while number(b, end, 4)? != DIRECTORY_END {
+        if end == 0 || last - end >= LONGEST_COMMENT { fail damaged() }
+        end = end - 1
+    }
+    end
+}
+
+fn entry(b: [u8], at: u64) -> Entry fails { CondsError } {
+    if number(b, at, 4)? != DIRECTORY_ENTRY { fail damaged() }
+    let packed = number(b, at + 20, 4)?
+    let bytes = number(b, at + 24, 4)?
+    if number(b, at + 10, 2)? != STORED || packed != bytes {
+        fail bad("a compressed archive, and torch.save makes none")
+    }
+    let local = number(b, at + 42, 4)?
+    if number(b, local, 4)? != LOCAL_ENTRY { fail damaged() }
+    let names = number(b, local + 26, 2)? + number(b, local + 28, 2)?
+    Entry {
+        name: text(b, at + DIRECTORY_ENTRY_BYTES, number(b, at + 28, 2)?)?,
+        local: local,
+        crc: number(b, at + 16, 4)?,
+        part: Part { from: local + LOCAL_ENTRY_BYTES + names, bytes: bytes },
+    }
+}
+
+fn directory(b: [u8]) -> Vec<Entry> fails { CondsError } {
+    let end = directory_end(b)?
+    let at = number(b, end + 16, 4)?
+    if at == ZIP64_MARK { fail bad("larger than a voice can be") }
+    let first = at
+    let entries: Vec<Entry> = []
+    for _ in 0..number(b, end + 10, 2)? {
+        let e = entry(b, at)?
+        if e.part.from > first || e.part.bytes > first - e.part.from { fail damaged() }
+        entries.push(move e)
+        let variable = number(b, at + 28, 2)? + number(b, at + 30, 2)? + number(b, at + 32, 2)?
+        at = at + DIRECTORY_ENTRY_BYTES + variable
+        if at > end { fail damaged() }
+    }
+    entries
+}
+
+fn refuse_overlaps(entries: [Entry]) -> () fails { CondsError } {
+    let spans = [(e.local, e.part.from + e.part.bytes) for e in entries]
+    spans.sort_by({ a, b => a.0.cmp(b.0) })
+    for i in 1..std.num.max(spans.len(), 1) {
+        if spans[i].0 < spans[i - 1].1 { fail damaged() }
+    }
+}
+
+fn parts(b: [u8]) -> Map<str, Part> fails { CondsError } {
+    let entries = directory(b)?
+    refuse_overlaps(entries)?
+    let out: Map<str, Part> = Map.new()
+    for e in entries {
+        if std.hash.crc32(b[e.part.from..e.part.from + e.part.bytes]).to_u64() != e.crc {
+            fail damaged()
+        }
+        let folders = e.name.split("/")
+        if folders.len() == 1 { continue }
+        let name = std.text.join(folders.slice(1, folders.len()), "/")
+        if out.contains(name) { fail damaged() }
+        out.insert(move name, e.part)
+    }
+    out
+}

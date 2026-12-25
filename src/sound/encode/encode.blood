@@ -1,0 +1,72 @@
+namespace witness.sound.encode
+
+pub enum Encoder {
+    Flac { e: witness.sound.encode.flac.Flac },
+    Mp3 { e: witness.sound.encode.mp3.Mp3 },
+    Aac { e: witness.sound.encode.aac.Aac },
+    Opus { e: witness.sound.encode.opus.Opus },
+}
+
+@derive(Copy)
+pub enum Format { Flac, Mp3, Aac, Opus }
+
+pub fn start(format: Format, samples: Option<u64>, mut out: std.bytes.Bytes) -> Encoder {
+    match format {
+        .Flac => {
+            witness.sound.encode.flac.head(mut out, samples ?? 0)
+            .Flac { e: witness.sound.encode.flac.Flac.new() }
+        },
+        .Mp3 => .Mp3 { e: witness.sound.encode.mp3.Mp3.new() },
+        .Aac => .Aac { e: witness.sound.encode.aac.Aac.new() },
+        .Opus => {
+            witness.sound.encode.opus.head(mut out)
+            .Opus { e: witness.sound.encode.opus.Opus.new() }
+        },
+    }
+}
+
+pub fn Encoder.push(move x: Encoder, pcm: [u8], mut out: std.bytes.Bytes) -> Encoder {
+    match move x {
+        .Flac { e } => {
+            let e = move e
+            e.push(pcm, mut out)
+            .Flac { e: move e }
+        },
+        .Mp3 { e } => {
+            let e = move e
+            e.push(pcm, mut out)
+            .Mp3 { e: move e }
+        },
+        .Aac { e } => {
+            let e = move e
+            e.push(pcm, mut out)
+            .Aac { e: move e }
+        },
+        .Opus { e } => {
+            let e = move e
+            e.push(pcm, mut out)
+            .Opus { e: move e }
+        },
+    }
+}
+
+pub fn Encoder.finish(move x: Encoder, mut out: std.bytes.Bytes) {
+    match move x {
+        .Flac { e } => {
+            let e = move e
+            e.finish(mut out)
+        },
+        .Mp3 { e } => {
+            let e = move e
+            e.finish(mut out)
+        },
+        .Aac { e } => {
+            let e = move e
+            e.finish(mut out)
+        },
+        .Opus { e } => {
+            let e = move e
+            e.finish(mut out)
+        },
+    }
+}

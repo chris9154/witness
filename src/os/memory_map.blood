@@ -1,0 +1,25 @@
+namespace witness.os
+
+priv const READ_AND_WRITE: i32 = 3
+priv const PRIVATE_ANONYMOUS: i32 = if std.os.linux() { 34 } else { 4098 }
+priv const NO_RESERVE: i32 = if std.os.linux() { 16384 } else { 0 }
+priv const MMAP_FIRST_ERROR: u64 = 18446744073709547521
+
+pub fn map(bytes: u64) -> u64 needs { Libc } {
+    if std.os.target() is .Windows {
+        Libc.virtual_alloc(0, bytes, witness.os.NEW_MEMORY, witness.os.PAGES_READ_WRITE)
+    } else {
+        let address = Libc.posix_mmap(
+            0, size(bytes), READ_AND_WRITE, PRIVATE_ANONYMOUS | NO_RESERVE, -1, 0
+        )
+        if address >= MMAP_FIRST_ERROR { 0 } else { address }
+    }
+}
+
+pub fn unmap(address: u64, bytes: u64) -> () needs { Libc } {
+    if std.os.target() is .Windows {
+        let _ = Libc.virtual_free(address, 0, witness.os.RELEASE)
+    } else {
+        let _ = Libc.posix_munmap(address, size(bytes))
+    }
+}

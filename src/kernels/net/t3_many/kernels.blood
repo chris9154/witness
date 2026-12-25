@@ -1,0 +1,48 @@
+namespace witness.kernels
+
+@derive(Copy)
+struct T3mForm { weight: Type, kept: Type, fast: bool }
+
+fn t3m_form(module: str) -> Option<T3mForm> {
+    match module {
+        "many" => .Some(T3mForm { weight: F16, kept: F16, fast: true }),
+        "t3_batch" => .Some(T3mForm { weight: F16, kept: F32, fast: false }),
+        "t3_batchf32" => .Some(T3mForm { weight: F32, kept: F32, fast: false }),
+        _ => .None,
+    }
+}
+
+pub fn t3_many_kernel(module: str, name: str, can: Can) -> Option<Program> {
+    let .Some(form) = t3m_form(module) else { return .None }
+    if form.fast {
+        match name {
+            "many_norm" => return .Some(t3m_first_norm(can, name, form)),
+            "many_qkv" => return .Some(t3m_qkv(can, name, form)),
+            "many_project" => return .Some(t3m_add(can, name, form, 1024, 64)),
+            "many_expand" => return .Some(t3m_expand(can, name, form)),
+            "many_contract" => return .Some(t3m_add(can, name, form, 4096, 128)),
+            "many_head" => return .Some(t3m_head(can, name, form, T3M_HEAD)),
+            _ => {},
+        }
+    } else {
+        match name {
+            "batch_norm" => return .Some(t3m_norm(can, name, form)),
+            "batch_qkv" => return .Some(t3m_qkv(can, name, form)),
+            "batch_project" => return .Some(t3m_add(can, name, form, 1024, 64)),
+            "batch_expand" => return .Some(t3m_expand(can, name, form)),
+            "batch_contract" => return .Some(t3m_add(can, name, form, 4096, 128)),
+            "batch_head" => return .Some(t3m_head(can, name, form, T3M_HEAD)),
+            _ => {},
+        }
+    }
+    match name {
+        "batch_attention" => .Some(t3m_attention(can, name, form)),
+        "batch_sample" => .Some(t3m_sample(can, name, form, false)),
+        "batch_draft_sample" => .Some(t3m_sample(can, name, form, true)),
+        "batch_begin" => .Some(t3m_begin(can, name)),
+        "batch_rope" => .Some(t3m_rope(can, name)),
+        "batch_embed" => .Some(t3m_embed(can, name, form)),
+        "batch_copy" => .Some(t3m_copy(can, name, form)),
+        _ => t3_begin_many_kernel(name, can, form),
+    }
+}

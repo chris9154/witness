@@ -1,0 +1,136 @@
+namespace witness.cli
+
+priv const RETRIES: u64 = 3
+priv const RETRY_SEED_STEP: u64 = 1000000
+
+priv struct MissingLine { line: u64, failure: Option<str> }
+
+priv enum Retry { Spoken { bytes: std.bytes.Bytes }, Missing { failure: Option<str> } }
+
+priv fn retry_seed(seed: u64, line: u64, n: u64) -> u64 {
+    seed.wrapping_add(line).wrapping_add(n * RETRY_SEED_STEP)
+}
+
+priv fn fill_silent_lines(
+    job: Job,
+    progress: Progress,
+    held: witness.os.Held,
+    pauses: Vec<u64>,
+    written: Written,
+    mut missing: Vec<MissingLine>,
+) -> u64
+    needs { SpeakingOnDevice }
+    fails { Stop, std.sys.IoError, witness.device.Error }
+{
+    let fd = std.sys.Fs.open(job.parts.sound, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close(move fd)?
+    let samples = written.samples
+    if samples == 0 { let _ = std.sys.Fs.write_at(fd, 0, witness.sound.wav.header(0).view_of())? }
+    let is_heard = samples > 0 || written.waiting_bytes > 0
+    let copied = 0
+    for l in written.waiting {
+        let at = witness.sound.wav.HEADER + 2 * samples
+        if !l.is_silent {
+            if samples + l.bytes / 2 > witness.sound.wav.MOST { fail too_long() }
+            copy_part(job.parts.waiting, copied, l.bytes, fd, at, held)?
+            Report.tell(starts(l.line, samples + pauses[l.line]))
+            copied = copied + l.bytes
+            samples = samples + l.bytes / 2
+            continue
+        }
+        let bytes = std.bytes.Bytes.new()
+        witness.sound.wav.put_silence(mut bytes, pauses[l.line])
+        match speak_again(job, progress, held, l.line)? {
+            .Spoken { bytes: spoken } => {
+                Report.tell(starts(l.line, samples + pauses[l.line]))
+                bytes.push_bytes(spoken.view_of())
+                is_heard = true
+            },
+            .Missing { failure } => {
+                missing.push(MissingLine { line: l.line, failure: failure.clone() })
+                let lines = job.reading.script.lines.len()
+                if !is_heard && missing.len() == std.num.min(RETRIES, lines) {
+                    fail Stop { msg: failure ?? SILENT, reason: .Silent }
+                }
+                Report.tell(starts(l.line, samples + pauses[l.line]))
+                witness.sound.wav.put_silence(
+                    mut bytes,
+                    witness.speech.text.pace.samples(
+                        witness.speech.text.pace.GAP + witness.speech.text.pace.PARAGRAPH,
+                        job.request.speaking_pace(),
+                    ),
+                )
+            },
+        }
+        if samples + bytes.len() / 2 > witness.sound.wav.MOST { fail too_long() }
+        let _ = std.sys.Fs.write_at(fd, at, bytes.view_of())?
+        samples = samples + bytes.len() / 2
+    }
+    let _ = std.sys.Fs.write_at(fd, 0, witness.sound.wav.header(samples).view_of())?
+    samples
+}
+
+priv fn speak_again(job: Job, progress: Progress, held: witness.os.Held, line: u64) -> Retry
+    needs { SpeakingOnDevice }
+    fails { Stop, std.sys.IoError }
+{
+    let parts = reserve_parts("${job.parts.sound}.again")?
+    defer parts.remove()
+    let once = Job {
+        request: job.request.clone(),
+        reading: Reading {
+            script: witness.speech.text.sentences.whole(job.reading.script.lines[line]),
+            must_end: job.reading.must_end,
+        },
+        goal: .RetrySentence,
+        parts: parts.clone(),
+    }
+    for n in 1..RETRIES + 1 {
+        once.request.seed.value = retry_seed(job.request.seed.value, line, n)
+        let rule = if job.request.mode.is_exact() {
+            ". The original has no such rule, but says the same with that seed"
+        } else {
+            ""
+        }
+        witness.os.Notices.say(
+            "Sentence ${line + 1} is silent, so it is spoken again with the seed ${once.request.seed.value}${rule}",
+        )
+        let fresh = Progress { written: Written {}, ..progress.clone() }
+        let spoken = try {
+            speak_unverified(once, mut fresh, held, witness.base.timeline.Timeline.new())?
+        } catch {
+            Stop { msg, code, reason, option } => .Err(Stop { msg, code, reason, option }),
+            witness.device.Error { op, code, msg, kind } => .Err(device_stop(op, code, msg, kind)),
+        }
+        match spoken {
+            .Ok(_) => return .Spoken {
+                bytes: std.bytes.Bytes.from_vec(
+                    std.sys.Fs.read(parts.sound)?.view_of()[witness.sound.wav.HEADER..].to_vec()
+                ),
+            },
+            .Err(e) => {
+                if e.is_signal() { fail e.clone() }
+                if !(e.reason is .Silent) { return .Missing { failure: .Some(e.msg.clone()) } }
+            },
+        }
+    }
+    .Missing { failure: .None }
+}
+
+priv fn missing_said(missing: Vec<MissingLine>, lines: Vec<str>) -> str {
+    let out = if missing.len() == 1 {
+        "1 of ${lines.len()} sentences is missing"
+    } else {
+        "${missing.len()} of ${lines.len()} sentences are missing"
+    }
+    let why = "Chatterbox stayed silent with ${RETRIES + 1} seeds"
+    for m in missing {
+        if m.failure is .Some(f) {
+            why = "Chatterbox stayed silent, and speaking again failed (${f})"
+            break
+        }
+    }
+    out.push(". ${why}, so there is a pause in its place. The file has all the others")
+    for m in missing { out.push("\nSentence ${m.line + 1}: ${lines[m.line]}") }
+    out
+}

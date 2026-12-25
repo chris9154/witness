@@ -1,0 +1,23 @@
+namespace witness.os.places
+
+test "a path in a command that somebody may copy is one word for a shell" {
+    if std.os.target() is .Windows { return () }
+    assert witness.os.quoted("/home/me/speech-1/a_2.pt") == "/home/me/speech-1/a_2.pt"
+    assert witness.os.quoted("My voice.pt") == "'My voice.pt'"
+    assert witness.os.quoted("It's.pt") == "'It'\\''s.pt'"
+}
+
+test "models lie in the user's data folder" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/someone")
+        assert models() == "/home/someone/.local/share/witness/models"
+    }
+}
+
+test "a folder named in the environment is used as it is" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("WITNESS_VOICES", "/voices")
+        assert voices() == "/voices"
+    }
+}

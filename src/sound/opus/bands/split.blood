@@ -1,0 +1,183 @@
+namespace witness.sound.opus.bands
+
+const FULL_ANGLE: i64 = 16384
+const HALF_ANGLE: i64 = 8192
+const LEAST_SPARE_BITS: i64 = 24
+const EIGHTH_POWERS_OF_TWO: [i64; 8] = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048]
+
+@derive(Copy)
+struct Split {
+    is_inverted: bool,
+    first_gain: i64,
+    second_gain: i64,
+    imbalance: i64,
+    angle: i64,
+    cost: i64,
+    bits: i64,
+    filled: u32,
+}
+
+fn times_q15(a: i64, b: i64) -> i64 { (16384 + a * b) >> 15 }
+
+fn cosine_q15(x: i64) -> i64 {
+    let y = (4096 + x * x) >> 13
+    1 + (32767 - y) + times_q15(y, -7651 + times_q15(y, 8277 + times_q15(-626, y)))
+}
+
+fn log_of_tangent(sine: i64, cosine: i64) -> i64 {
+    let cosine_bits = 64 - cosine.to_u64().leading_zeros().to_i64()
+    let sine_bits = 64 - sine.to_u64().leading_zeros().to_i64()
+    let c = cosine << (15 - cosine_bits)
+    let s = sine << (15 - sine_bits)
+    (sine_bits - cosine_bits) * 2048
+        + times_q15(s, times_q15(s, -2597) + 7932)
+        - times_q15(c, times_q15(c, -2597) + 7932)
+}
+
+fn whole_root(v: u32) -> u32 { std.f64.sqrt(v.to_f64()).to_u32() }
+
+fn Shapes.angle_steps(s: Shapes, lines: u64, budget: i64, log_blocks: i64, is_stereo: bool) -> i64 {
+    if is_stereo && s.band >= s.intensity_from { return 1 }
+    let is_stereo_pair = is_stereo && lines == 2
+    let cap = witness.sound.opus.tables.LOG_BAND_WIDTHS[s.band] + log_blocks * 8
+    let offset = (cap >> 1) - (if is_stereo_pair { 16 } else { 4 })
+    let freedoms = 2 * lines.to_i64() - 1 - (if is_stereo_pair { 1 } else { 0 })
+    let eighths = std.num.min(
+        64, std.num.min(budget - cap - 32, (budget + freedoms * offset) / freedoms)
+    )
+    if eighths < 4 { return 1 }
+    let steps = EIGHTH_POWERS_OF_TWO[(eighths & 7).to_u64()] >> (14 - (eighths >> 3))
+    (steps + 1) >> 1 << 1
+}
+
+fn split_at_angle(
+    lines: u64,
+    angle: i64,
+    is_inverted: bool,
+    cost: i64,
+    budget: i64,
+    blocks: u64,
+    filled: u32,
+) -> Split {
+    let first_blocks = (1u32 << blocks.to_u32()) - 1
+    let y = Split {
+        is_inverted: is_inverted,
+        first_gain: 32767,
+        second_gain: 0,
+        imbalance: -FULL_ANGLE,
+        angle: angle,
+        cost: cost,
+        bits: budget - cost,
+        filled: filled & first_blocks,
+    }
+    if angle == FULL_ANGLE {
+        y.first_gain = 0
+        y.second_gain = 32767
+        y.imbalance = FULL_ANGLE
+        y.filled = filled & (first_blocks << blocks.to_u32())
+    } else if angle != 0 {
+        y.first_gain = cosine_q15(angle)
+        y.second_gain = cosine_q15(FULL_ANGLE - angle)
+        y.imbalance = times_q15(
+            (lines.to_i64() - 1) << 7, log_of_tangent(y.second_gain, y.first_gain)
+        )
+        y.filled = filled
+    }
+    y
+}
+
+fn Split.gains(y: Split) -> (f32, f32) {
+    ((1.0 / 32768.0) * y.first_gain.to_f32(), (1.0 / 32768.0) * y.second_gain.to_f32())
+}
+
+fn Split.bits_with_imbalance(y: Split, imbalance: i64) -> i64 {
+    std.num.max(0, std.num.min(y.bits, (y.bits - imbalance) / 2))
+}
+
+fn Split.bits_of_first_half(y: Split, half: u64, blocks: u64, log_blocks: i64) -> i64 {
+    let imbalance = y.imbalance
+    if blocks > 1 && y.angle & 0x3fff != 0 {
+        if y.angle > HALF_ANGLE {
+            imbalance -= imbalance >> (5 - log_blocks)
+        } else {
+            let masking = ((half << 3) >> (6 - log_blocks).to_u64()).to_i64()
+            imbalance = std.num.min(0, imbalance + masking)
+        }
+    }
+    y.bits_with_imbalance(imbalance)
+}
+
+fn Split.spare_after_first(y: Split, given: i64, used: i64) -> i64 {
+    let rest = given - used
+    if rest > LEAST_SPARE_BITS && y.angle != 0 { rest - LEAST_SPARE_BITS } else { 0 }
+}
+
+fn Split.spare_after_second(y: Split, given: i64, used: i64) -> i64 {
+    let rest = given - used
+    if rest > LEAST_SPARE_BITS && y.angle != FULL_ANGLE { rest - LEAST_SPARE_BITS } else { 0 }
+}
+
+fn Shapes.read_split(
+    s: Shapes,
+    mut r: witness.sound.opus.range.Range,
+    lines: u64,
+    budget: i64,
+    blocks: u64,
+    blocks_before: u64,
+    log_blocks: i64,
+    is_stereo: bool,
+    filled: u32,
+) -> Split {
+    let steps = s.angle_steps(lines, budget, log_blocks, is_stereo)
+    let start = r.used_eighths()
+    let angle = 0i64
+    let is_inverted = false
+    if steps != 1 {
+        let step = if is_stereo && lines > 2 {
+            read_step_with_likely_first_half(mut r, steps)
+        } else if blocks_before > 1 || is_stereo {
+            r.read_uniform((steps + 1).to_u32()).to_i64()
+        } else {
+            read_step_with_likely_middle(mut r, steps)
+        }
+        angle = step * FULL_ANGLE / steps
+    } else if is_stereo && budget > 16 && s.bits_left > 16 {
+        is_inverted = r.read_flag(2) && !s.is_output_mono
+    }
+    split_at_angle(lines, angle, is_inverted, r.used_eighths() - start, budget, blocks, filled)
+}
+
+fn read_step_with_likely_first_half(mut r: witness.sound.opus.range.Range, steps: i64) -> i64 {
+    let half = steps / 2
+    let likely = 3 * (half + 1)
+    let total = (likely + half).to_u32()
+    let v = r.position_in(total).to_i64()
+    if v < likely {
+        let step = v / 3
+        r.take((3 * step).to_u32(), (3 * step + 3).to_u32(), total)
+        return step
+    }
+    r.take(v.to_u32(), (v + 1).to_u32(), total)
+    half + 1 + v - likely
+}
+
+fn read_step_with_likely_middle(mut r: witness.sound.opus.range.Range, steps: i64) -> i64 {
+    let half = steps / 2
+    let total = (half + 1) * (half + 1)
+    let v = r.position_in(total.to_u32()).to_i64()
+    let step = 0i64
+    let low = 0i64
+    let size = 0i64
+    if v < half * (half + 1) / 2 {
+        step = (whole_root((8 * v + 1).to_u32()).to_i64() - 1) >> 1
+        size = step + 1
+        low = step * (step + 1) / 2
+    } else {
+        let from_end = whole_root((8 * (total - v - 1) + 1).to_u32()).to_i64()
+        step = (2 * (steps + 1) - from_end) >> 1
+        size = steps + 1 - step
+        low = total - (steps + 1 - step) * (steps + 2 - step) / 2
+    }
+    r.take(low.to_u32(), (low + size).to_u32(), total.to_u32())
+    step
+}

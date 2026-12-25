@@ -1,0 +1,113 @@
+namespace witness.sound.vorbis
+
+const COS_OF_1_16: f32 = 0.92387953251128675613
+const COS_OF_1_8: f32 = 0.70710678118654752441
+const COS_OF_3_16: f32 = 0.38268343236508977175
+
+fn last_stages_in_order_of_libsndfile(mut x: [f32]) {
+    let s = [0.0f32; 16]
+    for i in 0..16 { s[i] = x[i] + x[16 + i] }
+    let d0 = x[0] - x[16]
+    let d1 = x[1] - x[17]
+    let d3 = x[3] - x[19]
+    let d4 = x[4] - x[20]
+    let d5 = x[5] - x[21]
+    let d8 = x[24] - x[8]
+    let d9 = x[25] - x[9]
+    let d10 = x[26] - x[10]
+    let d12 = x[28] - x[12]
+    let d13 = x[29] - x[13]
+    let d14 = x[30] - x[14]
+    let d15 = x[31] - x[15]
+
+    let y12 = d12 * COS_OF_1_16 - d13 * COS_OF_3_16
+    let y13 = d12 * COS_OF_3_16 + d13 * COS_OF_1_16
+    let y4 = d4 * COS_OF_3_16 + d5 * COS_OF_1_16
+    let y5 = d5 * COS_OF_3_16 - d4 * COS_OF_1_16
+    let y8 = d8 * COS_OF_3_16 - d9 * COS_OF_1_16
+    let y9 = d8 * COS_OF_1_16 + d9 * COS_OF_3_16
+    let y0 = d0 * COS_OF_1_16 + d1 * COS_OF_3_16
+    let y1 = d1 * COS_OF_1_16 - d0 * COS_OF_3_16
+    let e = y12 - y4
+    let f = y1 - y9
+    let a0 = ((d4 * COS_OF_1_16 + e) + (y13 - d5 * COS_OF_3_16)) * COS_OF_1_8
+    let a1 = (y5 + (e - y13)) * COS_OF_1_8
+    let a2 = (y8 + (f - y0)) * COS_OF_1_8
+    let a3 = ((d9 * COS_OF_1_16 + f) + (y0 - d8 * COS_OF_3_16)) * COS_OF_1_8
+    let b0 = (x[27] + (d10 - x[11])) * COS_OF_1_8
+    let b1 = (x[11] + (d10 - x[27])) * COS_OF_1_8
+    let b2 = (x[18] + (d3 - x[2])) * COS_OF_1_8
+    let b3 = (x[2] + (d3 - x[18])) * COS_OF_1_8
+    let c0 = x[23] + (d14 - x[7])
+    let c1 = x[7] + (d14 - x[23])
+    let c2 = x[6] + (d15 - x[22])
+    let c3 = x[22] + (d15 - x[6])
+    let g0 = (b0 + c0) - b2
+    let g1 = (b3 + c2) - b1
+    let g2 = (b2 + c0) - b0
+    let g3 = (b1 + c2) - b3
+    x[0] = (a0 + g0) - a2
+    x[1] = (a3 + g1) - a1
+    x[2] = (a2 + g0) - a0
+    x[3] = (a1 + g1) - a3
+    x[4] = g2 - (a3 + a1)
+    x[5] = g3 - (a0 + a2)
+    x[6] = (a3 + a1) + g2
+    x[7] = (a0 + a2) + g3
+    let h0 = y13 + y5
+    let h1 = y9 + y1
+    let h2 = y0 + y8
+    let h3 = y4 + y12
+    let k0 = c1 - (b1 + b3)
+    let k1 = c3 - (b2 + b0)
+    let k2 = c1 + (b1 + b3)
+    let k3 = c3 + (b2 + b0)
+    x[8] = k0 + (h0 - h1)
+    x[9] = k1 + (h2 - h3)
+    x[10] = k0 + (h1 - h0)
+    x[11] = k1 + (h3 - h2)
+    x[12] = k2 - (h2 + h3)
+    x[13] = k3 - (h1 + h0)
+    x[14] = k2 + (h2 + h3)
+    x[15] = k3 + (h1 + h0)
+    last_stages_of_sums(s, mut x[16..32])
+}
+
+fn last_stages_of_sums(s: [f32; 16], mut x: [f32]) {
+    let p = s[12] - s[4]
+    let q = s[1] - s[9]
+    let r = s[14] - s[6]
+    let t = s[15] - s[7]
+    let u0 = (s[13] + (p - s[5])) * COS_OF_1_8
+    let u1 = (s[5] + (p - s[13])) * COS_OF_1_8
+    let u2 = (s[8] + (q - s[0])) * COS_OF_1_8
+    let u3 = (s[0] + (q - s[8])) * COS_OF_1_8
+    let v0 = s[11] + (r - s[3])
+    let v1 = s[3] + (r - s[11])
+    let v2 = s[2] + (t - s[10])
+    let v3 = s[10] + (t - s[2])
+    x[0] = (u0 + v0) - u2
+    x[1] = (u3 + v2) - u1
+    x[2] = (u2 + v0) - u0
+    x[3] = (u1 + v2) - u3
+    x[4] = v1 - (u3 + u1)
+    x[5] = v3 - (u0 + u2)
+    x[6] = (u3 + u1) + v1
+    x[7] = (u0 + u2) + v3
+    let w0 = s[13] + s[5]
+    let w1 = s[1] + s[9]
+    let w2 = s[0] + s[8]
+    let w3 = s[12] + s[4]
+    let z0 = (s[14] + s[6]) - (s[10] + s[2])
+    let z1 = (s[15] + s[7]) - (s[11] + s[3])
+    let z2 = (s[14] + s[6]) + (s[10] + s[2])
+    let z3 = (s[15] + s[7]) + (s[11] + s[3])
+    x[8] = w0 + (z0 - w1)
+    x[9] = w2 + (z1 - w3)
+    x[10] = w1 + (z0 - w0)
+    x[11] = w3 + (z1 - w2)
+    x[12] = z2 - (w2 + w3)
+    x[13] = z3 - (w1 + w0)
+    x[14] = z2 + (w2 + w3)
+    x[15] = z3 + (w1 + w0)
+}

@@ -1,0 +1,351 @@
+namespace witness.get.fit
+
+priv struct Dice { x: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut d: Dice) -> f32 {
+    d.x = d.x * 6364136223846793005 + 1442695040888963407
+    let v = d.x >> 33
+    v.to_f32() / 1073741824.0 - 1.0
+}
+
+priv fn many(mut d: Dice, n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(d.next()) }
+    v
+}
+
+priv fn near(a: f32, b: f32, by: f32) -> bool { (a - b).abs() <= by }
+
+test "a product is added to what is there" {
+    provide { std.tasks.PoolTasks } {
+        let d = Dice { x: 1 }
+        let (k, n, positions) = (128u64, 192u64, 40u64)
+        let w = many(mut d, k * n)
+        let x = field(k, 3)
+        let all: Vec<Vec<f32>> = [many(mut d, k) for _ in 0..positions]
+        for p in 0..positions { x.put(p, all[p]) }
+        let y = field(n, 3)
+        for i in 0..y.v.len() { y.v[i] = 2.0 }
+        product(mut y, x, w)
+        let bias = many(mut d, n)
+        shift(mut y, bias)
+        for p in 0..positions {
+            let got = y.get(p)
+            for o in 0..n {
+                let s = 2.0 + bias[o]
+                for i in 0..k { s = s + w[o * k + i] * all[p][i] }
+                assert near(got[o], s, 0.0001)
+            }
+        }
+        let t = turned(w, n)
+        assert t[5 * n + 7] == w[7 * k + 5] && t[127 * n + 191] == w[191 * k + 127]
+    }
+}
+
+priv fn plain_sums(all: Vec<Vec<f32>>, by: Vec<f32>, n: u64) -> Vec<f64> {
+    let h: Vec<f64> = Vec.filled(n * n, 0.0)
+    for p in 0..all.len() {
+        for i in 0..n {
+            for j in 0..n {
+                h[i * n + j] += (all[p][i] * by[p]).to_f64() * (all[p][j] * by[p]).to_f64()
+            }
+        }
+    }
+    h
+}
+
+test "corrections are those of GPTQ" {
+    provide { std.tasks.PoolTasks } {
+        let d = Dice { x: 2 }
+        let (n, positions) = (192u64, 300u64)
+        let all: Vec<Vec<f32>> = [many(mut d, n) for _ in 0..positions]
+        for p in 0..positions {
+            for i in 1..n { all[p][i] = all[p][i] * 0.6 + all[p][i - 1] * 0.7 }
+        }
+        let x = field(n, 19)
+        for p in 0..positions { x.put(p, all[p]) }
+        let by: Vec<f32> = [if p % 3 == 0 { 0.3 } else { 0.9 } for p in 0..positions]
+        let seen: Vec<Seen> = [Seen { position: p, by: by[p] } for p in 0..positions]
+        let h = sums(x, seen)
+        let plain = plain_sums(all, by, n)
+        for i in 0..n {
+            for j in i..n {
+                assert (
+                    h[(i / 64 * 3 + j / 64) * 4096 + i % 64 * 64 + j % 64].to_f64()
+                        - plain[i * n + j]
+                ).abs()
+                    < 0.001
+            }
+        }
+        let up = corrections(h, 3, 0.01)
+        let mean = 0.0
+        for i in 0..n { mean += plain[i * n + i] / n.to_f64() }
+        for i in 0..n { plain[i * n + i] += mean * 0.01 }
+        for j in [1u64, 31, 32, 64, 100, 191] {
+            let m = n - j
+            let a: Vec<f64> = Vec.filled(m * (m + 1), 0.0)
+            let e = many(mut d, j)
+            for r in 0..m {
+                for s in 0..m { a[r * (m + 1) + s] = plain[(j + m - 1 - r) * n + j + m - 1 - s] }
+                for i in 0..j {
+                    a[r * (m + 1) + m] += plain[(j + m - 1 - r) * n + i] * e[i].to_f64()
+                }
+            }
+            for p in 0..m {
+                for r in p + 1..m {
+                    let by = a[r * (m + 1) + p] / a[p * (m + 1) + p]
+                    for s in p..=m { a[r * (m + 1) + s] -= by * a[p * (m + 1) + s] }
+                }
+            }
+            let want = a[(m - 1) * (m + 1) + m] / a[(m - 1) * (m + 1) + m - 1]
+            let got = 0.0
+            for i in 0..j { got += up[(j / 32 * n + i) * 32 + j % 32].to_f64() * e[i].to_f64() }
+            assert (got - want).abs() < 0.0001 + want.abs() * 0.0001
+        }
+    }
+}
+
+priv fn eye(mut d: Dice, k: u64) -> Vec<f32> {
+    let v = many(mut d, k * k)
+    for i in 0..k {
+        for j in 0..=i {
+            v[i * k + j] = if i == j { 1.0 } else { 0.0 }
+        }
+        for j in i + 1..k { v[i * k + j] = v[i * k + j] * 0.25 }
+    }
+    v
+}
+
+priv fn laid(m: [f32], k: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(k * k)
+    for g in 0..k / 32 {
+        for i in 0..k {
+            for j in 0..32 { v.push(m[i * k + g * 32 + j]) }
+        }
+    }
+    v
+}
+
+@overflow(wrap)
+priv fn mark(b: [u8]) -> u64 {
+    let h = 14695981039346656037u64
+    for x in b { h = (h ^ x.to_u64()) * 1099511628211 }
+    h
+}
+
+priv fn signed(x: u8) -> i32 {
+    if x > 127 { x.to_i32() - 256 } else { x.to_i32() }
+}
+
+priv fn weight(s: [u8], o: u64, i: u64, bits: u64) -> f32 {
+    let base = 0u32
+    for b in 0..4 { base = base | s[o * 4 + b].to_u32() << (8 * b.to_u32()) }
+    let (line, input) = (256 + i / 32 * (64 + bits * 256), i % 32)
+    let (from, four, b) = (line + 64 + o / 8 * bits * 32, input / 4, o % 8 * 4 + input % 4)
+    let q = if bits == 8 {
+        signed(s[from + four * 32 + b])
+    } else {
+        let low = (if four % 2 == 0 {
+            s[from + four / 2 * 32 + b] & 15
+        } else {
+            s[from + four / 2 * 32 + b] >> 4
+        }).to_i32()
+        if bits == 4 {
+            if low > 7 { low - 16 } else { low }
+        } else {
+            low + (if s[from + 128 + b] >> four.to_u8() & 1 == 1 { 16 } else { 0 }) - 16
+        }
+    }
+    q.to_f32() * (signed(s[line + o]).to_f32() * std.f32.from_bits(base))
+}
+
+test "strips with 4, 5 and 8 bits" {
+    provide { std.tasks.PoolTasks } {
+        let d = Dice { x: 3 }
+        let k = 128u64
+        let w = many(mut d, 128 * k)
+        let m = eye(mut d, k)
+        let up = laid(m, k)
+        for (bits, want, much) in [
+            (4u64, 10392585033291760847u64, 0.004960057f32),
+            (5, 10867830708585140255, 0.0012226),
+            (8, 0, 0.0000228135),
+        ] {
+            let s = strips(w, k, up, bits)
+            let size = strip_bytes(k, bits)
+            assert s.len() == 2 * size
+            let wrong = 0.0f32
+            for o in 0..128 {
+                for i in 0..k {
+                    let e = w[o * k + i]
+                        - weight(s.view_of()[o / 64 * size..(o / 64 + 1) * size], o % 64, i, bits)
+                    wrong += e * e / (128 * k).to_f32()
+                }
+            }
+            assert (wrong / much - 1.0).abs() < (if bits == 8 { 0.02 } else { 0.001 })
+            assert bits == 8 || mark(s) == want
+        }
+    }
+}
+
+test "norms, gates and the turning are the plain ones" {
+    provide { std.tasks.PoolTasks } {
+        let d = Dice { x: 4 }
+        let (k, positions) = (128u64, 40u64)
+        let x = field(k, 3)
+        let all: Vec<Vec<f32>> = [many(mut d, k) for _ in 0..positions]
+        for p in 0..positions { x.put(p, all[p]) }
+        let (w, bias) = (many(mut d, k), many(mut d, k))
+        let (one, two, bent) = (field(k, 3), field(k, 3), field(k, 3))
+        rms(mut one, x, w)
+        layer_norm(mut two, x, w, bias)
+        let (gate, more) = (many(mut d, k * k), many(mut d, k * k))
+        gated(mut bent, x, gate, more)
+        let curve = field(k, 3)
+        for p in 0..positions { curve.put(p, all[p]) }
+        gelu(mut curve)
+        for p in 0..positions {
+            let (mean, square, spread) = (0.0f32, 0.0f32, 0.0f32)
+            for v in all[p] {
+                mean += v / k.to_f32()
+                square += v * v / k.to_f32()
+            }
+            for v in all[p] { spread += (v - mean) * (v - mean) / k.to_f32() }
+            let (a, b, g, u) = (one.get(p), two.get(p), bent.get(p), curve.get(p))
+            for i in 0..k {
+                let v = all[p][i]
+                assert near(a[i], v / std.f32.sqrt(square + 0.00001) * w[i], 0.00001)
+                assert near(
+                    b[i], (v - mean) / std.f32.sqrt(spread + 0.00001) * w[i] + bias[i], 0.00001
+                )
+                let (s, t) = (0.0f32, 0.0f32)
+                for j in 0..k {
+                    s = s + gate[i * k + j] * all[p][j]
+                    t = t + more[i * k + j] * all[p][j]
+                }
+                assert near(g[i], s / (1.0 + std.f32.exp(0.0 - s)) * t, 0.0002)
+                assert near(
+                    u[i],
+                    0.5 * v * (1.0 + std.f32.tanh(0.7978846 * (v + 0.044715 * v * v * v))),
+                    0.00001,
+                )
+            }
+        }
+        let lines = [Line { block: 0, n: 5, after: NONE }, Line { block: 1, n: 20, after: 0 }]
+        let freq: Vec<f32> = [1.0 / (1 + i).to_f32() for i in 0..32]
+        turn(mut x, lines, freq)
+        for (p, angle) in [(0u64, 0u64), (4, 4), (16, 5), (35, 24)] {
+            let got = x.get(p)
+            for i in 0..k {
+                if i % 64 < 32 {
+                    let (a, b, z) = (all[p][i], all[p][i + 32], angle.to_f32() * freq[i % 64])
+                    assert near(got[i], a * std.f32.cos(z) - b * std.f32.sin(z), 0.00001)
+                        && near(got[i + 32], b * std.f32.cos(z) + a * std.f32.sin(z), 0.00001)
+                }
+            }
+        }
+        assert x.get(5) == all[5] && x.get(36) == all[36]
+    }
+}
+
+test "a position hears its line and the one before" {
+    provide { std.tasks.PoolTasks } {
+        let d = Dice { x: 5 }
+        let (dim, blocks) = (128u64, 6u64)
+        let (q, k, v, y) =
+            (field(dim, blocks), field(dim, blocks), field(dim, blocks), field(dim, blocks))
+        for i in 0..q.v.len() {
+            q.v[i] = d.next() * 3.0
+            k.v[i] = d.next()
+            v.v[i] = d.next()
+        }
+        let lines = [
+            Line { block: 0, n: 21, after: NONE },
+            Line { block: 2, n: 18, after: 0 },
+            Line { block: 4, n: 7, after: NONE },
+            Line { block: 5, n: 16, after: 2 },
+        ]
+        attend(mut y, q, k, v, lines)
+        for l in lines {
+            for t in 0..l.n {
+                let heard: Vec<u64> = []
+                if l.after != NONE {
+                    for p in 0..lines[l.after].n { heard.push(lines[l.after].block * 16 + p) }
+                }
+                for p in 0..=t { heard.push(l.block * 16 + p) }
+                let (ask, got) = (q.get(l.block * 16 + t), y.get(l.block * 16 + t))
+                for h in 0..2 {
+                    let (sum, want) = (0.0f32, [0.0f32; 64])
+                    for p in heard {
+                        let (key, says, e) = (k.get(p), v.get(p), 0.0f32)
+                        for i in 0..64 { e = e + ask[h * 64 + i] * key[h * 64 + i] / 8.0 }
+                        let by = std.f32.exp(e)
+                        sum = sum + by
+                        for i in 0..64 { want[i] = want[i] + by * says[h * 64 + i] }
+                    }
+                    for i in 0..64 { assert near(got[h * 64 + i], want[i] / sum, 0.00001) }
+                }
+            }
+        }
+    }
+}
+
+test "means can move into the bias" {
+    provide { std.tasks.PoolTasks } {
+        let d = Dice { x: 6 }
+        let (k, n, positions) = (64u64, 128u64, 20u64)
+        let x = field(k, 2)
+        for p in 0..positions {
+            let v = many(mut d, k)
+            v[7] = 8.0 + v[7]
+            x.put(p, v)
+        }
+        let seen: Vec<Seen> = [Seen { position: p, by: 1.0 } for p in 4..positions]
+        let (w, bias) = (many(mut d, k * n), many(mut d, n))
+        let m = middle(x, seen)
+        let s = 0.0f32
+        for p in 4..positions { s = s + x.get(p)[7] / 16.0 }
+        assert near(m[7], s, 0.00001) && m[7] > 7.0
+        let (one, two) = (field(n, 2), field(n, 2))
+        product(mut one, x, w)
+        shift(mut one, bias)
+        shift(mut x, without(std.Vec.filled(k, 0.0f32), m))
+        product(mut two, x, w)
+        shift(mut two, carried(bias, w, m))
+        for p in 0..positions {
+            let (a, b) = (one.get(p), two.get(p))
+            for o in 0..n { assert near(a[o], b[o], 0.00001) }
+        }
+    }
+}
+
+test "queries and keys are balanced" {
+    provide { std.tasks.PoolTasks } {
+        let d = Dice { x: 7 }
+        let (q, k) = (field(128, 2), field(128, 2))
+        for p in 0..32 {
+            let (a, b) = (many(mut d, 128), many(mut d, 128))
+            for i in 0..128 {
+                a[i] = a[i] * (1 + i % 5).to_f32()
+                b[i] = if i == 9 { 0.0 } else { b[i] * (1 + i % 7).to_f32() }
+            }
+            q.put(p, a)
+            k.put(p, b)
+        }
+        let seen: Vec<Seen> = [Seen { position: p, by: 1.0 } for p in 0..32]
+        let by = alike(q, k, seen)
+        assert by[9] == 1.0
+        let (a, b) = (times([1.0f32; 256], by, false), times([1.0f32; 256], by, true))
+        for i in 0..128 {
+            if i == 9 { continue }
+            let (s, t) = (0.0f32, 0.0f32)
+            for p in 0..32 {
+                let (x, y) = (q.get(p)[i] * a[2 * i], k.get(p)[i] * b[2 * i + 1])
+                s = s + x * x
+                t = t + y * y
+            }
+            assert (s / t - 1.0).abs() < 0.0001 && near(a[2 * i] * b[2 * i], 1.0, 0.000001)
+        }
+    }
+}

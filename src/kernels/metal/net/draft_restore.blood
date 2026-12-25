@@ -1,0 +1,278 @@
+namespace witness.kernels
+
+const MAC_DRAFT_STEP: f32 = 0.00048828125
+const MAC_PAGE: i32 = 16384
+const MAC_SCALES: i32 = 262144
+const MAC_HEAD_SCALES: i32 = 131072
+const MAC_ROWS_QKV: i32 = 3072
+const MAC_ROWS_OUT: i32 = 1024
+const MAC_ROWS_GATE_UP: i32 = 8192
+const MAC_DRAFT_LAYER: i32 = 25706496
+
+fn mac_draft_eight(mut k: Kernel, triple: V, signed: bool) -> (V, V) {
+    let w = [k.part(triple, i) for i in 0u32..3]
+    let (c4, c8, c12, c16, c20, c24, c28) =
+        (k.u(4), k.u(8), k.u(12), k.u(16), k.u(20), k.u(24), k.u(28))
+    let (third, sixth) =
+        (k.or(k.shr(w[0], c24), k.shl(w[1], c8)), k.or(k.shr(w[1], c28), k.shl(w[2], c4)))
+    if signed {
+        let low = k.vec([k.shl(w[0], c20), k.shl(w[0], c8), k.shl(third, c20), k.shl(w[1], c16)])
+        let high = k.vec([k.shl(w[1], c4), k.shl(sixth, c20), k.shl(w[2], c12), w[2]])
+        let by = k.fill(I32.by(4), k.i(20))
+        (k.shr(k.same_bits(I32.by(4), low), by), k.shr(k.same_bits(I32.by(4), high), by))
+    } else {
+        let low = k.vec([w[0], k.shr(w[0], c12), third, k.shr(w[1], c4)])
+        let high = k.vec([k.shr(w[1], c16), sixth, k.shr(w[2], c8), k.shr(w[2], c20)])
+        let mask = k.fill(U32.by(4), k.u(4095))
+        (k.and(low, mask), k.and(high, mask))
+    }
+}
+
+fn mac_draft_restore(can: Can, name: str, made: Type) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (out, draft, more, rest, head, rest_bytes) =
+        (k.arg(made), k.table(U8), k.table(U32), k.table(U32), k.arg_i32(), k.arg_i32())
+    let m = k.shared(F32, 2048)
+    let (me, lane, team, group) = (k.me(), k.lane(), k.team(), k.group_x())
+    let is_head = k.ne(head, k.i(0))
+    let at = mac_restored(mut k, is_head)
+    let n = k.add(k.times(at.block, 32), lane)
+    let scales = k.seen_as(k.skip(draft, k.i(MAC_PAGE)), F16)
+    let triples = k.seen_as(
+        k.skip(scales, k.pick(is_head, k.i(MAC_HEAD_SCALES), k.i(MAC_SCALES))), U32
+    )
+    let (four_i, four_f) = (I32.by(4), F32.by(4))
+    let numbers = {
+        let (a, b) = mac_draft_eight(mut k, k.at_many(triples, k.times(n, 3), 3), true)
+        [k.var(a), k.var(b)]
+    }
+    let scale = k.var(k.mul(k.to(F32, k.at(scales, k.shr(n, k.i(3)))), k.f(MAC_DRAFT_STEP)))
+    k.when(k.is_there(more)) { k =>
+        let r = k.at(more, n)
+        for j in 0u32..2 {
+            let turned = [k.shl(r, k.u(28 - 16 * j - 4 * e)) for e in 0u32..4]
+            let last = k.shr(k.same_bits(four_i, k.vec(turned)), k.fill(four_i, k.i(28)))
+            let v = numbers[j.to_u64()]
+            k.set(v, k.add(k.shl(k.get(v), k.fill(four_i, k.i(4))), last))
+        }
+        k.set(scale, k.mul(k.get(scale), k.f(0.0625)))
+    }
+    let (s, i) = (k.get(scale), [k.get(x) for x in numbers])
+    let v = [k.var(k.mul(k.to(four_f, x), k.fill(four_f, s))) for x in i]
+    k.when(k.is_there(rest)) { k =>
+        mac_restore_exact(mut k, rest, rest_bytes, is_head, at.block, n, i, s, v)
+    }
+    let own = k.add(k.times(lane, 64), team)
+    for h in 0i32..2 {
+        let x = k.get(v[h.to_u64()])
+        for j in 0i32..4 { k.put(m, k.plus(own, (h * 4 + j) * 8), k.part(x, j.to_u32())) }
+    }
+    k.wait()
+    let input = k.add(k.times(at.portion, 256), me)
+    let place = k.pick(
+        k.eq(at.tile, k.i(1024)),
+        k.add(k.times(at.high, 1024), input),
+        k.add(
+            k.mul(k.add(k.times(k.div(input, at.tile), 4), at.high), at.tile),
+            k.and(input, k.plus(at.tile, -1)),
+        ),
+    )
+    let to = k.skip(out, k.add(at.base, k.add(k.mul(place, at.line), k.times(at.part, 8))))
+    for h in 0i32..2 {
+        k.put(to, k.i(h * 4), k.to(made.by(4), k.at_many(m, k.plus(k.times(me, 8), h * 4), 4)))
+    }
+    k.when(k.lt(group, k.i(2))) { k => mac_restore_floats(mut k, out, draft, is_head, made) }
+    k.done()
+}
+
+@derive(Copy)
+priv struct MacRestored {
+    base: V,
+    tile: V,
+    line: V,
+    part: V,
+    high: V,
+    portion: V,
+    block: V,
+}
+
+priv fn mac_restored(mut k: Kernel, is_head: V) -> MacRestored {
+    let (team, group) = (k.team(), k.group_x())
+    let below = [
+        k.lt(group, k.i(rows / 2))
+        for rows in [
+            MAC_ROWS_QKV,
+            MAC_ROWS_QKV + MAC_ROWS_OUT,
+            MAC_ROWS_QKV + MAC_ROWS_OUT + MAC_ROWS_GATE_UP,
+        ]
+    ]
+    let of = [
+        [2048i32, 0, 4, 1024],
+        [T3_NORMS, 0, 4, 1024],
+        [T3_NORMS + T3_QKV, MAC_ROWS_QKV, 4, 64],
+        [T3_NORMS + T3_QKV + T3_OUT, MAC_ROWS_QKV + MAC_ROWS_OUT, 4, 1024],
+        [
+            T3_NORMS + T3_QKV + T3_OUT + T3_GATE_UP,
+            MAC_ROWS_QKV + MAC_ROWS_OUT + MAC_ROWS_GATE_UP,
+            16,
+            128,
+        ],
+    ]
+    let what = [
+        k.pick(
+            is_head,
+            k.i(of[0][j]),
+            k.pick(
+                below[0],
+                k.i(of[1][j]),
+                k.pick(below[1], k.i(of[2][j]), k.pick(below[2], k.i(of[3][j]), k.i(of[4][j]))),
+            ),
+        )
+        for j in 0..4
+    ]
+    let (base, first, portions, tile) = (what[0], what[1], what[2], what[3])
+    let is_qkv = k.both(k.isnt(is_head), below[0])
+    let is_gate = k.both(k.isnt(is_head), k.both(k.isnt(below[1]), below[2]))
+    let line = k.pick(is_qkv, k.i(192), k.i(256))
+    let eights = k.shr(line, k.i(3))
+    let g = k.sub(group, k.shr(first, k.i(1)))
+    let rows = k.div(g, eights)
+    let part = k.sub(g, k.mul(rows, eights))
+    let high = k.div(rows, portions)
+    let portion = k.sub(rows, k.mul(high, portions))
+    let output = k.add(k.times(part, 8), team)
+    let sixth = k.div(output, k.i(6))
+    let kind = k.shr(k.sub(output, k.times(sixth, 6)), k.i(1))
+    let odd = k.and(output, k.i(1))
+    let whole = k.times(high, 256)
+    let row = k.pick(
+        is_qkv,
+        k.add(k.add(k.times(kind, 1024), k.times(high, 64)), k.add(sixth, k.times(odd, 32))),
+        k.pick(
+            is_gate,
+            k.add(
+                k.add(whole, k.and(output, k.i(-8))),
+                k.add(k.times(k.and(output, k.i(3)), 2), k.and(k.shr(output, k.i(2)), k.i(1))),
+            ),
+            k.add(whole, output),
+        ),
+    )
+    let block = k.add(k.times(first, 4), k.add(k.mul(row, portions), portion))
+    MacRestored {
+        base: base,
+        tile: tile,
+        line: line,
+        part: part,
+        high: high,
+        portion: portion,
+        block: block,
+    }
+}
+
+priv fn mac_restore_exact(
+    mut k: Kernel,
+    rest: Ptr,
+    rest_bytes: V,
+    is_head: V,
+    block: V,
+    n: V,
+    i: Vec<V>,
+    s: V,
+    v: Vec<Var>,
+) -> () {
+    let four_i = I32.by(4)
+    let four_f = F32.by(4)
+    let all = k.pick(is_head, k.i(1048576), k.i(2097152))
+    let table = k.skip(rest, k.times(all, 3))
+    let bytes = k.seen_as(k.skip(table, k.shr(all, k.i(5))), U8)
+    let start = k.at(table, block)
+    let byte_count = t3b_bytes_after_tables(mut k, rest_bytes, all)
+    let (a, b) = mac_draft_eight(mut k, k.at_many(rest, k.times(n, 3), 3), false)
+    let d = [a, b]
+    let zero = k.fill(four_i, k.i(0))
+    let level: Vec<V> = []
+    for x in i {
+        let near = k.mul(
+            k.to(four_f, k.sub(k.shl(k.abs(x), k.fill(four_i, k.i(1))), k.fill(four_i, k.i(1)))),
+            k.fill(four_f, k.mul(s, k.f(0.5))),
+        )
+        let far = k.sub(mac_draft_exponents(mut k, near), k.fill(four_i, t3b_exponent(mut k, s)))
+        let some = [
+            {
+                let f = k.part(far, j)
+                let some = k.add(
+                    k.pick(k.lt(f, k.i(12)), k.i(1), k.i(0)),
+                    k.pick(k.lt(f, k.i(4)), k.i(1), k.i(0)),
+                )
+                k.pick(k.eq(k.part(x, j), k.i(0)), k.i(3), some)
+            }
+            for j in 0u32..4
+        ]
+        level.push(k.vec(some))
+    }
+    let before = k.u(0)
+    for byte in 0u32..3 {
+        let bits = [
+            k.or(
+                mac_draft_one(mut k, k.gt(k.part(level[0], j), k.i(byte.to_i32())), 0),
+                mac_draft_one(mut k, k.gt(k.part(level[1], j), k.i(byte.to_i32())), 16),
+            )
+            for j in 0u32..4
+        ]
+        let have = k.vec(bits)
+        let (mine, sum) = (k.sum_before(have), k.sum_at_ease(have))
+        for h in 0u32..2 {
+            let more: Vec<V> = []
+            for j in 0u32..4 {
+                let half = [
+                    k.and(k.shr(k.part(x, j), k.u(h * 16)), k.u(65535))
+                    for x in [mine, sum]
+                ]
+                let got = k.var(k.u(0))
+                let has = k.gt(k.part(level[h.to_u64()], j), k.i(byte.to_i32()))
+                let at = k.add(start, k.add(before, half[0]))
+                k.when(k.both(has, k.lt(at, byte_count))) { k =>
+                    k.set(got, k.to(U32, k.at(bytes, at)))
+                }
+                more.push(k.shl(k.get(got), k.u(12 + 8 * byte)))
+                before = k.add(before, half[1])
+            }
+            d[h.to_u64()] = k.or(d[h.to_u64()], k.vec(more))
+        }
+    }
+    for h in 0..2 {
+        let unused = k.max(
+            k.sub(k.fill(four_i, k.i(20)), k.shl(level[h], k.fill(four_i, k.i(3)))), zero
+        )
+        let e = k.shr(k.shl(k.same_bits(four_i, d[h]), unused), unused)
+        let near = k.add(k.same_bits(four_i, k.get(v[h])), e)
+        let right = [
+            k.pick(k.eq(k.part(i[h], j), k.i(0)), k.part(e, j), k.part(near, j))
+            for j in 0u32..4
+        ]
+        k.set(v[h], k.same_bits(four_f, k.vec(right)))
+    }
+}
+
+priv fn mac_restore_floats(mut k: Kernel, out: Ptr, draft: Ptr, is_head: V, made: Type) -> () {
+    let (me, group) = (k.me(), k.group_x())
+    let four_f = F32.by(4)
+    let plain = k.seen_as(draft, F32)
+    let four = k.times(k.add(k.times(group, 256), me), 4)
+    let one = k.at_many(plain, four, 4)
+    k.put(
+        out,
+        four,
+        k.to(
+            made.by(4),
+            k.pick(k.both(is_head, k.ge(four, k.i(1024))), k.fill(four_f, k.f(0.0)), one),
+        ),
+    )
+    k.when(is_head) { k =>
+        k.put(
+            out,
+            k.plus(four, T3B_HEAD_TAIL),
+            k.to(made.by(4), k.at_many(plain, k.plus(four, 1024), 4)),
+        )
+    }
+}

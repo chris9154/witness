@@ -1,0 +1,301 @@
+namespace witness.cpu.vocoder
+
+priv const GATHERED: u64 = 262144
+
+priv const NO_BIAS: u64 = 0
+priv const PLAIN: u64 = 1
+priv const ELU: u64 = 2
+priv const LEAKY: u64 = 3
+priv const RESIDUAL: u64 = 5
+
+fn conv(a: witness.cpu.raw.Words, width: u64, apart: u64, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let steps = a.int(18)
+    let tiles = divided_up(steps, 32)
+    let first = unit / tiles * CHANNELS_IN_A_UNIT
+    let t0 = unit % tiles * 32
+    let inputs = a.int(17)
+    let k = inputs * width
+    let xs = a.int(19)
+    let os = a.int(20)
+    let post = a.int(22)
+    let rows = std.num.min(a.int(16) - first, CHANNELS_IN_A_UNIT)
+    let panels = divided_up(rows, 16)
+    write(room + GATHERED, k * 32)
+        .read(
+            a.ptr(2) + t0 * 4 - (width - 1) * apart * 2,
+            (inputs - 1) * xs + (width - 1) * apart + 32,
+        )
+        .run(witness.cpu.raw.Raw.entry(gather_body, b"\0", NOTHING), [inputs, width, apart, xs])
+    witness.cpu.product.product(
+        room,
+        room + GATHERED,
+        a.ptr(4) + first * k * 4,
+        16,
+        16 * k,
+        panels,
+        witness.cpu.product.order(k, t0, 8),
+    )
+    let from = (first * os + t0) * 4
+    let lanes = std.num.min(steps - t0, 32)
+    if post != NO_BIAS {
+        write(room, rows * 32)
+            .read(a.ptr(6) + first * 4, rows)
+            .read_span(
+                if post == RESIDUAL {
+                    span(a.ptr(12) + from, (rows - 1) * os + 32)
+                } else {
+                    none()
+                },
+            )
+            .run(witness.cpu.raw.Raw.entry(bias_body, b"\0", NOTHING), [os])
+    }
+    if post == RESIDUAL { store(a.ptr(0) + from, room, rows, lanes, os) }
+    if post == RESIDUAL && a.ptr(14) == 0 { return }
+    if post > PLAIN {
+        write(room, rows * 32)
+            .read(a.ptr(8) + first * 4, if post > LEAKY { rows } else { 0 })
+            .read(a.ptr(10) + first * 4, if post > LEAKY { rows } else { 0 })
+            .run(witness.cpu.raw.Raw.entry(act_body, b"\0", NOTHING), [post, a.int(21)])
+    }
+    store((if post == RESIDUAL { a.ptr(14) } else { a.ptr(0) }) + from, room, rows, lanes, os)
+}
+
+@overflow(wrap)
+fn gather_body(mut out: [f32], x: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (inputs, width, spread, row_samples) = (p[0], p[1], p[2], p[3])
+    for i in 0..inputs {
+        for j in 0..width {
+            for l in [0u64, 8, 16, 24] {
+                at(x, i * row_samples + j * spread + l).store_slice(
+                    mut out, (i * width + j) * 32 + l
+                )
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn bias_body(mut v: [f32], bias: [f32], r: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let row_samples = p[0]
+    for i in 0..bias.len() {
+        for l in [0u64, 8, 16, 24] {
+            let y = at(v, i * 32 + l) + c(bias[i])
+            if r.len() > 0 { y = y + at(r, i * row_samples + l) }
+            y.store_slice(mut v, i * 32 + l)
+        }
+    }
+}
+
+@overflow(wrap)
+fn act_body(mut v: [f32], alpha: [f32], inverse: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (act, slope_bits) = (p[0], p[1])
+    let slope = float(slope_bits)
+    for i in 0..v.len() / 32 {
+        for l in [0u64, 8, 16, 24] {
+            let x = at(v, i * 32 + l)
+            let y = if act == ELU {
+                witness.cpu.math.pick(x > c(0.0), x, witness.cpu.math.expm1(x))
+            } else if act == LEAKY {
+                leaky(x, slope)
+            } else {
+                snake(x, c(alpha[i]), c(inverse[i]))
+            }
+            y.store_slice(mut v, i * 32 + l)
+        }
+    }
+}
+
+fn store(to: u64, from: u64, rows: u64, lanes: u64, os: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    write(to, (rows - 1) * os + lanes)
+        .read(from, rows * 32)
+        .run(witness.cpu.raw.Raw.entry(store_body, b"\0", NOTHING), [rows, lanes, os])
+}
+
+@overflow(wrap)
+fn store_body(mut out: [f32], v: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (rows, lane_count, row_samples) = (p[0], p[1], p[2])
+    for i in 0..rows {
+        if lane_count == 32 {
+            for l in [0u64, 8, 16, 24] {
+                at(v, i * 32 + l).store_slice(mut out, i * row_samples + l)
+            }
+        } else {
+            for l in 0..lane_count { out[i * row_samples + l] = v[i * 32 + l] }
+        }
+    }
+}
+
+fn downsample_source(a: witness.cpu.raw.Words, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let downsampled = a.ptr(0)
+    let activated = a.ptr(2)
+    let source = a.ptr(4)
+    let weights = a.ptr(6)
+    let bias = a.ptr(8)
+    let alpha = a.ptr(10)
+    let inverse_alpha = a.ptr(12)
+    let outputs = a.int(14)
+    let every = a.int(17)
+    let padding = a.int(18)
+    let steps = a.int(19)
+    let tiles = divided_up(steps, 32)
+    let first = unit / tiles * CHANNELS_IN_A_UNIT
+    let t0 = unit % tiles * 32
+    let inputs = a.int(15)
+    let width = a.int(16)
+    let k = inputs * width
+    let xs = a.int(20)
+    let os = a.int(21)
+    let rows = std.num.min(outputs - first, CHANNELS_IN_A_UNIT)
+    let lanes = std.num.min(steps - t0, 32)
+    write(room + GATHERED, k * 32)
+        .read(
+            source + t0 * every * 4 - padding * 4, (inputs - 1) * xs + width + (lanes - 1) * every
+        )
+        .run(witness.cpu.raw.Raw.entry(sparse_body, b"\0", NOTHING), [
+            inputs, width, every, xs, lanes,
+        ])
+    witness.cpu.product.product(
+        room,
+        room + GATHERED,
+        weights + first * k * 4,
+        16,
+        16 * k,
+        divided_up(rows, 16),
+        witness.cpu.product.order(k, t0, 8),
+    )
+    let from = (first * os + t0) * 4
+    write(room, rows * 32)
+        .read(bias + first * 4, rows)
+        .run(witness.cpu.raw.Raw.entry(bias_body, b"\0", NOTHING), [os])
+    store(downsampled + from, room, rows, lanes, os)
+    write(room, rows * 32)
+        .read(alpha + first * 4, rows)
+        .read(inverse_alpha + first * 4, rows)
+        .run(witness.cpu.raw.Raw.entry(act_body, b"\0", NOTHING), [RESIDUAL, 0])
+    store(activated + from, room, rows, lanes, os)
+}
+
+fn sparse_body(mut out: [f32], x: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (inputs, width, every, row_samples, lane_count) = (p[0], p[1], p[2], p[3], p[4])
+    for i in 0..inputs {
+        for j in 0..width {
+            for l in 0..32 {
+                out[(i * width + j) * 32 + l] = if l < lane_count {
+                    x[i * row_samples + j + l * every]
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+fn finish_upsample(a: witness.cpu.raw.Words, m: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let summed = a.ptr(0)
+    let columns = a.ptr(8)
+    let source = a.ptr(10)
+    let bias = a.ptr(12)
+    let stride = a.int(28)
+    let padding = a.int(29)
+    let inputs = a.int(30)
+    let reflected = a.int(34)
+    let n = a.int(31)
+    let row = m * a.int(33) * 4
+    let width = a.int(27)
+    let cs = a.int(32)
+    let v = span(summed + row, n)
+    write_span(v)
+        .read(columns + m * width * cs * 4, (width - 1) * cs + inputs)
+        .read(source + row, n)
+        .run(witness.cpu.raw.Raw.entry(up_body, b"\0", NOTHING), [
+            width,
+            stride,
+            padding,
+            inputs,
+            cs,
+            reflected,
+            witness.cpu.raw.read_u32(bias + m * 4).to_u64(),
+        ])
+    for i in 0..3 {
+        write(a.ptr(2 + 2 * i) + row, n)
+            .read_span(v)
+            .run(witness.cpu.raw.Raw.entry(snake_body, b"\0", NOTHING), [
+                witness.cpu.raw.read_u32(a.ptr(14 + 4 * i) + m * 4).to_u64(),
+                witness.cpu.raw.read_u32(a.ptr(16 + 4 * i) + m * 4).to_u64(),
+            ])
+    }
+}
+
+fn up_body(mut out: [f32], col: [f32], source: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let width = p[0]
+    let stride = p[1]
+    let padding = p[2]
+    let inputs = p[3]
+    let channels = p[4]
+    let is_reflected = p[5]
+    let bias_bits = p[6]
+    for i in 0..out.len() {
+        let j = (if is_reflected == 0 {
+            i
+        } else if i == 0 {
+            1
+        } else {
+            i - 1
+        }) + padding
+        let from = if j < width { 0 } else { (j - width) / stride + 1 }
+        let v = 0.0f32
+        for k in from..std.num.min(j / stride + 1, inputs) {
+            v = v + col[(j - k * stride) * channels + k]
+        }
+        out[i] = (v + float(bias_bits)) + source[i]
+    }
+}
+
+@inline(always)
+fn each(mut out: [f32], n: u64, f: |u64| -> simd<f32, 8>, last: |u64| -> simd<f32, 8>) -> () {
+    let i = 0u64
+    while i + 8 <= n {
+        f(i).store_slice(mut out, i)
+        i = i + 8
+    }
+    if i < n {
+        let r = last(i).to_array()
+        for l in 0..n - i { out[i + l] = r[l] }
+    }
+}
+
+@inline(always)
+fn part(v: [f32], i: u64) -> simd<f32, 8> {
+    let b: [f32; 8] = [0.0; 8]
+    for l in 0..std.num.min(v.len() - i, 8) { b[l] = v[i + l] }
+    std.simd.f32x8.from_array(b)
+}
+
+fn snake_body(mut out: [f32], x: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (alpha_bits, inverse_bits) = (p[0], p[1])
+    let alpha = c(float(alpha_bits))
+    let inverse = c(float(inverse_bits))
+    each(
+        mut out,
+        x.len(),
+        { i => snake(at(x, i), alpha, inverse) },
+        { i => snake(part(x, i), alpha, inverse) },
+    )
+}
+
+fn join_body(mut out: [f32], x: [f32], y: [f32], z: [f32], d: [f32], p: [u64]) -> () {
+    let slope_bits = p[0]
+    let slope = float(slope_bits)
+    each(
+        mut out,
+        x.len(),
+        { i => leaky(((at(x, i) + at(y, i)) + at(z, i)) * c(0.33333334), slope) },
+        { i => leaky(((part(x, i) + part(y, i)) + part(z, i)) * c(0.33333334), slope) },
+    )
+}

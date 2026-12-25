@@ -1,0 +1,194 @@
+namespace witness.cli
+
+@derive(Copy, Eq)
+pub enum Command { Speak, Load, Check, Convert, Voice, Watermark, Get, Devices, Serve }
+
+@derive(Copy)
+pub struct Seed {
+    pub value: u64 = 0,
+    pub was_given: bool = false,
+    pub was_negative: bool = false,
+}
+
+pub struct Request {
+    pub command: Command = .Speak,
+    pub text: str = "",
+    pub recording: str = "",
+    pub voice: str = "",
+    pub output: str = "",
+    pub model: str = witness.get.list.DEFAULT,
+    pub model_named: bool = false,
+    pub language: str = "",
+    pub vocoder: str = "",
+    pub seed: Seed = Seed {},
+    pub settings: witness.speech.settings.Settings = witness.speech.settings.Settings {},
+    pub given_settings: Vec<Given> = [],
+    pub evens_loudness: bool = true,
+    pub in_one_piece: bool = false,
+    pub asked_way: Option<witness.speech.mode.Way> = .None,
+    pub mode: witness.speech.mode.Mode = witness.speech.mode.Mode {},
+    pub sound: str = "",
+    pub sound_named: bool = false,
+    pub pace: Option<f64> = .None,
+    pub device: str = "",
+    pub card: str = "",
+    pub threads: u64 = 0,
+    pub weights: str = "",
+    pub source: str = "",
+    pub timeline: bool = false,
+    pub models: Models,
+    pub sends_events: bool = false,
+    pub wants_first_soon: bool = false,
+    pub always_in_parts: bool = false,
+}
+
+pub fn Request.speaks(r: Request) -> bool {
+    r.command == .Speak || r.command == .Load || r.command == .Check
+}
+
+pub fn Request.makes_speech(r: Request) -> bool {
+    r.command != .Load && (r.speaks() || r.converts())
+}
+
+pub fn Request.converts(r: Request) -> bool { r.command == .Convert }
+
+pub fn Request.is_small(r: Request) -> bool { is_small_model(r.model) }
+
+pub fn Request.is_raw(r: Request) -> bool { std.text.lower(r.output).ends_with(".f32") }
+
+pub fn Request.speaking_pace(r: Request) -> f64 { r.pace ?? 1.0 }
+
+pub fn Request.small_pack(r: Request) -> str { model_files(r.model).small }
+
+pub fn Request.chooses_way_itself(r: Request) -> bool {
+    r.speaks() && !r.mode.was_asked_for && !r.sound_named
+}
+
+pub fn Request.uses_own_voice(r: Request) -> bool { !r.voice.is_empty() || r.converts() }
+
+pub fn Request.names_other_sound(r: Request) -> bool {
+    r.sound_named && r.sound != witness.speech.flow.original().name
+}
+
+pub fn Request.promises_original_bytes(r: Request) -> bool {
+    !r.uses_own_voice() && r.speaking_pace() == 1.0 && r.language != "ja" && !r.names_other_sound()
+}
+
+pub fn Request.flow_way(r: Request) -> witness.speech.flow.Solver { flow_way_named(r, r.sound) }
+
+priv fn flow_way_named(r: Request, sound: str) -> witness.speech.flow.Solver {
+    let way = if r.is_small() {
+        match sound {
+            "turbo-quick" => witness.speech.flow.turbo_quick(),
+            "turbo-kept" => witness.speech.flow.turbo_kept(),
+            _ => witness.speech.flow.turbo(),
+        }
+    } else {
+        witness.speech.flow.way(sound) ?? witness.speech.flow.original()
+    }
+    way.pace = r.speaking_pace()
+    way
+}
+
+pub struct PackNames { pub t3: str, pub flow: str, pub vocoder: str }
+
+pub fn Request.packs(r: Request) -> PackNames {
+    let files = model_files(r.model)
+    PackNames {
+        t3: files.t3.clone(),
+        flow: r.flow_way().pack.clone(),
+        vocoder: match r.vocoder {
+            "v1" => "vocoder",
+            "v3" => "vocoder-v3",
+            _ => files.vocoder.clone(),
+        },
+    }
+}
+
+priv fn with_hardware(asked: Request) -> Request
+    needs { witness.os.Machine }
+    fails { witness.device.Error }
+{
+    let r = asked.clone()
+    if r.card.is_empty() { r.card = witness.device.choice.asked_card() }
+    if r.threads == 0 { r.threads = witness.cpu.asked_threads()? }
+    r
+}
+
+priv fn resolved(r: Request) -> Request needs { witness.os.Machine, std.sys.Fs, Report } {
+    let done = r.clone()
+    done.mode = resolved_mode(r)
+    done.always_in_parts = witness.os.Machine.env("WITNESS_WHOLE") == "0"
+    if done.sound.is_empty()
+        && !r.is_small()
+        && r.speaks()
+        && !done.mode.is_exact()
+        && !r.models.have_own_flow()
+    {
+        done.sound = witness.speech.flow.fast().name.clone()
+    }
+    if done.pace is .None && r.speaks() {
+        done.pace = .Some(witness.speech.text.pace.usual(done.mode.promises_original()))
+    }
+    done
+}
+
+priv fn resolved_mode(r: Request) -> witness.speech.mode.Mode needs { witness.os.Machine, Report } {
+    let is_english = r.language.is_empty() || witness.speech.mode.usually_fast(r.language)
+    let usual = witness.speech.mode.Mode {
+        way: if r.speaks() && is_english { .Fast } else { .Exact },
+    }
+    if r.asked_way is .Some(way) {
+        if way == .Fast && !is_english {
+            Report.tell(notice(witness.base.ENGLISH_ONLY, witness.speech.mode.ONLY_ENGLISH))
+            return usual
+        }
+        return witness.speech.mode.Mode { way: way, was_asked_for: true }
+    }
+    match witness.speech.mode.from_environment() {
+        .Some(exact) => witness.speech.mode.Mode {
+            way: if exact { .Exact } else { .Fast },
+            was_asked_for: true,
+        },
+        .None => usual,
+    }
+}
+
+priv fn seeds_fit(seed: Seed, lines: u64) -> () fails { Stop } {
+    if !seed.was_negative && lines > 0 && seed.value > std.u64.MAX - (lines - 1) {
+        fail usage(
+            "--seed ${seed.value} is too large for ${lines} sentences: each takes the next one"
+        )
+    }
+}
+
+priv fn provisos(r: Request) -> Vec<str> {
+    let out: Vec<str> = []
+    let only = witness.speech.mode.EXACT_FOR
+    if r.uses_own_voice() {
+        let is_voice_file = r.voice.ends_with(".pt") || r.voice.ends_with(".cbv")
+        let why = if is_voice_file && !r.converts() {
+            "With a voice file the speech is byte for byte Chatterbox's only if Chatterbox itself has made the file"
+        } else {
+            "With a voice from a recording the speech is as good, but not byte for byte Chatterbox's"
+        }
+        out.push("${only}the built-in voices. ${why}")
+    }
+    if r.converts() { return out }
+    if r.speaking_pace() != 1.0 {
+        out.push(
+            "${only}Chatterbox's own pace. At the pace ${r.speaking_pace()} the speech is not byte for byte Chatterbox's",
+        )
+    }
+    if r.language == "ja" {
+        out.push(
+            "${only}the other languages. Japanese is read with other rules than Chatterbox's, so many sentences are not byte for byte the same",
+        )
+    }
+    if r.names_other_sound() {
+        out.push(
+            "${only}the original's sound. With --sound ${r.sound} the speech is not byte for byte Chatterbox's",
+        )
+    }
+    out
+}

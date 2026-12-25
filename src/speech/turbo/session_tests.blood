@@ -1,0 +1,15 @@
+namespace witness.speech.turbo
+
+test "Turbo: fewer lines with little memory" {
+    let turbo = witness.speech.turbo.t3.TURBO
+    let texts: Vec<u64> = std.Vec.filled(24, 35)
+    let taken = 1589043200u64
+    let free: Vec<u64> = [1000000000, 1700000000, 2000000000, 2400000000, 4000000000, 8000000000]
+    let rows = [beside(turbo, texts, 16, false, taken, f) for f in free]
+    assert rows == [1, 1, 6, 10, 16, 16]
+    for i in 2..free.len() {
+        assert witness.speech.turbo.t3.workspace(turbo, 35, rows[i], false) <= free[i]
+    }
+    assert beside(turbo, [], 1, false, taken, 80000000000) == 1
+    assert beside(turbo, [35, 35], 2, false, taken, 80000000000) == 2
+}

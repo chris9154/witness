@@ -1,0 +1,179 @@
+namespace witness.speech.watermark
+
+const BAND: u64 = 128
+const BLOCK: u64 = 16
+const CHANNELS: u64 = 256
+const SMALL_LAYER: u64 = 20480
+priv const MARGIN: u64 = 3
+priv const FRAMES_AT_ONCE: u64 = 6
+priv const ONE_THREAD: u64 = 524288
+priv const LAYERS: u64 = 7
+
+fn rows_for(frames: u64) -> u64 {
+    (frames + FRAMES_AT_ONCE - 1) / FRAMES_AT_ONCE * FRAMES_AT_ONCE + 2 * MARGIN
+}
+
+@inline(always)
+fn place(channel: u64, frame: u64, rows: u64) -> u64 {
+    channel / BLOCK * rows * BLOCK + (frame + MARGIN) * BLOCK + channel % BLOCK
+}
+
+fn conv(x: [f32], w: [f32], bias: [f32], frames: u64, k: u64, slope: f32) -> Vec<f32>
+    needs { std.tasks.Tasks }
+{
+    let rows = rows_for(frames)
+    let inputs = x.len() / rows
+    let y = Vec.filled(bias.len() * rows, 0.0)
+    std.tasks.par_for_chunks_mut(mut y, rows * BLOCK) { g, mut out =>
+        for t in MARGIN..rows - MARGIN {
+            for c in 0..16 { out[t * 16 + c] = bias[g * 16 + c] }
+        }
+        let w = w[g * inputs * k * 16..(g + 1) * inputs * k * 16]
+        if inputs * frames <= SMALL_LAYER {
+            let one = frames * inputs * k * bias.len() < ONE_THREAD
+            let width = if one { bias.len() } else { bias.len() / 4 }
+            for t in 0..frames {
+                product(
+                    x,
+                    w,
+                    k,
+                    rows,
+                    t,
+                    frames / 8,
+                    g * 16 % width,
+                    width,
+                    mut out[(t + MARGIN) * BLOCK..(t + MARGIN + 1) * BLOCK],
+                )
+            }
+        } else if k == 1 && inputs == CHANNELS {
+            let half = Vec.filled(out.len(), 0.0f32)
+            sweep(x[0..rows * BAND], w[0..2048], rows, k, mut out)
+            sweep(x[rows * BAND..], w[2048..], rows, k, mut half)
+            for i in 0..out.len() { out[i] += half[i] }
+        } else {
+            sweep(x, w, rows, k, mut out)
+        }
+        for t in 0..rows * 2 {
+            let v = std.simd.f32x8.load_slice(out, t * 8)
+            let v = if t < (frames + MARGIN) * 2 {
+                pick(v > spl(0.0), v, v * spl(slope))
+            } else {
+                spl(0.0)
+            }
+            std.simd.f32x8.store_slice(v, mut out, t * 8)
+        }
+    }
+    y
+}
+
+fn sweep(x: [f32], w: [f32], rows: u64, k: u64, mut out: [f32]) {
+    for i in 0..w.len() / (k * 128) {
+        let from = i / 2 * rows * 16 + i % 2 * 8
+        let block = w[i * k * 128..(i + 1) * k * 128]
+        let t = MARGIN
+        while t < rows - MARGIN {
+            kernel(x[from + (t - k / 2) * 16..], block, mut out[t * 16..(t + FRAMES_AT_ONCE) * 16])
+            t += FRAMES_AT_ONCE
+        }
+    }
+}
+
+fn kernel(x: [f32], w: [f32], mut y: [f32]) {
+    let a = [spl(0.0); 12]
+    for i in 0..12 { a[i] = std.simd.f32x8.load_slice(y, i * 8) }
+    for i in 0..w.len() / 16 {
+        let u = std.simd.f32x8.load_slice(w, i * 16)
+        let v = std.simd.f32x8.load_slice(w, i * 16 + 8)
+        for t in 0..6 {
+            let s = spl(x[(i / 8 + t) * 16 + i % 8])
+            a[2 * t] = fma(s, u, a[2 * t])
+            a[2 * t + 1] = fma(s, v, a[2 * t + 1])
+        }
+    }
+    for i in 0..12 { std.simd.f32x8.store_slice(a[i], mut y, i * 8) }
+}
+
+fn product(
+    x: [f32],
+    w: [f32],
+    k: u64,
+    rows: u64,
+    t: u64,
+    tiles: u64,
+    first: u64,
+    width: u64,
+    mut y: [f32],
+) {
+    let split = [0.0f32; 16]
+    for i in 0..16 {
+        let c = (first + i) % width
+        let last = t / 8 + 1 == tiles
+        let half = if c / 12 * 12 + 12 > width {
+            t / 8 < tiles
+        } else if tiles < 2 {
+            false
+        } else if c % 12 < 6 {
+            t < 8 || last && tiles % 2 == 0
+        } else {
+            last && tiles % 2 == 1
+        }
+        if half { split[i] = 1.0 }
+    }
+    let n = w.len() / 16
+    let from = 0u64
+    while from < n {
+        let left = n - from
+        let to = from + if left >= 640 {
+            320
+        } else if left > 320 {
+            (left + 1) / 2
+        } else {
+            left
+        }
+        let all = [spl(0.0); 2]
+        let two = [spl(0.0); 4]
+        for j in from..to {
+            let c = j / k
+            let s = spl(x[c / 16 * rows * 16 + (t + MARGIN + j % k - k / 2) * 16 + c % 16])
+            for h in 0..2 {
+                let v = std.simd.f32x8.load_slice(w, ((c / 8 * k + j % k) * 8 + c % 8) * 16 + h * 8)
+                all[h] = fma(s, v, all[h])
+                two[j % 2 * 2 + h] = fma(s, v, two[j % 2 * 2 + h])
+            }
+        }
+        for h in 0..2 {
+            let sum = pick(
+                std.simd.f32x8.load_slice(split, h * 8) > spl(0.0), two[h] + two[2 + h], all[h]
+            )
+            std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(y, h * 8) + sum, mut y, h * 8)
+        }
+        from = to
+    }
+}
+
+fn encode(spec: [simd<f32, 8>], weights: [f32], frames: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let rows = rows_for(frames)
+    let h = Vec.filled(rows * BAND, 0.0f32)
+    for t in 0..frames {
+        for c in 0..BAND {
+            h[place(c, t, rows)] = std.simd.f32x8.lane(spec[t / LANES * SPECTRA + c], t % LANES)
+        }
+    }
+    let at = TABLES
+    for i in 0..LAYERS {
+        let inputs = h.len() / rows
+        let outputs = if i == LAYERS - 1 { BAND } else { CHANNELS }
+        let k = if i % (LAYERS - 1) == 0 { 1 } else { 7 }
+        let bias = at + inputs * k * outputs
+        h = conv(
+            h,
+            weights[at..bias],
+            weights[bias..bias + outputs],
+            frames,
+            k,
+            if i == LAYERS - 1 { 1.0 } else { 0.01 },
+        )
+        at = bias + outputs
+    }
+    h
+}

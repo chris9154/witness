@@ -1,0 +1,367 @@
+namespace witness.cpu
+
+pub fn again(
+    c: Cpu,
+    m: witness.device.Module,
+    s: Small,
+    input: [f32],
+    want: Vec<u32>,
+    rounds: u64,
+    each: |u64| -> (),
+) -> str
+    needs { witness.device.Processor }
+{
+    try {
+        for i in 0..rounds {
+            each(i)
+            if small_run(c, m, s, input, i % 2 == 0)? != want { return "round ${i}: other bytes" }
+        }
+        ""
+    } catch { witness.device.Error { msg, .. } => msg }
+}
+
+priv struct Small {
+    x: witness.device.DevPtr,
+    y: witness.device.DevPtr,
+    join: witness.device.DevPtr,
+    n: witness.device.DevPtr,
+    h: witness.device.DevPtr,
+    o: witness.device.DevPtr,
+    bytes: witness.device.DevPtr,
+    sets: [witness.device.DevPtr; 6],
+    w: witness.device.DevPtr,
+}
+
+pub fn small_launch(
+    c: Cpu,
+    m: witness.device.Module,
+    name: str,
+    x: u64,
+    y: u64,
+    z: u64,
+    ptrs: [witness.device.DevPtr],
+    more: [i32],
+    apart: bool,
+) -> ()
+    needs { witness.device.Processor }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.new()
+    for p in ptrs { a.ptr(p) }
+    for v in more { a.i32(v) }
+    c.launch(
+        c.function(m, name)?,
+        witness.device.Dim3 { x: x.to_u32(), y: y.to_u32(), z: z.to_u32() },
+        witness.device.Dim3.d1(32),
+        a.bytes(),
+    )?
+    if apart { c.finish() }
+}
+
+priv fn small_flow(c: Cpu, m: witness.device.Module, s: Small, apart: bool) -> ()
+    needs { witness.device.Processor }
+    fails { witness.device.Error }
+{
+    let (w, eps) = (s.w, 925353388i32)
+    for i in 0..2 {
+        let (from, to, stride) = if i == 0 {
+            (s.x, s.y, 256i32)
+        } else {
+            (s.y, s.join.add(32768), 512i32)
+        }
+        let (q, k, v) = (s.sets[3 * i], s.sets[3 * i + 1], s.sets[3 * i + 2])
+        small_launch(c, m, "norm256", 8, 1, 1, [s.n, from, w, w], [eps], apart)?
+        small_launch(c, m, "qkv", 96, 8, 1, [q, k, v, s.n, w], [4, 0], apart)?
+        small_launch(c, m, "attention16", 7, 8, 2, [s.o, q, k, v], [100, 4, 0], apart)?
+        small_launch(c, m, "linear_res", 16, 8, 1, [s.h, s.o, w, w, from], [512, 256], apart)?
+        small_launch(c, m, "norm256", 8, 1, 1, [s.n, s.h, w, w], [eps], apart)?
+        small_launch(c, m, "linear_gelu", 64, 8, 1, [s.bytes, s.n, w, w], [256], apart)?
+        small_launch(c, m, "linear_res", 16, 8, 1, [to, s.bytes, w, w, s.h], [1024, stride], apart)?
+    }
+    small_launch(
+        c,
+        m,
+        "conv3",
+        16,
+        8,
+        1,
+        [s.h, s.join.add(32768), w, w],
+        [256, 512, 256, 100, 4, 0, 0, 0],
+        apart,
+    )?
+    small_launch(c, m, "norm256_mish_add", 8, 1, 1, [s.n, s.h, w, w, w], [eps], apart)?
+    small_launch(
+        c, m, "conv3", 16, 8, 1, [s.h, s.n, w, w], [256, 256, 256, 100, 4, 0, 0, 0], apart
+    )?
+    small_launch(c, m, "norm256_mish", 8, 1, 1, [s.n, s.h, w, w], [eps], apart)?
+    small_launch(c, m, "conv1_res", 16, 8, 1, [s.y, s.x, w, w, s.n], [256, 100, 4], apart)?
+}
+
+priv const SMALL_INPUT: u64 = 65536
+
+priv fn small(c: Cpu) -> Small needs { witness.device.Processor } fails { witness.device.Error } {
+    let (big, half) = (8 * 512 * 128u64, 4 * SMALL_INPUT)
+    let s = Small {
+        x: c.arena.alloc(half)?,
+        y: c.arena.alloc(half)?,
+        join: c.arena.alloc(big)?,
+        n: c.arena.alloc(half)?,
+        h: c.arena.alloc(half)?,
+        o: c.arena.alloc(big)?,
+        bytes: c.arena.alloc(2 * big)?,
+        sets: [
+            c.arena.alloc(big)?,
+            c.arena.alloc(big)?,
+            c.arena.alloc(big)?,
+            c.arena.alloc(big)?,
+            c.arena.alloc(big)?,
+            c.arena.alloc(big)?,
+        ],
+        w: c.arena.alloc(3 * 512 * 256 * 4)?,
+    }
+    let w = [v * 0.02 for v in numbers(3 * 512 * 256, 5)]
+    c.upload_f32(s.w, w.view_of())
+    s
+}
+
+priv fn small_run(c: Cpu, m: witness.device.Module, s: Small, input: [f32], apart: bool) -> Vec<u32>
+    needs { witness.device.Processor }
+    fails { witness.device.Error }
+{
+    c.upload_f32(s.x, input)
+    small_flow(c, m, s, apart)?
+    let got: Vec<f32> = Vec.filled(input.len(), 0.0)
+    c.download_f32(mut got.items.slice_mut(0, got.len()), s.y)
+    [std.f32.to_bits(v) for v in got]
+}
+
+priv fn small_check(
+    c: Cpu,
+    m: witness.device.Module,
+    s: Small,
+    input: [f32],
+    want: Vec<u32>,
+    workers: u64,
+) -> str
+    needs { witness.device.Processor }
+    fails { witness.device.Error }
+{
+    for round in 0..12 {
+        if small_run(c, m, s, input, false)? != want {
+            return "${workers} threads, round ${round}: other bytes"
+        }
+    }
+    ""
+}
+
+priv fn sides_run(
+    c: Cpu,
+    m: witness.device.Module,
+    s: [Small; 2],
+    input: [Vec<f32>; 2],
+    shared: bool,
+) -> Vec<u32>
+    needs { witness.device.Processor }
+    fails { witness.device.Error }
+{
+    let two = s
+    if shared { two[1].h = s[0].h }
+    for i in 0..2 { c.upload_f32(s[i].x, input[i].view_of()) }
+    for i in 0..2 {
+        c.on_side(i)
+        small_flow(c, m, two[i], false)?
+    }
+    c.on_side(0)
+    let bits: Vec<u32> = []
+    for i in 0..2 {
+        let got: Vec<f32> = Vec.filled(input[i].len(), 0.0)
+        c.download_f32(mut got.items.slice_mut(0, got.len()), s[i].y)
+        for v in got { bits.push(std.f32.to_bits(v)) }
+    }
+    bits
+}
+
+priv fn sides_check(
+    c: Cpu,
+    m: witness.device.Module,
+    s: [Small; 2],
+    input: [Vec<f32>; 2],
+    want: Vec<u32>,
+) -> str
+    needs { witness.device.Processor }
+    fails { witness.device.Error }
+{
+    for round in 0..12 {
+        for shared in [false, true] {
+            if sides_run(c, m, s, input, shared)? != want {
+                return "round ${round}, ${shared}: other bytes"
+            }
+        }
+    }
+    ""
+}
+
+test "independent passes run side by side with the same bytes" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Processor, witness.os.Io, std.tasks.PoolTasks } {
+            let c = crowded()?
+            defer { let _ = c.end() }
+            let m = load_kernels("flow")?
+            let s = [small(c)?, small(c)?]
+            let input = [numbers(SMALL_INPUT, 6), numbers(SMALL_INPUT, 7)]
+            let want: Vec<u32> = []
+            for i in 0..2 {
+                for v in small_run(c, m, s[i], input[i].view_of(), true)? { want.push(v) }
+            }
+            let wrong = scope {
+                let crew = fork {
+                    std.tasks.parallel_for(c.worker_count(), { i => c.worker_loop(i) })
+                }
+                let r: str = try {
+                    sides_check(c, m, s, input, want)?
+                } catch {
+                    witness.device.Error { msg, .. } => msg,
+                }
+                c.stop_workers()
+                let _ = std.tasks.Task.join(move crew)
+                r
+            }
+            assert wrong == ""
+        }
+    }
+}
+
+priv fn kept_flow(c: Cpu, m: witness.device.Module, s: Small, input: [f32], apart: bool) -> Vec<u32>
+    needs { witness.device.Processor }
+    fails { witness.device.Error }
+{
+    let (w, eps) = (s.w, 925353388i32)
+    c.upload_f32(s.x, input)
+    for i in 0..2 {
+        let (from, to) = if i == 0 { (s.x, s.y) } else { (s.y, s.join) }
+        let (q, k, v) = (s.sets[3 * i], s.sets[3 * i + 1], s.sets[3 * i + 2])
+        small_launch(c, m, "recall", 16, 3, 1, [k, v, w.add(393216 * i)], [3, 7], apart)?
+        small_launch(c, m, "norm256", 4, 1, 1, [s.n, from, w, w], [eps], apart)?
+        small_launch(c, m, "qkv", 96, 4, 1, [q, k, v, s.n, w], [7, 3], apart)?
+        small_launch(c, m, "attention16", 13, 8, 1, [s.o, q, k, v], [196, 7, 3], apart)?
+        small_launch(c, m, "linear_res", 16, 4, 1, [s.h, s.o, w, w, from], [512, 256], apart)?
+        small_launch(c, m, "norm256", 4, 1, 1, [s.n, s.h, w, w], [eps], apart)?
+        small_launch(c, m, "linear_gelu", 64, 4, 1, [s.bytes, s.n, w, w], [256], apart)?
+        small_launch(c, m, "linear_res", 16, 4, 1, [to, s.bytes, w, w, s.h], [1024, 256], apart)?
+    }
+    let got: Vec<f32> = Vec.filled(4 * 8192, 0.0)
+    c.download_f32(mut got.items.slice_mut(0, 32768), s.join)
+    [std.f32.to_bits(v) for v in got]
+}
+
+priv fn kept_check(c: Cpu, m: witness.device.Module, s: Small, input: [f32], want: Vec<u32>) -> str
+    needs { witness.device.Processor }
+    fails { witness.device.Error }
+{
+    for round in 0..12 {
+        if kept_flow(c, m, s, input, false)? != want { return "round ${round}: other bytes" }
+    }
+    ""
+}
+
+test "a kept voice's keys and values join the list" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Processor, witness.os.Io, std.tasks.PoolTasks } {
+            let c = crowded()?
+            defer { let _ = c.end() }
+            let m = load_kernels("flow")?
+            let s = small(c)?
+            let input = numbers(SMALL_INPUT, 6)
+            let want = kept_flow(c, m, s, input.view_of(), true)?
+            let wrong = scope {
+                let crew = fork {
+                    std.tasks.parallel_for(c.worker_count(), { i => c.worker_loop(i) })
+                }
+                let r: str = try {
+                    kept_check(c, m, s, input.view_of(), want)?
+                } catch {
+                    witness.device.Error { msg, .. } => msg,
+                }
+                c.stop_workers()
+                let _ = std.tasks.Task.join(move crew)
+                r
+            }
+            assert wrong == ""
+        }
+    }
+}
+
+test "the flow's quick kernels differ in the last bits only" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Processor, witness.os.Io, std.tasks.PoolTasks } {
+            let c = open(witness.device.hold()?, 67108864, 0)?
+            defer { let _ = c.end() }
+            let m = load_kernels("flow")?
+            let s = small(c)?
+            let input = numbers(SMALL_INPUT, 6)
+            let exact = small_run(c, m, s, input.view_of(), true)?
+            let close = small_run(c, quick(m), s, input.view_of(), true)?
+            let (exact_mish, quick_mish) =
+                (c.function(m, "norm256_mish")?, c.function(quick(m), "norm256_mish")?)
+            assert quick_mish.raw != exact_mish.raw
+            let (most, far) = (0.0f32, 0.0f32)
+            for i in 0..exact.len() {
+                let (a, b) = (std.f32.from_bits(exact[i]), std.f32.from_bits(close[i]))
+                most = std.f32.max(most, std.f32.abs(a))
+                if a != b {
+                    far = if std.f32.abs(a - b) >= 0.0 {
+                        std.f32.max(far, std.f32.abs(a - b))
+                    } else {
+                        std.f32.INFINITY
+                    }
+                }
+            }
+            assert far < 0.00001 * most
+        }
+    }
+}
+
+test "joined launches give the bytes of single ones" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Processor, witness.os.Io, std.tasks.PoolTasks } {
+            let c = crowded()?
+            defer { let _ = c.end() }
+            let m = load_kernels("flow")?
+            let s = small(c)?
+            let input = numbers(SMALL_INPUT, 6)
+            let want = small_run(c, m, s, input.view_of(), true)?
+            let first = ""
+            for workers in some_of(c) {
+                if first != "" { continue }
+                let c = crowded()?
+                defer { let _ = c.end() }
+                let s = small(c)?
+                first = scope {
+                    let crew = fork { std.tasks.parallel_for(workers, { i => c.worker_loop(i) }) }
+                    let r: str = try {
+                        small_check(c, m, s, input.view_of(), want, workers)?
+                    } catch {
+                        witness.device.Error { msg, .. } => msg,
+                    }
+                    c.stop_workers()
+                    let _ = std.tasks.Task.join(move crew)
+                    r
+                }
+            }
+            assert first == ""
+        }
+    }
+}
+
+test "tiles that reach into others are not apart" {
+    for (at, wide, other, other_wide, apart) in [
+        (0u64, 128u64, 0u64, 128u64, true),
+        (64, 64, 0, 128, true),
+        (0, 128, 64, 128, false),
+        (64, 128, 0, 128, false),
+    ] {
+        let a = witness.cpu.launch_list.Touch { at: at, pitch: 128, bytes: wide }
+        let b = witness.cpu.launch_list.Touch { at: other, pitch: 128, bytes: other_wide }
+        assert witness.cpu.launch_list.aligned(a, b) == apart
+    }
+}

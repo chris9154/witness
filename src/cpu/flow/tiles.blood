@@ -1,0 +1,24 @@
+namespace witness.cpu.flow
+
+pub fn tile(j: witness.cpu.kernels.Job, tile: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    match KERNELS[j.kernel].1 {
+        .LinearRes | .LinearGelu | .LinearAct | .Qkv | .QkvBias => {
+            for part in 0..(j.x + PANELS_IN_A_UNIT - 1) / PANELS_IN_A_UNIT {
+                run(j, part * j.y + tile, room)
+            }
+        },
+        .Attention | .RelativeAttention => {
+            for h in 0..HEADS_OF_A_HALF { head(j, tile, h, room) }
+        },
+        _ => run(j, tile, room),
+    }
+}
+
+pub fn head(j: witness.cpu.kernels.Job, tile: u64, head: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let half = queried_tiles(j, witness.cpu.raw.words(j.args))
+    run(j, (tile / half * HEADS_OF_A_HALF + head) * half + tile % half, room)
+}

@@ -1,0 +1,131 @@
+namespace metal_standin
+
+const NOBODY: u64 = 0
+const SAME: u64 = 1
+const COMMIT: u64 = 2
+const ARCHITECTURE: u64 = 3
+const NAME_OF: u64 = 4
+const WORKING_SET: u64 = 5
+const LARGEST: u64 = 6
+const ALLOCATED: u64 = 7
+const NEW_OTHER: u64 = 8
+const NEW_BUFFER: u64 = 9
+const NEW_AROUND: u64 = 10
+const NEW_LIBRARY: u64 = 11
+const NEW_PIPELINE: u64 = 12
+const HOW_MANY: u64 = 13
+const ONE_OF: u64 = 14
+const WHERE: u64 = 15
+const NEW_FUNCTION: u64 = 16
+const WIDTH: u64 = 17
+const THREADS: u64 = 18
+const UTF8: u64 = 19
+const NEW: u64 = 20
+const STRING: u64 = 21
+const NEW_COMMANDS: u64 = 22
+const NEW_ENCODER: u64 = 23
+const STATUS: u64 = 24
+const WAIT: u64 = 25
+const START_TIME: u64 = 26
+const END_TIME: u64 = 27
+const ERROR: u64 = 28
+const SET_KERNEL: u64 = 29
+const SET_BYTES: u64 = 30
+const LAUNCH: u64 = 31
+const FILL: u64 = 32
+const RESIDENCY: u64 = 33
+const SET_BUFFER: u64 = 34
+const SET_LABEL: u64 = 35
+const LABEL: u64 = 36
+const PUT: u64 = 37
+const LOOK_UP: u64 = 38
+
+fn code_of(name: str) -> u64 {
+    match name {
+        "retain"
+            | "release"
+            | "endEncoding"
+            | "useResource:usage:"
+            | "addAllocation:"
+            | "addObject:"
+            | "addResidencySet:"
+            | "setThreadgroupMemoryLength:atIndex:"
+            | "setUrl:"
+            | "setComputeFunction:"
+            | "setBinaryArchives:" =>
+            SAME,
+        "requestResidency" => RESIDENCY,
+        "commit" => COMMIT,
+        "architecture" => ARCHITECTURE,
+        "name" => NAME_OF,
+        "recommendedMaxWorkingSetSize" => WORKING_SET,
+        "maxBufferLength" => LARGEST,
+        "currentAllocatedSize" => ALLOCATED,
+        "newCommandQueue" | "newResidencySetWithDescriptor:error:" => NEW_OTHER,
+        "newBufferWithLength:options:" => NEW_BUFFER,
+        "newBufferWithBytesNoCopy:length:options:deallocator:" => NEW_AROUND,
+        "newLibraryWithData:error:" => NEW_LIBRARY,
+        "newComputePipelineStateWithFunction:error:" => NEW_PIPELINE,
+        "count" => HOW_MANY,
+        "objectAtIndex:" => ONE_OF,
+        "contents" | "gpuAddress" => WHERE,
+        "newFunctionWithName:" => NEW_FUNCTION,
+        "threadExecutionWidth" => WIDTH,
+        "maxTotalThreadsPerThreadgroup" => THREADS,
+        "UTF8String" => UTF8,
+        "new" => NEW,
+        "stringWithUTF8String:" => STRING,
+        "commandBufferWithUnretainedReferences" => NEW_COMMANDS,
+        "computeCommandEncoder" | "blitCommandEncoder" => NEW_ENCODER,
+        "status" => STATUS,
+        "waitUntilCompleted" => WAIT,
+        "GPUStartTime" => START_TIME,
+        "GPUEndTime" => END_TIME,
+        "error" => ERROR,
+        "setComputePipelineState:" => SET_KERNEL,
+        "setBytes:length:atIndex:" => SET_BYTES,
+        "setBuffer:offset:atIndex:" => SET_BUFFER,
+        "setLabel:" => SET_LABEL,
+        "label" => LABEL,
+        "setObject:forKey:" => PUT,
+        "objectForKey:" => LOOK_UP,
+        "dispatchThreadgroups:threadsPerThreadgroup:" => LAUNCH,
+        "fillBuffer:range:value:" => FILL,
+        _ => NOBODY,
+    }
+}
+
+const MOST_NAMES: u64 = 256
+
+fn selector(name: u64) -> u64 needs { Host } {
+    if get(SELECTORS) == 0 { set(SELECTORS, room(8 * MOST_NAMES)) }
+    let n = get(SELECTORS_COUNT)
+    for i in 0..n {
+        let s = r64(get(SELECTORS) + 8 * i)
+        if Sys.strcmp(s + 8, name) == 0 { return s }
+    }
+    if n == MOST_NAMES {
+        unknown("more than ${MOST_NAMES} selectors")
+        return 0
+    }
+    let bytes = Sys.strlen(name).to_u64() + 1
+    let s = room(8 + bytes)
+    w64(s, code_of(text_at(name)))
+    let _ = Sys.copy(s + 8, name, size(bytes))
+    w64(get(SELECTORS) + 8 * n, s)
+    set(SELECTORS_COUNT, n + 1)
+    s
+}
+
+@export("sel_registerName")
+pub fn c_selector(name: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Sys } {
+            let at = Sys.state() + 8 * LOCK
+            if std.os.target() is .MacOs { Sys.lock(at) }
+            let s = selector(name)
+            if std.os.target() is .MacOs { Sys.unlock(at) }
+            s
+        }
+    }
+}

@@ -1,0 +1,111 @@
+namespace witness.kernels
+
+struct TokenRows {
+    weights: Ptr,
+    spots: Ptr,
+    blocks: V,
+    pad: V,
+    whole: V,
+    turn: V,
+    shift: V,
+    halves: Vec<V>,
+    starts: Vec<V>,
+}
+
+fn token_rows(
+    mut k: Kernel,
+    weights: Ptr,
+    spots: Ptr,
+    blocks: V,
+    whole: V,
+    turn: V,
+    tokens: i32,
+) -> TokenRows {
+    let pad = k.times(blocks, 32)
+    let shift = k.pick(whole, k.i(0), k.mul(k.times(turn, tokens / 2), pad))
+    TokenRows {
+        weights: weights,
+        spots: spots,
+        blocks: blocks,
+        pad: pad,
+        whole: whole,
+        turn: turn,
+        shift: shift,
+        halves: [k.either(whole, k.eq(turn, k.i(h))) for h in 0i32..2],
+        starts: [k.sub(k.times(pad, t), shift) for t in 0..tokens],
+    }
+}
+
+fn row_is_here(mut k: Kernel, r: TokenRows, token: V) -> V {
+    let half = r.starts.len().to_i32() / 2
+    k.either(r.whole, k.eq(k.div(token, k.i(half)), r.turn))
+}
+
+fn row_start(mut k: Kernel, r: TokenRows, token: V) -> V { k.sub(k.mul(token, r.pad), r.shift) }
+
+fn each_weight(mut k: Kernel, r: TokenRows, body: (mut Kernel, u64, V) -> ()) -> () {
+    let (lane, half) = (k.lane(), r.starts.len() / 2)
+    k.loop_to(k.team(), r.blocks, 8) { k, block =>
+        let position = k.add(k.times(block, 32), lane)
+        for h in 0..2 {
+            k.when(r.halves[h]) { k =>
+                for t in half * h..half * h + half {
+                    let at = k.add(r.starts[t], position)
+                    body(mut k, t, at)
+                }
+            }
+        }
+    }
+    k.wait()
+}
+
+fn change_weights(mut k: Kernel, r: TokenRows, change: (mut Kernel, u64, V) -> V) -> () {
+    each_weight(mut k, r) { k, t, at =>
+        let weight = k.at(r.weights, at)
+        k.put(r.weights, at, change(mut k, t, weight))
+    }
+}
+
+fn highest_of_tokens(mut k: Kernel, tops: Vec<Var>, spots: Ptr) -> Vec<V> {
+    let n = tops.len().to_i32()
+    let mine = [k.max32(k.get(t)) for t in tops]
+    k.when(k.eq(k.lane(), k.i(0))) { k =>
+        for t in 0..n { k.put(spots, k.plus(k.times(k.team(), n), t), mine[t.to_u64()]) }
+    }
+    k.wait()
+    let highest: Vec<V> = []
+    for t in 0..n {
+        let v = k.at(spots, k.i(t))
+        for team in 1i32..8 { v = k.max(v, k.at(spots, k.i(team * n + t))) }
+        highest.push(v)
+    }
+    highest
+}
+
+fn sums_of_tokens(mut k: Kernel, r: TokenRows) -> Vec<V> {
+    let (team, lane) = (k.team(), k.lane())
+    let tokens = r.starts.len().to_i32()
+    let tokens_of_team = tokens / 8
+    for e in 0..tokens_of_team {
+        let token = k.plus(k.times(team, tokens_of_team), e)
+        let start = row_start(mut k, r, token)
+        let sum = k.var(k.f(0.0))
+        let here = row_is_here(mut k, r, token)
+        k.loop_to(k.i(0), k.pick(here, r.blocks, k.i(0)), 1) { k, block =>
+            let at = k.add(start, k.add(k.times(block, 32), lane))
+            k.set(sum, k.add(k.get(sum), k.at(r.weights, at)))
+        }
+        let all = k.sum32(k.get(sum))
+        k.when(k.eq(lane, k.i(0))) { k => k.put(r.spots, token, all) }
+    }
+    k.wait()
+    [k.at(r.spots, k.i(t)) for t in 0..tokens]
+}
+
+fn softmax_of_tokens(mut k: Kernel, r: TokenRows, tops: Vec<Var>) -> () {
+    let highest = highest_of_tokens(mut k, tops, r.spots)
+    change_weights(mut k, r) { k, t, score => k.exp(k.sub(score, highest[t])) }
+    let sums = sums_of_tokens(mut k, r)
+    let inverses = [k.inverse(sum) for sum in sums]
+    change_weights(mut k, r) { k, t, weight => k.div_by(weight, sums[t], inverses[t]) }
+}

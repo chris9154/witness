@@ -1,0 +1,207 @@
+namespace witness.cpu.t3
+
+priv fn noise(n: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let x = (seed * 2654435761 + 1) % 2147483648
+    for i in 0..n {
+        x = (x * 1103515245 + 12345) % 2147483648
+        out.push((x >> 16u32 & 255).to_u8())
+    }
+    out
+}
+
+priv fn signed_of(x: u8) -> i32 {
+    let v = x.to_i32()
+    if v > 127 { v - 256 } else { v }
+}
+
+priv fn told(w: [u8], x: [i32], out: u64, bits: u64) -> f32 {
+    let size = 64 + bits * 256
+    let sum = 0.0f32
+    for g in 0..x.len() / 32 {
+        let line = w[256 + g * size..256 + (g + 1) * size]
+        let whole = 0i32
+        for i in 0..32 {
+            let vector = i / if bits == 8 { 4 } else { 8 }
+            let b = line[64 + (out / 8 * bits + vector) * 32 + out % 8 * 4 + i % 4]
+            let half = (if i % 8 < 4 { b & 15 } else { b >> 4 }).to_i32()
+            let code = if bits == 8 {
+                signed_of(b)
+            } else if bits == 4 {
+                if half > 7 { half - 16 } else { half }
+            } else {
+                let fifth = line[64 + (out / 8 * bits + 4) * 32 + out % 8 * 4 + i % 4]
+                half + ((fifth >> (i / 4).to_u8()) & 1).to_i32() * 16 - 16
+            }
+            whole = whole + code * x[g * 32 + i]
+        }
+        sum = std.f32.fma(whole.to_f32(), signed_of(line[out]).to_f32(), sum)
+    }
+    sum
+}
+
+priv fn read_by_all(j: witness.cpu.kernels.Job, units: u64, base: u64, bytes: u64) -> Vec<u8>
+    needs { std.Unsafe, witness.cpu.raw.Raw }
+{
+    let times: Vec<u8> = Vec.filled(bytes / 64, 0)
+    for unit in 0..units {
+        let k = 0u64
+        loop {
+            let p = piece_of(j, unit, k)
+            if p.rows == 0 { break }
+            for r in 0..p.rows {
+                let from = p.at + r * p.apart
+                assert from >= base && from + p.bytes <= base + bytes && from % 64 == 0
+                for i in 0..(p.bytes + 63) / 64 {
+                    let at = (from - base) / 64 + i
+                    times[at] = times[at] + 1
+                }
+            }
+            k = k + 1
+        }
+    }
+    times
+}
+
+priv const PLANS: [[u64; 14]; 3] = [[4; 14], [8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4], [
+    4, 8, 5, 8, 4, 5, 8, 5, 4, 8, 4, 8, 4, 5,
+]]
+
+test "resuming a draft embeds its last token and clears the stop" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            assert witness.cpu.x86.ready()
+            let (token, step) = (5u64, 3u64)
+            for size in [4u64, 2] {
+                let (emb, pos) = (Vec.filled(16 * DIM * 4, 0u8), Vec.filled(16 * DIM * 4, 0u8))
+                defer witness.cpu.raw.keep_bytes(pos.view_of())
+                defer witness.cpu.raw.keep_bytes(emb.view_of())
+                let want: Vec<f32> = Vec.filled(DIM, 0.0)
+                for i in 0..16 * DIM {
+                    for t in 0..2 {
+                        let bits = (15360 + (i * (7 + 4 * t) + t) % 1024).to_u16()
+                        let v = std.f16.from_bits(bits).to_f32()
+                        let all = if size == 4 { v.to_bits() } else { bits.to_u32() }
+                        for b in 0..size {
+                            let byte = (all >> (8 * b).to_u32() & 255).to_u8()
+                            if t == 0 { emb[i * size + b] = byte } else { pos[i * size + b] = byte }
+                        }
+                        if i / DIM == if t == 0 { token } else { step } {
+                            want[i % DIM] = want[i % DIM] + v
+                        }
+                    }
+                }
+                let x: Vec<f32> = Vec.filled(2 * DIM, 0.0)
+                defer witness.cpu.raw.keep(x.view_of())
+                let room: Vec<f32> = Vec.filled(witness.cpu.kernels.ROOM_BYTES / 4, 0.0)
+                defer witness.cpu.raw.keep(room.view_of())
+                let tokens: Vec<f32> = Vec.filled(8, 0.0)
+                defer witness.cpu.raw.keep(tokens.view_of())
+                tokens[step - 1] = std.f32.from_bits(token.to_u32())
+                let state: Vec<f32> = Vec.filled(128, 7.0)
+                defer witness.cpu.raw.keep(state.view_of())
+                let args = witness.cpu.testing.arguments((ARG_STEP + 2) * 4)
+                defer witness.cpu.raw.keep_bytes(args.view_of())
+                for (at, v) in [
+                    (2u64, witness.cpu.raw.address_of_bytes(emb.view_of())),
+                    (4, witness.cpu.raw.address_of_bytes(pos.view_of())),
+                    (8, witness.cpu.raw.address_of(x.view_of())),
+                    (20, witness.cpu.raw.address_of(tokens.view_of())),
+                    (22, witness.cpu.raw.address_of(state.view_of())),
+                ] {
+                    witness.cpu.testing.write_address(mut args, at * 4, v)
+                }
+                witness.cpu.testing.write_number(mut args, ARG_STEP * 4, step.to_u32())
+                args.append_move(Vec.filled(64, 0))
+                let kernel = number_of(FIRST_DRAFT_KERNEL, "draft_resume")
+                witness.cpu.kernels.run(
+                    witness.cpu.kernels.Job {
+                        kernel: kernel,
+                        x: 1,
+                        y: size,
+                        z: 1,
+                        threads: 1,
+                        args: witness.cpu.raw.address_of_bytes(args.view_of()),
+                    },
+                    0,
+                    witness.cpu.raw.address_of(room.view_of()),
+                )
+                let wrong = 0u64
+                for i in 0..2 * DIM {
+                    if x[i] != want[i % DIM] { wrong = wrong + 1 }
+                }
+                assert wrong == 0
+                    && state[NEXT_STEP_AT / 4].to_bits() == step.to_u32()
+                    && state[STOPPED_AT / 4].to_bits() == 0
+            }
+        }
+    }
+}
+
+test "a stopped step does nothing and a running one does" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            assert witness.cpu.x86.ready()
+            let room: Vec<f32> = Vec.filled(witness.cpu.kernels.ROOM_BYTES / 4, 0.0)
+            defer witness.cpu.raw.keep(room.view_of())
+            let logits = [(i % 101).to_f32() * 0.0625 for i in 0..VOCAB]
+            defer witness.cpu.raw.keep(logits.view_of())
+            for module in [FIRST_HALF_KERNEL, FIRST_FULL_KERNEL, FIRST_DRAFT_KERNEL] {
+                for stop in [0u32, 1, 2] {
+                    let ranked: Vec<f32> = Vec.filled(2 * VOCAB, -1.0)
+                    defer witness.cpu.raw.keep(ranked.view_of())
+                    let state: Vec<f32> = Vec.filled(128, 0.0)
+                    defer witness.cpu.raw.keep(state.view_of())
+                    state[STOPPED_AT / 4] = std.f32.from_bits(stop)
+                    let args = witness.cpu.testing.arguments(0)
+                    defer witness.cpu.raw.keep_bytes(args.view_of())
+                    for (at, v) in [
+                        (ARG_LOGITS, witness.cpu.raw.address_of(logits.view_of())),
+                        (ARG_STATE, witness.cpu.raw.address_of(state.view_of())),
+                        (ARG_RANKED, witness.cpu.raw.address_of(ranked.view_of())),
+                    ] {
+                        witness.cpu.testing.write_address(mut args, at * 4, v)
+                    }
+                    let names = if stop == 0 {
+                        ["rank"].to_vec()
+                    } else {
+                        [
+                            "attend", "project", "expand", "contract", "head", "sample", "rank"
+                        ].to_vec()
+                    }
+                    for name in names {
+                        witness.cpu.kernels.run(
+                            witness.cpu.kernels.Job {
+                                kernel: number_of(module, name),
+                                x: 1,
+                                y: 4,
+                                z: 1,
+                                threads: 1,
+                                args: witness.cpu.raw.address_of_bytes(args.view_of()),
+                            },
+                            0,
+                            witness.cpu.raw.address_of(room.view_of()),
+                        )
+                    }
+                    let kept = 0u64
+                    for v in ranked {
+                        if v == -1.0 { kept = kept + 1 }
+                    }
+                    assert kept == if stop == 0 { 0 } else { 2 * VOCAB }
+                }
+            }
+        }
+    }
+}

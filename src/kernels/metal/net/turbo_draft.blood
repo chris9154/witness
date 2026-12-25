@@ -1,0 +1,502 @@
+namespace witness.kernels
+
+fn mac_turbo_draft(name: str, can: Can, s: TurboSize) -> Option<Program> {
+    match name {
+        "draft_attend" => .Some(mac_far_attend(can, name, s)),
+        "draft_out" => .Some(mac_far_add(can, name, s, s.dim, s.cut_out(), 7 * s.dim)),
+        "draft_down" => .Some(mac_far_add(can, name, s, 4 * s.dim, s.cut_down(), 12 * s.dim)),
+        "draft_up" => .Some(mac_far_up(can, name, s)),
+        "draft_head" => .Some(mac_far_head(can, name, s)),
+        _ => .None,
+    }
+}
+
+struct MacLines { tokens: Vec<V>, there: Vec<V> }
+
+priv fn mac_far_one(mut k: Kernel, live: Ptr) -> V {
+    let places = k.at(live, k.i(1))
+    let left = mac_drop_lowest(mut k, places)
+    k.both(k.ne(places, k.i(0)), k.eq(left, k.i(0)))
+}
+
+priv fn mac_far_lines(mut k: Kernel, live: Ptr, count: i32) -> MacLines {
+    let places = k.at(live, k.i(1))
+    if count == 1 {
+        let some = k.pick(k.eq(places, k.i(0)), k.i(1), places)
+        return MacLines { tokens: [mac_lowest(mut k, some)], there: [k.ne(places, k.i(0))] }
+    }
+    MacLines {
+        tokens: [k.i(t) for t in 0i32..4],
+        there: [k.ne(k.and(places, k.i(b)), k.i(0)) for b in [1i32, 2, 4, 8]],
+    }
+}
+
+priv fn mac_far_norm(
+    mut k: Kernel,
+    s: TurboSize,
+    x: Ptr,
+    weight: Ptr,
+    to: Ptr,
+    spots: Ptr,
+    lines: MacLines,
+) -> () {
+    let (me, zero, team) = (k.me(), k.f(0.0), k.team())
+    let there = k.lt(me, k.i(s.units()))
+    let at = k.pick(there, k.times(me, 4), k.i(0))
+    let count = lines.tokens.len()
+    let v = [k.at_many(k.skip(x, k.times(lines.tokens[t], s.dim)), at, 4) for t in 0..count]
+    let sums: Vec<V> = []
+    for t in 0..count {
+        let (one, two) = (zero, zero)
+        for j in 0u32..4 {
+            let e = k.part(v[t], j)
+            one = k.add(one, e)
+            two = k.fma(e, e, two)
+        }
+        let (a, b) = (k.pick(there, one, zero), k.pick(there, two, zero))
+        sums.push(k.sum32(a))
+        sums.push(k.sum32(b))
+    }
+    k.when(k.eq(k.lane(), k.i(0))) { k =>
+        for i in 0..2 * count { k.put(spots, k.plus(k.times(team, 8), i.to_i32()), sums[i]) }
+    }
+    k.wait()
+    let by = k.f(1.0 / s.dim.to_f32())
+    let w = k.at_many(weight, at, 4)
+    let c = k.at_many(k.skip(weight, k.i(s.dim)), at, 4)
+    let out: Vec<V> = []
+    for t in 0..count {
+        let (one, two) = (
+            mac_far_eight(mut k, spots, 2 * t.to_i32()),
+            mac_far_eight(mut k, spots, 2 * t.to_i32() + 1),
+        )
+        let mean = k.mul(one, by)
+        let var = k.max(k.sub(k.mul(two, by), k.mul(mean, mean)), zero)
+        let r = k.rsqrt(k.add(var, k.f(0.00001)))
+        let y = [
+            k.fma(k.part(w, j), k.mul(r, k.sub(k.part(v[t], j), mean)), k.part(c, j))
+            for j in 0u32..4
+        ]
+        out.push(k.vec(y))
+    }
+    k.when(there) { k =>
+        for t in 0..count { k.put(to, k.plus(at, t.to_i32() * s.dim), out[t]) }
+    }
+    k.wait()
+}
+
+priv fn mac_far_eight(mut k: Kernel, p: Ptr, first: i32) -> V {
+    let sum = k.at(p, k.i(first))
+    for i in 1i32..8 {
+        let v = k.at(p, k.i(first + 8 * i))
+        sum = k.add(sum, v)
+    }
+    sum
+}
+
+priv fn mac_far_part(
+    mut k: Kernel,
+    rows: Vec<Ptr>,
+    w: Ptr,
+    inputs: i32,
+    strip: V,
+    strips: i32,
+    share: V,
+    shares: i32,
+) -> Vec<Vec<V>> {
+    let (l, zero, blocks) = (k.lane(), k.f(0.0), inputs / 64)
+    let l3 = k.times(l, 3)
+    let mine = k.skip(w, k.times(strip, blocks * TURBO_CUT))
+    let sums = [[k.var(zero) for _ in rows] for _ in 0..strips]
+    let (from, to) = (
+        k.shr(k.times(share, blocks), mac_far_log(mut k, shares)),
+        k.shr(k.times(k.plus(share, 1), blocks), mac_far_log(mut k, shares)),
+    )
+    k.loop_to(from, to, 1) { k, b =>
+        let here = k.times(b, TURBO_CUT)
+        let first = k.add(k.times(b, 64), l)
+        let triples = [
+            [
+                k.at_many(
+                    k.skip(mine, k.i(n * blocks * TURBO_CUT)), k.add(k.plus(here, t * 96), l3), 3
+                )
+                for t in 0i32..8
+            ]
+            for n in 0..strips
+        ]
+        let scale = [
+            k.at(
+                k.seen_as(k.skip(mine, k.i(n * blocks * TURBO_CUT)), F32),
+                k.add(k.plus(here, 768), l),
+            )
+            for n in 0..strips
+        ]
+        let y = [[k.at(p, k.plus(first, m * 32)) for p in rows] for m in 0i32..2]
+        let part = [[k.var(zero) for _ in rows] for _ in 0..strips]
+        for j in 0u32..64 {
+            let in = [k.from32(y[(j / 32).to_u64()][t], j % 32) for t in 0..rows.len()]
+            for n in 0..strips.to_u64() {
+                let weight = t3_number(mut k, triples[n][(j / 8).to_u64()], j % 8)
+                for t in 0..rows.len() {
+                    k.set(part[n][t], k.fma(weight, in[t], k.get(part[n][t])))
+                }
+            }
+        }
+        for n in 0..strips.to_u64() {
+            for t in 0..rows.len() {
+                k.set(sums[n][t], k.fma(k.get(part[n][t]), scale[n], k.get(sums[n][t])))
+            }
+        }
+    }
+    [[k.get(v) for v in of] for of in sums]
+}
+
+priv fn mac_far_log(mut k: Kernel, shares: i32) -> V {
+    k.i(match shares {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        _ => 3,
+    })
+}
+
+priv fn mac_far_add(
+    can: Can,
+    name: str,
+    s: TurboSize,
+    inputs: i32,
+    matrix: i32,
+    bias: i32,
+) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (layer, from) = (k.table(F32), k.table(F32))
+    let x = k.arg(F32)
+    let (live, small) = (k.table(I32), k.table(U32))
+    k.turbo_leave_unless(live)
+    let pool = k.shared(F32, 1024)
+    let (team, l) = (k.team(), k.lane())
+    let (strip, share) = (k.add(k.times(k.group_y(), 2), k.shr(team, k.i(2))), k.and(team, k.i(3)))
+    let one = mac_far_one(mut k, live)
+    let o = k.add(k.times(strip, 32), l)
+    let c = k.at(k.skip(layer, k.i(bias)), o)
+    let w = k.skip(small, k.i(matrix))
+    for count in [1i32, 4] {
+        k.when(if count == 1 { one } else { k.isnt(one) }) { k =>
+            let lines = mac_far_lines(mut k, live, count)
+            let rows = [k.skip(from, k.times(t, inputs)) for t in lines.tokens]
+            let a = mac_far_part(mut k, rows, w, inputs, strip, 1, share, 4)
+            for t in 0..lines.tokens.len() {
+                k.put(pool, k.add(k.times(team, 128), k.plus(l, 32 * t.to_i32())), a[0][t])
+            }
+            k.wait()
+            for t in 0..lines.tokens.len() {
+                k.when(k.both(lines.there[t], k.eq(share, k.i(t.to_i32())))) { k =>
+                    let first = k.add(k.times(k.and(team, k.i(4)), 128), k.plus(l, 32 * t.to_i32()))
+                    let sum = k.add(
+                        k.add(k.at(pool, first), k.at(pool, k.plus(first, 128))),
+                        k.add(k.at(pool, k.plus(first, 256)), k.at(pool, k.plus(first, 384))),
+                    )
+                    let to = k.add(k.times(lines.tokens[t], s.dim), o)
+                    k.put(x, to, k.add(k.add(sum, c), k.at(x, to)))
+                }
+            }
+        }
+    }
+    k.done()
+}
+
+priv fn mac_far_up(can: Can, name: str, s: TurboSize) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (layer, x) = (k.table(F32), k.table(F32))
+    let hidden = k.arg(F32)
+    let (live, small) = (k.table(I32), k.table(U32))
+    k.turbo_leave_unless(live)
+    let strip = k.add(k.times(k.group_y(), 4), k.shr(k.team(), k.i(1)))
+    mac_far_wide(
+        mut k,
+        s,
+        x,
+        k.skip(layer, k.i(2 * s.dim)),
+        k.skip(small, k.i(s.cut_up())),
+        k.skip(layer, k.i(8 * s.dim)),
+        hidden,
+        4 * s.dim,
+        strip,
+        live,
+        true,
+    )
+    k.done()
+}
+
+priv fn mac_far_head(can: Can, name: str, s: TurboSize) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (tail, x) = (k.table(F32), k.table(F32))
+    let z = k.arg(F32)
+    let (live, small) = (k.table(I32), k.table(U32))
+    k.turbo_leave_unless(live)
+    let strip = k.min(
+        k.add(k.times(k.group_y(), 4), k.shr(k.team(), k.i(1))), k.i(TURBO_STRIPS - 1)
+    )
+    mac_far_wide(
+        mut k,
+        s,
+        x,
+        tail,
+        small,
+        k.skip(tail, k.i(2 * s.dim)),
+        z,
+        32 * TURBO_STRIPS,
+        strip,
+        live,
+        false,
+    )
+    k.done()
+}
+
+priv fn mac_far_wide(
+    mut k: Kernel,
+    s: TurboSize,
+    x: Ptr,
+    norm: Ptr,
+    w: Ptr,
+    bias: Ptr,
+    to: Ptr,
+    wide: i32,
+    strip: V,
+    live: Ptr,
+    bent: bool,
+) -> () {
+    let (given, pool, spots) =
+        (k.shared(F32, (4 * s.dim).to_u32()), k.shared(F32, 1024), k.shared(F32, 64))
+    let (team, l) = (k.team(), k.lane())
+    let share = k.and(team, k.i(1))
+    let o = k.add(k.times(strip, 32), l)
+    let c = k.at(bias, o)
+    let one = mac_far_one(mut k, live)
+    for count in [1i32, 4] {
+        k.when(if count == 1 { one } else { k.isnt(one) }) { k =>
+            let lines = mac_far_lines(mut k, live, count)
+            mac_far_norm(mut k, s, x, norm, given, spots, lines)
+            let rows = [k.skip(given, k.i(t * s.dim)) for t in 0..count]
+            let a = mac_far_part(mut k, rows, w, s.dim, strip, 1, share, 2)
+            for t in 0..lines.tokens.len() {
+                k.put(pool, k.add(k.times(team, 128), k.plus(l, 32 * t.to_i32())), a[0][t])
+            }
+            k.wait()
+            for t in 0..lines.tokens.len() {
+                k.when(k.both(lines.there[t], k.eq(share, k.i(t.to_i32() % 2)))) { k =>
+                    let first = k.add(k.times(k.and(team, k.i(6)), 128), k.plus(l, 32 * t.to_i32()))
+                    let sum = k.add(k.add(k.at(pool, first), k.at(pool, k.plus(first, 128))), c)
+                    k.put(
+                        to,
+                        k.add(k.times(lines.tokens[t], wide), o),
+                        if bent { k.gelu_new(sum) } else { sum },
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn mac_far_attend(can: Can, name: str, s: TurboSize) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (layer, x) = (k.table(F32), k.table(F32))
+    let out = k.arg(F32)
+    let voice = k.table(F32)
+    let kv = k.seen_by_all(k.arg(F32))
+    let (place, live) = (k.table(I32), k.table(I32))
+    let c = TurboCache {
+        size: s,
+        voice: voice,
+        kv: kv,
+        voice_cap: k.arg_i32(),
+        cap: k.arg_i32(),
+        shared: k.arg_i32(),
+    }
+    let small = k.table(U32)
+    k.turbo_leave_unless(live)
+    let (given, pool, asked, spots) =
+        (k.shared(F32, 4096), k.shared(F32, 2048), k.shared(F32, 256), k.shared(F32, 64))
+    let one = mac_far_one(mut k, live)
+    for count in [1i32, 4] {
+        k.when(if count == 1 { one } else { k.isnt(one) }) { k =>
+            mac_far_attend_lines(
+                mut k,
+                s,
+                c,
+                layer,
+                x,
+                out,
+                place,
+                live,
+                k.skip(small, k.i(s.cut_qkv())),
+                given,
+                pool,
+                asked,
+                spots,
+                count,
+            )
+        }
+    }
+    k.done()
+}
+
+priv fn mac_far_attend_lines(
+    mut k: Kernel,
+    s: TurboSize,
+    c: TurboCache,
+    layer: Ptr,
+    x: Ptr,
+    out: Ptr,
+    place: Ptr,
+    live: Ptr,
+    w: Ptr,
+    given: Ptr,
+    pool: Ptr,
+    asked: Ptr,
+    spots: Ptr,
+    count: i32,
+) -> () {
+    let (team, l, h, none) = (k.team(), k.lane(), k.group_y(), k.i(0))
+    let lines = mac_far_lines(mut k, live, count)
+    let row = [k.at(place, k.times(t, 2)) for t in lines.tokens]
+    let pos = [k.at(place, k.plus(k.times(t, 2), 1)) for t in lines.tokens]
+    let there = [k.both(lines.there[t], k.ge(row[t], none)) for t in 0..count.to_u64()]
+    mac_far_norm(mut k, s, x, layer, given, spots, lines)
+    let rows = [k.skip(given, k.i(t * s.dim)) for t in 0..count]
+    k.loop_to(none, k.i(3), 1) { k, kind =>
+        let strip = k.add(k.times(kind, s.dim / 32), k.times(h, 2))
+        let a = mac_far_part(mut k, rows, w, s.dim, strip, 2, team, 8)
+        for n in 0i32..2 {
+            for t in 0..count {
+                k.put(
+                    pool,
+                    k.add(k.times(team, 256), k.plus(l, 128 * n + 32 * t)),
+                    a[n.to_u64()][t.to_u64()],
+                )
+            }
+        }
+        k.wait()
+        let half = k.and(team, k.i(1))
+        let d = k.add(k.times(half, 32), l)
+        let bias = k.at(
+            k.skip(layer, k.i(4 * s.dim)), k.add(k.times(kind, s.dim), k.add(k.times(h, 64), d))
+        )
+        for t in 0..count.to_u64() {
+            k.when(k.both(there[t], k.eq(k.shr(team, k.i(1)), k.i(t.to_i32())))) { k =>
+                let first = k.add(k.times(half, 128), k.plus(l, 32 * t.to_i32()))
+                let sum = k.at(pool, first)
+                for i in 1i32..8 {
+                    let v = k.at(pool, k.plus(first, 256 * i))
+                    sum = k.add(sum, v)
+                }
+                let v = k.add(sum, bias)
+                let scaled = k.mul(v, k.turbo_bits(TURBO_SCALE))
+                k.when_else(k.eq(kind, none), { k =>
+                    k.put(asked, k.plus(d, 64 * t.to_i32()), scaled)
+                }) { k =>
+                    let is_key = k.eq(kind, k.i(1))
+                    let to = mac_turbo_block(mut k, c, row[t], h, k.shr(pos[t], k.i(5)), is_key)
+                    k.put(
+                        to,
+                        k.add(k.times(k.and(pos[t], k.i(31)), 64), d),
+                        k.pick(is_key, scaled, v),
+                    )
+                }
+            }
+        }
+        k.wait_all()
+    }
+    for t in 0..count.to_u64() {
+        k.when(there[t]) { k =>
+            mac_far_attention(
+                mut k,
+                s,
+                c,
+                out,
+                k.skip(asked, k.i(64 * t.to_i32())),
+                given,
+                pool,
+                spots,
+                row[t],
+                pos[t],
+                h,
+                lines.tokens[t],
+            )
+        }
+    }
+}
+
+priv fn mac_far_attention(
+    mut k: Kernel,
+    s: TurboSize,
+    c: TurboCache,
+    out: Ptr,
+    query: Ptr,
+    p: Ptr,
+    pool: Ptr,
+    spots: Ptr,
+    row: V,
+    pos: V,
+    h: V,
+    token: V,
+) -> () {
+    let (team, l, none, zero) = (k.team(), k.lane(), k.i(0), k.f(0.0))
+    let blocks = k.plus(k.shr(pos, k.i(5)), 1)
+    let q = [k.at_many(query, k.i(4 * e), 4) for e in 0i32..16]
+    let high = k.var(k.turbo_none())
+    k.loop_to(team, blocks, 8) { k, b =>
+        let key = k.turbo_block(c, row, h, b, false)
+        let y = [k.at_many(k.skip(key, k.i(4 * e)), k.times(l, 64), 4) for e in 0i32..16]
+        let a = zero
+        for e in 0..16 {
+            for j in 0u32..4 { a = k.fma(k.part(y[e], j), k.part(q[e], j), a) }
+        }
+        let i = k.add(k.times(b, 32), l)
+        let score = k.pick(k.gt(i, pos), k.turbo_none(), a)
+        k.put(p, i, score)
+        k.set(high, k.max(k.get(high), score))
+    }
+    let mine = k.max32(k.get(high))
+    k.when(k.eq(l, none)) { k => k.put(spots, team, mine) }
+    k.wait()
+    let top = mine
+    for i in 0i32..8 {
+        let v = k.at(spots, k.i(i))
+        top = k.max(top, v)
+    }
+    let sum = k.var(zero)
+    k.loop_to(team, blocks, 8) { k, b =>
+        let i = k.add(k.times(b, 32), l)
+        let e = k.exp(k.sub(k.at(p, i), top))
+        k.put(p, i, e)
+        k.set(sum, k.add(k.get(sum), e))
+    }
+    let part = k.sum32(k.get(sum))
+    k.when(k.eq(l, none)) { k => k.put(spots, k.plus(team, 8), part) }
+    k.wait()
+    let all = k.at(spots, k.i(8))
+    for i in 9i32..16 {
+        let v = k.at(spots, k.i(i))
+        all = k.add(all, v)
+    }
+    let d = k.add(k.times(k.and(team, k.i(1)), 32), l)
+    let a = k.var(zero)
+    k.loop_to(k.shr(team, k.i(1)), blocks, 4) { k, b =>
+        let v = k.skip(k.turbo_block(c, row, h, b, true), d)
+        let from = k.times(b, 32)
+        let there = k.min(k.i(32), k.sub(k.plus(pos, 1), from))
+        mac_add_values(mut k, a, k.skip(p, from), v, there)
+    }
+    k.put(pool, k.add(k.times(team, 32), l), k.get(a))
+    k.wait()
+    k.when(k.lt(team, k.i(2))) { k =>
+        let first = k.add(k.times(team, 32), l)
+        let v = k.add(
+            k.add(k.at(pool, first), k.at(pool, k.plus(first, 64))),
+            k.add(k.at(pool, k.plus(first, 128)), k.at(pool, k.plus(first, 192))),
+        )
+        k.put(out, k.add(k.times(token, s.dim), k.add(k.times(h, 64), d)), k.div(v, all))
+    }
+    k.wait()
+}

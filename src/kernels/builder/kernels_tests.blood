@@ -1,0 +1,127 @@
+namespace witness.kernels
+
+fn missing_of(module: str, names: [str]) -> Vec<str> {
+    let missing: Vec<str> = []
+    for name in names {
+        for can in [Can.least(), Can.most()] {
+            let .Some(p) = kernel(module, name, can, 0) else {
+                missing.push("${module} ${name}, groups of 32: ${can.subgroups_of_32}")
+                continue
+            }
+            if !p.wrong.is_empty() { missing.push("${module} ${name}: ${p.wrong}") }
+            if p.shared_bytes > can.shared_bytes {
+                missing.push("${module} ${name}: ${p.shared_bytes} bytes of shared memory")
+            }
+        }
+    }
+    missing
+}
+
+test "kernels: V3, one sentence" {
+    provide { std.sys.Host } {
+        let missing = missing_of("draft", [
+            "begin", "cond_attention", "cond_embed", "cond_linear", "cond_norm", "cond_small",
+            "draft_pre_head", "pre_attention", "pre_down", "pre_embed", "pre_gate_up", "pre_norm",
+            "pre_out", "pre_qkv", "rank", "restore", "draft_attend", "draft_project",
+            "draft_expand", "draft_contract", "draft_head", "draft_sample",
+        ])
+        for m in missing { std.sys.Stdio.eprintln(m) }
+        assert missing.is_empty()
+    }
+}
+
+test "kernels: sound model" {
+    provide { std.sys.Host } {
+        let missing = missing_of("flow", [
+            "attention_half16", "attention_half8", "attention_half4", "attention_half2",
+            "attention16", "attention2", "attention4", "attention8", "attention_parts16",
+            "attention_parts8", "attention_rel16", "attention_rel2", "attention_rel4",
+            "attention_rel8", "blend", "conv1_res", "conv1_res_parts", "conv3", "conv3_pair",
+            "conv3_parts", "conv3_res", "copy_tile", "embed", "estimator_input", "halves",
+            "linear_act", "linear_gelu", "linear_res", "lookahead", "mean_input", "mean_start",
+            "mean_step", "mean_times", "mel_out", "norm256", "norm256_mish", "norm256_mish_add",
+            "norm512", "norm512_scale", "normalize192", "part_input", "project_step", "qkv",
+            "qkv_bias", "qkv_parts", "recall", "stretch", "time_table", "upsample",
+        ])
+        for m in missing { std.sys.Stdio.eprintln(m) }
+        assert missing.is_empty()
+    }
+}
+
+priv fn all_there(missing: Vec<str>) -> () needs { std.sys.Stdio } {
+    for m in missing { std.sys.Stdio.eprintln("no kernel: ${m}") }
+    assert missing.is_empty()
+}
+
+test "kernels: --exact, V3 draft check" {
+    provide { std.sys.Host } {
+        all_there(missing_of("draft", [
+            "check_embed", "check_norm", "check_qkv", "check_attention", "check_project",
+            "check_expand", "check_contract", "check_logits", "check_sample", "draft_resume",
+        ]))
+    }
+}
+
+test "kernels: --exact, whole model" {
+    provide { std.sys.Host } {
+        for module in ["t3f32", "t3", "draft"] {
+            all_there(missing_of(module, [
+                "begin", "cond_attention", "cond_embed", "cond_linear", "cond_norm", "cond_small",
+                "pre_attention", "pre_down", "pre_embed", "pre_gate_up", "pre_head", "pre_norm",
+                "pre_out", "pre_qkv", "attend", "project", "expand", "contract", "head", "rank",
+                "sample",
+            ]))
+        }
+        all_there(missing_of("draft", ["restore", "restore_half", "halve"]))
+    }
+}
+
+test "kernels: draft names" {
+    for name in ["attend", "project", "expand", "contract", "head", "sample"] {
+        let (a, b, c) = (
+            kernel("draft", name, Can.most(), 512),
+            kernel("t3f32", name, Can.most(), 512),
+            kernel("draft", "draft_${name}", Can.most(), 512),
+        )
+        let .Some(a) = a else {
+            assert false
+            return ()
+        }
+        let .Some(b) = b else {
+            assert false
+            return ()
+        }
+        let .Some(c) = c else {
+            assert false
+            return ()
+        }
+        assert a.words == b.words && a.words != c.words
+    }
+}
+
+test "kernels: several lines" {
+    provide { std.sys.Host } {
+        for (module, own) in [("t3_batch", "batch"), ("t3_batchf32", "batch"), ("many", "many")] {
+            all_there(missing_of(module, [
+                "batch_rope", "batch_begin", "batch_embed", "batch_copy", "batch_pre_embed",
+                "batch_pre_qkv", "batch_pre_attention", "batch_pre_head", "batch_attention",
+                "batch_sample",
+            ]))
+            for n in ["norm", "qkv", "project", "expand", "contract", "head"] {
+                all_there(missing_of(module, ["${own}_${n}"]))
+            }
+        }
+    }
+}
+
+test "kernels: --exact, Turbo and Nano" {
+    provide { std.sys.Host } {
+        for module in ["turbo", "nano"] {
+            all_there(missing_of(module, [
+                "norm", "qkv", "attention16", "attention8", "attention_step", "attention_long",
+                "out", "up", "down", "out_step", "up_step", "down_step", "head", "speaker", "embed",
+                "seat", "sample",
+            ]))
+        }
+    }
+}

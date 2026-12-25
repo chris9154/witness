@@ -1,0 +1,195 @@
+namespace witness.kernels
+
+const TB_SQUARE: u64 = 589824
+
+priv fn turbo_product_right(
+    name: str,
+    inputs: u64,
+    matrix: u64,
+    bias: u64,
+    strips: u64,
+    step: bool,
+) -> bool
+    needs { std.sys.Host, witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let outs = 128 * strips
+    let (w, c, x, before) = (
+        turbo_noise(outs * inputs, 3),
+        turbo_noise(outs, 4),
+        turbo_noise(32 * inputs, 5),
+        turbo_noise(32 * TB_DIM, 6),
+    )
+    let given: Vec<Given> = [
+        Given.In(turbo_layer_of(matrix, w, bias, c)),
+        Given.In(floats(turbo_in_fours(x.view_of(), inputs))),
+        Given.InOut(floats(before)),
+        Given.In(ints([1])),
+    ]
+    if step { given.push(Given.In(ints([1, 0]))) }
+    let got = launched(turbo_nano(name)?, [1, 1, 1], given)?
+    let want = before.clone()
+    for t in 16..32 {
+        for o in 0..outs {
+            want[t * TB_DIM + o] = (
+                turbo_chain_of(w.view_of(), x[t * inputs..(t + 1) * inputs], inputs, o, 8) + c[o]
+            )
+                + before[t * TB_DIM + o]
+        }
+    }
+    turbo_equal(name, as_floats(got[0]).view_of(), want.view_of())
+}
+
+@tag("gpu")
+test "turbo: out of the first pass" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_product_right(
+                "out", TB_DIM, 16 * TB_DIM + 3 * TB_SQUARE, 7 * TB_DIM, 2, false
+            )?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: out_step" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_product_right(
+                "out_step", TB_DIM, 16 * TB_DIM + 3 * TB_SQUARE, 7 * TB_DIM, 1, true
+            )?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: down_step" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_product_right(
+                "down_step", 4 * TB_DIM, 16 * TB_DIM + 8 * TB_SQUARE, 12 * TB_DIM, 1, true
+            )?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: down of the first pass" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_product_right(
+                "down", 4 * TB_DIM, 16 * TB_DIM + 8 * TB_SQUARE, 12 * TB_DIM, 2, false
+            )?
+        }
+    }
+}
+
+priv fn turbo_up_right(name: str, strips: u64, step: bool) -> bool
+    needs { std.sys.Host, witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let outs = 128 * strips
+    let (w, c, x) =
+        (turbo_noise(outs * TB_DIM, 7), turbo_noise(outs, 8), turbo_noise(16 * TB_DIM, 9))
+    let given: Vec<Given> = [
+        Given.In(turbo_layer_of(16 * TB_DIM + 4 * TB_SQUARE, w, 8 * TB_DIM, c)),
+        Given.In(floats(turbo_in_fours(x.view_of(), TB_DIM))),
+        Given.InOut(floats(Vec.filled(64 * TB_DIM, 0.0))),
+        Given.In(ints([0])),
+    ]
+    if step { given.push(Given.In(ints([1, 0]))) }
+    let got = launched(turbo_nano(name)?, [1, 1, 1], given)?
+    let want = Vec.filled(64 * TB_DIM, 0.0f32)
+    for strip in 0..outs / 32 {
+        let s: Vec<f32> = []
+        for t in 0..16 {
+            for o in 0..32 {
+                s.push(turbo_chain_of(
+                    w.view_of(),
+                    x[t * TB_DIM..(t + 1) * TB_DIM],
+                    TB_DIM,
+                    strip * 32 + o,
+                    8,
+                ))
+            }
+        }
+        let y = Vec.filled(512, 0.0f32)
+        witness.cpu.turbo.gelu_body(
+            mut y.items.slice_mut(0, 512), s.view_of(), c[strip * 32..strip * 32 + 32], [], [], []
+        )
+        for t in 0..16 {
+            for o in 0..32 { want[((strip * 8 + o / 4) * 16 + t) * 4 + o % 4] = y[o * 16 + t] }
+        }
+    }
+    turbo_equal(name, as_floats(got[0]).view_of(), want.view_of())
+}
+
+@tag("gpu")
+test "turbo: up of the first pass" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_up_right("up", 4, false)?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: up_step" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_up_right("up_step", 1, true)?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: head" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let (all, x) = (6592u64, turbo_noise(16 * TB_DIM, 11))
+            let c = turbo_noise(all, 12)
+            let some: Vec<u64> = [0, 31, 127, 128, 129, 1000, 4095, 6400, 6562, 6591]
+            let strips = [turbo_noise(32 * TB_DIM, 40 + (o / 32).to_u32()) for o in some]
+            let what: Vec<(u64, Vec<f32>)> = [(2 * TB_DIM, c.clone())]
+            for i in 0..some.len() {
+                what.push((2 * TB_DIM + all + some[i] / 32 * 32 * TB_DIM, strips[i].clone()))
+            }
+            let tail = turbo_with(2 * TB_DIM + all + all * TB_DIM, what)
+            let z = Vec.filled(16 * all, 7.0)
+            let got = launched(turbo_nano("head")?, [1, 52, 1], [
+                Given.In(tail),
+                Given.In(floats(turbo_in_fours(x.view_of(), TB_DIM))),
+                Given.InOut(floats(z)),
+                Given.In(ints([0])),
+                Given.In(ints([1, 0])),
+            ])?
+            let y = as_floats(got[0])
+            for t in 0..16 {
+                for i in 0..some.len() {
+                    let (o, w) = (some[i], strips[i].clone())
+                    let four = Vec.filled((o / 32 % 4) * 32 * TB_DIM, 0.0)
+                    for v in w { four.push(v) }
+                    assert y[t * all + o].to_bits()
+                        == (
+                            turbo_chain_from(
+                                four.view_of(),
+                                x[t * TB_DIM..(t + 1) * TB_DIM],
+                                TB_DIM,
+                                o % 128,
+                                12,
+                                o / 128,
+                            )
+                                + c[o]
+                        ).to_bits()
+                }
+            }
+        }
+    }
+}

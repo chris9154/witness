@@ -1,0 +1,178 @@
+namespace witness.device.proof
+
+pub struct Sample { pub model: str, pub language: str, pub text: str, pub seed: u64, pub sum: str }
+
+fn s(model: str, language: str, text: str, seed: u64, sum: str) -> Sample {
+    Sample {
+        model: model.clone(),
+        language: language.clone(),
+        text: text.clone(),
+        seed: seed,
+        sum: sum.clone(),
+    }
+}
+
+pub fn samples() -> Vec<Sample> {
+    [
+        s(
+            "english",
+            "",
+            "Yes, of course.",
+            1234,
+            "3668e76024b71e013c828cfff89129e060babad941ff77db8ba0bd84c3463fcc",
+        ),
+        s(
+            "multilingual-v3",
+            "en",
+            "Hello.",
+            42,
+            "eb1a2d920f22b3f8dfba0cf52aefb676aa73a65c9088d5edff8a79d6313586d4",
+        ),
+        s(
+            "multilingual-v2",
+            "en",
+            "The kettle is on the stove.",
+            42,
+            "6ddf0e8a62ecb871d5cd25e80c7a7aabddd3042617332e65f60fad3fded045ce",
+        ),
+        s(
+            "turbo",
+            "",
+            "Hi.",
+            42,
+            "c4ba117cda18d0a1a41c21630d7bb037254210eecd3a32fecd6e3afecf2ef81e",
+        ),
+        s(
+            "nano",
+            "",
+            "Hi.",
+            42,
+            "c936650030f08c228bdd712fc0fe498c127caf170326dfca5278a029d0636079",
+        ),
+        s(
+            "zh-cmn",
+            "zh",
+            "我把钥匙放在门边了。",
+            42,
+            "aa2b5f3adb0ac29313c3e6a7888f66f038cdbf4fd43d6db171b8ef9354d05be7",
+        ),
+        s(
+            "pt-br",
+            "pt",
+            "A chave ficou na porta azul.",
+            42,
+            "57796a762a096d456dafd9e03790005f596449ffa0888278a73b827191efebec",
+        ),
+        s(
+            "pt-pt",
+            "pt",
+            "A chave ficou na porta azul.",
+            42,
+            "7a3242202c80da1cf6bb9de114e3161198bac02fdaef5b9f82e7a00e40b84a40",
+        ),
+        s(
+            "es-es",
+            "es",
+            "La llave se quedó en la puerta azul.",
+            42,
+            "196ee4102015c02f9c14fb1fbb67e583e160804ce0f4e87dee1dc3d802296a55",
+        ),
+        s(
+            "es-mx-latam",
+            "es",
+            "La llave se quedó en la puerta azul.",
+            42,
+            "8f964b20c2d44fe17dc268b68a293cca6818ca2e68747c3321d77ac88cf9d1f1",
+        ),
+        s(
+            "hi",
+            "hi",
+            "चाबी नीले दरवाज़े के पास है।",
+            42,
+            "cbed1b3a7f399614f082f19ee6146e1d58669576645cfec3cf531f991fdb661c",
+        ),
+    ]
+}
+
+priv fn named(model: str) -> str {
+    match model {
+        "v3" => "multilingual-v3",
+        "v2" | "multilingual" => "multilingual-v2",
+        _ => model.clone(),
+    }
+}
+
+pub fn sample(model: str) -> Option<Sample> {
+    let name = named(model)
+    for s in samples() {
+        if s.model == name { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub const TOGETHER_SAY: str = "The kettle is on the stove."
+pub const TOGETHER_SEED: u64 = 42
+pub struct Together { pub model: str, pub half: bool, pub sums: Vec<u32> }
+
+pub fn together(model: str, half: bool) -> Option<Vec<u32>> {
+    let name = named(model)
+    for t in [
+        Together {
+            model: "multilingual-v3",
+            half: false,
+            sums: [
+                3516953440, 2350919858, 1817534120, 76402982, 3649132398, 4078948361, 432844463,
+                3791609943, 648778217, 2585981032, 3346964969, 3651508152, 1202885479, 1271417421,
+                2685510591, 899339132,
+            ],
+        },
+        Together {
+            model: "multilingual-v3",
+            half: true,
+            sums: [
+                2660972309, 3616160725, 2247879928, 756739247, 3464014534, 1393820009, 1487302991,
+                1041227843, 3224707189, 3897742761, 2263538017, 2143916894, 685621235, 695361423,
+                784200552, 460877029,
+            ],
+        },
+        Together {
+            model: "multilingual-v2",
+            half: false,
+            sums: [
+                952660123, 1758237958, 4014442724, 1298898136, 468279555, 3038384076, 2329794784,
+                1892825169, 3017681905, 3468688514, 1845132337, 1566073663, 1993247727, 936558228,
+                3323728796, 395515152,
+            ],
+        },
+        Together {
+            model: "zh-cmn",
+            half: false,
+            sums: [
+                1321697688, 3000929224, 3768635560, 217633095, 3602957212, 2966860748, 2793059102,
+                4010296578, 4226384494, 1217172659, 3825599011, 829625876, 4103524129, 510380638,
+                4208549745, 2100647126,
+            ],
+        },
+        Together {
+            model: "pt-br",
+            half: false,
+            sums: [
+                1959904585, 3268032047, 3416292760, 766844853, 1735505927, 943183131, 3906216770,
+                2020844474, 2281369405, 2486088966, 1344892710, 235669465, 2498312428, 1215551418,
+                2973388429, 3176609218,
+            ],
+        },
+        Together {
+            model: "english",
+            half: false,
+            sums: [
+                4100607073, 3087639468, 3667466372, 359194389, 2169570850, 1381537097, 1838369086,
+                1031509382, 1444889480, 2507333837, 3911993319, 555835853, 1124374657, 1260432899,
+                667939556, 1047276652,
+            ],
+        },
+    ] {
+        if t.model == name && t.half == half { return .Some(t.sums.clone()) }
+    }
+    .None
+}

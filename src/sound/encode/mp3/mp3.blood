@@ -1,0 +1,266 @@
+namespace witness.sound.encode.mp3
+
+pub const FRAME: u64 = 576
+const HEADER_BYTES: u64 = 13
+const MAIN_DATA_BYTES: u64 = 179
+const MOST_RESERVOIR_BYTES: u64 = 255
+const MOST_GRANULE_BITS: u64 = 4095
+const RATE_ROW_24000: u64 = 3
+const LONG_BANDS: u64 = 22
+const WINDOWS: u64 = 3
+const SHORT_BANDS: u64 = 13
+const SUBBANDS: u64 = 32
+const SLOTS_PER_FRAME: u64 = 18
+const SLOTS_OF_TWO_FRAMES: u64 = 36
+const SLOTS_TO_SEE_ATTACKS: u64 = 9
+const SLOTS: u64 = SLOTS_OF_TWO_FRAMES + SLOTS_TO_SEE_ATTACKS
+const FILTER_BANK_DELAY: u64 = 481
+const DELAY: u64 = FILTER_BANK_DELAY + FRAME
+const FRAMES_WITHOUT_RESERVOIR: u64 = 4
+const GOAL_OF_RESERVOIR: f64 = 100.0
+const LONG_FIRST_REGION_BANDS: u64 = 8
+const SHORT_FIRST_REGION_BANDS: u64 = 9
+
+pub struct Mp3 {
+    tables: Tables,
+    recent: Vec<f64>,
+    subbands: Vec<f64>,
+    slots: u64,
+    recent_energy_of_highs: f64,
+    energy_of_highs: f64,
+    attacks: witness.sound.encode.Attacks,
+    masking: witness.sound.encode.masking.Masking,
+    short_masking: witness.sound.encode.masking.Masking,
+    noise_offset: f64,
+    reservoir: u64,
+    headers: std.bytes.Bytes,
+    main_data: std.bytes.Bytes,
+    samples: u64,
+    frames: u64,
+}
+
+pub fn Mp3.new() -> Mp3 {
+    let t = tables()
+    let masking = witness.sound.encode.masking.Masking.new(
+        t.long_starts.view_of(), 12000.0 / 576.0, 1.0
+    )
+    let short_masking = witness.sound.encode.masking.Masking.new(
+        t.window_starts.view_of(), 12000.0 / 192.0, 1.0
+    )
+    Mp3 {
+        tables: move t,
+        recent: Vec.filled(480, 0.0),
+        subbands: Vec.filled(SUBBANDS * SLOTS, 0.0),
+        slots: SLOTS_PER_FRAME,
+        recent_energy_of_highs: 0.0,
+        energy_of_highs: 0.0,
+        attacks: witness.sound.encode.Attacks.new(),
+        masking: move masking,
+        short_masking: move short_masking,
+        noise_offset: -2.0,
+        reservoir: 0,
+        headers: std.bytes.Bytes.new(),
+        main_data: std.bytes.Bytes.new(),
+        samples: 0,
+        frames: 0,
+    }
+}
+
+pub fn Mp3.push(mut e: Mp3, pcm: [u8], mut out: std.bytes.Bytes) {
+    let n = pcm.len() / 2
+    for i in 0..n { e.take(witness.sound.encode.sample_at(pcm, i).to_f64() / 32768.0, mut out) }
+    e.samples += n
+}
+
+pub fn Mp3.finish(mut e: Mp3, mut out: std.bytes.Bytes) {
+    if e.samples == 0 { return () }
+    while e.frames * FRAME < e.samples + DELAY { e.take(0.0, mut out) }
+    let bytes = e.headers.len() / HEADER_BYTES * MAIN_DATA_BYTES
+    while e.main_data.len() < bytes { e.main_data.push_byte(0) }
+    e.send(mut out)
+}
+
+fn Mp3.take(mut e: Mp3, v: f64, mut out: std.bytes.Bytes) {
+    e.recent.push(v)
+    if e.recent.len() < 512 { return () }
+    e.split_into_subbands()
+    if e.slots < SLOTS { return () }
+    e.frame()
+    e.frames += 1
+    e.send(mut out)
+    let kept = SLOTS - SLOTS_PER_FRAME
+    for k in 0..SUBBANDS {
+        for m in 0..kept { e.subbands[SLOTS * k + m] = e.subbands[SLOTS * k + m + SLOTS_PER_FRAME] }
+    }
+    e.slots = kept
+}
+
+fn Mp3.split_into_subbands(mut e: Mp3) {
+    let y = [0.0f64; 64]
+    for j in 0..64 {
+        let sum = 0.0f64
+        for b in 0..8 { sum += e.tables.window[j + 64 * b] * e.recent[511 - j - 64 * b] }
+        y[j] = sum
+    }
+    let z = [0.0f64; 32]
+    z[0] = y[16]
+    for j in 1..17 { z[j] = y[16 + j] + y[16 - j] }
+    for j in 17..32 { z[j] = y[16 + j] - y[80 - j] }
+    let m = e.slots
+    for k in 0..32 {
+        let sum = 0.0f64
+        for j in 0..32 { sum += z[j] * e.tables.cosines_32[32 * k + j] }
+        let is_mirrored = k % 2 == 1 && m % 2 == 1
+        let is_above_1_khz = k >= 3 && k < 30
+        e.subbands[SLOTS * k + m] = if is_mirrored { 0.0 - sum } else { sum }
+        if is_above_1_khz { e.energy_of_highs += sum * sum }
+    }
+    for i in 0..480 { e.recent[i] = e.recent[i + 32] }
+    e.recent.truncate(480)
+    e.slots += 1
+    if e.slots % 3 == 0 { e.look_for_attack() }
+}
+
+fn Mp3.look_for_attack(mut e: Mp3) {
+    let now = e.energy_of_highs
+    if now > 1e-5 && now > 12.0 * e.recent_energy_of_highs { e.attacks.found() }
+    e.recent_energy_of_highs = std.f64.max(0.7 * e.recent_energy_of_highs + 0.3 * now, 1e-7)
+    e.energy_of_highs = 0.0
+}
+
+fn Mp3.lines(e: Mp3, block: witness.sound.encode.Block) -> Vec<f64> {
+    let x = Vec.filled(FRAME, 0.0)
+    for b in 0..SUBBANDS {
+        if block == .Short {
+            e.transform_short_blocks(b, mut x)
+        } else {
+            e.transform_long_block(b, block, mut x)
+        }
+    }
+    if block == .Short { return e.tables.sorted_by_window(x) }
+    e.tables.reduce_aliases(mut x)
+    x
+}
+
+fn Mp3.transform_long_block(
+    e: Mp3,
+    subband: u64,
+    block: witness.sound.encode.Block,
+    mut lines: [f64],
+) {
+    let z = [0.0f64; 36]
+    for i in 0..36 {
+        z[i] = e.subbands[SLOTS * subband + i] * e.tables.long_windows[36 * block.code() + i] / 9.0
+    }
+    let (y, out) = ([0.0f64; 18], [0.0f64; 18])
+    witness.sound.encode.fold(z, mut y)
+    witness.sound.encode.dct_4(e.tables.cosines_18.view_of(), y, mut out)
+    for i in 0..18 { lines[18 * subband + i] = out[i] }
+}
+
+fn Mp3.transform_short_blocks(e: Mp3, subband: u64, mut lines: [f64]) {
+    for l in 0..WINDOWS {
+        let w = [0.0f64; 12]
+        for i in 0..12 {
+            w[i] = e.subbands[SLOTS * subband + 6 + 6 * l + i] * e.tables.short_window[i] / 3.0
+        }
+        let (y, out) = ([0.0f64; 6], [0.0f64; 6])
+        witness.sound.encode.fold(w, mut y)
+        witness.sound.encode.dct_4(e.tables.cosines_6.view_of(), y, mut out)
+        for i in 0..6 { lines[18 * subband + 3 * i + l] = out[i] }
+    }
+}
+
+fn Mp3.short_allowed_noise(mut e: Mp3, lines: [f64]) -> Vec<f64> {
+    let starts = e.tables.window_starts.clone()
+    let allowed = Vec.filled(WINDOWS * SHORT_BANDS, 0.0)
+    for l in 0..WINDOWS {
+        let window: Vec<f64> = []
+        for b in 0..SHORT_BANDS {
+            let n = starts[b + 1] - starts[b]
+            for i in 0..n { window.push(lines[3 * starts[b] + l * n + i]) }
+        }
+        let noise = e.short_masking.allowed_noise(window, starts.view_of(), true)
+        for b in 0..SHORT_BANDS { allowed[3 * b + l] = noise[b] }
+    }
+    allowed
+}
+
+fn Mp3.spectrum(mut e: Mp3, block: witness.sound.encode.Block) -> witness.sound.encode.Spectrum {
+    let lines = e.lines(block)
+    if block == .Short {
+        let noise = e.short_allowed_noise(lines)
+        e.masking.forget()
+        return witness.sound.encode.Spectrum.new(
+            move lines, e.tables.short_starts.clone(), move noise
+        )
+    }
+    let starts = e.tables.long_starts.clone()
+    let noise = e.masking.allowed_noise(lines, starts.view_of(), false)
+    witness.sound.encode.Spectrum.new(move lines, move starts, move noise)
+}
+
+fn Mp3.coding_for(
+    e: Mp3,
+    g: witness.sound.encode.Spectrum,
+    block: witness.sound.encode.Block,
+) -> Coding {
+    let room = MAIN_DATA_BYTES + e.reservoir
+    let most_bits = std.num.min(8 * room, MOST_GRANULE_BITS)
+    let least_bits = 8 * room.saturating_sub(MOST_RESERVOIR_BYTES)
+    let coding = attempt(e.tables, g, block, e.noise_offset)
+    if coding.bits > most_bits {
+        return witness.sound.encode.finest_that_fits(
+            e.noise_offset,
+            most_bits,
+            { offset => attempt(e.tables, g, block, offset) },
+            { c: Coding => c.bits },
+        )
+    }
+    let (low, high) = (LEAST_NOISE_OFFSET, e.noise_offset)
+    for _ in 0..5 {
+        if coding.bits >= least_bits { break }
+        let middle = (low + high) / 2.0
+        let finer = attempt(e.tables, g, block, middle)
+        if finer.bits > most_bits {
+            low = middle
+        } else {
+            high = middle
+            coding = move finer
+        }
+    }
+    coding
+}
+
+fn Mp3.frame(mut e: Mp3) {
+    let block = e.attacks.next_block()
+    let g = e.spectrum(block)
+    let coding = e.coding_for(g, block)
+    let main_data_begin = e.reservoir
+    let w = witness.sound.encode.Bits.new()
+    write(e.tables, mut w, g, block, coding)
+    w.fill_last_byte()
+    e.reservoir = MAIN_DATA_BYTES + e.reservoir - w.bytes.len()
+    e.main_data.push_bytes(w.bytes.view_of())
+    let is_awaited = e.frames < FRAMES_WITHOUT_RESERVOIR
+    while e.reservoir > (if is_awaited { 0 } else { MOST_RESERVOIR_BYTES }) {
+        e.main_data.push_byte(0)
+        e.reservoir = e.reservoir - 1
+    }
+    if !is_awaited {
+        let correction = (GOAL_OF_RESERVOIR - e.reservoir.to_f64()) / 100.0 * 0.15
+        e.noise_offset = std.f64.clamp(e.noise_offset + correction, LEAST_NOISE_OFFSET, 6.0)
+    }
+    e.headers.push_bytes(header(block, coding, main_data_begin).bytes.view_of())
+}
+
+const LEAST_NOISE_OFFSET: f64 = -7.0
+
+fn Mp3.send(mut e: Mp3, mut out: std.bytes.Bytes) {
+    while e.headers.len() >= HEADER_BYTES && e.main_data.len() >= MAIN_DATA_BYTES {
+        out.push_bytes(e.headers.view_of()[0..HEADER_BYTES])
+        out.push_bytes(e.main_data.view_of()[0..MAIN_DATA_BYTES])
+        e.headers.consume(HEADER_BYTES)
+        e.main_data.consume(MAIN_DATA_BYTES)
+    }
+}

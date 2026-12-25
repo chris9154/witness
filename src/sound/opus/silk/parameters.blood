@@ -1,0 +1,110 @@
+namespace witness.sound.opus.silk
+
+const HIGHEST_LEVEL: i32 = 63
+const PREDICTOR_FACTOR_AFTER_LOSS: i32 = 63570
+const PITCH_SCALES: [i32; 3] = [15565, 12288, 8192]
+
+struct Parameters {
+    gains: [i32; 4],
+    predictors: [[i32; 16]; 2],
+    taps: [[i32; 5]; 4],
+    lags: [i32; 4],
+    pitch_scale: i32,
+}
+
+fn Parameters.new() -> Parameters {
+    Parameters {
+        gains: [0; 4],
+        predictors: [[0; 16]; 2],
+        taps: [[0; 5]; 4],
+        lags: [0; 4],
+        pitch_scale: 0,
+    }
+}
+
+@overflow(wrap)
+fn Channel.parameters(mut c: Channel, coding: Coding) -> Parameters {
+    let p = Parameters.new()
+    p.gains = c.gains(coding)
+    p.predictors = c.predictors()
+    if c.indices.signal != VOICED { return p }
+    for quarter in 0..c.quarters {
+        p.lags[quarter] = c.lag_of(quarter)
+        p.taps[quarter] = c.taps_of(quarter)
+    }
+    p.pitch_scale = PITCH_SCALES[c.indices.scale]
+    p
+}
+
+@overflow(wrap)
+fn Channel.gains(mut c: Channel, coding: Coding) -> [i32; 4] {
+    let gains: [i32; 4] = [0; 4]
+    for i in 0..c.quarters {
+        let v = c.indices.gains[i]
+        if i == 0 && !(coding is .FromBlockBefore) {
+            c.level = std.num.max(v, c.level - 16)
+        } else {
+            let double_step_from = 8 + c.level
+            let change = v - 4
+            c.level += if change > double_step_from {
+                2 * change - double_step_from
+            } else {
+                change
+            }
+        }
+        c.level = std.num.max(0, std.num.min(HIGHEST_LEVEL, c.level))
+        let log = witness.sound.opus.fixed.times_low_q16(1907825, c.level) + 2090
+        gains[i] = witness.sound.opus.fixed.from_log(std.num.min(log, 3967))
+    }
+    gains
+}
+
+@overflow(wrap)
+fn Channel.predictors(mut c: Channel) -> [[i32; 16]; 2] {
+    let spectrum = line_spectrum(c.indices, c.is_wide())
+    let second = predictor_of_spectrum(spectrum, c.order)
+    let first = second
+    if c.is_first_block { c.indices.interpolation = NO_INTERPOLATION }
+    if c.indices.interpolation < NO_INTERPOLATION {
+        let between: [i32; 16] = [0; 16]
+        for i in 0..c.order {
+            let change = spectrum[i] - c.spectrum[i]
+            between[i] = c.spectrum[i] + ((c.indices.interpolation * change) >> 2)
+        }
+        first = predictor_of_spectrum(between, c.order)
+    }
+    c.spectrum = spectrum
+    if c.lost > 0 {
+        expand_bandwidth_16(mut first, c.order, PREDICTOR_FACTOR_AFTER_LOSS)
+        expand_bandwidth_16(mut second, c.order, PREDICTOR_FACTOR_AFTER_LOSS)
+    }
+    [first, second]
+}
+
+@overflow(wrap)
+fn Channel.lag_of(c: Channel, quarter: u64) -> i32 {
+    let contour = c.indices.contour
+    let offset = match (c.khz == 8, c.quarters == 4) {
+        (true, true) => witness.sound.opus.tables.LAG_OFFSETS_8K[11 * quarter + contour],
+        (true, false) => witness.sound.opus.tables.LAG_OFFSETS_SHORT_8K[3 * quarter + contour],
+        (false, true) => witness.sound.opus.tables.LAG_OFFSETS[34 * quarter + contour],
+        (false, false) => witness.sound.opus.tables.LAG_OFFSETS_SHORT[12 * quarter + contour],
+    }
+    let khz = c.khz.to_i32()
+    std.num.max(2 * khz, std.num.min(18 * khz, 2 * khz + c.indices.lag + offset))
+}
+
+@overflow(wrap)
+fn Channel.taps_of(c: Channel, quarter: u64) -> [i32; 5] {
+    let taps: [i32; 5] = [0; 5]
+    for i in 0..TAPS {
+        let at = TAPS * c.indices.taps[quarter] + i
+        let tap = match c.indices.tap_book {
+            0 => witness.sound.opus.tables.TAPS_0[at],
+            1 => witness.sound.opus.tables.TAPS_1[at],
+            _ => witness.sound.opus.tables.TAPS_2[at],
+        }
+        taps[i] = tap << 7
+    }
+    taps
+}

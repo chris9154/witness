@@ -1,0 +1,130 @@
+namespace witness.kernels
+
+@derive(Copy)
+struct VoiceOrder { order: ProductOrder, all: V }
+
+fn voice_order(mut k: Kernel, all: V, column: V, unroll: V) -> VoiceOrder {
+    VoiceOrder { order: product_order(mut k, all, column, unroll), all: all }
+}
+
+fn voice_chain(
+    mut k: Kernel,
+    o: VoiceOrder,
+    step: i32,
+    last: i32,
+    body: (mut Kernel, V, i32) -> (),
+) -> () {
+    k.loop_to(o.order.start, o.order.main, step) { k, i => body(mut k, i, step) }
+    k.loop_to(k.i(0), o.order.start, step) { k, i => body(mut k, i, step) }
+    k.loop_to(o.order.main, o.all, last) { k, i => body(mut k, i, last) }
+}
+
+priv fn voice_biased(mut k: Kernel, v: V, bias: Ptr, i: V, other: Ptr) -> V {
+    let b = k.at_or(bias, i, other, k.f(0.0))
+    k.pick(k.is_there(bias), k.add(v, b), v)
+}
+
+fn voice_product(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 32)
+    let (out, a, b, bias) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (m, n, all) = (k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let (ai, _ak, bk, bj, oi, oj) =
+        (k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let (abatch, bbatch, obatch, unroll) = (k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let j0 = k.times(k.group_x(), 32)
+    let (j, row, z) = (k.add(j0, k.me()), k.times(k.group_y(), 8), k.group_z())
+    k.leave_if(k.ge(j, n))
+    let last = k.plus(m, -1)
+    let lines = [
+        {
+            let i = k.min(k.plus(row, r), last)
+            k.skip(a, k.add(k.mul(z, abatch), k.mul(i, ai)))
+        }
+        for r in 0i32..8
+    ]
+    let sums = [k.var(k.f(0.0)) for _ in 0..8]
+    let columns = k.skip(b, k.add(k.mul(z, bbatch), k.mul(j0, bj)))
+    let mine = k.mul(k.me(), bj)
+    let order = voice_order(mut k, all, j0, unroll)
+    voice_chain(mut k, order, 4, 1) { k, i, some =>
+        let v = [k.at(k.skip(columns, k.mul(k.plus(i, u), bk)), mine) for u in 0..some]
+        let w = [k.at_many(p, i, some.to_u32()) for p in lines]
+        for u in 0..some.to_u64() {
+            for r in 0..8 { k.set(sums[r], k.fma(k.part(w[r], u.to_u32()), v[u], k.get(sums[r]))) }
+        }
+    }
+    for r in 0i32..8 {
+        k.when(k.lt(k.plus(row, r), m)) { k =>
+            let at = k.add(k.mul(z, obatch), k.add(k.mul(k.plus(row, r), oi), k.mul(j0, oj)))
+            let v = voice_biased(mut k, k.get(sums[r.to_u64()]), bias, j, b)
+            k.put(k.skip(out, at), k.mul(k.me(), oj), v)
+        }
+    }
+    k.done()
+}
+
+fn voice_conv(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 32)
+    let (out, x, w, bias) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (c, high, wide, kh, kw) = (k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let (sh, sw, ph, pw, dw) = (k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let (oc, oh, ow, oi, oj, valid) =
+        (k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let j0 = k.times(k.group_x(), 32)
+    let (j, row, taps) = (k.add(j0, k.me()), k.times(k.group_y(), 8), k.mul(kh, kw))
+    let all = k.mul(c, taps)
+    k.leave_if(k.ge(j, k.mul(oh, ow)))
+    let y = k.sub(k.mul(k.div(j, ow), sh), ph)
+    let left = k.sub(k.mul(k.rem(j, ow), sw), pw)
+    let last = k.plus(oc, -1)
+    let lines = [
+        {
+            let i = k.min(k.plus(row, r), last)
+            k.skip(w, k.mul(i, all))
+        }
+        for r in 0i32..8
+    ]
+    let sums = [k.var(k.f(0.0)) for _ in 0..8]
+    let order = voice_order(mut k, all, j0, k.i(8))
+    voice_chain(mut k, order, 1, 1) { k, i, _some =>
+        let channel = k.div(i, taps)
+        let t = k.sub(i, k.mul(channel, taps))
+        let h = k.add(y, k.div(t, kw))
+        let p = k.add(left, k.mul(k.rem(t, kw), dw))
+        let inside = k.both(
+            k.lt(k.to(U32, h), k.to(U32, high)), k.lt(k.to(U32, p), k.to(U32, valid))
+        )
+        let at = k.pick(inside, k.add(k.mul(h, wide), p), k.i(0))
+        let v = k.pick(inside, k.at(k.skip(x, k.mul(k.mul(channel, high), wide)), at), k.f(0.0))
+        for r in 0..8 { k.set(sums[r], k.fma(k.at(lines[r], i), v, k.get(sums[r]))) }
+    }
+    for r in 0i32..8 {
+        k.when(k.lt(k.plus(row, r), oc)) { k =>
+            let v = voice_biased(mut k, k.get(sums[r.to_u64()]), bias, k.plus(row, r), w)
+            k.put(k.skip(out, k.mul(k.plus(row, r), oi)), k.mul(j, oj), v)
+        }
+    }
+    k.done()
+}
+
+fn voice_fsmn(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 32)
+    let (out, x, w) = (k.arg(F32), k.table(F32), k.table(F32))
+    let (valid, channels) = (k.arg_i32(), k.arg_i32())
+    let (c, t) = (k.add(k.times(k.group_x(), 32), k.me()), k.group_y())
+    k.leave_if(k.ge(c, channels))
+    let to = k.skip(out, k.mul(t, channels))
+    k.when_else(k.ge(t, valid), { k => k.put(to, c, k.f(0.0)) }) { k =>
+        let sum = k.var(k.f(0.0))
+        k.loop_to(k.i(0), k.i(31), 1) { k, i =>
+            let s = k.add(t, k.plus(i, -15))
+            let inside = k.both(k.ge(s, k.i(0)), k.lt(s, valid))
+            let v = k.pick(
+                inside, k.at(k.skip(x, k.mul(k.pick(inside, s, k.i(0)), channels)), c), k.f(0.0)
+            )
+            k.set(sum, k.fma(k.at(w, k.add(k.times(c, 31), i)), v, k.get(sum)))
+        }
+        k.put(to, c, k.add(k.get(sum), k.at(k.skip(x, k.mul(t, channels)), c)))
+    }
+    k.done()
+}

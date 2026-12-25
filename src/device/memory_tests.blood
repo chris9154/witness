@@ -1,0 +1,54 @@
+namespace witness.device.memory
+
+const KB: u64 = 1024
+
+test "free memory is the least of all limits" {
+    provide { witness.os.Libc } {
+        provide { witness.device.fake.Desk.Fake } { assert free() is .None }
+        provide { witness.device.fake.Desk.Fake } {
+            witness.device.fake.Desk.put_text(
+                "/proc/meminfo",
+                "MemTotal:       16000000 kB\nMemFree:          200000 kB\nMemAvailable:    9000000 kB\nCached:          1 kB\n",
+            )
+            assert free() == .Some(9000000 * KB)
+            witness.device.fake.Desk.put_text(
+                "/proc/self/cgroup", "1:name=systemd:/old\n0::/user.slice/a.scope\n"
+            )
+            witness.device.fake.Desk.put_text(
+                "/sys/fs/cgroup/user.slice/a.scope/memory.max", "max\n"
+            )
+            assert free() == .Some(9000000 * KB)
+            witness.device.fake.Desk.put_text(
+                "/sys/fs/cgroup/user.slice/memory.max", "4000000000\n"
+            )
+            witness.device.fake.Desk.put_text(
+                "/sys/fs/cgroup/user.slice/memory.current", "3900000000\n"
+            )
+            witness.device.fake.Desk.put_text(
+                "/sys/fs/cgroup/user.slice/memory.stat",
+                "anon 900000000\nfile 3000000000\ninactive_file 2000000000\nactive_file 1000000000\nworkingset_refault_file 5\n",
+            )
+            assert free() == .Some(3100000000)
+            witness.device.fake.Desk.put_text(
+                "/sys/fs/cgroup/user.slice/a.scope/memory.max", "2000000000\n"
+            )
+            assert free() == .Some(2000000000)
+            witness.device.fake.Desk.put_text(
+                "/sys/fs/cgroup/user.slice/a.scope/memory.current", "2500000000\n"
+            )
+            assert free() == .Some(0)
+        }
+        provide { witness.device.fake.Desk.Fake } {
+            witness.device.fake.Desk.put_text("/proc/meminfo", "MemAvailable:    9000000 kB\n")
+            witness.device.fake.Desk.put_text("/proc/self/cgroup", "0::/\n")
+            witness.device.fake.Desk.put_text("/sys/fs/cgroup/memory.max", "1000000000\n")
+            assert free() == .Some(1000000000)
+        }
+    }
+}
+
+test "sizes as a person reads them" {
+    assert gigabytes(2949999999) == "2.9 GB"
+        && gigabytes(2950000000) == "3.0 GB"
+        && gigabytes(40000000) == "0.0 GB"
+}

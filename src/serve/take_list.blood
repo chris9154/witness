@@ -1,0 +1,156 @@
+namespace witness.serve
+
+const MOST_WAITING: u64 = 100
+const MOST_API_REQUESTS: u64 = 40
+
+struct TakeList {
+    takes: Vec<Take>,
+    token: str,
+    last_id: u64 = 0,
+    running_id: str = "",
+    pid: u64 = 0,
+    stop_requested: bool = false,
+    api_requests: u64 = 0,
+    already_said: Vec<str> = [],
+}
+
+fn TakeList.of(takes: Vec<Take>, token: str) -> TakeList {
+    let last_id = 0u64
+    for t in takes { last_id = std.num.max(last_id, std.num.parse_u64(t.id.split("-")[0]) ?? 0) }
+    TakeList { takes: takes.clone(), token: token.clone(), last_id: last_id }
+}
+
+fn TakeList.index_of(l: TakeList, id: str) -> Option<u64> {
+    for i in 0..l.takes.len() {
+        if l.takes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn TakeList.find(l: TakeList, id: str) -> Option<Take> {
+    .Some(l.takes[l.index_of(id) ?? return .None].clone())
+}
+
+fn TakeList.state_of(l: TakeList, id: str) -> Option<State> {
+    .Some(l.takes[l.index_of(id) ?? return .None].state)
+}
+
+fn TakeList.pid_of(l: TakeList, id: str) -> u64 {
+    if l.running_id == id { l.pid } else { 0 }
+}
+
+fn TakeList.is_full(l: TakeList) -> bool {
+    let waiting = 0u64
+    for t in l.takes {
+        if t.state == .Waiting { waiting += 1 }
+    }
+    waiting >= MOST_WAITING
+}
+
+fn TakeList.next_id(mut l: TakeList, now_ms: u64) -> str {
+    l.last_id = std.num.max(now_ms, l.last_id + 1)
+    "${l.last_id}-${l.token}"
+}
+
+fn TakeList.start(mut l: TakeList, id: str, now_ms: u64) -> Option<Take> {
+    let i = l.index_of(id) ?? return .None
+    if l.takes[i].state != .Waiting { return .None }
+    l.takes[i].state = .Running
+    enter_phase(mut l.takes[i], STARTING, "", now_ms)
+    l.running_id = id.clone()
+    l.pid = 0
+    l.stop_requested = false
+    .Some(l.takes[i].clone())
+}
+
+struct Outcome { state: State, note: str = "" }
+
+fn Outcome.applied_to(o: Outcome, t: Take) -> Take {
+    Take { state: o.state, note: o.note.clone(), phase: "", since: 0, ..t.clone() }
+}
+
+fn TakeList.finish(mut l: TakeList, id: str, o: Outcome) -> () {
+    l.running_id = ""
+    l.pid = 0
+    let i = l.index_of(id) ?? return ()
+    l.takes[i] = o.applied_to(l.takes[i])
+}
+
+@derive(Copy)
+enum Stopping { NotThere, WasWaiting, Requested }
+
+fn TakeList.stop(mut l: TakeList, id: str) -> Stopping {
+    let i = l.index_of(id) ?? return .NotThere
+    if l.takes[i].state == .Waiting {
+        l.takes[i].state = .Stopped
+        return .WasWaiting
+    }
+    if l.running_id == id { l.stop_requested = true }
+    .Requested
+}
+
+enum Detached { NotThere, IsRunning, Take { take: Take } }
+
+fn TakeList.detach(mut l: TakeList, id: str) -> Detached {
+    let i = l.index_of(id) ?? return .NotThere
+    if l.takes[i].state == .Running { return .IsRunning }
+    try { .Take { take: l.takes.remove(i)? } } catch { std.NotFound { .. } => .NotThere }
+}
+
+fn TakeList.insert(mut l: TakeList, move take: Take) -> () {
+    let i = l.takes.len()
+    while i > 0 && l.takes[i - 1].id > take.id { i -= 1 }
+    l.takes.insert(i, move take) ?? ()
+}
+
+fn elapsed(since: u64, now_ms: u64) -> u64 { now_ms.saturating_sub(since) }
+
+fn TakeList.as_seen_at(l: TakeList, now_ms: u64) -> Vec<Take> {
+    let seen = l.takes.clone()
+    let ahead = 0u64
+    for t in mut seen {
+        if t.state == .Running { t.since = elapsed(t.since, now_ms) }
+        t.ahead = ahead
+        if t.is_active() { ahead += 1 }
+    }
+    seen
+}
+
+fn TakeList.active_at(l: TakeList, now_ms: u64) -> Vec<ActiveTake> {
+    let active: Vec<ActiveTake> = []
+    for t in l.takes {
+        if !t.is_active() { continue }
+        active.push(ActiveTake {
+            id: t.id.clone(),
+            state: t.state,
+            phase: t.phase.clone(),
+            note: t.note.clone(),
+            since: if t.state == .Running { elapsed(t.since, now_ms) } else { t.since },
+            line: t.line,
+            sentences: t.lines.len(),
+            starts: t.starts.clone(),
+            seed: t.seed.clone(),
+            ahead: active.len(),
+        })
+    }
+    active
+}
+
+fn TakeList.admit_api_request(mut l: TakeList) -> bool {
+    if l.api_requests >= MOST_API_REQUESTS { return false }
+    l.api_requests += 1
+    true
+}
+
+fn TakeList.is_news(mut l: TakeList, line: str) -> bool {
+    if l.already_said.contains(line) { return false }
+    l.already_said.push(line.clone())
+    true
+}
+
+fn TakeList.is_voice_needed(l: TakeList, voice: str) -> bool {
+    for t in l.takes {
+        if t.is_active() && t.wish.voice == voice { return true }
+    }
+    false
+}

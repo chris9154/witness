@@ -1,0 +1,220 @@
+namespace witness.kernels
+
+fn t3b_exponent(mut k: Kernel, x: V) -> V {
+    k.same_bits(I32, k.and(k.shr(k.same_bits(U32, x), k.u(23)), k.u(255)))
+}
+
+fn t3b_restore(can: Can, name: str, made: Type) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (out, draft, more, rest, head, rest_bytes) =
+        (k.arg(made), k.table(U8), k.table(U32), k.table(U32), k.arg_i32(), k.arg_i32())
+    let (lane, team) = (k.lane(), k.team())
+    let first = k.times(k.group_x(), 256)
+    let n = k.add(first, k.me())
+    let run = k.add(k.times(k.group_x(), 8), team)
+    let is_head = k.ne(head, k.i(0))
+    let scales = k.seen_as(
+        k.skip(draft, k.pick(is_head, k.i(T3_PLAIN_HEAD.to_i32()), k.i(T3_PLAIN.to_i32()))), F16
+    )
+    let triples = k.seen_as(
+        k.skip(scales, k.pick(is_head, k.i(T3_SCALES_HEAD.to_i32()), k.i(T3_SCALES.to_i32()))), U32
+    )
+    let place = t3b_triple_place(mut k, n, run, lane, is_head)
+    let triple = k.at_many(triples, k.times(n, 3), 3)
+    let has_more = k.is_there(more)
+    let extra = k.at_or(more, n, triples, k.u(0))
+    let to: Vec<V> = []
+    let whole: Vec<V> = []
+    let steps: Vec<V> = []
+    let v: Vec<Var> = []
+    for j in 0i32..8 {
+        to.push(k.pick(
+            place.single,
+            k.plus(place.base, j),
+            k.add(k.plus(place.base, j % 2), k.times(place.apart, j / 2)),
+        ))
+        let from = k.pick(place.single, k.plus(place.scale, j), k.plus(place.scale, j % 2))
+        let step = k.mul(k.to(F32, k.at(scales, from)), k.f(0.00048828125))
+        let twelve = t3b_twelve(mut k, triple, j)
+        let sixteen = k.add(k.times(twelve, 16), k.field(extra, (4 * j).to_u32(), 4))
+        whole.push(k.pick(has_more, sixteen, twelve))
+        steps.push(k.pick(has_more, k.mul(step, k.f(0.0625)), step))
+        v.push(k.var(k.mul(k.to(F32, whole[j.to_u64()]), steps[j.to_u64()])))
+    }
+    t3b_add_rest(
+        mut k,
+        T3bRest { rest: rest, rest_bytes: rest_bytes, draft: draft, triples: triples },
+        n,
+        run,
+        is_head,
+        whole,
+        steps,
+        v,
+    )
+    for j in 0..8 { k.put(out, to[j], k.to(made, k.get(v[j]))) }
+    t3b_copy_plain(mut k, out, draft, made, n, is_head)
+    k.done()
+}
+
+@derive(Copy)
+priv struct T3bTriple { single: V, base: V, scale: V, apart: V }
+
+priv fn t3b_triple_place(mut k: Kernel, n: V, run: V, lane: V, is_head: V) -> T3bTriple {
+    let first = k.times(k.group_x(), 256)
+    let (out_from, gate_from, down_from) = (k.i(393216), k.i(524288), k.i(1572864))
+    let (is_qkv, is_down) = (k.lt(first, out_from), k.ge(first, down_from))
+    let single = k.either(is_head, k.both(k.ge(first, gate_from), k.lt(first, down_from)))
+    let t = k.pick(is_head, run, k.plus(run, -16384))
+    let (slice, input) = (k.shr(t, k.i(10)), k.and(t, k.i(1023)))
+    let base1 = k.add(
+        k.add(
+            k.plus(k.times(k.add(k.times(slice, 1024), input), 256), T3_NORMS),
+            k.pick(is_head, k.i(0), k.i(T3_QKV + T3_OUT)),
+        ),
+        k.times(lane, 8),
+    )
+    let scale1 = k.add(
+        k.add(
+            k.add(k.pick(is_head, k.i(0), k.i(65536)), k.times(slice, 4096)),
+            k.times(k.and(k.shr(input, k.i(2)), k.i(15)), 256),
+        ),
+        k.times(lane, 8),
+    )
+    let third = k.div(run, k.i(3))
+    let kind = k.sub(run, k.times(third, 3))
+    let (h, four) = (k.shr(third, k.i(8)), k.and(third, k.i(255)))
+    let own = k.add(k.times(lane, 6), k.times(kind, 2))
+    let base2 = k.plus(
+        k.add(k.times(k.add(k.times(h, 1024), k.times(four, 4)), 192), own), T3_NORMS
+    )
+    let scale2 = k.add(k.times(k.add(k.times(h, 16), k.and(four, k.i(15))), 192), own)
+    let m = k.sub(n, k.pick(is_down, down_from, out_from))
+    let (p, line) = (k.and(m, k.i(127)), k.shr(m, k.i(7)))
+    let (per, bits) = (k.pick(is_down, k.i(32), k.i(16)), k.pick(is_down, k.i(5), k.i(4)))
+    let (r, x) = (k.and(line, k.plus(per, -1)), k.shr(line, bits))
+    let (tile, block) = (k.and(x, k.i(3)), k.shr(x, k.i(2)))
+    let base3 = k.add(
+        k.add(k.times(k.add(k.mul(x, per), r), 1024), k.times(p, 2)),
+        k.pick(is_down, k.i(T3_NORMS + T3_QKV + T3_OUT + T3_GATE_UP), k.i(T3_NORMS + T3_QKV)),
+    )
+    let from3 = k.pick(is_down, k.plus(k.times(k.shr(block, k.i(3)), 16384), 196608), k.i(49152))
+    let scale3 = k.add(
+        from3, k.add(k.add(k.times(k.and(r, k.i(15)), 1024), k.times(tile, 256)), k.times(p, 2))
+    )
+    let base = k.pick(single, base1, k.pick(is_qkv, base2, base3))
+    let scale = k.pick(single, scale1, k.pick(is_qkv, scale2, scale3))
+    let apart = k.pick(is_qkv, k.i(192), k.i(256))
+    T3bTriple { single: single, base: base, scale: scale, apart: apart }
+}
+
+@derive(Copy)
+priv struct T3bRest { rest: Ptr, rest_bytes: V, draft: Ptr, triples: Ptr }
+
+priv fn t3b_add_rest(
+    mut k: Kernel,
+    r: T3bRest,
+    n: V,
+    run: V,
+    is_head: V,
+    whole: Vec<V>,
+    steps: Vec<V>,
+    v: Vec<Var>,
+) -> () {
+    let has_rest = k.is_there(r.rest)
+    let all = k.pick(is_head, k.i(1048576), k.i(2097152))
+    let table = k.skip(r.rest, k.times(all, 3))
+    let start = k.at_if(has_rest, table, run, r.triples, k.u(0))
+    let bytes = k.pick_at(has_rest, k.seen_as(k.skip(table, k.shr(all, k.i(5))), U8), r.draft)
+    let byte_count = t3b_bytes_after_tables(mut k, r.rest_bytes, all)
+    let low = k.at_or(r.rest, k.times(n, 3), r.triples, k.fill(U32.by(3), k.u(0)))
+    k.when(has_rest) { k =>
+        let levels: Vec<V> = []
+        let d: Vec<V> = []
+        for j in 0i32..8 {
+            let (i, s) = (whole[j.to_u64()], steps[j.to_u64()])
+            let near = k.mul(k.to(F32, k.plus(k.times(k.abs(i), 2), -1)), k.mul(s, k.f(0.5)))
+            let far = k.sub(t3b_exponent(mut k, near), t3b_exponent(mut k, s))
+            let level = k.add(
+                k.pick(k.lt(far, k.i(12)), k.i(1), k.i(0)),
+                k.pick(k.lt(far, k.i(4)), k.i(1), k.i(0)),
+            )
+            levels.push(k.pick(k.eq(i, k.i(0)), k.i(3), level))
+            d.push(k.and(t3b_twelve(mut k, low, j), k.i(4095)))
+        }
+        let before = k.i(0)
+        for part in 0i32..3 {
+            for j in 0..8 {
+                let has = k.gt(levels[j], k.i(part))
+                let (mine, sum) = t3b_counted(mut k, k.pick(has, k.i(1), k.i(0)))
+                let byte = k.var(k.i(0))
+                let at = k.add(start, k.same_bits(U32, k.add(before, mine)))
+                k.when(k.both(has, k.lt(at, byte_count))) { k =>
+                    k.set(byte, k.to(I32, k.to(U32, k.at(bytes, at))))
+                }
+                d[j] = k.or(d[j], k.shl(k.get(byte), k.i(12 + 8 * part)))
+                before = k.add(before, sum)
+            }
+        }
+        for j in 0..8 {
+            let level = levels[j]
+            let unused = k.pick(
+                k.eq(level, k.i(0)),
+                k.i(20),
+                k.pick(k.eq(level, k.i(1)), k.i(12), k.pick(k.eq(level, k.i(2)), k.i(4), k.i(0))),
+            )
+            let e = k.shr(k.shl(d[j], unused), unused)
+            let near = k.add(k.same_bits(I32, k.get(v[j])), e)
+            k.set(v[j], k.same_bits(F32, k.pick(k.eq(whole[j], k.i(0)), e, near)))
+        }
+    }
+}
+
+fn t3b_bytes_after_tables(mut k: Kernel, rest_bytes: V, numbers: V) -> V {
+    let tables = k.add(k.times(numbers, 12), k.shr(numbers, k.i(3)))
+    let left = k.same_bits(U32, k.sub(rest_bytes, tables))
+    k.pick(k.gt(rest_bytes, tables), left, k.u(0))
+}
+
+priv fn t3b_copy_plain(mut k: Kernel, out: Ptr, draft: Ptr, made: Type, n: V, is_head: V) -> () {
+    k.when(k.lt(n, k.i(512))) { k =>
+        let plain = k.seen_as(draft, F32)
+        let four = k.times(n, 4)
+        let one = k.at_many(plain, four, 4)
+        let none = k.constant(F32.by(4), 0.0)
+        k.put(out, four, k.to(made.by(4), k.pick(k.both(is_head, k.ge(n, k.i(256))), none, one)))
+        k.when(is_head) { k =>
+            k.put(
+                out,
+                k.plus(four, T3B_HEAD_TAIL),
+                k.to(made.by(4), k.at_many(plain, k.plus(four, 1024), 4)),
+            )
+        }
+    }
+}
+
+fn t3b_twelve(mut k: Kernel, triple: V, j: i32) -> V {
+    let (i, s) = (j * 12 / 32, (j * 12 % 32).to_u32())
+    let low = k.part(triple, i.to_u32())
+    if s <= 20 { return k.field(low, s, 12) }
+    let high = k.part(triple, (i + 1).to_u32())
+    k.field(k.or(k.shr(low, k.u(s)), k.shl(high, k.u(32 - s))), 0, 12)
+}
+
+priv fn t3b_counted(mut k: Kernel, one: V) -> (V, V) {
+    let (mine, sum) = (k.i(0), one)
+    let lane = k.lane()
+    for bit in [1i32, 2, 4, 8, 16] {
+        let other = k.other32(sum, bit.to_u32())
+        mine = k.pick(k.ne(k.and(lane, k.i(bit)), k.i(0)), k.add(mine, other), mine)
+        sum = k.add(sum, other)
+    }
+    (mine, sum)
+}
+
+fn t3b_halve(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (out, x) = (k.arg(F16), k.table(F32))
+    let i = k.times(k.add(k.times(k.group_x(), 256), k.me()), 4)
+    k.put(out, i, k.to(F16.by(4), k.at_many(x, i, 4)))
+    k.done()
+}

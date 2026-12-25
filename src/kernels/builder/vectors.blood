@@ -1,0 +1,91 @@
+namespace witness.kernels
+
+pub fn Kernel.to(mut k: Kernel, t: Type, v: V) -> V {
+    if t == v.t { return v }
+    if t.n != v.t.n || t.num is .Bool || v.t.num is .Bool {
+        k.bad("to ${t.name()} from ${v.t.name()}")
+        return v
+    }
+    let (into, from) = (t.is_float(), v.t.is_float())
+    if into && from { return k.emit_chunks(t, OP_F_CONVERT, 0, [v]) }
+    if into {
+        return k.emit_chunks(
+            t, if v.t.is_signed() { OP_CONVERT_S_TO_F } else { OP_CONVERT_U_TO_F }, 0, [v]
+        )
+    }
+    if from {
+        return k.emit_chunks(
+            t, if t.is_signed() { OP_CONVERT_F_TO_S } else { OP_CONVERT_F_TO_U }, 0, [v]
+        )
+    }
+    if t.num.bytes() == v.t.num.bytes() { return k.same_bits(t, v) }
+    if !v.t.is_signed() && t.is_signed() {
+        let w = k.emit_chunks(t.unsigned(), OP_U_CONVERT, 0, [v])
+        return k.same_bits(t, w)
+    }
+    k.emit_chunks(t, if v.t.is_signed() { OP_S_CONVERT } else { OP_U_CONVERT }, 0, [v])
+}
+
+pub fn Kernel.same_bits(mut k: Kernel, t: Type, v: V) -> V {
+    if t == v.t { return v }
+    if t.bytes() != v.t.bytes() || t.bytes() == 0 || (t.n > 4 || v.t.n > 4) && t.n != v.t.n {
+        k.bad("same_bits as ${t.name()} of ${v.t.name()}")
+        return v
+    }
+    k.emit_chunks(t, OP_BITCAST, 0, [v])
+}
+
+fn Kernel.may_take_apart(mut k: Kernel, t: Type) -> () {
+    if t.num is .F16 && !k.can.float16 {
+        k.bad("a part or a constant of ${t.name()}, and this card only converts it whole")
+    }
+}
+
+pub fn Kernel.part(mut k: Kernel, v: V, n: u32) -> V {
+    if n >= v.t.n {
+        k.bad("part ${n} of ${v.t.name()}")
+        return v
+    }
+    if v.t.n == 1 { return v }
+    k.may_take_apart(v.t)
+    let c = n / CHUNK_WIDTH
+    let id = v.ids[c.to_u64()]
+    let t = v.t.by(1)
+    if chunk_type(v.t, c).n == 1 {
+        scalar(id, t)
+    } else {
+        scalar(k.emit(t, OP_COMPOSITE_EXTRACT, [id, n % CHUNK_WIDTH]), t)
+    }
+}
+
+pub fn Kernel.vec(mut k: Kernel, from: [V]) -> V {
+    let n = from.len().to_u32()
+    if !(n is 1 | 2 | 3 | 4 | 8 | 16) {
+        k.bad("a vector of ${n}")
+        return from[0]
+    }
+    if n == 1 { return from[0] }
+    k.may_take_apart(from[0].t.by(n))
+    for v in from {
+        if v.t != from[0].t || v.t.n != 1 {
+            k.bad("a vector of ${from[0].t.name()} and ${v.t.name()}")
+        }
+    }
+    let t = from[0].t.by(n)
+    let out: [u32; 4] = [0; 4]
+    for c in 0..chunks(n) {
+        let ids = [from[(c * CHUNK_WIDTH + j).to_u64()].ids[0] for j in 0..chunk_type(t, c).n]
+        out[c.to_u64()] = k.emit(chunk_type(t, c), OP_COMPOSITE_CONSTRUCT, ids)
+    }
+    V { ids: out, t: t }
+}
+
+pub fn Kernel.fill(mut k: Kernel, t: Type, v: V) -> V {
+    if v.t != t.by(1) { k.bad("fill ${t.name()} with ${v.t.name()}") }
+    if t.n == 1 {
+        v
+    } else {
+        let all = [v for _ in 0..t.n]
+        k.vec(all)
+    }
+}

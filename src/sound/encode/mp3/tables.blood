@@ -1,0 +1,193 @@
+namespace witness.sound.encode.mp3
+
+struct Tables {
+    window: Vec<f64>,
+    cosines_32: Vec<f64>,
+    cosines_18: Vec<f64>,
+    cosines_6: Vec<f64>,
+    long_windows: Vec<f64>,
+    short_window: [f64; 12],
+    alias_kept: [f64; 8],
+    alias_crossed: [f64; 8],
+    pair_codes: Vec<Vec<u32>>,
+    quad_codes: Vec<u32>,
+    long_starts: Vec<u64>,
+    short_starts: Vec<u64>,
+    window_starts: Vec<u64>,
+}
+
+fn starts(widths: [u8], from: u64, n: u64) -> Vec<u64> {
+    let v: Vec<u64> = [0]
+    for i in 0..n { v.push(v[i] + widths[from + i].to_u64()) }
+    v
+}
+
+fn collect_codes(at: u64, n: u64, above: u64, length: u64, mut out: Vec<u32>) {
+    for i in 0..1u64 << n {
+        let leaf = witness.sound.mp3.PAIR_CODES[at + i].to_i64()
+        if leaf < 0 { continue }
+        let own = (leaf >> 8).to_u64()
+        let code = above << own | i >> (n - own)
+        out[(leaf & 255).to_u64()] = (code << 5 | length + own).to_u32()
+    }
+}
+
+fn codes(table: u64) -> Vec<u32> {
+    let out = Vec.filled(256, 0)
+    let base = witness.sound.mp3.PAIR_CODE_STARTS[table]
+    let branches: Vec<(u64, u64, u64, u64)> = [(base, 5, 0, 0)]
+    let i: u64 = 0
+    while i < branches.len() {
+        let (at, n, above, length) = branches[i]
+        collect_codes(at, n, above, length, mut out)
+        for k in 0..1u64 << n {
+            let leaf = witness.sound.mp3.PAIR_CODES[at + k].to_i64()
+            if leaf < 0 {
+                branches.push((
+                    (base.to_i64() - (leaf >> 3)).to_u64(),
+                    (leaf & 7).to_u64(),
+                    above << n | k,
+                    length + n,
+                ))
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn quad_codes() -> Vec<u32> {
+    let out = Vec.filled(16, 0)
+    for bits in 0..128 {
+        let leaf = witness.sound.mp3.QUAD_CODES[bits >> 3]
+        if leaf & 8 == 0 {
+            leaf = witness.sound.mp3.QUAD_CODES[(leaf >> 3) + ((bits & 7) >> (3 - (leaf & 3)))]
+        }
+        let length = leaf & 7
+        out[leaf >> 4] = (bits >> (7 - length) << 5 | length).to_u32()
+    }
+    out
+}
+
+fn filter_bank_window() -> Vec<f64> {
+    let first_half = Vec.filled(257, 0.0f64)
+    for (i, v) in [
+        (16u64, -5.0f64), (32, -29.0), (48, -104.0), (64, -213.0), (80, -146.0), (96, 459.0),
+        (112, 1567.0), (128, 2037.0), (144, -45.0), (160, -5153.0), (176, -9727.0), (192, -6574.0),
+        (208, 9975.0), (224, 37489.0), (240, 64019.0), (256, 75038.0),
+    ] {
+        first_half[i] = v
+    }
+    let sign = [
+        1.0f64, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0
+    ]
+    for n in 0..15 {
+        for k in 0..16 {
+            first_half[if k % 2 == 0 { 16 * k + 1 + n } else { 16 * k + 15 - n }] =
+                sign[k] * witness.sound.mp3.SYNTHESIS_WINDOW[n * 16 + k]
+        }
+    }
+    let window: Vec<f64> = []
+    for i in 0..512 {
+        window.push(
+            (if i / 64 % 2 == 0 { 1.0 } else { -1.0 })
+                * first_half[if i <= 256 { i } else { 512 - i }]
+                / 2097152.0,
+        )
+    }
+    window
+}
+
+fn filter_bank_cosines() -> Vec<f64> {
+    let cosines_32: Vec<f64> = []
+    for k in 0..32 {
+        for j in 0..32 {
+            cosines_32.push(std.f64.cos((2 * k + 1).to_f64() * j.to_f64() * std.f64.PI / 64.0))
+        }
+    }
+    cosines_32
+}
+
+fn window_of_short_blocks() -> [f64; 12] {
+    let short = [0.0f64; 12]
+    for i in 0..12 { short[i] = std.f64.sin(std.f64.PI / 12.0 * (i.to_f64() + 0.5)) }
+    short
+}
+
+fn windows_by_block_code(short: [f64; 12]) -> Vec<f64> {
+    let shapes = Vec.filled(144, 0.0)
+    for i in 0..36 {
+        let s = std.f64.sin(std.f64.PI / 36.0 * (i.to_f64() + 0.5))
+        let to = if i < 18 {
+            s
+        } else if i < 24 {
+            1.0
+        } else if i < 30 {
+            short[i - 18]
+        } else {
+            0.0
+        }
+        shapes[i] = s
+        shapes[36 + i] = to
+        shapes[108 + 35 - i] = to
+    }
+    shapes
+}
+
+fn tables() -> Tables {
+    let short = window_of_short_blocks()
+    let t = Tables {
+        window: filter_bank_window(),
+        cosines_32: filter_bank_cosines(),
+        cosines_18: witness.sound.encode.cosine_table(18),
+        cosines_6: witness.sound.encode.cosine_table(6),
+        long_windows: windows_by_block_code(short),
+        short_window: short,
+        alias_kept: [0.0; 8],
+        alias_crossed: [0.0; 8],
+        pair_codes: [codes(table) for table in TABLES],
+        quad_codes: quad_codes(),
+        long_starts: starts(witness.sound.mp3.LONG_BAND_WIDTHS, RATE_ROW_24000 * 23, LONG_BANDS),
+        short_starts: starts(
+            witness.sound.mp3.SHORT_BAND_WIDTHS, RATE_ROW_24000 * 40, WINDOWS * SHORT_BANDS
+        ),
+        window_starts: [0],
+    }
+    for b in 0..SHORT_BANDS {
+        let width = witness.sound.mp3.SHORT_BAND_WIDTHS[RATE_ROW_24000 * 40 + WINDOWS * b].to_u64()
+        t.window_starts.push(t.window_starts[b] + width)
+    }
+    let c = witness.sound.mp3.ALIAS_COEFFICIENTS
+    for i in 0..8 {
+        t.alias_kept[i] = 1.0 / std.f64.sqrt(1.0 + c[i] * c[i])
+        t.alias_crossed[i] = c[i] * t.alias_kept[i]
+    }
+    t
+}
+
+const TABLES: [u64; 15] = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 24]
+const LARGEST_IN_TABLE: [u64; 15] = [1, 2, 2, 3, 3, 5, 5, 5, 7, 7, 7, 15, 15, 15, 15]
+const TABLES_WITHOUT_EXTRA_BITS: u64 = 13
+const IMPOSSIBLE: u64 = 1000000
+
+fn Tables.reduce_aliases(t: Tables, mut x: [f64]) {
+    for b in 1..SUBBANDS {
+        for i in 0..8 {
+            let (above, below) = (x[18 * b + i], x[18 * b - 1 - i])
+            x[18 * b + i] = above * t.alias_kept[i] + below * t.alias_crossed[i]
+            x[18 * b - 1 - i] = below * t.alias_kept[i] - above * t.alias_crossed[i]
+        }
+    }
+}
+
+fn Tables.sorted_by_window(t: Tables, x: [f64]) -> Vec<f64> {
+    let y = Vec.filled(FRAME, 0.0)
+    for b in 0..SHORT_BANDS {
+        let from = t.window_starts[b]
+        let n = t.window_starts[b + 1] - from
+        for l in 0..WINDOWS {
+            for i in 0..n { y[3 * from + l * n + i] = x[3 * (from + i) + l] }
+        }
+    }
+    y
+}

@@ -1,0 +1,156 @@
+namespace witness.cpu.t3
+
+@derive(Copy)
+priv struct Piece { at: u64, rows: u64, bytes: u64, apart: u64 }
+
+priv fn nothing_more() -> Piece { Piece { at: 0, rows: 0, bytes: 0, apart: 0 } }
+
+priv fn one_block(at: u64, bytes: u64, k: u64) -> Piece {
+    if k * 4096 >= bytes {
+        nothing_more()
+    } else {
+        Piece { at: at + k * 4096, rows: 1, bytes: std.num.min(4096, bytes - k * 4096), apart: 0 }
+    }
+}
+
+priv fn piece_of_small(j: witness.cpu.kernels.Job, unit: u64, k: u64, w: u64) -> Piece
+    needs { witness.cpu.raw.Raw }
+{
+    let many = kernel_of(j) is .SmallMany
+    if many && (unit < EMBED_UNITS || j.x == 0) { return nothing_more() }
+    let own_unit = if many { unit - EMBED_UNITS } else { unit }
+    let layer = own_unit / UNITS_OF_A_SMALL_LAYER
+    let u = if layer < j.x {
+        own_unit % UNITS_OF_A_SMALL_LAYER
+    } else {
+        own_unit - j.x * UNITS_OF_A_SMALL_LAYER
+    }
+    let map_word = if many { ARG_MANY_MAP } else { ARG_MAP }
+    let map = j.args + map_word * 4
+    if layer >= j.x && u >= LAST_TWO_UNIT { return nothing_more() }
+    let s = if layer >= j.x {
+        head_strips(w + on_map(map, j.x, 0), u)
+    } else {
+        strips_of(w, map, layer, u)
+    }
+    one_block(s.at, s.bytes(), k)
+}
+
+priv fn piece_of(j: witness.cpu.kernels.Job, unit: u64, k: u64) -> Piece
+    needs { witness.cpu.raw.Raw }
+{
+    let w = witness.cpu.raw.words(j.args).ptr(0)
+    let kernel = kernel_of(j)
+    if kernel is .SmallStep || kernel is .SmallMany { return piece_of_small(j, unit, k, w) }
+    if unit < EMBED_UNITS { return nothing_more() }
+    let check = kernel is .SmallCheck || kernel is .Several
+    let kind = if check || j.y == SCALED_INTEGERS {
+        size_of(j)
+    } else if j.kernel < FIRST_FULL_KERNEL {
+        2
+    } else {
+        4
+    }
+    let layer = (unit - EMBED_UNITS) / UNITS_OF_A_CHECKED_LAYER
+    let u = (unit - EMBED_UNITS) % UNITS_OF_A_CHECKED_LAYER
+    let at = numbers_at(layer_at(w, layer, kind), kind)
+    let size = width(kind)
+    if layer >= j.x {
+        return if check && u < LAST_TWO_UNIT {
+            of_slice(at + (2048 + u * 262144) * size, 256, size, k)
+        } else {
+            nothing_more()
+        }
+    }
+    if u < OUT_PHASE {
+        of_slice(at + (QKV_AT + u * 196608) * size, 192, size, k)
+    } else if u < HEARD_NORM_PHASE {
+        of_tile(
+            at + (OUT_AT + (u - OUT_PHASE) / 4 * 16384) * size,
+            DIM,
+            64,
+            (u - OUT_PHASE) % 4,
+            check,
+            size,
+            k,
+        )
+    } else if u < GATE_PHASE {
+        nothing_more()
+    } else if u < DOWN_PHASE {
+        of_slice(at + (GATE_UP_AT + (u - GATE_PHASE) * 262144) * size, 256, size, k)
+    } else if u < HIDDEN_NORM_PHASE {
+        of_tile(
+            at + (DOWN_AT + (u - DOWN_PHASE) / 4 * 32768) * size,
+            4096,
+            128,
+            (u - DOWN_PHASE) % 4,
+            check,
+            size,
+            k,
+        )
+    } else {
+        nothing_more()
+    }
+}
+
+priv fn of_slice(at: u64, outs: u64, size: u64, k: u64) -> Piece {
+    if k >= 64 { return nothing_more() }
+    Piece {
+        at: at + (k % 16 * 64 + k / 16 * 16) * outs * size,
+        rows: 1,
+        bytes: 16 * outs * size,
+        apart: 0,
+    }
+}
+
+priv fn of_tile(
+    at: u64,
+    lines: u64,
+    run: u64,
+    quarter: u64,
+    chains: bool,
+    size: u64,
+    k: u64,
+) -> Piece {
+    let i = k * 64
+    if i >= lines { return nothing_more() }
+    let line = at + (i + i / run * 3 * run) * 256 * size
+    if chains {
+        Piece { at: line + quarter * 4096 * size, rows: 1, bytes: 4096 * size, apart: 0 }
+    } else {
+        Piece { at: line + quarter * 64 * size, rows: 64, bytes: 64 * size, apart: 256 * size }
+    }
+}
+
+pub fn read_ahead(j: witness.cpu.kernels.Job, unit: u64, k: u64, room: u64) -> bool
+    needs { witness.cpu.kernels.Kernels }
+{
+    match kernel_of(j) {
+        .SmallStep | .SmallMany | .SmallCheck | .Several | .FirstPass => (),
+        _ => { return false },
+    }
+    let p = piece_of(j, unit, k)
+    if p.rows == 0 { return false }
+    write(room + witness.cpu.kernels.ROOM_BYTES - 32, 8)
+        .read(p.at, ((p.rows - 1) * p.apart + p.bytes) / 4)
+        .run(witness.cpu.raw.Raw.entry(touch_body, b"\0", NOTHING), [
+            p.rows,
+            p.bytes / 4,
+            p.apart / 4,
+        ])
+    true
+}
+
+@overflow(wrap)
+fn touch_body(mut out: [f32], w: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (rows, row_values, row_distance) = (p[0], p[1], p[2])
+    let all = witness.cpu.math.bits(c(0.0))
+    for r in 0..rows {
+        let i = 0u64
+        while i + 8 <= row_values {
+            all = all ^ witness.cpu.math.bits(at(w, r * row_distance + i))
+            i = i + 16
+        }
+    }
+    witness.cpu.math.float(all).store_slice(mut out, 0)
+}

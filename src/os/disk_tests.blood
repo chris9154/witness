@@ -1,0 +1,15 @@
+namespace witness.os.disk
+
+test "a folder that exists has a known amount of free space" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.os.Machine.Live } { assert free(".") is .Some(_) }
+    }
+}
+
+test "a folder that does not exist has none" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.os.Machine.Live } {
+            assert free("/no such folder") is .None
+        }
+    }
+}

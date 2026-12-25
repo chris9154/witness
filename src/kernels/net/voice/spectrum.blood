@@ -1,0 +1,51 @@
+namespace witness.kernels
+
+fn voice_mine(mut k: Kernel) -> V { k.add(k.times(k.group_x(), 256), k.me()) }
+
+fn voice_frames(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let (out, x, window) = (k.arg(F32), k.table(F32), k.table(F32))
+    let (samples, size, hop, pad) = (k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let to = k.skip(out, k.mul(k.group_x(), size))
+    let first = k.sub(k.mul(k.group_x(), hop), pad)
+    k.loop_to(k.me(), size, 128) { k, i =>
+        let s = k.abs(k.add(first, i))
+        let inside = k.pick(k.ge(s, samples), k.sub(k.times(k.plus(samples, -1), 2), s), s)
+        k.put(to, i, k.mul(k.at(x, inside), k.at(window, i)))
+    }
+    k.done()
+}
+
+fn voice_kaldi(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let (out, all, means, window) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let x = k.skip(all, k.times(k.group_x(), 160))
+    let to = k.skip(out, k.times(k.group_x(), 512))
+    let m = k.at(means, k.group_x())
+    k.loop_to(k.me(), k.i(512), 128) { k, i =>
+        let v = k.var(k.f(0.0))
+        k.when(k.lt(i, k.i(400))) { k =>
+            let before = k.mul(k.sub(k.at(x, k.max(k.plus(i, -1), k.i(0))), m), k.f(0.97))
+            k.set(v, k.mul(k.sub(k.sub(k.at(x, i), m), before), k.at(window, i)))
+        }
+        k.put(to, i, k.get(v))
+    }
+    k.done()
+}
+
+fn voice_spectrum(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (out, z) = (k.arg(F32), k.table(F32))
+    let (count, kind) = (k.arg_i32(), k.arg_i32())
+    let i = voice_mine(mut k)
+    k.leave_if(k.ge(i, count))
+    let c = k.at_many(z, k.times(i, 2), 2)
+    let (a, b) = (k.part(c, 0), k.part(c, 1))
+    k.when_else(k.eq(kind, k.i(0)), { k =>
+        k.put(out, i, k.sqrt(k.add(k.add(k.mul(a, a), k.mul(b, b)), k.f(0.000000001))))
+    }) { k =>
+        let h = k.hypot(a, b)
+        k.put(out, i, k.mul(h, h))
+    }
+    k.done()
+}

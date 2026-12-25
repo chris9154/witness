@@ -1,0 +1,254 @@
+namespace witness.sound.opus.celt
+
+const TWO_PI_OF_THE_STANDARD: f64 = 6.2831854820251465
+const RADICES: [[u64; 5]; 4] = [[5, 3, 4, 2, 4], [5, 3, 4, 4, 1], [5, 3, 2, 4, 1], [5, 3, 4, 1, 1]]
+const CIRCLE: u64 = 480
+
+pub struct Transform {
+    twiddles: Vec<f32>,
+    circle: Vec<f32>,
+    places: Vec<Vec<u64>>,
+}
+
+fn Transform.new() -> Transform {
+    let t = Transform { twiddles: [], circle: [], places: [] }
+    for halvings in 0..4 {
+        let n = 2 * LINES >> halvings
+        for i in 0..n / 2 {
+            let angle = TWO_PI_OF_THE_STANDARD * (i.to_f64() + 0.125) / n.to_f64()
+            t.twiddles.push(std.f64.cos(angle).to_f32())
+        }
+    }
+    for i in 0..CIRCLE {
+        let angle = -2.0 * std.f64.PI / 480.0 * i.to_f64()
+        t.circle.push(std.f64.cos(angle).to_f32())
+        t.circle.push(std.f64.sin(angle).to_f32())
+    }
+    for halvings in 0..4 {
+        let places = Vec.filled(CIRCLE >> halvings, 0)
+        set_places(mut places, 0, 0, 1, RADICES[halvings], 0)
+        t.places.push(move places)
+    }
+    t
+}
+
+fn set_places(mut places: Vec<u64>, value: u64, at: u64, step: u64, radices: [u64; 5], depth: u64) {
+    let left = places.len() / step
+    if left == 1 {
+        places[at] = value
+        return
+    }
+    let radix = radices[depth]
+    for j in 0..radix {
+        set_places(
+            mut places, value + j * (left / radix), at + j * step, step * radix, radices, depth + 1
+        )
+    }
+}
+
+@inline
+fn turned(x: [f32], at: u64, circle: Vec<f32>, k: u64) -> (f32, f32) {
+    let r = x[2 * at]
+    let i = x[2 * at + 1]
+    let c = circle[2 * k]
+    let s = circle[2 * k + 1]
+    (r * c - i * s, r * s + i * c)
+}
+
+@inline
+fn set(mut x: [f32], at: u64, r: f32, i: f32) {
+    x[2 * at] = r
+    x[2 * at + 1] = i
+}
+
+pub fn Transform.fourier(t: Transform, mut x: [f32], halvings: u64) {
+    let n = x.len() / 2
+    let m = 1u64
+    for depth in 0..5 {
+        let radix = RADICES[halvings][4 - depth]
+        if radix == 1 { continue }
+        let step = CIRCLE / (m * radix)
+        for from in 0..n / (m * radix) {
+            for j in 0..m {
+                let a = from * m * radix + j
+                match radix {
+                    2 => butterfly_2(mut x, a, m, t.circle, j * step),
+                    3 => butterfly_3(mut x, a, m, t.circle, j * step),
+                    4 => butterfly_4(mut x, a, m, t.circle, j * step),
+                    _ => butterfly_5(mut x, a, m, t.circle, j * step),
+                }
+            }
+        }
+        m = m * radix
+    }
+}
+
+@inline
+fn butterfly_2(mut x: [f32], a: u64, m: u64, circle: Vec<f32>, k: u64) {
+    let r = x[2 * a]
+    let i = x[2 * a + 1]
+    let (r1, i1) = turned(x, a + m, circle, k)
+    set(mut x, a + m, r - r1, i - i1)
+    set(mut x, a, r + r1, i + i1)
+}
+
+@inline
+fn butterfly_3(mut x: [f32], a: u64, m: u64, circle: Vec<f32>, k: u64) {
+    let r = x[2 * a]
+    let i = x[2 * a + 1]
+    let (r1, i1) = turned(x, a + m, circle, k)
+    let (r2, i2) = turned(x, a + 2 * m, circle, 2 * k)
+    let sine = circle[2 * 160 + 1]
+    let sum_r = r1 + r2
+    let sum_i = i1 + i2
+    let turned_r = (r1 - r2) * sine
+    let turned_i = (i1 - i2) * sine
+    let half_r = r - 0.5 * sum_r
+    let half_i = i - 0.5 * sum_i
+    set(mut x, a, r + sum_r, i + sum_i)
+    set(mut x, a + m, half_r - turned_i, half_i + turned_r)
+    set(mut x, a + 2 * m, half_r + turned_i, half_i - turned_r)
+}
+
+@inline
+fn butterfly_4(mut x: [f32], a: u64, m: u64, circle: Vec<f32>, k: u64) {
+    let r = x[2 * a]
+    let i = x[2 * a + 1]
+    let (r1, i1) = turned(x, a + m, circle, k)
+    let (r2, i2) = turned(x, a + 2 * m, circle, 2 * k)
+    let (r3, i3) = turned(x, a + 3 * m, circle, 3 * k)
+    let even_minus_r = r - r2
+    let even_minus_i = i - i2
+    let even_plus_r = r + r2
+    let even_plus_i = i + i2
+    let odd_plus_r = r1 + r3
+    let odd_plus_i = i1 + i3
+    let odd_minus_r = r1 - r3
+    let odd_minus_i = i1 - i3
+    set(mut x, a, even_plus_r + odd_plus_r, even_plus_i + odd_plus_i)
+    set(mut x, a + 2 * m, even_plus_r - odd_plus_r, even_plus_i - odd_plus_i)
+    set(mut x, a + m, even_minus_r + odd_minus_i, even_minus_i - odd_minus_r)
+    set(mut x, a + 3 * m, even_minus_r - odd_minus_i, even_minus_i + odd_minus_r)
+}
+
+@inline
+fn butterfly_5(mut x: [f32], a: u64, m: u64, circle: Vec<f32>, k: u64) {
+    let r = x[2 * a]
+    let i = x[2 * a + 1]
+    let (r1, i1) = turned(x, a + m, circle, k)
+    let (r2, i2) = turned(x, a + 2 * m, circle, 2 * k)
+    let (r3, i3) = turned(x, a + 3 * m, circle, 3 * k)
+    let (r4, i4) = turned(x, a + 4 * m, circle, 4 * k)
+    let cos_72 = circle[2 * 96]
+    let sin_72 = circle[2 * 96 + 1]
+    let cos_144 = circle[2 * 192]
+    let sin_144 = circle[2 * 192 + 1]
+    let outer_plus_r = r1 + r4
+    let outer_plus_i = i1 + i4
+    let outer_minus_r = r1 - r4
+    let outer_minus_i = i1 - i4
+    let inner_plus_r = r2 + r3
+    let inner_plus_i = i2 + i3
+    let inner_minus_r = r2 - r3
+    let inner_minus_i = i2 - i3
+    set(mut x, a, r + (outer_plus_r + inner_plus_r), i + (outer_plus_i + inner_plus_i))
+    let first_r = r + (outer_plus_r * cos_72 + inner_plus_r * cos_144)
+    let first_i = i + (outer_plus_i * cos_72 + inner_plus_i * cos_144)
+    let first_turned_r = outer_minus_i * sin_72 + inner_minus_i * sin_144
+    let first_turned_i = -(outer_minus_r * sin_72 + inner_minus_r * sin_144)
+    set(mut x, a + m, first_r - first_turned_r, first_i - first_turned_i)
+    set(mut x, a + 4 * m, first_r + first_turned_r, first_i + first_turned_i)
+    let second_r = r + (outer_plus_r * cos_144 + inner_plus_r * cos_72)
+    let second_i = i + (outer_plus_i * cos_144 + inner_plus_i * cos_72)
+    let second_turned_r = inner_minus_i * sin_72 - outer_minus_i * sin_144
+    let second_turned_i = outer_minus_r * sin_144 - inner_minus_r * sin_72
+    set(mut x, a + 2 * m, second_r + second_turned_r, second_i + second_turned_i)
+    set(mut x, a + 3 * m, second_r - second_turned_r, second_i - second_turned_i)
+}
+
+fn Celt.add_block(mut c: Celt, lines: Vec<f32>, from: u64, step: u64, at: u64, halvings: u64) {
+    let half = LINES >> halvings
+    let quarter = half / 2
+    let first_twiddle = 2 * LINES - (2 * LINES >> halvings)
+    let out = at + OVERLAP / 2
+    for i in 0..quarter {
+        let a = lines[from + 2 * step * i]
+        let b = lines[from + step * (half - 1 - 2 * i)]
+        let p = out + 2 * c.transform.places[halvings][i]
+        let t0 = c.transform.twiddles[first_twiddle + i]
+        let t1 = c.transform.twiddles[first_twiddle + quarter + i]
+        c.past[p + 1] = b * t0 + a * t1
+        c.past[p] = a * t0 - b * t1
+    }
+    c.transform.fourier(mut c.past[out..out + half], halvings)
+    c.transform.turn_back(mut c.past[out..out + half], first_twiddle)
+    for i in 0..OVERLAP / 2 {
+        let a = c.past[at + OVERLAP - 1 - i]
+        let b = c.past[at + i]
+        c.past[at + i] = c.window[OVERLAP - 1 - i] * b - c.window[i] * a
+        c.past[at + OVERLAP - 1 - i] = c.window[i] * b + c.window[OVERLAP - 1 - i] * a
+    }
+}
+
+fn Transform.turn_back(t: Transform, mut x: [f32], first_twiddle: u64) {
+    let half = x.len()
+    let quarter = half / 2
+    for i in 0..(quarter + 1) / 2 {
+        let p = 2 * i
+        let q = half - 2 - 2 * i
+        let front_r = x[p + 1]
+        let front_i = x[p]
+        let back_r = x[q + 1]
+        let back_i = x[q]
+        let t0 = t.twiddles[first_twiddle + i]
+        let t1 = t.twiddles[first_twiddle + quarter + i]
+        x[p] = front_r * t0 + front_i * t1
+        x[q + 1] = front_r * t1 - front_i * t0
+        t0 = t.twiddles[first_twiddle + quarter - 1 - i]
+        t1 = t.twiddles[first_twiddle + half - 1 - i]
+        x[q] = back_r * t0 + back_i * t1
+        x[p + 1] = back_r * t1 - back_i * t0
+    }
+}
+
+fn Celt.lines(
+    c: Celt,
+    coded_channel: u64,
+    f: witness.sound.opus.bands.Frame,
+    is_silent: bool,
+) -> Vec<f32> {
+    let n = 120u64 << f.log_blocks
+    let lines = Vec.filled(n, 0.0)
+    if is_silent { return lines }
+    let stop = std.num.min(
+        witness.sound.opus.bands.band_start(f.end, f.log_blocks), n / c.decimation
+    )
+    for band in f.start..f.end {
+        let mean = witness.sound.opus.tables.MEAN_LOUDNESS[band].to_f32() / 16.0
+        let loudness = c.loudness[21 * coded_channel + band] + mean
+        let limited = if loudness > 32.0 { 32.0 } else { loudness }
+        let gain = std.f64.exp(FIXED_LOG_OF_E * limited.to_f64()).to_f32()
+        let from = witness.sound.opus.bands.band_start(band, f.log_blocks)
+        let to = std.num.min(stop, witness.sound.opus.bands.band_start(band + 1, f.log_blocks))
+        for k in from..to { lines[k] = c.shapes.x[LINES * coded_channel + k] * gain }
+    }
+    lines
+}
+
+fn Celt.synthesize(mut c: Celt, f: witness.sound.opus.bands.Frame, is_silent: bool) {
+    let n = 120u64 << f.log_blocks
+    for channel in 0..c.channels {
+        let lines = c.lines(if f.channels == 2 { channel } else { 0 }, f, is_silent)
+        if c.channels == 1 && f.channels == 2 {
+            let right = c.lines(1, f, is_silent)
+            for i in 0..n { lines[i] = 0.5 * lines[i] + 0.5 * right[i] }
+        }
+        let at = ROW * channel + PAST - n
+        if f.is_transient {
+            let blocks = 1u64 << f.log_blocks
+            for b in 0..blocks { c.add_block(lines, b, blocks, at + 120 * b, 3) }
+        } else {
+            c.add_block(lines, 0, 1, at, 3 - f.log_blocks)
+        }
+    }
+}

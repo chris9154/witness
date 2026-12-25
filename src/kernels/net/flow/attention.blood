@@ -1,0 +1,129 @@
+namespace witness.kernels
+
+const FLOW_SCORE_OF_NO_FRAME: f32 = -3.4028235e38
+
+const FLOW_BLOCKS_A_ROUND: i32 = 3
+priv const FLOW_HEAD_TILE: i32 = 2048
+
+fn flow_rows_at_once(can: Can, rows: u32, frames: u32) -> u32 {
+    let n = rows
+    while n > 1 && n * frames * 4 + 512 > can.shared_bytes { n = n / 2 }
+    n
+}
+
+@derive(Copy, Eq)
+enum FlowLong { Never, Both, Always }
+
+struct FlowLook {
+    long: FlowLong,
+    out: Ptr,
+    q: Ptr,
+    k: Ptr,
+    v: Ptr,
+    frames: V,
+    tiles: V,
+    before: V,
+    s: Ptr,
+    stride: i32,
+    pass: u32,
+    places: Option<FlowPlaces>,
+    kept: Option<Ptr>,
+}
+
+@derive(Copy)
+struct FlowPlaces { table: Ptr, u: Ptr, v: Ptr }
+
+@derive(Copy, Eq)
+enum FlowKeys { OwnAll, WithPositions, OfSeveralSentences, BehindKeptVoice }
+
+fn flow_attention(
+    can: Can,
+    name: str,
+    rows: u32,
+    frames: u32,
+    pass: u32,
+    kind: FlowKeys = .OwnAll,
+    long: FlowLong = .Never,
+) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let (out, q, keys, v) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let part: Option<FlowPart> = if kind == .OfSeveralSentences {
+        let row = k.group_x()
+        .Some(flow_part(mut k, rows.to_i32(), row))
+    } else {
+        .None
+    }
+    let (n, tiles) = if part is .Some(p) { (p.frames, p.tiles) } else { (k.arg_i32(), k.arg_i32()) }
+    let before = if kind is .WithPositions | .OfSeveralSentences { k.i(0) } else { k.arg_i32() }
+    if part is .Some(p) {
+        let start = k.times(p.first, 512 * 32)
+        out = k.skip(out, start)
+        q = k.skip(q, start)
+        keys = k.skip(keys, start)
+        v = k.skip(v, start)
+    }
+    let places: Option<FlowPlaces> = if kind == .WithPositions {
+        .Some(FlowPlaces { table: k.table(F32), u: k.table(F32), v: k.table(F32) })
+    } else {
+        .None
+    }
+    let kept: Option<Ptr> = if kind == .BehindKeptVoice {
+        let (first_half, second_half) = (k.table(F16), k.table(F16))
+        .Some(k.pick_at(k.gt(k.group_z(), k.i(0)), second_half, first_half))
+    } else {
+        .None
+    }
+    let stride = if pass * (frames + 2) * 4 + 512 <= can.shared_bytes { frames + 2 } else { frames }
+    let s = k.shared(F32, pass * stride)
+    let look = FlowLook {
+        long: long,
+        out: out,
+        q: q,
+        k: keys,
+        v: v,
+        frames: n,
+        tiles: tiles,
+        before: before,
+        s: s,
+        stride: stride.to_i32(),
+        pass: pass,
+        places: places,
+        kept: kept,
+    }
+    let first = k.add(
+        k.times(before, 32),
+        k.times(if part is .Some(p) { p.row } else { k.group_x() }, rows.to_i32()),
+    )
+    if pass == rows {
+        flow_pass(mut k, look, first)
+    } else {
+        k.loop_to(k.i(0), k.i(rows.to_i32()), pass.to_i32()) { k, r =>
+            flow_pass(mut k, look, k.add(first, r))
+            k.wait()
+        }
+    }
+    k.done()
+}
+
+priv fn flow_pass(mut k: Kernel, l: FlowLook, row: V) -> () {
+    let head = k.mul(k.add(k.times(k.group_z(), 8), k.group_y()), l.tiles)
+    flow_scores(mut k, l, row, head)
+    if l.places is .Some(p) { flow_place_scores(mut k, l, p, row, head) }
+    k.wait()
+    match l.long {
+        .Never => flow_softmax(mut k, l),
+        .Always => flow_softmax_long(mut k, l, row),
+        .Both => k.when_else(k.gt(l.frames, k.i(2048)), { k =>
+            flow_softmax_long(mut k, l, row)
+        }) { k => flow_softmax(mut k, l) },
+    }
+    k.wait()
+    flow_values(mut k, l, row, head)
+}
+
+fn flow_on(mut k: Kernel, p: Ptr, more: V) -> Ptr {
+    let by = k.to(U64, more)
+    Ptr { id: k.add(scalar(p.id, U64), by).ids[0], ..p }
+}
+
+fn flow_tile_of(mut k: Kernel, p: Ptr, tile: V) -> Ptr { k.skip(p, k.times(tile, FLOW_HEAD_TILE)) }

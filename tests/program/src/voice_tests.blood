@@ -1,0 +1,580 @@
+namespace program_tests.voice
+
+pub fn fresh(name: str, data: [u8]) -> (str, str)
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError }
+{
+    let path = "${program_tests.stage.dir()}/${name}"
+    std.sys.Fs.write(path, data.to_vec())?
+    (path, "${program_tests.stage.dir()}/models/voices/${program_tests.stage.sha256(data)}.cbv")
+}
+
+pub fn new(name: str, seed: u64) -> (str, str)
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError }
+{
+    fresh(name, program_tests.stage.recording(24000, seed).view_of())?
+}
+
+pub fn leftovers(pack: str) -> u64 needs { program_tests.stage.Machine } {
+    let n: u64 = 0
+    for f in program_tests.stage.names_in("${program_tests.stage.dir()}/models/voices") {
+        if !f.ends_with(".cbv") && pack.ends_with("/${f.split(".")[0]}.cbv") { n = n + 1 }
+    }
+    n
+}
+
+priv fn args(recording: str) -> Vec<str> { ["--load-only", "--voice", recording.clone()] }
+
+priv fn last(r: program_tests.program.Outcome, what: str) -> u64 {
+    let at: u64 = 0
+    for i in 0..r.calls.len() {
+        if r.calls[i] == what { at = i }
+    }
+    at
+}
+
+test "voice: by name, file and pack" {
+    provide { program_tests.stage.Host } {
+        let file = "${program_tests.stage.dir()}/home/.local/share/witness/voices/SpeakerB.wav"
+        let pack = "${program_tests.stage.dir()}/models/voices/${program_tests.stage.sha256(std.sys.Fs.read(file)?.view_of())}.cbv"
+        for (name, voice) in [("name", "SpeakerB"), ("file", file.clone()), ("pack", pack), (
+            "other",
+            "SpeakerA",
+        )] {
+            let r = program_tests.program.run(
+                "by-${name}",
+                [
+                    "Hello.",
+                    "--seed",
+                    "1",
+                    "--voice",
+                    voice.clone(),
+                    "-o",
+                    program_tests.stage.out("by-${name}"),
+                ],
+                program_tests.program.short_speech(),
+            )?
+            assert r.code == 0
+        }
+        assert std.sys.Fs.read(program_tests.stage.out("by-name"))?
+            == std.sys.Fs.read(program_tests.stage.out("by-file"))?
+        assert std.sys.Fs.read(program_tests.stage.out("by-name"))?
+            == std.sys.Fs.read(program_tests.stage.out("by-pack"))?
+        assert std.sys.Fs.read(program_tests.stage.out("by-name"))?
+            != std.sys.Fs.read(program_tests.stage.out("by-other"))?
+        let r = program_tests.program.run(
+            "nobody", ["Hello.", "--voice", "Nobody", "-o", program_tests.stage.out("nobody")], []
+        )?
+        assert r.code == 1
+            && r.lines.is_empty()
+            && r.last_line().starts_with("There is no recording Nobody here, and no /")
+            && r.last_line().ends_with("/voices/Nobody.wav")
+    }
+}
+
+test "voice: a new recording is kept" {
+    provide { program_tests.stage.Host } {
+        let (recording, pack) = new("new.wav", 101)?
+        let r = program_tests.program.run("voice", args(recording), [(
+            "STANDIN_READ_AHEAD_US",
+            "300",
+        )])?
+        assert r.code == 0
+            && r.out.is_empty()
+            && r.err == "New voice: making the voice pack of ${recording}, once\n"
+        assert r.fault() == ""
+        assert r.count("launch") > 100 && last(r, "launch") < last(r, "to-card")
+        let made = std.sys.Fs.stat(pack)?
+        assert leftovers(pack) == 0 && made.mode.to_u64() % 512 % 64 / 8 >= 4
+        let r = program_tests.program.run("voice-again", args(recording), [])?
+        assert r.code == 0 && r.err.is_empty() && r.count("launch") == 0 && r.fault() == ""
+        assert std.sys.Fs.stat(pack)?.modified == made.modified
+    }
+}
+
+test "voice: a sentence in a new voice" {
+    provide { program_tests.stage.Host } {
+        let (recording, pack) = new("speaks.wav", 103)?
+        for i in 0..2 {
+            let r = program_tests.program.run(
+                "speaking-${i}",
+                [
+                    "Hello.",
+                    "--seed",
+                    "1",
+                    "--voice",
+                    recording.clone(),
+                    "-o",
+                    program_tests.stage.out("speaking-${i}"),
+                ],
+                program_tests.program.short_speech(),
+            )?
+            assert r.code == 0
+                && r.err.contains("New voice") == (i == 0)
+                && program_tests.stage.exists(pack)
+            assert r.fault() == ""
+                && program_tests.wav.fault(
+                    std.sys.Fs.read(program_tests.stage.out("speaking-${i}"))?.view_of()
+                )
+                    == ""
+        }
+    }
+}
+
+test "voice: two programs with the same recording" {
+    provide { program_tests.stage.Host } {
+        let (recording, pack) = new("two.wav", 102)?
+        let runs: Vec<program_tests.program.Run> = []
+        for i in 0..2 {
+            runs.push(program_tests.program.start("voices-${i}", program_tests.program.Options {
+                args: args(recording),
+                env: [("STANDIN_DEVICE_MS", "20")],
+                runtime_dir: "voices",
+            })?)
+        }
+        let spans: Vec<(f64, f64)> = []
+        for r in move runs {
+            let r = program_tests.program.Run.end(move r)?
+            assert r.code == 0
+            assert r.fault() == ""
+            spans.push(r.span())
+        }
+        assert program_tests.stage.exists(pack) && leftovers(pack) == 0
+        assert program_tests.program.take_turns(spans)
+        assert program_tests.program.run("voices-after", args(recording), [])?.err.is_empty()
+    }
+}
+
+test "voice: a signal leaves no pack" {
+    provide { program_tests.stage.Host } {
+        for (i, sig) in [(0u64, program_tests.proc.TERM), (1, program_tests.proc.INT)] {
+            let (recording, pack) = new("stop-${i}.wav", 110 + i)?
+            let r = program_tests.program.start("voice-stop-${i}", program_tests.program.Options {
+                args: args(recording),
+                env: [("STANDIN_DEVICE_MS", "15"), ("STANDIN_LAUNCH_US", "100")],
+            })?
+            assert r.wait_for_call("launch", 1)
+            r.child.signal(sig)
+            let r = program_tests.program.Run.end(move r)?
+            assert r.code == 128 + sig
+            assert r.err.lines().len() == 2
+                && r.last_line() == "stopped by ${program_tests.proc.signal_name(sig)}"
+            assert r.fault() == ""
+            assert !program_tests.stage.exists(pack) && leftovers(pack) == 0
+        }
+    }
+}
+
+test "voice: SIGHUP under nohup" {
+    provide { program_tests.stage.Host } {
+        let (recording, pack) = new("hangup.wav", 120)?
+        let r = program_tests.program.start("voice-hup", program_tests.program.Options {
+            args: args(recording),
+            env: [("STANDIN_DEVICE_MS", "60")],
+            nohup: true,
+        })?
+        assert r.wait_for_call("launch", 1)
+        r.child.signal(program_tests.proc.HUP)
+        let r = program_tests.program.Run.end(move r)?
+        assert r.code == 0 && program_tests.stage.exists(pack)
+        assert r.fault() == ""
+    }
+}
+
+test "voice: a failing card leaves no pack" {
+    provide { program_tests.stage.Host } {
+        for (i, call, said, freed) in [
+            (0u64, "vkQueueSubmit:3:-1", "vkQueueSubmit failed", true),
+            (1, "vkQueueSubmit:3:-4", "the driver has lost the graphics card", false),
+            (2, "vkGetSemaphoreCounterValue:3:-4", "the driver has lost the graphics card", false),
+        ] {
+            let (recording, pack) = new("fail-${i}.wav", 130 + i)?
+            let r = program_tests.program.run("voice-fail-${i}", args(recording), [
+                ("STANDIN_FAIL", call.clone()),
+                ("WITNESS_DEVICE", "vulkan"),
+            ])?
+            assert r.code == 1 && r.err.contains(said)
+            assert (r.count("DestroyDevice") == 1) == freed
+            assert !program_tests.stage.exists(pack) && leftovers(pack) == 0
+        }
+    }
+}
+
+test "voice: too little memory, wrong weights and unwritable folders" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let (recording, pack) = new("full.wav", 140)?
+        let r = program_tests.program.run("voice-full", args(recording), [
+            program_tests.stage.card_with(1024),
+            ("WITNESS_DEVICE", "vulkan"),
+        ])?
+        assert r.code == 1
+            && r.started_no_device()
+            && r.err.contains("MiB of free video memory are needed")
+            && !program_tests.stage.exists(pack)
+        let m = "${s}/models-locked"
+        std.sys.Fs.make_dir_all("${m}/voices")?
+        for f in ["t3", "flow", "vocoder", "watermark", "voice"] {
+            std.os.symlink("${s}/models/${f}.cbw", "${m}/${f}.cbw")?
+        }
+        program_tests.proc.chmod("${m}/voices", 365)
+        let r = program_tests.program.run(
+            "voice-locked",
+            [
+                "Hello.",
+                "--seed",
+                "1",
+                "--voice",
+                recording.clone(),
+                "-o",
+                program_tests.stage.out("voice-locked"),
+            ],
+            program_tests.stage.with(program_tests.program.short_speech(), "WITNESS_MODELS", m),
+        )?
+        program_tests.proc.chmod("${m}/voices", 493)
+        assert r.code == 0
+            && r.fault() == ""
+            && program_tests.stage.exists(program_tests.stage.out("voice-locked"))
+        assert r.err.contains(
+            "\nCannot write the voice pack ${m}/voices/${program_tests.stage.sha256(std.sys.Fs.read(recording)?.view_of())}.cbv\n",
+        )
+        std.sys.Fs.remove("${m}/voice.cbw")?
+        program_tests.packs.write_pack(
+            "${m}/voice.cbw", [program_tests.packs.hole("rotary", "f32", [9])]
+        )?
+        let r = program_tests.program.run("voice-weights", args(recording), [(
+            "WITNESS_MODELS",
+            m.clone(),
+        )])?
+        assert r.code == 1
+            && r.started_no_device()
+            && r.err.contains("not the weights this program needs")
+    }
+}
+
+test "voice: wrong recordings" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let nan = program_tests.wav.header(24000, 1, 32, program_tests.wav.FLOAT, 40000)
+        for _ in 0..10000 { nan.push_u32_le(2143289344) }
+        let cases: Vec<(str, str, str)> = [
+            ("missing", "${s}/missing.wav", "There is no recording ${s}/missing.wav"),
+            ("folder", "${s}/models", "Cannot read the recording ${s}/models"),
+            ("empty", fresh("empty.wav", [])?.0, "is empty"),
+            (
+                "samples",
+                fresh("samples.wav", program_tests.stage.recording(0, 1).view_of())?.0,
+                "it has no samples",
+            ),
+            (
+                "short",
+                fresh("short.wav", program_tests.stage.recording(1079, 1).view_of())?.0,
+                "it is shorter than 45 ms",
+            ),
+            ("nan", fresh("nan.wav", nan.view_of())?.0, "it has samples that are not numbers"),
+        ]
+        for (name, recording, said) in cases {
+            let r = program_tests.program.run("no-voice-${name}", args(recording), [])?
+            assert r.code == 1 && r.started_no_device() && r.last_line().contains(said)
+            assert r.err.lines().len() == 1
+        }
+        assert program_tests.program.run(
+            "shortest",
+            args(fresh("shortest.wav", program_tests.stage.recording(1080, 1).view_of())?.0),
+            [],
+        )?.code
+            == 0
+    }
+}
+
+priv const KINDS: [(str, str); 12] = [
+    ("FLAC, 16 bits, 1 channel", "flac"),
+    ("Ogg Vorbis, 1 channel, 24000", "ogg"),
+    ("MP3, 32 kbit/s", "mp3"),
+    ("m4a, AAC, 1 channel", "m4a"),
+    ("AAC without a container, 1 channel", "aac"),
+    ("m4a, Apple Lossless, 1 channel", "alac.m4a"),
+    ("AIFF, 16 bits", "aiff"),
+    ("CAF, 16 bits", "caf"),
+    ("AU, mu-law", "au"),
+    ("WebM, Opus", "webm"),
+    ("Matroska, AAC", "mka"),
+    ("Opus, a voice message", "opus"),
+]
+
+priv fn word(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn sound(all: std.json.Value, name: str) -> Vec<u8> fails { std.Malformed } {
+    for i in 0..all.len() {
+        let .Some(v) = all.at_view(i) else { continue }
+        if word(v, "name").starts_with(name) {
+            return std.enc.base64_decode_vec(
+                std.bytes.of_str(word(v, "file")), std.enc.Base64.Standard
+            )?
+        }
+    }
+    []
+}
+
+test "voice: every usual format" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let env: Vec<(str, str)> = [("PATH", s.clone())]
+        let all = std.json.Value.parse(program_tests.proc.text(
+            "${program_tests.stage.repo()}/tests/data/sounds.json",
+        ))?
+        for (name, ending) in KINDS {
+            let data = sound(all, name)?
+            assert data.len() > 200
+            let (good, pack) = fresh("good.${ending}", data.view_of())?
+            let r = program_tests.program.run("format-${ending}", args(good), env)?
+            if r.code != 0 { std.sys.Stdio.eprintln("${name}: ${r.err}") }
+            assert r.code == 0
+                && r.out.is_empty()
+                && r.err == "New voice: making the voice pack of ${good}, once\n"
+            assert program_tests.stage.exists(pack) && r.fault() == ""
+        }
+        let other = ", which this program does not read. Save it as WAV, FLAC or MP3 first"
+        let wma: Vec<u8> = [48, 38, 178, 117, 142, 102, 207, 17]
+        for (name, data, said) in [
+            (
+                "noise",
+                std.bytes.of_str("noise"),
+                "in a format that this program does not know. Save it as WAV, FLAC or MP3 first",
+            ),
+            ("wma", wma, "a WMA file${other}"),
+            ("wavpack", std.bytes.of_str("wvpk and more"), "a WavPack file${other}"),
+            ("damaged", std.bytes.of_str("fLaC noise"), "a damaged FLAC file"),
+        ] {
+            let (recording, pack) = fresh("${name}.m4a", data.view_of())?
+            let r = program_tests.program.run("format-${name}", args(recording), env)?
+            assert r.code == 1
+                && r.started_no_device()
+                && r.err == "The recording ${recording} is ${said}\n"
+                && !program_tests.stage.exists(pack)
+        }
+    }
+}
+
+test "voice: --check tells that it is new" {
+    provide { program_tests.stage.Host } {
+        let (recording, pack) = new("check.wav", 150)?
+        let r = program_tests.program.run("voice-check", ["--check", "--voice", recording], [])?
+        assert r.code == 0
+            && r.started_no_device()
+            && r.err.contains("has no voice pack yet")
+            && !program_tests.stage.exists(pack)
+    }
+}
+
+test "voice file: speaks like its recording" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let r = program_tests.program.run(
+            "file-known", ["voice", "SpeakerB", "-o", "${s}/speaker_b.pt"], []
+        )?
+        assert r.code == 0
+            && r.out == "${s}/speaker_b.pt\n"
+            && r.err.is_empty()
+            && r.lines.is_empty()
+        for (name, voice) in [("pt", "${s}/speaker_b.pt"), ("wav", "SpeakerB"), (
+            "speaker_a",
+            "SpeakerA",
+        )] {
+            let r = program_tests.program.run(
+                "file-${name}",
+                [
+                    "Hello.",
+                    "--seed",
+                    "3",
+                    "--voice",
+                    voice.clone(),
+                    "-o",
+                    program_tests.stage.out("file-${name}"),
+                ],
+                program_tests.program.short_speech(),
+            )?
+            assert r.code == 0 && !r.err.contains("New voice")
+        }
+        assert std.sys.Fs.read(program_tests.stage.out("file-pt"))?
+            == std.sys.Fs.read(program_tests.stage.out("file-wav"))?
+        assert std.sys.Fs.read(program_tests.stage.out("file-pt"))?
+            != std.sys.Fs.read(program_tests.stage.out("file-speaker_a"))?
+        assert program_tests.program.run(
+            "file-own", ["voice", "SpeakerB", "-o", "${s}/speaker_b.cbv"], []
+        )?.out
+            == "${s}/speaker_b.cbv\n"
+        assert program_tests.program.run(
+            "file-cbv",
+            [
+                "Hello.",
+                "--seed",
+                "3",
+                "--voice",
+                "${s}/speaker_b.cbv",
+                "-o",
+                program_tests.stage.out("file-cbv"),
+            ],
+            program_tests.program.short_speech(),
+        )?.code
+            == 0
+        assert std.sys.Fs.read(program_tests.stage.out("file-cbv"))?
+            == std.sys.Fs.read(program_tests.stage.out("file-wav"))?
+    }
+}
+
+test "voice file: of a new recording, in both formats" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let (recording, pack) = new("only.wav", 160)?
+        let r = program_tests.program.run(
+            "file-new",
+            ["voice", recording.clone(), "--exaggeration", "0.7", "-o", "${s}/only.pt"],
+            [],
+        )?
+        assert r.code == 0
+            && r.out == "${s}/only.pt\n"
+            && r.err == "New voice: making the voice pack of ${recording}, once\n"
+        assert program_tests.stage.exists(pack) && leftovers(pack) == 0 && r.fault() == ""
+        for (from, to) in [("only.pt", "own.cbv"), ("own.cbv", "again.pt")] {
+            assert program_tests.program.run(
+                "file-${to}", ["voice", "${s}/${from}", "-o", "${s}/${to}"], []
+            )?.code
+                == 0
+        }
+        assert std.sys.Fs.read("${s}/again.pt")? == std.sys.Fs.read("${s}/only.pt")?
+    }
+}
+
+test "voice file: is never written over" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        assert program_tests.program.run(
+            "twice-saved", ["voice", "SpeakerB", "-o", "${s}/twice.pt"], []
+        )?.code
+            == 0
+        let before = std.sys.Fs.read("${s}/twice.pt")?
+        let r = program_tests.program.run(
+            "file-twice", ["voice", "SpeakerA", "-o", "${s}/twice.pt"], []
+        )?
+        assert r.code == 1
+            && r.last_line() == "Already exists: ${s}/twice.pt. Choose a new output name."
+            && std.sys.Fs.read("${s}/twice.pt")? == before
+    }
+}
+
+test "voice file: stopped or refused, it is not written" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let (recording, pack) = new("only-stop.wav", 161)?
+        let r = program_tests.program.start("file-stop", program_tests.program.Options {
+            args: ["voice", recording.clone(), "-o", "${s}/only-stop.pt"],
+            env: [("STANDIN_DEVICE_MS", "15"), ("STANDIN_LAUNCH_US", "100")],
+        })?
+        assert r.wait_for_call("launch", 1)
+        r.child.signal(program_tests.proc.TERM)
+        let r = program_tests.program.Run.end(move r)?
+        assert r.code == 143 && r.last_line() == "stopped by SIGTERM" && r.fault() == ""
+        let r = program_tests.program.run(
+            "file-fails",
+            ["voice", recording.clone(), "-o", "${s}/only-stop.pt"],
+            [("STANDIN_FAIL", "vkQueueSubmit:3"), ("WITNESS_DEVICE", "vulkan")],
+        )?
+        assert r.code == 1 && r.err.contains("vkQueueSubmit failed")
+        assert !program_tests.stage.exists("${s}/only-stop.pt") && !program_tests.stage.exists(pack)
+        for (i, args, code, said) in [
+            (
+                0u64,
+                ["voice", "SpeakerB"].to_vec(),
+                2i32,
+                "witness: say which file to make: -o voice.pt",
+            ),
+            (
+                1,
+                ["voice", "-o", "x.pt"].to_vec(),
+                2,
+                "witness: give one recording to make a voice of",
+            ),
+            (2, ["voice", "SpeakerB", "-o", "x.wav"].to_vec(), 1, "Output must end in .pt or .cbv"),
+            (
+                3,
+                ["voice", "Nobody", "-o", "x.pt"].to_vec(),
+                1,
+                "There is no recording Nobody here, and no ${s}/home/.local/share/witness/voices/Nobody.wav",
+            ),
+            (
+                4,
+                ["voice", "SpeakerB", "--seed", "1", "-o", "x.pt"].to_vec(),
+                2,
+                "witness: voice takes --model, --exaggeration, --device, --card, --threads and -o, not --seed",
+            ),
+        ] {
+            let r = program_tests.program.run("file-wrong-${i}", args, [])?
+            assert r.code == code
+                && r.err.lines()[0] == said
+                && r.lines.is_empty()
+                && !program_tests.stage.exists("${s}/x.pt")
+        }
+    }
+}
+
+test "voice file: damaged or foreign ones are refused" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        assert program_tests.program.run(
+            "pt-make", ["voice", "SpeakerB", "-o", "${s}/whole.pt"], []
+        )?.code
+            == 0
+        let whole = std.sys.Fs.read("${s}/whole.pt")?
+        let flipped = whole.clone()
+        flipped[whole.len() / 2] = 255 - flipped[whole.len() / 2]
+        for (name, data, said) in [
+            ("cut", whole.slice(0, whole.len() / 2), "is damaged"),
+            ("flipped", flipped, "is damaged"),
+            ("zip", std.bytes.of_str("PK\u{3}\u{4}, but nothing more than that"), "is damaged"),
+        ] {
+            let (file, pack) = fresh("${name}.pt", data.view_of())?
+            for (how, first) in [("load", "--load-only"), ("check", "--check")] {
+                let r = program_tests.program.run(
+                    "pt-${name}-${how}",
+                    [first.clone(), "--voice", file.clone()],
+                    [("WITNESS_DEVICE", "vulkan")],
+                )?
+                assert r.code == 1
+                    && r.started_no_device()
+                    && r.last_line() == "The voice file ${file} ${said}"
+                    && !program_tests.stage.exists(pack)
+            }
+        }
+        for (name, last, fine) in [("same", 0.0f32, true), ("other", 1.0, false)] {
+            let (file, _) = fresh(
+                "spoken-${name}.pt", program_tests.voice_file.spoken(150, 1024, last).view_of()
+            )?
+            let r = program_tests.program.run(
+                "pt-spoken-${name}",
+                [
+                    "Hello.",
+                    "--seed",
+                    "1",
+                    "--voice",
+                    file.clone(),
+                    "-o",
+                    program_tests.stage.out("pt-spoken-${name}"),
+                ],
+                program_tests.program.short_speech(),
+            )?
+            assert r.code == if fine { 0 } else { 1 }
+            if !fine {
+                assert r.started_no_device()
+                    && r.last_line().starts_with("The voice file ${file} belongs to another model")
+                    && !program_tests.stage.exists(program_tests.stage.out("pt-spoken-${name}"))
+            }
+        }
+    }
+}

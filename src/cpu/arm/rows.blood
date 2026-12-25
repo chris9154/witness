@@ -1,0 +1,243 @@
+namespace witness.cpu.arm
+
+priv const GROUP_BYTES: u32 = 136
+priv const WORTH_AT: u32 = 128
+priv const OUT_AT: u32 = 0
+priv const STRIP_BYTES: u32 = 1
+priv const PAIRS_AT: u32 = 4
+priv const GROUP_AT: u32 = 2
+priv const GROUPS_LEFT: u32 = 3
+priv const SCALE_AT: u32 = 5
+priv const LINE_AT: u32 = 6
+priv const SUM_AT: u32 = 7
+priv const SUMS_END: u32 = 8
+priv const SCRATCH: u32 = 9
+priv const STRIP_AT: u32 = 14
+
+fn inputs(pair: u32) -> u32 { 10 + pair }
+
+priv const NIBBLE_WORTH: u32 = 0
+priv const SIGN_MASK: u32 = 1
+
+fn worth(pair: u32) -> u32 { 2 + pair }
+
+fn scale(half: u32) -> u32 { 6 + half }
+
+fn integer_sum(i: u32) -> u32 { 16 + i }
+
+priv const FIFTH_BITS: u32 = 31
+
+@derive(Copy)
+struct Shape { bits: u32, pairs: u32, rows: u32 }
+
+fn Shape.all_rows(s: Shape) -> u32 { s.pairs * s.rows }
+
+fn Shape.copies(s: Shape) -> u32 {
+    if s.pairs == 1 { 0 } else { 64 * s.pairs }
+}
+
+fn multiply_eight_inputs(mut c: Code, s: Shape, half: u32, h: u32, a: u32, b: u32, t: u32) -> () {
+    let from = half * 16
+    if s.bits == 8 {
+        c.put(Op.LdrQ, a, LINE_AT, from + 64 * h)
+        c.put(Op.LdrQ, b, LINE_AT, from + 64 * h + 32)
+        return
+    }
+    c.put(Op.LdrQ, t, LINE_AT, from + 32 * h)
+    if s.bits == 4 {
+        c.put(Op.Shl, a, t, 4)
+        c.put(Op.And, b, t, SIGN_MASK)
+        return
+    }
+    c.put(Op.Shl, a, FIFTH_BITS, 7 - 2 * h)
+    c.put(Op.Shl, b, t, 4)
+    c.put(Op.Sri, a, b)
+    let b_from = if h == 3 { FIFTH_BITS } else { b }
+    if h < 3 { c.put(Op.Shl, b, FIFTH_BITS, 6 - 2 * h) }
+    c.put(Op.Sri, b_from, t)
+    c.put(Op.And, b, b_from, SIGN_MASK)
+}
+
+fn dot(lane: u32) -> Op {
+    if lane == 0 {
+        Op.Dot0
+    } else if lane == 1 {
+        Op.Dot1
+    } else if lane == 2 {
+        Op.Dot2
+    } else {
+        Op.Dot3
+    }
+}
+
+fn four_outputs(mut c: Code, s: Shape, half: u32) -> () {
+    if s.bits == 5 {
+        c.put(Op.LdrQ, FIFTH_BITS, LINE_AT, 128 + half * 16)
+        c.put(Op.Not, FIFTH_BITS, FIFTH_BITS)
+    }
+    for i in 0..(if s.pairs == 1 { s.rows } else { 2 * s.pairs }) { c.put(Op.Zero, integer_sum(i)) }
+    let at = half * 16 * s.all_rows()
+    if s.pairs == 1 {
+        for h in 0u32..4 {
+            multiply_eight_inputs(mut c, s, half, h, 24, 25, 26)
+            for r in 0..s.rows {
+                for k in 0u32..2 {
+                    c.put(dot(2 * (h % 2) + k), integer_sum(r), 24 + k, 2 + h / 2 * 2 + r)
+                }
+            }
+        }
+        if s.rows == 2 {
+            c.put(Op.LdpQ, 27, 28, SUM_AT, at)
+        } else {
+            c.put(Op.LdrQ, 27, SUM_AT, at)
+        }
+        for r in 0..s.rows {
+            c.put(Op.MulBy, 24, scale(half), 30, r)
+            c.put(Op.Real, integer_sum(r), integer_sum(r))
+            c.put(Op.Fma, 27 + r, 24, integer_sum(r))
+        }
+        if s.rows == 2 {
+            c.put(Op.StpQ, 27, 28, SUM_AT, at)
+        } else {
+            c.put(Op.StrQ, 27, SUM_AT, at)
+        }
+        return
+    }
+    for h in 0u32..4 {
+        multiply_eight_inputs(mut c, s, half, h, 24, 25, 26)
+        c.put(Op.Zip1, 27, 24, 25)
+        c.put(Op.Zip2, 28, 24, 25)
+        for i in 0..s.pairs / 2 {
+            c.put(Op.LdpQ, 29, 30, SCRATCH, h * s.pairs * 16 + i * 32)
+            for k in 0u32..2 {
+                c.put(Op.Matrix, integer_sum(4 * i + 2 * k), 27, 29 + k)
+                c.put(Op.Matrix, integer_sum(4 * i + 2 * k + 1), 28, 29 + k)
+            }
+        }
+    }
+    for i in 0..s.pairs {
+        let (first, second) = (integer_sum(2 * i), integer_sum(2 * i + 1))
+        c.put(Op.LdpQ, 27, 28, SUM_AT, at + i * 32)
+        for r in 0u32..2 {
+            c.put(if r == 0 { Op.Uzp1 } else { Op.Uzp2 }, 24, first, second)
+            c.put(Op.MulBy, 25, scale(half), worth(i), r)
+            c.put(Op.Real, 24, 24)
+            c.put(Op.Fma, 27 + r, 25, 24)
+        }
+        c.put(Op.StpQ, 27, 28, SUM_AT, at + i * 32)
+    }
+}
+
+fn zero_sums(mut c: Code, s: Shape, sums: u32) -> () {
+    c.put(Op.Zero, 16)
+    c.put(Op.AtSp, SUM_AT, s.copies())
+    c.put(Op.AddN, SUMS_END, SUM_AT, sums)
+    let zeros = c.here()
+    for i in 0u32..4 { c.put(Op.StpQ, 16, 16, SUM_AT, i * 32) }
+    c.put(Op.AddN, SUM_AT, SUM_AT, 128)
+    c.put(Op.Cmp, SUM_AT, SUMS_END)
+    c.put(Op.Bne, zeros)
+}
+
+fn load_inputs(mut c: Code, s: Shape) -> () {
+    if s.pairs == 1 {
+        c.put(Op.AddN, SCRATCH, inputs(0), 32)
+        c.put(Op.Pairs, 2, inputs(0))
+        c.put(Op.Pairs, 4, SCRATCH)
+        c.put(Op.LdrD, 30, inputs(0), WORTH_AT)
+        if s.bits < 8 { c.put(Op.Mul2, 30, 30, NIBBLE_WORTH) }
+        c.put(Op.AddN, inputs(0), inputs(0), GROUP_BYTES)
+    } else {
+        c.put(Op.AtSp, SCRATCH, 0)
+        for i in 0..s.pairs {
+            for h in 0u32..4 {
+                c.put(Op.LdrQ, 16, inputs(i), h * 16)
+                c.put(Op.Rev, 17, 16)
+                c.put(Op.Uzp1, 16, 16, 17)
+                c.put(Op.StrQ, 16, SCRATCH, (h * s.pairs + i) * 16)
+            }
+            c.put(Op.LdrD, worth(i), inputs(i), WORTH_AT)
+            if s.bits < 8 { c.put(Op.Mul2, worth(i), worth(i), NIBBLE_WORTH) }
+            c.put(Op.AddN, inputs(i), inputs(i), GROUP_BYTES)
+        }
+    }
+}
+
+fn scale_and_store(mut c: Code, s: Shape, row_bytes: u32) -> () {
+    for i in 0..s.pairs {
+        for r in 0..s.rows {
+            c.put(Op.AtSp, SUM_AT, s.copies() + i * 32 + r * 16)
+            c.put(Op.Move, SCALE_AT, STRIP_AT)
+            c.put(Op.AddN, LINE_AT, OUT_AT, r * 256)
+            c.put(Op.LdrS, 2, PAIRS_AT, i * 16 + 8 + r * 4)
+            c.put(Op.Set, GROUPS_LEFT, 16)
+            let more = c.here()
+            c.put(Op.LdrQ, 16, SUM_AT, 0)
+            c.put(Op.AddN, SUM_AT, SUM_AT, row_bytes)
+            c.put(Op.LdrQOn, 17, SCALE_AT)
+            c.put(Op.Mul4, 16, 16, 17)
+            c.put(Op.MulBy, 16, 16, 2, 0)
+            c.put(Op.StrQOn, 16, LINE_AT)
+            c.put(Op.SubsN, GROUPS_LEFT, GROUPS_LEFT, 1)
+            c.put(Op.Bne, more)
+        }
+        c.put(Op.Add, OUT_AT, OUT_AT, STRIP_BYTES, 0)
+    }
+}
+
+fn rows_of(mut c: Code, s: Shape) -> () {
+    let sums = 256 * s.all_rows()
+    let row_bytes = 16 * s.all_rows()
+    c.begin()
+    c.put(Op.Push)
+    c.put(Op.Frame)
+    c.put(Op.Less, s.copies() + sums)
+    zero_sums(mut c, s, sums)
+    if s.bits < 8 {
+        c.put(Op.Set, SCRATCH, 0)
+        c.put(Op.SetHigh, SCRATCH, if s.bits == 4 { 15744 } else { 15872 })
+        c.put(Op.Dup, NIBBLE_WORTH, SCRATCH)
+        c.put(if s.bits == 4 { Op.Low4 } else { Op.Low3 }, SIGN_MASK)
+    }
+    for i in 0..s.pairs { c.put(Op.Ldr, inputs(i), PAIRS_AT, i * 16) }
+    c.put(Op.Move, STRIP_AT, GROUP_AT)
+    c.put(Op.AddN, GROUP_AT, GROUP_AT, 256)
+    let done = c.place()
+    c.put(Op.Cbz, GROUPS_LEFT, done)
+
+    let group = c.here()
+    load_inputs(mut c, s)
+    c.put(Op.Move, SCALE_AT, GROUP_AT)
+    c.put(Op.AddN, LINE_AT, GROUP_AT, 64)
+    c.put(Op.AtSp, SUM_AT, s.copies())
+    let eight_outputs = c.here()
+    c.put(Op.LdrD, scale(1), SCALE_AT, 0)
+    c.put(Op.AddN, SCALE_AT, SCALE_AT, 8)
+    c.put(Op.Wide8, scale(1), scale(1))
+    c.put(Op.Wide4, scale(0), scale(1))
+    c.put(Op.Real, scale(0), scale(0))
+    c.put(Op.Wide4High, scale(1), scale(1))
+    c.put(Op.Real, scale(1), scale(1))
+    four_outputs(mut c, s, 0)
+    four_outputs(mut c, s, 1)
+    c.put(Op.AddN, LINE_AT, LINE_AT, 32 * s.bits)
+    c.put(Op.AddN, SUM_AT, SUM_AT, 2 * row_bytes)
+    c.put(Op.Cmp, SUM_AT, SUMS_END)
+    c.put(Op.Bne, eight_outputs)
+    c.put(Op.AddN, GROUP_AT, GROUP_AT, 64 + 256 * s.bits)
+    c.put(Op.SubsN, GROUPS_LEFT, GROUPS_LEFT, 1)
+    c.put(Op.Bne, group)
+    c.put(Op.Here, done)
+
+    scale_and_store(mut c, s, row_bytes)
+    c.put(Op.Unframe)
+    c.put(Op.Pop)
+    c.put(Op.Ret)
+}
+
+fn put_rows(mut c: Code) -> () {
+    for bits in [4u32, 5, 8] {
+        rows_of(mut c, Shape { bits: bits, pairs: 1, rows: 1 })
+        for pairs in [1u32, 2, 4] { rows_of(mut c, Shape { bits: bits, pairs: pairs, rows: 2 }) }
+    }
+}

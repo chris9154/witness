@@ -1,0 +1,263 @@
+namespace witness.get.small
+
+const POSITIONS: u64 = witness.get.turbo.POSITIONS
+const PLAIN_VALUES: u64 = 20
+
+fn said(s: witness.get.file.Safe, l: Lines, dim: u64) -> Rows
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let speech = rows_of(s, "speech_emb.weight", START + 1, dim)?
+    let words = rows_of(s, "text_emb.weight", l.text_rows(), dim)?
+    let places = s.first_values("tfmr.wpe.weight", POSITIONS * dim)?
+    let w = s.matrix("cond_enc.spkr_enc.weight", dim, SPEAKER)?
+    let bias = s.values("cond_enc.spkr_enc.bias", dim)?
+    let rows: Vec<Row> = []
+    for v in l.voices {
+        let x: Vec<f32> = []
+        for d in 0..dim {
+            let sum = bias[d]
+            for i in 0..256 { sum = std.f32.fma(w[d * 256 + i], v.speaker[i], sum) }
+            x.push(sum + places[d])
+        }
+        for i in 0..v.prompt.len() {
+            add(mut x, of(speech, dim, v.prompt[i]), of(places, dim, i + 1))
+        }
+        rows.push(row(v.prompt.len() + 1, witness.get.fit.NONE, x, v.prompt.len() + 1, 0.0))
+    }
+    for one in l.said {
+        let (x, p): (Vec<f32>, u64) = ([], l.voices[one.voice].prompt.len() + 1)
+        for t in one.text {
+            add(mut x, of(words, dim, t), of(places, dim, p))
+            p += 1
+        }
+        add(mut x, of(speech, dim, START), of(places, dim, p))
+        for i in 1..one.tokens.len() {
+            add(mut x, of(speech, dim, one.tokens[i - 1]), of(places, dim, p + i))
+        }
+        rows.push(row(x.len() / dim, one.voice, x, one.text.len(), GUIDED))
+    }
+    together(rows, dim)
+}
+
+struct Gpt {
+    dim: u64,
+    rows: Rows,
+    hidden: witness.get.fit.Field,
+    q: witness.get.fit.Field,
+    k: witness.get.fit.Field,
+    v: witness.get.fit.Field,
+    wide: witness.get.fit.Field,
+}
+
+struct GptLayer {
+    before_attention: Vec<f32>,
+    before_attention_bias: Vec<f32>,
+    before_mlp: Vec<f32>,
+    before_mlp_bias: Vec<f32>,
+    attention_bias: Vec<f32>,
+    out_bias: Vec<f32>,
+    up_bias: Vec<f32>,
+    down_bias: Vec<f32>,
+}
+
+pub fn gpt(s: witness.get.file.Safe, mut o: witness.get.file.Out, table: str, l: Lines) -> ()
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock }
+    fails { witness.get.file.Failed }
+{
+    let bits = bits_of(table)
+    let dim = witness.get.turbo.width(s)?
+    begin(mut o, GPT, bits)?
+    let time = watch(bits.len())
+    let rows = said(s, l, dim)?
+    let n = rows.x.blocks
+    let m = Gpt {
+        dim,
+        rows: move rows,
+        hidden: witness.get.fit.field(dim, n),
+        q: witness.get.fit.field(dim, n),
+        k: witness.get.fit.field(dim, n),
+        v: witness.get.fit.field(dim, n),
+        wide: witness.get.fit.field(4 * dim, n),
+    }
+    for i in 0..bits.len() {
+        done(mut o, i, m.layer(s, "tfmr.h.${i}.", bits[i])?)?
+        time.look(i + 1)
+    }
+    done(mut o, bits.len(), m.head(s)?)?
+}
+
+fn gpt_layer(s: witness.get.file.Safe, p: str, dim: u64) -> GptLayer
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    GptLayer {
+        before_attention: s.values("${p}ln_1.weight", dim)?,
+        before_attention_bias: s.values("${p}ln_1.bias", dim)?,
+        before_mlp: s.values("${p}ln_2.weight", dim)?,
+        before_mlp_bias: s.values("${p}ln_2.bias", dim)?,
+        attention_bias: s.values("${p}attn.c_attn.bias", 3 * dim)?,
+        out_bias: s.values("${p}attn.c_proj.bias", dim)?,
+        up_bias: s.values("${p}mlp.c_fc.bias", 4 * dim)?,
+        down_bias: s.values("${p}mlp.c_proj.bias", dim)?,
+    }
+}
+
+fn turned_matrix(s: witness.get.file.Safe, name: str, inputs: u64, outputs: u64) -> Vec<f32>
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { witness.get.file.Failed }
+{
+    witness.get.fit.turned(s.matrix(name, inputs, outputs)?, inputs)
+}
+
+fn Gpt.layer(mut m: Gpt, s: witness.get.file.Safe, p: str, bits: Vec<u64>) -> Vec<u8>
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { witness.get.file.Failed }
+{
+    let l = gpt_layer(s, p, m.dim)?
+    let (attention, even) = m.attention(s, p, mut l, bits)?
+    let out = m.attention_out(s, p, l, bits)?
+    let more = m.up(s, p, mut l, bits)?
+    let (down, middle) = m.down(s, p, mut l, bits)?
+    let all: Vec<u8> = []
+    for values in [
+        l.before_attention, l.before_attention_bias, l.before_mlp, l.before_mlp_bias,
+        l.attention_bias, l.out_bias, l.up_bias, l.down_bias, middle, even,
+    ] {
+        bytes_of(mut all, values)
+    }
+    all.append_move(std.Vec.filled(4 * PLAIN_VALUES * m.dim - all.len(), 0))
+    turns(mut all, attention, m.dim / 64)
+    all.append_move(out)
+    all.append_move(more)
+    all.append_move(down)
+    all
+}
+
+fn Gpt.attention(
+    mut m: Gpt,
+    s: witness.get.file.Safe,
+    p: str,
+    mut l: GptLayer,
+    bits: Vec<u64>,
+) -> (Vec<Vec<u8>>, Vec<f32>)
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { witness.get.file.Failed }
+{
+    let dim = m.dim
+    witness.get.fit.layer_norm(mut m.hidden, m.rows.x, l.before_attention, l.before_attention_bias)
+    let middle = witness.get.fit.middle(m.hidden, m.rows.seen)
+    l.before_attention_bias = witness.get.fit.without(l.before_attention_bias, middle)
+    witness.get.fit.layer_norm(mut m.hidden, m.rows.x, l.before_attention, l.before_attention_bias)
+    let up = rounding(m.hidden, m.rows.seen)
+    let w = turned_matrix(s, "${p}attn.c_attn.weight", dim, 3 * dim)?
+    let bias = witness.get.fit.carried(l.attention_bias, w, middle)
+    let size = dim * dim
+    m.q.zero()
+    m.k.zero()
+    m.v.zero()
+    witness.get.fit.product(mut m.q, m.hidden, w.view_of()[0..size])
+    witness.get.fit.product(mut m.k, m.hidden, w.view_of()[size..2 * size])
+    witness.get.fit.product(mut m.v, m.hidden, w.view_of()[2 * size..3 * size])
+    witness.get.fit.shift(mut m.q, bias.view_of()[0..dim])
+    witness.get.fit.shift(mut m.k, bias.view_of()[dim..2 * dim])
+    witness.get.fit.shift(mut m.v, bias.view_of()[2 * dim..3 * dim])
+    let even = witness.get.fit.alike(m.q, m.k, m.rows.seen)
+    let q = witness.get.fit.times(w.view_of()[0..size], even, false)
+    let k = witness.get.fit.times(w.view_of()[size..2 * size], even, true)
+    let parts: Vec<Vec<u8>> = [
+        matrix(q, dim, up, bits[0]),
+        matrix(k, dim, up, bits[1]),
+        matrix(w.view_of()[2 * size..3 * size], dim, up, bits[2]),
+    ]
+    for d in 0..dim {
+        bias[d] = bias[d] * even[d]
+        bias[dim + d] = bias[dim + d] / even[d]
+    }
+    l.attention_bias = move bias
+    (parts, even)
+}
+
+fn Gpt.attention_out(
+    mut m: Gpt,
+    s: witness.get.file.Safe,
+    p: str,
+    l: GptLayer,
+    bits: Vec<u64>,
+) -> Vec<u8>
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { witness.get.file.Failed }
+{
+    witness.get.fit.attend(mut m.hidden, m.q, m.k, m.v, m.rows.lines)
+    let up = rounding(m.hidden, m.rows.seen)
+    let w = turned_matrix(s, "${p}attn.c_proj.weight", m.dim, m.dim)?
+    let out = matrix(w, m.dim, up, bits[3])
+    witness.get.fit.product(mut m.rows.x, m.hidden, w)
+    witness.get.fit.shift(mut m.rows.x, l.out_bias)
+    out
+}
+
+fn Gpt.up(mut m: Gpt, s: witness.get.file.Safe, p: str, mut l: GptLayer, bits: Vec<u64>) -> Vec<u8>
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { witness.get.file.Failed }
+{
+    witness.get.fit.layer_norm(mut m.hidden, m.rows.x, l.before_mlp, l.before_mlp_bias)
+    let middle = witness.get.fit.middle(m.hidden, m.rows.seen)
+    l.before_mlp_bias = witness.get.fit.without(l.before_mlp_bias, middle)
+    witness.get.fit.layer_norm(mut m.hidden, m.rows.x, l.before_mlp, l.before_mlp_bias)
+    let up = rounding(m.hidden, m.rows.seen)
+    let w = turned_matrix(s, "${p}mlp.c_fc.weight", m.dim, 4 * m.dim)?
+    l.up_bias = witness.get.fit.carried(l.up_bias, w, middle)
+    let more = matrix(w, m.dim, up, bits[4])
+    m.wide.zero()
+    witness.get.fit.product(mut m.wide, m.hidden, w)
+    witness.get.fit.shift(mut m.wide, l.up_bias)
+    witness.get.fit.gelu(mut m.wide)
+    more
+}
+
+fn Gpt.down(
+    mut m: Gpt,
+    s: witness.get.file.Safe,
+    p: str,
+    mut l: GptLayer,
+    bits: Vec<u64>,
+) -> (Vec<u8>, Vec<f32>)
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { witness.get.file.Failed }
+{
+    let middle = witness.get.fit.middle(m.wide, m.rows.seen)
+    let none: Vec<f32> = std.Vec.filled(middle.len(), 0.0)
+    witness.get.fit.shift(mut m.wide, witness.get.fit.without(none, middle))
+    let up = rounding(m.wide, m.rows.seen)
+    let w = turned_matrix(s, "${p}mlp.c_proj.weight", 4 * m.dim, m.dim)?
+    l.down_bias = witness.get.fit.carried(l.down_bias, w, middle)
+    let down = matrix(w, 4 * m.dim, up, bits[5])
+    witness.get.fit.product(mut m.rows.x, m.wide, w)
+    witness.get.fit.shift(mut m.rows.x, l.down_bias)
+    (down, middle)
+}
+
+fn Gpt.head(mut m: Gpt, s: witness.get.file.Safe) -> Vec<u8>
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { witness.get.file.Failed }
+{
+    let norm = s.values("tfmr.ln_f.weight", m.dim)?
+    let norm_bias = s.values("tfmr.ln_f.bias", m.dim)?
+    let (tokens, _) = s.matrix_shape("speech_head.weight")?
+    let bias = s.values("speech_head.bias", tokens)?
+    let w = s.matrix("speech_head.weight", tokens, m.dim)?
+    let outputs = (tokens + 63) / 64 * 64
+    bias.append_move(std.Vec.filled(outputs - bias.len(), 0.0))
+    w.append_move(std.Vec.filled(outputs * m.dim - w.len(), 0.0))
+    witness.get.fit.layer_norm(mut m.hidden, m.rows.x, norm, norm_bias)
+    let middle = witness.get.fit.middle(m.hidden, m.rows.seen)
+    norm_bias = witness.get.fit.without(norm_bias, middle)
+    witness.get.fit.layer_norm(mut m.hidden, m.rows.x, norm, norm_bias)
+    let all: Vec<u8> = []
+    bytes_of(mut all, norm)
+    bytes_of(mut all, norm_bias)
+    bytes_of(mut all, witness.get.fit.carried(bias, w, middle))
+    all.append_move(matrix(w, m.dim, rounding(m.hidden, m.rows.seen), 8))
+    all
+}

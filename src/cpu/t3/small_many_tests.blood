@@ -1,0 +1,278 @@
+namespace witness.cpu.t3
+
+priv fn two_layers(plan: [u64]) -> Vec<u8> {
+    let map = map_of(plan)
+    let some = noise(65521, 9)
+    let n = map[16].to_u64() + 4096
+    let w: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { w.push(some[i % 65521]) }
+    for l in 0..3 {
+        let at = map[l * 8].to_u64()
+        for i in 0..if l < 2 { 2048u64 } else { 1024 } {
+            witness.cpu.testing.write_number(
+                mut w, at + i * 4, std.f32.to_bits(0.75 + (i % 7).to_f32() * 0.125)
+            )
+        }
+        if l == 2 { continue }
+        let from = at + SMALL_PLAIN
+        for s in 0..208 {
+            let bits = plan[
+                l * MATRICES + if s < 48 {
+                    s % 3
+                } else if s < 64 {
+                    3
+                } else if s < 192 {
+                    4 + s % 2
+                } else {
+                    6
+                }
+            ]
+            for o in 0..64 {
+                witness.cpu.testing.write_number(
+                    mut w,
+                    from + o * 4,
+                    std.f32.to_bits(
+                        if bits == 4 {
+                            0.000002
+                        } else if bits == 5 {
+                            0.000001
+                        } else {
+                            0.0000001
+                        },
+                    ),
+                )
+            }
+            from = from + strip_bytes(if s < 192 { DIM } else { 4096 }, bits)
+        }
+    }
+    w
+}
+
+priv fn launched(w: u64, plan: [u64], rope: u64, pairs: Vec<[u64; 6]>, cap: u64) -> ()
+    needs { std.Unsafe, witness.cpu.kernels.Kernels }
+{
+    let table: Vec<u8> = Vec.filled(pairs.len() * PAIR_BYTES, 0)
+    defer witness.cpu.raw.keep_bytes(table.view_of())
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        for (k, v) in [(0u64, p[0]), (8, p[1]), (16, 4096), (24, rope)] {
+            witness.cpu.testing.write_address(mut table, i * PAIR_BYTES + k, v)
+        }
+        for (k, v) in [(32u64, cap), (36, p[2]), (40, p[3]), (44, p[4]), (48, p[5])] {
+            witness.cpu.testing.write_number(mut table, i * PAIR_BYTES + k, v.to_u32())
+        }
+    }
+    let desks: Vec<f32> = Vec.filled(pairs.len() * DESK_BYTES / 4, 0.0)
+    defer witness.cpu.raw.keep(desks.view_of())
+    let room: Vec<f32> = Vec.filled(witness.cpu.kernels.ROOM_BYTES / 4, 0.0)
+    defer witness.cpu.raw.keep(room.view_of())
+    let args = witness.cpu.testing.arguments((ARG_MANY_MAP + 24) * 4)
+    defer witness.cpu.raw.keep_bytes(args.view_of())
+    let map = map_of(plan)
+    for i in 0..map.len() {
+        witness.cpu.testing.write_number(mut args, (ARG_MANY_MAP + i) * 4, map[i])
+    }
+    for (k, v) in [(0u64, w), (8, witness.cpu.raw.address_of_bytes(table.view_of())), (
+        24,
+        witness.cpu.raw.address_of(desks.view_of()),
+    )] {
+        witness.cpu.testing.write_address(mut args, k, v)
+    }
+    let j = witness.cpu.kernels.Job {
+        kernel: number_of(FIRST_DRAFT_KERNEL, "small_many"),
+        x: 2,
+        y: pairs.len(),
+        z: 0,
+        threads: 1,
+        args: witness.cpu.raw.address_of_bytes(args.view_of()),
+    }
+    for unit in 0..witness.cpu.kernels.units(j) {
+        witness.cpu.kernels.run(j, unit, witness.cpu.raw.address_of(room.view_of()))
+    }
+}
+
+test "many positions in one reading are those of single steps" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            assert witness.cpu.x86.ready()
+            let cap = 16u64
+            let some = noise(7 * 2048, 3)
+            let start: Vec<f32> = [signed_of(b).to_f32() * 0.01 for b in some]
+            let turns: Vec<f32> = [if i % 2 == 0 { 0.8 } else { 0.6 } for i in 0..cap * 64]
+            defer witness.cpu.raw.keep(turns.view_of())
+            for plan in PLANS {
+                let w = two_layers(plan[0..14])
+                defer witness.cpu.raw.keep_bytes(w.view_of())
+                let results: Vec<(Vec<f32>, Vec<f32>)> = []
+                for together in [true, false] {
+                    let x: Vec<f32> = [v for v in start]
+                    defer witness.cpu.raw.keep(x.view_of())
+                    let past: Vec<f32> = Vec.filled(2 * 2 * 32 * cap * 34, 0.0)
+                    defer witness.cpu.raw.keep(past.view_of())
+                    let (at, mine, rope) = (
+                        witness.cpu.raw.address_of(x.view_of()),
+                        witness.cpu.raw.address_of(past.view_of()),
+                        witness.cpu.raw.address_of(turns.view_of()),
+                    )
+                    let other = mine + 2 * 32 * cap * 136
+                    let pairs: Vec<[u64; 6]> = [
+                        [mine, at, 0, 1, 2, 2],
+                        [other, at + 8192, 0, 1, 0, 0],
+                        [mine, at + 16384, 2, 3, 2, 2],
+                        [mine, at + 24576, 4, 4, 0, 1],
+                        [other, at + 32768, 0, 1, 1, 1],
+                        [mine, at + 40960, 5, 5, 0, 1],
+                        [other, at + 49152, 2, 2, 0, 1],
+                    ]
+                    let base = witness.cpu.raw.address_of_bytes(w.view_of())
+                    if together {
+                        launched(base, plan[0..14], rope, pairs, cap)
+                    } else {
+                        for p in pairs { launched(base, plan[0..14], rope, [p], cap) }
+                    }
+                    results.push((x.clone(), past.clone()))
+                }
+                let (moved, wrong) = (0u64, 0u64)
+                for i in 0..start.len() {
+                    if results[0].0[i].to_bits() != start[i].to_bits() { moved = moved + 1 }
+                    if results[0].0[i].to_bits() != results[1].0[i].to_bits() { wrong = wrong + 1 }
+                }
+                for i in 0..results[0].1.len() {
+                    if results[0].1[i].to_bits() != results[1].1[i].to_bits() { wrong = wrong + 1 }
+                }
+                assert moved > 14000 && wrong == 0
+                for v in results[0].0 { assert v.is_finite() && v.abs() < 1000.0 }
+                assert w.len() > 0
+            }
+            assert start.len() == 14336 && turns.len() == 1024
+        }
+    }
+}
+
+test "a pair of many sentences is a single step" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            assert witness.cpu.x86.ready()
+            let (cap, plan) = (16u64, PLANS[2])
+            let (w, map) = (two_layers(plan[0..14]), map_of(plan[0..14]))
+            defer witness.cpu.raw.keep_bytes(w.view_of())
+            let turns: Vec<f32> = [if i % 2 == 0 { 0.8 } else { 0.6 } for i in 0..cap * 64]
+            defer witness.cpu.raw.keep(turns.view_of())
+            let (base, rope) = (
+                witness.cpu.raw.address_of_bytes(w.view_of()),
+                witness.cpu.raw.address_of(turns.view_of()),
+            )
+            let one: Vec<f32> = [signed_of(b).to_f32() * 0.01 for b in noise(2048, 4)]
+            defer witness.cpu.raw.keep(one.view_of())
+            let two = one.clone()
+            defer witness.cpu.raw.keep(two.view_of())
+            let first: Vec<f32> = Vec.filled(2 * 32 * cap * 34, 0.0)
+            defer witness.cpu.raw.keep(first.view_of())
+            let second = first.clone()
+            defer witness.cpu.raw.keep(second.view_of())
+            let desk: Vec<f32> = Vec.filled(DESK_BYTES / 4, 0.0)
+            defer witness.cpu.raw.keep(desk.view_of())
+            let state: Vec<f32> = Vec.filled(128, 0.0)
+            defer witness.cpu.raw.keep(state.view_of())
+            let room: Vec<f32> = Vec.filled(witness.cpu.kernels.ROOM_BYTES / 4, 0.0)
+            defer witness.cpu.raw.keep(room.view_of())
+            for pos in 0..3 {
+                launched(
+                    base,
+                    plan[0..14],
+                    rope,
+                    [[
+                        witness.cpu.raw.address_of(first.view_of()),
+                        witness.cpu.raw.address_of(one.view_of()),
+                        pos,
+                        pos,
+                        0,
+                        1,
+                    ]],
+                    cap,
+                )
+                let args = witness.cpu.testing.arguments((ARG_MAP + 24) * 4)
+                defer witness.cpu.raw.keep_bytes(args.view_of())
+                for i in 0..map.len() {
+                    witness.cpu.testing.write_number(mut args, (ARG_MAP + i) * 4, map[i])
+                }
+                let at = witness.cpu.raw.address_of(desk.view_of())
+                for (k, v) in [
+                    (0u64, base),
+                    (8, witness.cpu.raw.address_of(two.view_of())),
+                    (10, at),
+                    (12, at + HIDDEN_AT),
+                    (14, rope),
+                    (22, witness.cpu.raw.address_of(state.view_of())),
+                    (40, witness.cpu.raw.address_of(second.view_of())),
+                ] {
+                    witness.cpu.testing.write_address(mut args, k * 4, v)
+                }
+                for (k, v) in [(28u64, cap), (29, pos + 1)] {
+                    witness.cpu.testing.write_number(mut args, k * 4, v.to_u32())
+                }
+                let j = witness.cpu.kernels.Job {
+                    kernel: number_of(FIRST_DRAFT_KERNEL, "small_step"),
+                    x: 2,
+                    y: 4,
+                    z: 1,
+                    threads: 1,
+                    args: witness.cpu.raw.address_of_bytes(args.view_of()),
+                }
+                for unit in 0..2 * UNITS_OF_A_SMALL_LAYER {
+                    witness.cpu.kernels.run(j, unit, witness.cpu.raw.address_of(room.view_of()))
+                }
+                let (far, sum) = (0.0f32, 0.0f32)
+                for i in 0..2048 {
+                    let d = one[i] - two[i]
+                    far = far + d * d
+                    sum = sum + two[i] * two[i]
+                }
+                assert sum > 100.0 && far < sum * 0.0001
+                assert args.len() == (ARG_MAP + 24) * 4
+            }
+        }
+    }
+}
+
+test "phases of many sentences follow each other" {
+    let j = witness.cpu.kernels.Job {
+        kernel: number_of(FIRST_DRAFT_KERNEL, "small_many"),
+        x: 2,
+        y: 5,
+        z: 3,
+        threads: 1,
+        args: 0,
+    }
+    let unit = 0u64
+    let phases: Vec<u64> = [16, 16, 16, 32, 16, 16, 16, 32, 16, 33, 3]
+    for n in phases {
+        let first = unit
+        for _ in 0..n {
+            assert witness.cpu.kernels.after(j, unit) == first
+            unit = unit + 1
+        }
+    }
+    assert many_units(j) == unit
+        && many_units(witness.cpu.kernels.Job {
+            kernel: number_of(FIRST_DRAFT_KERNEL, "small_many"),
+            x: 2,
+            y: 5,
+            z: 0,
+            threads: 1,
+            args: 0,
+        })
+            == 176
+}

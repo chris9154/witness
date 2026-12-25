@@ -1,0 +1,71 @@
+namespace witness.kernels
+
+fn t3_put_logit(mut k: Kernel, c: T3, i: V, cond: V, uncond: V) -> () {
+    let z = k.add(cond, k.mul(c.cfg, k.sub(cond, uncond)))
+    let once = k.pick(k.lt(z, k.f(0.0)), k.mul(z, c.penalty), k.mul(z, c.per_penalty))
+    k.put(c.z, i, k.mul(k.pick(k.ne(k.at(c.seen, i), k.i(0)), once, z), c.per_temperature))
+    k.when(k.is_there(c.kept_logits)) { k =>
+        let row = k.skip(c.kept_logits, k.mul(k.to(I64, c.step), k.to(I64, k.i(2 * T3_VOCAB))))
+        k.put(row, i, cond)
+        k.put(row, k.plus(i, T3_VOCAB), uncond)
+    }
+}
+
+fn t3_head(can: Can, name: str, w: Weights, layer: i32) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let c = t3_job(mut k, w)
+    let norm = t3_layer(mut k, c, w, k.i(layer))
+    let (xs, box) = t3_x_and_b(mut k)
+    let words = w is .Words
+    let (first, scales) = if words {
+        (
+            k.skip_bytes(k.seen_as(norm, U32), T3_PLAIN_HEAD + 2 * T3_SCALES_HEAD),
+            k.skip_bytes(k.seen_as(norm, F16), T3_PLAIN_HEAD),
+        )
+    } else {
+        (k.skip(norm, k.i(2048)), norm)
+    }
+    let tail = k.skip(norm, k.i(if words { 1024 } else { 2048 + 8192 * T3_DIM }))
+    let t = t3_tiles(mut k, w, first, scales)
+    let many = k.lt(k.group_x(), k.i(16))
+    t3_norm(mut k, c, xs, 2048, norm) { k => k.when(many) { k => t3_tiles_load(mut k, t, k.i(0)) } }
+    let me = k.me()
+    k.when_else(many, { k =>
+        t3_tiles_run(mut k, t, xs)
+        if can.shared_bytes < 40960 { k.wait() }
+        let low = k.and(me, k.i(7))
+        let (cond, uncond) = t3_tiles_sum(
+            mut k,
+            t,
+            box,
+            k.shr(me, k.i(8)),
+            k.shr(k.and(me, k.i(255)), k.i(3)),
+            low,
+            k.plus(low, 8),
+        )
+        t3_put_logit(mut k, c, k.add(k.times(k.group_x(), 512), me), cond, uncond)
+    }) { k =>
+        let two = k.skip(xs, k.i(2048))
+        k.when(k.lt(me, k.i(32))) { k =>
+            let row = k.skip(tail, k.shr(me, k.i(4)))
+            let (a, b) = (k.var(k.f(0.0)), k.var(k.f(0.0)))
+            k.loop_to(k.i(0), k.i(16), 1) { k, run =>
+                for u in 0i32..4 {
+                    let i = k.times(k.plus(t3_input(mut k, k.and(me, k.i(15)), run), u), 2)
+                    let (v, s) = (k.to(F32, k.at(row, i)), k.at_many(xs, i, 2))
+                    k.set(a, k.fma(v, k.part(s, 0), k.get(a)))
+                    k.set(b, k.fma(v, k.part(s, 1), k.get(b)))
+                }
+            }
+            let both = [k.get(a), k.get(b)]
+            k.put(two, k.times(me, 2), k.vec(both))
+        }
+        k.wait()
+        k.when(k.lt(me, k.i(2))) { k =>
+            let p = k.skip(two, k.times(me, 32))
+            let (cond, uncond) = (t3_sum16(mut k, p, 2), t3_sum16(mut k, k.skip(p, k.i(1)), 2))
+            t3_put_logit(mut k, c, k.plus(me, 8192), cond, uncond)
+        }
+    }
+    k.done()
+}

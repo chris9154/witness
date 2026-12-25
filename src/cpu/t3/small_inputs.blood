@@ -1,0 +1,85 @@
+namespace witness.cpu.t3
+
+fn small_norm_body(mut out: [f32], x: [f32], w: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for r in 0..2 {
+        let v = x[r * 1024..r * 1024 + 1024]
+        let s: [simd<f32, 8>; 4] = [c(0.0); 4]
+        for i in 0..32 {
+            for l in 0..4 {
+                let y = at(v, i * 32 + l * 8)
+                s[l] = fma(y, y, s[l])
+            }
+        }
+        let scale = c(
+            1.0
+                / std.f32.sqrt(
+                    ((s[0] + s[1]) + (s[2] + s[3])).reduce_add() * 0.0009765625 + 0.00001
+                ),
+        )
+        for i in 0..128 {
+            (at(v, i * 8) * scale * at(w, i * 8)).store_slice(mut out, r * 1024 + i * 8)
+        }
+    }
+}
+
+priv const WORDS_OF_A_GROUP: u64 = 34
+
+fn fours_body(mut out: [f32], x: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let k = x.len() / 2
+    for g in 0..k / 32 {
+        group(
+            mut out[g * WORDS_OF_A_GROUP..(g + 1) * WORDS_OF_A_GROUP],
+            four_of(x, g * 32),
+            four_of(x, k + g * 32),
+        )
+    }
+}
+
+@inline(always)
+fn four_of(x: [f32], i: u64) -> [simd<f32, 8>; 4] {
+    [at(x, i), at(x, i + 8), at(x, i + 16), at(x, i + 24)]
+}
+
+@inline(always) @overflow(wrap)
+fn group(mut out: [f32], x: [simd<f32, 8>; 4], y: [simd<f32, 8>; 4]) -> () {
+    let (first, second) = (worth(x), worth(y))
+    out[32] = first
+    out[33] = second
+    let (by_first, by_second) = (c(1.0 / first), c(1.0 / second))
+    let whole = c(12582912.0)
+    let byte = std.simd.u32x8.splat(255)
+    let sums = [std.simd.u32x8.splat(0); 2]
+    for i in 0..2 {
+        let (v0, v1) = (
+            witness.cpu.math.bits(fma(x[2 * i], by_first, whole)),
+            witness.cpu.math.bits(fma(x[2 * i + 1], by_first, whole)),
+        )
+        let (v2, v3) = (
+            witness.cpu.math.bits(fma(y[2 * i], by_second, whole)),
+            witness.cpu.math.bits(fma(y[2 * i + 1], by_second, whole)),
+        )
+        sums = [sums[0] + v0 + v1, sums[1] + v2 + v3]
+        let (q, e, r, f) = (v0.to_array(), v1.to_array(), v2.to_array(), v3.to_array())
+        let a0 = std.simd.u32x8.from_array([q[0], r[0], q[4], r[4], e[0], f[0], e[4], f[4]])
+        let a1 = std.simd.u32x8.from_array([q[1], r[1], q[5], r[5], e[1], f[1], e[5], f[5]])
+        let a2 = std.simd.u32x8.from_array([q[2], r[2], q[6], r[6], e[2], f[2], e[6], f[6]])
+        let a3 = std.simd.u32x8.from_array([q[3], r[3], q[7], r[7], e[3], f[3], e[7], f[7]])
+        witness.cpu.math.float(a0 & byte | (a1 & byte) << 8 | (a2 & byte) << 16 | a3 << 24)
+            .store_slice(mut out, i * 8)
+    }
+    for r in 0..2 {
+        let s = sums[r].to_array()
+        let (first, second) =
+            (s[0] + s[1] + s[4] + s[5] - 3019898880, s[2] + s[3] + s[6] + s[7] - 3019898880)
+        out[16 + r] = std.f32.from_bits(first & 65535 | second << 16)
+    }
+}
+
+@inline(always)
+fn worth(v: [simd<f32, 8>; 4]) -> f32 {
+    let most = witness.cpu.math.larger(
+        witness.cpu.math.larger(witness.cpu.math.magnitude(v[0]), witness.cpu.math.magnitude(v[1])),
+        witness.cpu.math.larger(witness.cpu.math.magnitude(v[2]), witness.cpu.math.magnitude(v[3])),
+    )
+    std.f32.max(most.reduce_max(), 0.000000000000000000000000000001) / 127.0
+}

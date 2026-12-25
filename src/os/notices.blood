@@ -1,0 +1,21 @@
+namespace witness.os
+
+@derive(Copy, Eq)
+pub enum Wait { Card, Memory }
+
+pub shareable service Notices {
+    fn say(text: str) -> ()
+    fn say_waiting(for_what: Wait, holder: str, message: str) -> ()
+}
+
+priv const STDERR: i32 = 2
+
+pub layer Notices.Live: Notices needs { Libc } {
+    fn say(text: str) -> () { write_error(text) }
+    fn say_waiting(_for_what: Wait, _holder: str, message: str) -> () { write_error(message) }
+}
+
+priv fn write_error(text: str) -> () needs { Libc } {
+    let line = std.bytes.of_str("${text}\n")
+    let _ = Libc.write(STDERR, line.view_of(), size(line.len()))
+}

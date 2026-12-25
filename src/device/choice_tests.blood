@@ -1,0 +1,54 @@
+namespace witness.device.choice
+
+test "another device takes over where a card cannot work, not where it is busy" {
+    for code in [witness.os.NO_ROOM, witness.os.NOT_HERE, witness.os.GAVE_UP] {
+        assert witness.device.refused("", code).kind is .DeviceCannot
+    }
+    for code in [
+        witness.os.BUSY,
+        witness.os.BAD_SETTING,
+        witness.os.STOPPED - 2,
+        witness.os.WRONG_KERNELS,
+        -13,
+    ] {
+        assert !(witness.device.refused("", code).kind is .DeviceCannot)
+    }
+    assert witness.device.refused("", witness.os.STOPPED - 2).kind is .Stopped
+    assert witness.device.Error { op: "arena.alloc", code: -2, msg: "" }.kind is .Other
+    assert sentence(
+        "4706 MiB are needed, 900 are free. Close a program that uses the GPU and try again. ${witness.device.guard.WITHOUT}",
+        Seen { kind: .Cpu },
+        0,
+        true,
+    )
+        == "4706 MiB are needed, 900 are free. So the processor does this, which takes longer. The sound is the same"
+    assert sentence("X", Seen { kind: .Cpu }, 3)
+        == "X. So the processor does this from sentence 3 on, which takes longer"
+    assert sentence("X", Seen { kind: .Vulkan, name: "Some Card" })
+        == "X. So the Some Card with Vulkan does this"
+}
+
+test "Vulkan comes first, then a Mac's GPU and the processor" {
+    assert std.text.join([k.name() for k in order()], " ") == "vulkan metal cpu"
+}
+
+priv fn said(asked: str, card: str = "") -> str needs { witness.device.Drivers } {
+    try {
+        choose(asked, card)?.on.kind.name().clone()
+    } catch {
+        witness.device.Error { msg, .. } => "error: ${msg}",
+    }
+}
+
+test "a named device is taken or refused" {
+    provide { std.Unsafe } {
+        provide { witness.device.fake.Desk.Fake, witness.device.Plain } {
+            assert said("cpu") == "cpu" && !strict("", "")
+            assert said("vulkan").starts_with("error: ")
+                && said("tpu") == "error: WITNESS_DEVICE is vulkan, metal or cpu, not tpu"
+            witness.device.fake.Desk.put_env("WITNESS_CARD", "Some Card")
+            assert asked_card() == "Some Card"
+            assert said("", asked_card()).starts_with("error: ") && strict("", asked_card())
+        }
+    }
+}

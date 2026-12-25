@@ -1,0 +1,176 @@
+namespace witness.sound.opus.range
+
+pub struct Range {
+    bytes: Vec<u8>,
+    pub size: u64,
+    bytes_from_front: u64,
+    bytes_from_back: u64,
+    plain_bits: u64,
+    plain_bits_held: u64,
+    pub used_bits: u64,
+    pub range: u32,
+    value: u32,
+    last_byte: u32,
+}
+
+@overflow(wrap)
+pub fn Range.new(b: [u8]) -> Range {
+    let r = Range {
+        bytes: b.to_vec(),
+        size: b.len(),
+        bytes_from_front: 0,
+        bytes_from_back: 0,
+        plain_bits: 0,
+        plain_bits_held: 0,
+        used_bits: 9,
+        range: 128,
+        value: 0,
+        last_byte: 0,
+    }
+    r.last_byte = r.next_byte()
+    r.value = 127 - (r.last_byte >> 1)
+    r.normalize()
+    r
+}
+
+fn Range.next_byte(mut r: Range) -> u32 {
+    if r.bytes_from_front >= r.size { return 0 }
+    r.bytes_from_front += 1
+    r.bytes[r.bytes_from_front - 1].to_u32()
+}
+
+@overflow(wrap)
+fn Range.normalize(mut r: Range) {
+    while r.range <= 8388608 {
+        r.used_bits += 8
+        r.range = r.range << 8
+        let next = r.next_byte()
+        let sym = ((r.last_byte << 8) | next) >> 1
+        r.last_byte = next
+        r.value = ((r.value << 8) + (255 & ~sym)) & 0x7fffffff
+    }
+}
+
+pub fn Range.used(r: Range) -> i64 { r.used_bits.to_i64() - 32 + r.range.leading_zeros().to_i64() }
+
+const EIGHTHS: [u32; 8] = [35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535]
+
+pub fn Range.used_eighths(r: Range) -> i64 { eighths(r.used_bits, r.range) }
+
+pub fn eighths(used: u64, range: u32) -> i64 {
+    let l = 32 - range.leading_zeros().to_i64()
+    let top = range >> (l - 16).to_u32()
+    let b = (top >> 12).to_u64() - 8
+    if top > EIGHTHS[b] { b += 1 }
+    used.to_i64() * 8 - (l * 8 + b.to_i64())
+}
+
+pub fn Range.bits_left(r: Range) -> i64 { r.size.to_i64() * 8 - r.used() }
+
+@overflow(wrap)
+pub fn Range.position_in(r: Range, total: u32) -> u32 {
+    total - std.num.min(r.value / (r.range / total) + 1, total)
+}
+
+@overflow(wrap)
+pub fn Range.take(mut r: Range, low: u32, high: u32, total: u32) {
+    let one = r.range / total
+    let above = one * (total - high)
+    r.value = r.value - above
+    r.range = if low > 0 { one * (high - low) } else { r.range - above }
+    r.normalize()
+}
+
+@overflow(wrap)
+pub fn Range.read_flag(mut r: Range, rare: u32) -> bool {
+    let s = r.range >> rare
+    let yes = r.value < s
+    if yes {
+        r.range = s
+    } else {
+        r.value = r.value - s
+        r.range = r.range - s
+    }
+    r.normalize()
+    yes
+}
+
+@overflow(wrap)
+pub fn Range.read_symbol(mut r: Range, list: [u8], bits: u32 = 8) -> u64 {
+    let one = r.range >> bits
+    let above = r.range
+    let i = 0u64
+    while true {
+        let s = one * list[i].to_u32()
+        if r.value >= s {
+            r.value = r.value - s
+            r.range = above - s
+            break
+        }
+        above = s
+        i += 1
+    }
+    r.normalize()
+    i
+}
+
+@overflow(wrap)
+pub fn Range.read_uniform(mut r: Range, total: u32) -> u32 {
+    let most = total - 1
+    let n = 32 - most.leading_zeros()
+    if n <= 8 {
+        let s = r.position_in(total)
+        r.take(s, s + 1, total)
+        return s
+    }
+    let low = n - 8
+    let parts = (most >> low) + 1
+    let s = r.position_in(parts)
+    r.take(s, s + 1, parts)
+    std.num.min((s << low) | r.read_plain(low), most)
+}
+
+@overflow(wrap)
+pub fn Range.read_plain(mut r: Range, n: u32) -> u32 {
+    let want = n.to_u64()
+    while r.plain_bits_held < want {
+        if r.bytes_from_back < r.size {
+            r.bytes_from_back += 1
+            r.plain_bits =
+                r.plain_bits | (r.bytes[r.size - r.bytes_from_back].to_u64() << r.plain_bits_held)
+        }
+        r.plain_bits_held += 8
+    }
+    let v = r.plain_bits & ((1u64 << want) - 1)
+    r.plain_bits = r.plain_bits >> want
+    r.plain_bits_held = r.plain_bits_held - want
+    r.used_bits += want
+    v.to_u32()
+}
+
+@overflow(wrap)
+pub fn Range.read_laplace(mut r: Range, share: u32, fall: u32) -> i64 {
+    let at = r.position_in(32768)
+    let low = 0u32
+    let size = share
+    let v = 0i64
+    if at >= size {
+        v = 1
+        low = size
+        size = (((32736 - share) * (16384 - fall)) >> 15) + 1
+        while size > 1 && at >= low + 2 * size {
+            size = size * 2
+            low += size
+            size = (((size - 2) * fall) >> 15) + 1
+            v += 1
+        }
+        if size <= 1 {
+            let more = (at - low) >> 1
+            v += more.to_i64()
+            low += 2 * more
+        }
+        if at < low + size { v = -v } else { low += size }
+    }
+    r.take(low, std.num.min(low + size, 32768), 32768)
+    v
+}

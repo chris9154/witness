@@ -1,0 +1,157 @@
+namespace witness.cli
+
+pub struct SoundModel {
+    pub flow: witness.speech.flow.Flow,
+    pub vocoder: witness.speech.vocoder.Vocoder,
+}
+
+priv fn send(to: std.sync.Channel<Vec<f32>>, move samples: Vec<f32>) -> () fails { Stop } {
+    if to.send(move samples) is .Err(_) { fail receiver_closed() }
+}
+
+priv fn flow_voice(
+    gpu: witness.device.Device,
+    flow: witness.speech.flow.Flow,
+    who: witness.speech.voice.Conditioning,
+) -> witness.speech.flow.Voice
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    witness.speech.flow.load_voice(
+        gpu, flow, who.prompt_tokens.view_of(), who.mel.view_of(), who.embedding.view_of()
+    )?
+}
+
+priv fn send_sound(
+    gpu: witness.device.Device,
+    model: SoundModel,
+    voice: witness.speech.flow.Voice,
+    said: witness.speech.t3.Speech,
+    seed: u64,
+    trims_end: bool,
+    to: std.sync.Channel<Vec<f32>>,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { Stop, witness.device.Error }
+{
+    if said.tokens.is_empty() { return send(to, [])? }
+    let at = tl.now()
+    let mark = gpu.mark()
+    let samples = witness.speech.sound.fetch(
+        gpu,
+        witness.speech.sound.start(
+            gpu, model.flow, model.vocoder, voice, said, seed, trims_end, tl
+        )?,
+    )?
+    gpu.reset(mark)
+    tl.add(witness.base.timeline.VOCODER, at)
+    send(to, move samples)?
+}
+
+priv fn send_sound_of_draft(
+    gpu: witness.device.Device,
+    two: witness.speech.draft.DraftAndExact,
+    f: Files,
+    s: Speaking,
+    mut draft: witness.speech.draft.Draft,
+    model: SoundModel,
+    voice: witness.speech.flow.Voice,
+    line: u64,
+    to: std.sync.Channel<Vec<f32>>,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    let exact = f.exact_t3()
+    let mark = gpu.mark()
+    let wants_start = line == 0
+    loop {
+        let said = draft.speech()
+        let is_right = true
+        if (said.tokens.is_empty() || s.must_end && !said.ended) && !draft.is_right() {
+            is_right = witness.speech.draft.judge(gpu, two, exact, mut draft)?
+        }
+        if is_right && s.must_end && !said.ended { fail too_long_for_one_piece() }
+        if is_right && said.tokens.is_empty() {
+            if wants_start { send(to, [])? }
+            return send(to, [])?
+        }
+        if is_right {
+            let sound = sound_beside_judge(
+                gpu, two, f, s, mut draft, said, model, voice, line, mut wants_start, to, tl
+            )?
+            if move sound is .Some(samples) {
+                gpu.reset(mark)
+                return send(to, move samples)?
+            }
+        }
+        gpu.reset(mark)
+        let at = tl.now()
+        witness.speech.draft.speak(gpu, two, exact, mut draft)?
+        tl.add(witness.base.timeline.T3, at)
+    }
+}
+
+priv fn sound_beside_judge(
+    gpu: witness.device.Device,
+    two: witness.speech.draft.DraftAndExact,
+    f: Files,
+    s: Speaking,
+    mut draft: witness.speech.draft.Draft,
+    said: witness.speech.t3.Speech,
+    model: SoundModel,
+    voice: witness.speech.flow.Voice,
+    line: u64,
+    mut wants_start: bool,
+    to: std.sync.Channel<Vec<f32>>,
+    tl: witness.base.timeline.Timeline,
+) -> Option<Vec<f32>>
+    needs { witness.device.Drivers }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    let exact = f.exact_t3()
+    let seed = s.seed_of(line)
+    let at = tl.now()
+    let run = witness.speech.flow.begin(
+        gpu, model.flow, voice, said.tokens.view_of(), seed, said.offset
+    )?
+    f.flow.wait(gpu)?
+    let is_right = true
+    for i in 0..run.steps() {
+        witness.speech.flow.step(gpu, model.flow, run, i)?
+        if !draft.is_right() {
+            is_right = witness.speech.draft.meanwhile(gpu, two, exact, mut draft)?
+            if !is_right { break }
+        }
+    }
+    tl.add(witness.base.timeline.FLOW, at)
+    if !is_right { return .None }
+    let mel = witness.speech.flow.end(gpu, model.flow, run)?
+    f.vocoder.wait(gpu)?
+    at = tl.now()
+    let wave = witness.speech.sound.voiced(
+        gpu, model.flow, model.vocoder, voice, said, mel, seed, s.trims_end
+    )?
+    if wants_start {
+        send(to, [])?
+        wants_start = false
+    }
+    let waiting = tl.now()
+    is_right = draft.is_right() || witness.speech.draft.judge(gpu, two, exact, mut draft)?
+    tl.add(witness.base.timeline.JUDGED, waiting)
+    if !is_right { return .None }
+    let samples = witness.speech.sound.fetch(gpu, wave)?
+    tl.add(witness.base.timeline.VOCODER, at)
+    tl.spoken(said.tokens.view_of())
+    note_draft(draft, said.tokens.len(), tl)
+    .Some(move samples)
+}
+
+priv fn too_long_for_one_piece() -> Stop {
+    Stop {
+        msg: "This text does not come to its end within 40 seconds",
+        reason: .TooLongForOnePiece,
+    }
+}

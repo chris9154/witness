@@ -1,0 +1,181 @@
+namespace witness.speech.turbo.t3
+
+@derive(Copy)
+pub struct Size { pub dim: u64, pub layers: u64 }
+
+pub const TURBO: Size = Size { dim: 1024, layers: 24 }
+pub const NANO: Size = Size { dim: 768, layers: 12 }
+
+pub fn size(model: str) -> Option<Size> {
+    match model {
+        "turbo" => .Some(TURBO),
+        "nano" => .Some(NANO),
+        _ => .None,
+    }
+}
+
+pub fn Size.kernels(s: Size) -> str {
+    if s.dim == TURBO.dim { "turbo" } else { "nano" }
+}
+
+pub fn Size.heads(s: Size) -> u64 { s.dim / 64 }
+
+pub fn Size.layer_floats(s: Size) -> u64 { 16 * s.dim + 12 * s.dim * s.dim }
+
+pub fn Size.tail_floats(s: Size) -> u64 { 2 * s.dim + LOGITS + LOGITS * s.dim }
+
+priv const LOGITS: u64 = 6592
+pub const VOCAB: u64 = 6563
+pub const TEXT_VOCAB: u64 = 50276
+pub const POSITIONS: u64 = 2432
+
+pub struct T3 {
+    priv size: Size,
+    priv layers: Vec<witness.device.DevPtr>,
+    priv tail: witness.device.DevPtr,
+    priv speech_emb: witness.device.DevPtr,
+    priv positions: witness.device.DevPtr,
+    priv speaker_w: witness.device.DevPtr,
+    priv speaker_bias: witness.device.DevPtr,
+    priv speaker: witness.device.Function,
+    priv embed: witness.device.Function,
+    priv norm: witness.device.Function,
+    priv qkv: witness.device.Function,
+    priv attention16: witness.device.Function,
+    priv attention8: witness.device.Function,
+    priv out: witness.device.Function,
+    priv up: witness.device.Function,
+    priv down: witness.device.Function,
+    priv seat: witness.device.Function,
+    priv attention_step: witness.device.Function,
+    priv attention_long: witness.device.Function,
+    priv out_step: witness.device.Function,
+    priv up_step: witness.device.Function,
+    priv down_step: witness.device.Function,
+    priv head: witness.device.Function,
+    priv sample: witness.device.Function,
+    priv small: Option<SmallWeights> = .None,
+    priv checked: bool = false,
+    priv cut: Option<CutKernels> = .None,
+}
+
+pub fn prepare(gpu: witness.device.Device, pack: witness.pack.Pack, size: Size) -> T3
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let m = gpu.load_kernels(size.kernels())?
+    T3 {
+        size: size,
+        layers: layers(pack, size)?,
+        tail: pack.tensor("t3.tail")?,
+        speech_emb: pack.tensor("t3.speech_emb")?,
+        positions: pack.tensor("t3.positions")?,
+        speaker_w: pack.tensor("t3.speaker")?,
+        speaker_bias: pack.tensor("t3.speaker_bias")?,
+        speaker: gpu.function(m, "speaker")?,
+        embed: gpu.function(m, "embed")?,
+        norm: gpu.function(m, "norm")?,
+        qkv: gpu.function(m, "qkv")?,
+        attention16: gpu.function(m, "attention16")?,
+        attention8: gpu.function(m, "attention8")?,
+        out: gpu.function(m, "out")?,
+        up: gpu.function(m, "up")?,
+        down: gpu.function(m, "down")?,
+        seat: gpu.function(m, "seat")?,
+        attention_step: gpu.function(m, "attention_step")?,
+        attention_long: gpu.function(m, "attention_long")?,
+        out_step: gpu.function(m, "out_step")?,
+        up_step: gpu.function(m, "up_step")?,
+        down_step: gpu.function(m, "down_step")?,
+        head: gpu.function(m, "head")?,
+        sample: gpu.function(m, "sample")?,
+    }
+}
+
+pub fn layers(pack: witness.pack.Pack, size: Size) -> Vec<witness.device.DevPtr>
+    fails { witness.pack.PackError }
+{
+    [pack.tensor("t3.layer.${i}")? for i in 0..size.layers]
+}
+
+struct SmallWeights {
+    weights: witness.device.DevPtr,
+    map: Vec<u32>,
+    step: witness.device.Function,
+    keep: witness.device.Function,
+    settle: witness.device.Function,
+}
+
+pub fn T3.takes(
+    mut t: T3,
+    gpu: witness.device.Device,
+    small: witness.pack.Pack,
+    checked: bool = false,
+) -> ()
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let m = gpu.load_kernels(t.size.kernels())?
+    let bits = [b.to_u64() for b in small.read_bytes("t3.small.bits")?.view_of()]
+    let first = small.tensors[small.find("t3.small.0")?].offset
+    let at = [
+        small.tensors[small.find("t3.small.${i}")?].offset - first
+        for i in 0..t.size.layers + 1
+    ]
+    t.small = .Some(SmallWeights {
+        weights: small.tensor("t3.small.0")?,
+        map: witness.cpu.turbo.small_map(t.size.dim, bits, at),
+        step: gpu.function(m, "small_step")?,
+        keep: gpu.function(m, "small_keep")?,
+        settle: gpu.function(m, "small_settle")?,
+    })
+    t.checked = checked
+}
+
+@derive(Copy)
+struct CutKernels {
+    cut: witness.device.Function,
+    attend: witness.device.Function,
+    out: witness.device.Function,
+    up: witness.device.Function,
+    down: witness.device.Function,
+    head: witness.device.Function,
+    sample: witness.device.Function,
+    look: witness.device.Function,
+    settle: witness.device.Function,
+}
+
+priv const GUESS: u64 = 63
+
+pub const FEW_ROWS: u64 = 4
+
+pub fn can_cut(kind: witness.device.Kind) -> bool { kind == .Metal }
+
+pub fn T3.cuts(mut t: T3, gpu: witness.device.Device) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let m = gpu.load_kernels(t.size.kernels())?
+    t.cut = .Some(CutKernels {
+        cut: gpu.function(m, "cut")?,
+        attend: gpu.function(m, "draft_attend")?,
+        out: gpu.function(m, "draft_out")?,
+        up: gpu.function(m, "draft_up")?,
+        down: gpu.function(m, "draft_down")?,
+        head: gpu.function(m, "draft_head")?,
+        sample: gpu.function(m, "draft_sample")?,
+        look: gpu.function(m, "look")?,
+        settle: gpu.function(m, "settle")?,
+    })
+    t.checked = true
+}
+
+fn T3.guesses(t: T3) -> u64 {
+    if t.cut is .Some(_) { GUESS } else { witness.cpu.turbo.MOST_TOKENS_AHEAD }
+}
+
+priv fn cut_bytes(outputs: u64, inputs: u64) -> u64 { outputs / 32 * (inputs / 64) * 3200 }
+
+fn Size.cut_layer(s: Size) -> u64 { cut_bytes(12 * s.dim, s.dim) }
+
+fn Size.cut_all(s: Size) -> u64 { s.layers * s.cut_layer() + cut_bytes(LOGITS, s.dim) }

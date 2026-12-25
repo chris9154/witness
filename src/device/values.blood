@@ -1,0 +1,150 @@
+namespace witness.device
+
+@derive(Copy, Eq, Ord, Hash) @repr(transparent)
+pub struct DevPtr {
+    pub raw: u64,
+}
+
+pub fn DevPtr.null() -> DevPtr { DevPtr { raw: 0 } }
+
+pub fn DevPtr.from_u64(addr: u64) -> DevPtr { DevPtr { raw: addr } }
+
+pub fn DevPtr.is_null(p: DevPtr) -> bool { p.raw == 0 }
+
+pub fn DevPtr.add(p: DevPtr, bytes: u64) -> DevPtr { DevPtr { raw: p.raw + bytes } }
+
+pub fn DevPtr.moved(p: DevPtr, away: u64) -> DevPtr { DevPtr { raw: p.raw.wrapping_add(away) } }
+
+@derive(Copy, Eq)
+pub struct Module { pub raw: u64 }
+
+@derive(Copy, Eq)
+pub struct Function { pub raw: u64 }
+
+@derive(Copy, Eq)
+pub struct Dim3 { pub x: u32, pub y: u32, pub z: u32 }
+
+pub fn Dim3.d1(x: u32) -> Dim3 { Dim3 { x: x, y: 1, z: 1 } }
+
+pub fn Dim3.d2(x: u32, y: u32) -> Dim3 { Dim3 { x: x, y: y, z: 1 } }
+
+pub fn Dim3.d3(x: u32, y: u32, z: u32) -> Dim3 { Dim3 { x: x, y: y, z: z } }
+
+pub struct Error {
+    pub op: str,
+    pub code: i32,
+    pub msg: str,
+    pub kind: ErrorKind = .Other,
+}
+
+@derive(Copy, Eq)
+pub enum ErrorKind { Other, DeviceLost, DeviceCannot, NoVulkan, UnfitKernel, Stopped }
+
+pub fn Error.format(e: Error) -> str {
+    if e.code <= -10 { e.msg.clone() } else { "${e.op} failed (code ${e.code}): ${e.msg}" }
+}
+
+pub fn refused(why: str, code: i32) -> Error { refused_as(why, code, kind_of(code)) }
+
+pub fn refused_as(why: str, code: i32, kind: ErrorKind) -> Error {
+    Error { op: "witness", code, msg: why.clone(), kind }
+}
+
+priv fn kind_of(code: i32) -> ErrorKind {
+    match code {
+        witness.os.NOT_HERE | witness.os.NO_ROOM | witness.os.GAVE_UP => .DeviceCannot,
+        _ => if code <= witness.os.STOPPED { .Stopped } else { .Other },
+    }
+}
+
+pub enum End {
+    Clean,
+    Kept { first: Error },
+    Lost { first: Error },
+}
+
+priv const SYSTEM_LOG: str = if std.os.linux() {
+    "the kernel log (journalctl -k)"
+} else {
+    "the system's log"
+}
+
+pub fn End.advice(e: End) -> str {
+    match e {
+        .Clean => "",
+        .Kept { .. } => "The GPU has finished its work, but not everything on it could be given back. The rest goes with the end of this process. Look at ${SYSTEM_LOG} all the same",
+        .Lost { .. } =>
+            "The GPU did not finish. Look at ${SYSTEM_LOG} before you start another program on it",
+    }
+}
+
+pub fn hold() -> witness.os.Held needs { witness.os.Machine } fails { Error } {
+    try {
+        witness.os.Machine.hold_signals()?
+    } catch {
+        witness.os.Refused { why, code } => fail refused(why, code),
+    }
+}
+
+pub fn go_on(held: witness.os.Held) -> () needs { witness.os.Machine } fails { Error } {
+    try {
+        witness.device.guard.go_on(held)?
+    } catch {
+        witness.os.Refused { why, code } => fail refused(why, code),
+    }
+}
+
+pub struct Args {
+    pub buf: std.bytes.Bytes,
+}
+
+pub fn Args.new() -> Args { Args { buf: std.bytes.Bytes.with_capacity(64) } }
+
+pub fn Args.with_capacity(cap: u64) -> Args { Args { buf: std.bytes.Bytes.with_capacity(cap) } }
+
+pub fn Args.clear(mut a: Args) -> () { a.buf.clear() }
+
+pub fn Args.bytes(a: Args) -> [u8] { a.buf.view_of() }
+
+priv fn Args.pad_to(mut a: Args, align: u64) -> () {
+    let rem = a.buf.len() % align
+    if rem != 0 {
+        let pad = align - rem
+        for _ in 0..pad { a.buf.push_byte(0) }
+    }
+}
+
+pub fn Args.ptr(mut a: Args, p: DevPtr) -> () {
+    a.pad_to(8)
+    a.buf.push_u64_le(p.raw)
+}
+
+pub fn Args.u64(mut a: Args, v: u64) -> () {
+    a.pad_to(8)
+    a.buf.push_u64_le(v)
+}
+
+pub fn Args.u32(mut a: Args, v: u32) -> () {
+    a.pad_to(4)
+    a.buf.push_u32_le(v)
+}
+
+pub fn Args.i32(mut a: Args, v: i32) -> () {
+    a.pad_to(4)
+    a.buf.push_u32_le(v.to_u32())
+}
+
+pub fn Args.f32(mut a: Args, v: f32) -> () {
+    a.pad_to(4)
+    a.buf.push_u32_le(std.f32.to_bits(v))
+}
+
+pub fn Args.f64(mut a: Args, v: f64) -> () {
+    a.pad_to(8)
+    a.buf.push_u64_le(std.f64.to_bits(v))
+}
+
+pub fn Args.u16(mut a: Args, v: u16) -> () {
+    a.pad_to(2)
+    a.buf.push_u16_le(v)
+}

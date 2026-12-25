@@ -1,0 +1,196 @@
+namespace witness.speech.voice.conds
+
+pub struct CondsError { pub msg: str }
+
+fn bad(msg: str) -> CondsError { CondsError { msg: msg.clone() } }
+
+fn damaged() -> CondsError { bad("damaged") }
+
+fn foreign(why: str) -> CondsError { bad("not a voice of Chatterbox: ${why}") }
+
+const MOST_ELEMENTS: u64 = 1000000
+const LARGEST_WHOLE: u64 = 1000000
+const MOST_RANKS: u64 = 4
+const MOST_PICKLE_BYTES: u64 = 262144
+const MEL_CHANNELS: u64 = 80
+const USUAL_EXAGGERATION: f32 = 0.5
+
+struct File { bytes: Vec<u8>, parts: Map<str, Part>, pickle: Pickle }
+
+fn open(b: [u8]) -> File fails { CondsError } {
+    let parts = parts(b)?
+    let p = parts.get_cloned_str("data.pkl") ?? fail foreign("an archive without data.pkl")
+    if p.bytes > MOST_PICKLE_BYTES { fail bad("larger than a voice can be") }
+    if parts.get_cloned_str("byteorder") is .Some(o) {
+        if text(b, o.from, o.bytes)? != "little" { fail bad("written on a big-endian machine") }
+    }
+    File { bytes: b.to_vec(), parts: move parts, pickle: unpickle(b[p.from..p.from + p.bytes])? }
+}
+
+fn File.dict(f: File, name: str) -> u64 fails { CondsError } {
+    for (key, v) in f.pickle.dicts[f.pickle.top] {
+        if key == name {
+            return match v {
+                .Dict(index) => index,
+                _ => fail foreign("${name} is no dict"),
+            }
+        }
+    }
+    fail foreign("it has no ${name}")
+}
+
+fn File.find(f: File, dict: u64, name: str) -> Option<Tensor> fails { CondsError } {
+    for (key, v) in f.pickle.dicts[dict] {
+        if key == name {
+            return match v {
+                .Tensor(t) => .Some(t.clone()),
+                .None => .None,
+                _ => fail foreign("${name} is no tensor"),
+            }
+        }
+    }
+    .None
+}
+
+fn File.need(f: File, dict: u64, name: str) -> Tensor fails { CondsError } {
+    f.find(dict, name)? ?? fail foreign("it has no ${name}")
+}
+
+fn step(mut index: [u64; 4], size: [u64]) -> () {
+    let d = size.len()
+    while d > 0 {
+        d = d - 1
+        index[d] = index[d] + 1
+        if index[d] < size[d] { break }
+        index[d] = 0
+    }
+}
+
+fn File.row_major_elements(f: File, t: Tensor, name: str) -> Vec<u64> fails { CondsError } {
+    let p = f.parts.get_cloned_str(t.part) ?? fail damaged()
+    let count = 1u64
+    for n in t.size { count = count.saturating_mul(n) }
+    if t.stride.len() != t.size.len() || t.size.len() > MOST_RANKS || count > MOST_ELEMENTS {
+        fail foreign("the shape of ${name}")
+    }
+    let width = t.kind.width()
+    let out: Vec<u64> = Vec.with_capacity(count)
+    let index = [0u64; 4]
+    for _ in 0..count {
+        let at = t.offset
+        for d in 0..t.size.len() { at = at + index[d] * t.stride[d] }
+        if at >= p.bytes / width { fail damaged() }
+        out.push(number(f.bytes, p.from + at * width, width)?)
+        step(mut index, t.size)
+    }
+    out
+}
+
+fn File.floats(f: File, dict: u64, name: str) -> Vec<f32> fails { CondsError } {
+    let t = f.need(dict, name)?
+    if !(t.kind is .Float) { fail foreign("${name} is not float32") }
+    [std.f32.from_bits(v.to_u32()) for v in f.row_major_elements(t, name)?]
+}
+
+fn File.whole_numbers(f: File, dict: u64, name: str) -> Vec<i32> fails { CondsError } {
+    let t = f.need(dict, name)?
+    let elements = f.row_major_elements(t, name)?
+    if t.kind is .Float { return [whole(std.f32.from_bits(v.to_u32()), name)? for v in elements] }
+    for v in elements {
+        if v > LARGEST_WHOLE { fail foreign("${name} has the number ${v}") }
+    }
+    [v.to_i32() for v in elements]
+}
+
+fn whole(x: f32, name: str) -> i32 fails { CondsError } {
+    let n = x.to_f64()
+    if !(n >= 0.0 && n <= LARGEST_WHOLE.to_f64() && n == std.f64.floor(n)) {
+        fail foreign("${name} has the number ${n}")
+    }
+    n.to_i32()
+}
+
+pub struct Tensors { priv file: File, priv dict: u64 }
+
+pub fn tensors(b: [u8], name: str) -> Tensors fails { CondsError } {
+    let file = open(b)?
+    let dict = file.dict(name)?
+    Tensors { file: move file, dict: dict }
+}
+
+pub fn Tensors.has(t: Tensors, name: str) -> bool {
+    for (key, _) in t.file.pickle.dicts[t.dict] {
+        if key == name { return true }
+    }
+    false
+}
+
+pub fn Tensors.shape(t: Tensors, name: str) -> Vec<u64> fails { CondsError } {
+    t.file.need(t.dict, name)?.size.clone()
+}
+
+pub fn Tensors.f32(t: Tensors, name: str) -> Vec<f32> fails { CondsError } {
+    t.file.floats(t.dict, name)?
+}
+
+pub struct Found {
+    pub voice: witness.speech.voice.Conditioning,
+    pub embedded: Vec<f32>,
+    pub exaggeration: f32 = USUAL_EXAGGERATION,
+}
+
+fn shape(t: Tensor) -> str { std.text.join(["${n}" for n in t.size], ",") }
+
+fn File.check_shapes(f: File, t3: u64, gen: u64) -> () fails { CondsError } {
+    for (dict, name, want) in [(t3, "speaker_emb", "1,256"), (gen, "embedding", "1,192")] {
+        let got = shape(f.need(dict, name)?)
+        if got != want { fail foreign("${name} has the shape (${got}) and not (${want})") }
+    }
+    for (dict, name) in [(t3, "cond_prompt_speech_tokens"), (gen, "prompt_token")] {
+        let t = f.need(dict, name)?
+        if t.size.len() != 2 || t.size[0] != 1 {
+            fail foreign("${name} has the shape (${shape(t)})")
+        }
+    }
+    let mel = f.need(gen, "prompt_feat")?
+    if mel.size.len() != 3 || mel.size[0] != 1 || mel.size[2] != MEL_CHANNELS {
+        fail foreign("prompt_feat has the shape (${shape(mel)})")
+    }
+}
+
+fn File.check_length(f: File, gen: u64, name: str, count: u64) -> () fails { CondsError } {
+    if f.find(gen, name)? is .None { return () }
+    for n in f.whole_numbers(gen, name)? {
+        if n.to_u64() != count { fail bad("a voice whose ${name} is ${n}, but it has ${count}") }
+    }
+}
+
+fn File.floats_if_any(f: File, dict: u64, name: str) -> Option<Vec<f32>> fails { CondsError } {
+    if f.find(dict, name)? is .None { return .None }
+    .Some(f.floats(dict, name)?)
+}
+
+pub fn read(b: [u8]) -> Found fails { CondsError } {
+    let f = open(b)?
+    let t3 = f.dict("t3")?
+    let gen = f.dict("gen")?
+    f.check_shapes(t3, gen)?
+    let voice = witness.speech.voice.Conditioning {
+        speaker: f.floats(t3, "speaker_emb")?,
+        speech_tokens: f.whole_numbers(t3, "cond_prompt_speech_tokens")?,
+        prompt_tokens: f.whole_numbers(gen, "prompt_token")?,
+        mel: f.floats(gen, "prompt_feat")?,
+        embedding: f.floats(gen, "embedding")?,
+    }
+    f.check_length(gen, "prompt_token_len", voice.prompt_tokens.len())?
+    f.check_length(gen, "prompt_feat_len", voice.mel.len() / MEL_CHANNELS)?
+    let emotion = f.floats_if_any(t3, "emotion_adv")? ?? [USUAL_EXAGGERATION]
+    if emotion.len() != 1 || !std.f32.is_finite(emotion[0]) {
+        fail foreign("emotion_adv is not one number")
+    }
+    Found {
+        voice: move voice,
+        embedded: f.floats_if_any(t3, "cond_prompt_speech_emb")? ?? [],
+        exaggeration: emotion[0],
+    }
+}

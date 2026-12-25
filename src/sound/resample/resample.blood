@@ -1,0 +1,371 @@
+namespace witness.sound.resample
+
+pub fn resample(x: [f32], from: u64, to: u64) -> Vec<f32> {
+    if from == to { return x.to_vec() }
+    let len = (2 * x.len() * to + from) / (2 * from)
+    if from > to { lowered(x, from, to, len) } else { raised(x, from, to, len) }
+}
+
+fn lowered(x: [f32], from: u64, to: u64, len: u64) -> Vec<f32> {
+    let halvings: Vec<Vec<f64>> = []
+    let halved_by: u64 = 1
+    while from >= 4 * to * halved_by {
+        halvings.push(halving_filter(ratio(to * halved_by, from)))
+        halved_by = halved_by * 2
+    }
+    let fractional: Option<FractionalFilter> = .None
+    if from != 2 * to * halved_by {
+        fractional = .Some(FractionalFilter.new(
+            from,
+            2 * to * halved_by,
+            ratio(to * halved_by, from),
+        ))
+    }
+    let steep = SteepFilter.new(1.0)
+
+    let out: Vec<f32> = Vec.with_capacity<f32>(len)
+    let twice = zeros(CHUNKS_AT_ONCE * USABLE + 2 * STEEP_REACH)
+    let half = zeros(CHUNKS_AT_ONCE * USABLE / 2)
+    while out.len() < len {
+        let start = 2 * out.len().to_i64() - STEEP_REACH.to_i64()
+        if fractional is .Some(b) {
+            let first = b.first(start)
+            let end = b.first(start + twice.len().to_i64() - 1) + b.taps.to_i64()
+            let source = zeros((end - first).to_u64())
+            read(x, halvings, first, mut source)
+            for i in 0..twice.len() { twice[i] = b.at(start + i.to_i64(), source, first) }
+        } else {
+            read(x, halvings, start, mut twice)
+        }
+        steep.run(twice, mut half)
+        for v in half {
+            if out.len() < len { out.push(v.to_f32()) }
+        }
+    }
+    out
+}
+
+fn raised(x: [f32], from: u64, to: u64, len: u64) -> Vec<f32> {
+    let steep = SteepFilter.new(2.0)
+    let fractional: Option<FractionalFilter> = .None
+    if to != 2 * from { fractional = .Some(FractionalFilter.new(2 * from, to, 0.5)) }
+
+    let out: Vec<f32> = Vec.with_capacity<f32>(len)
+    let source = zeros(CHUNKS_AT_ONCE * USABLE / 2 + STEEP_REACH)
+    let twice = zeros(CHUNKS_AT_ONCE * USABLE)
+    while out.len() < len {
+        let next = out.len().to_i64()
+        let start = if fractional is .Some(b) {
+            floor_div(b.first(next), 2)
+        } else {
+            floor_div(next, 2)
+        }
+        read(x, [], start - (STEEP_REACH / 2).to_i64(), mut source)
+        steep.run(source, mut twice)
+        let end = 2 * start + twice.len().to_i64()
+        if fractional is .Some(b) {
+            while out.len() < len && b.first(out.len().to_i64()) + b.taps.to_i64() <= end {
+                out.push(b.at(out.len().to_i64(), twice, 2 * start).to_f32())
+            }
+        } else {
+            while out.len() < len && out.len().to_i64() < end {
+                out.push(twice[(out.len().to_i64() - 2 * start).to_u64()].to_f32())
+            }
+        }
+    }
+    out
+}
+
+fn read(x: [f32], halvings: [Vec<f64>], start: i64, mut out: [f64]) {
+    if halvings.is_empty() {
+        for i in 0..out.len() {
+            let k = start + i.to_i64()
+            out[i] = if k >= 0 && k < x.len().to_i64() { x[k.to_u64()].to_f64() } else { 0.0 }
+        }
+        return
+    }
+    let last = halvings.len() - 1
+    let h: [f64] = halvings[last]
+    let reach = 2 * h.len() - 1
+    let source = zeros(2 * out.len() + 2 * reach)
+    read(x, halvings[0..last], 2 * start - reach.to_i64(), mut source)
+    for i in 0..out.len() {
+        let middle = 2 * i + reach
+        let sum = 0.5 * source[middle]
+        for m in 0..h.len() {
+            let j = 2 * m + 1
+            sum = std.f64.fma(h[m], source[middle - j] + source[middle + j], sum)
+        }
+        out[i] = sum
+    }
+}
+
+const KAISER_ERROR_WITH_FEW_TAPS: f64 = 8.0
+
+fn halving_filter(lower_rate: f64) -> Vec<f64> {
+    let width = 0.5 - lower_rate
+    let half = half_length(width, ATTENUATION + KAISER_ERROR_WITH_FEW_TAPS) / 2 * 2 + 1
+    let taps = [lowpass((2 * m + 1).to_f64(), 0.25, half.to_f64(), width) for m in 0..half / 2]
+    let sum_beside_the_middle = 0.25
+    let sum = 0.0
+    for t in taps { sum = sum + t }
+    [t * (sum_beside_the_middle / sum) for t in taps]
+}
+
+const MOST_FRACTIONS: u64 = 2048
+
+struct FractionalFilter {
+    step: u64,
+    parts: u64,
+    rows: u64,
+    taps: u64,
+    table: Vec<f64>,
+}
+
+fn FractionalFilter.new(from: u64, to: u64, lower_rate: f64) -> FractionalFilter {
+    let common = gcd(from, to)
+    let parts = to / common
+    let rows = if parts <= MOST_FRACTIONS { parts } else { MOST_FRACTIONS }
+    let width = 1.05 * lower_rate
+    let half = half_length(width, ATTENUATION)
+    let taps = 2 * half
+    let table: Vec<f64> = Vec.with_capacity<f64>((rows + 1) * taps)
+    for r in 0..=rows {
+        for j in 0..taps {
+            let t = ratio(r, rows) + (half - 1).to_f64() - j.to_f64()
+            table.push(lowpass(t, 0.975 * lower_rate, half.to_f64(), width))
+        }
+    }
+    let sum = 0.0
+    for i in 0..rows * taps { sum = sum + table[i] }
+    let scale = rows.to_f64() / sum
+    for tap in mut table { tap = tap * scale }
+    FractionalFilter { step: from / common, parts, rows, taps, table }
+}
+
+fn FractionalFilter.first(b: FractionalFilter, i: i64) -> i64 {
+    floor_div(i * b.step.to_i64(), b.parts.to_i64()) - (b.taps / 2 - 1).to_i64()
+}
+
+fn FractionalFilter.at(b: FractionalFilter, i: i64, source: [f64], start: i64) -> f64 {
+    let place = i * b.step.to_i64()
+    let whole = floor_div(place, b.parts.to_i64())
+    let rest = (place - whole * b.parts.to_i64()).to_u64() * b.rows
+    let row = rest / b.parts
+    let blend = rest % b.parts
+    let at = (whole - (b.taps / 2 - 1).to_i64() - start).to_u64()
+    let here = b.dot(row, source, at)
+    if blend == 0 { return here }
+    std.f64.fma(ratio(blend, b.parts), b.dot(row + 1, source, at) - here, here)
+}
+
+fn FractionalFilter.dot(b: FractionalFilter, row: u64, source: [f64], at: u64) -> f64 {
+    let table: [f64] = b.table
+    let from = row * b.taps
+    let sum = std.simd.f64x2.splat(0.0)
+    for p in 0..b.taps / 2 {
+        sum = std.simd.f64x2.fma(
+            std.simd.f64x2.load_slice(table, from + 2 * p),
+            std.simd.f64x2.load_slice(source, at + 2 * p),
+            sum,
+        )
+    }
+    std.simd.f64x2.lane(sum, 0) + std.simd.f64x2.lane(sum, 1)
+}
+
+const TRANSFORM: u64 = 2048
+const STEEP_REACH: u64 = 162
+const USABLE: u64 = TRANSFORM - 2 * STEEP_REACH
+const CHUNKS_AT_ONCE: u64 = 8
+
+struct SteepFilter {
+    cos: Vec<f64>,
+    sin: Vec<f64>,
+    mirrored_bits: Vec<u64>,
+    response: Vec<f64>,
+}
+
+fn SteepFilter.new(gain: f64) -> SteepFilter {
+    let mirrored_bits: Vec<u64> = [0]
+    for s in 1..TRANSFORM / 2 {
+        mirrored_bits.push(mirrored_bits[s / 2] / 2 + s % 2 * (TRANSFORM / 4))
+    }
+    let s = SteepFilter {
+        cos: [sin_turns(ratio(j, TRANSFORM) + 0.25) for j in 0..TRANSFORM / 2],
+        sin: [sin_turns(ratio(j, TRANSFORM)) for j in 0..TRANSFORM / 2],
+        mirrored_bits,
+        response: [],
+    }
+    let cutoff = 0.2375
+    let width = 0.025
+    let taps = [lowpass(j.to_f64(), cutoff, STEEP_REACH.to_f64(), width) for j in 0..STEEP_REACH]
+    let sum = taps[0]
+    for j in 1..STEEP_REACH { sum = sum + 2.0 * taps[j] }
+    let scale = gain / (sum * TRANSFORM.to_f64())
+    let re = [std.simd.f64x4.splat(0.0) for _ in 0..TRANSFORM]
+    let im = [std.simd.f64x4.splat(0.0) for _ in 0..TRANSFORM]
+    re[0] = std.simd.f64x4.splat(taps[0] * scale)
+    for j in 1..STEEP_REACH {
+        re[j] = std.simd.f64x4.splat(taps[j] * scale)
+        re[TRANSFORM - j] = re[j]
+    }
+    s.forward(mut re, mut im)
+    s.response = [std.simd.f64x4.lane(v, 0) for v in re]
+    s
+}
+
+fn SteepFilter.run(s: SteepFilter, source: [f64], mut out: [f64]) {
+    let halve = source.len() > out.len()
+    let n_in = if halve { TRANSFORM } else { TRANSFORM / 2 }
+    let n_out = if halve { TRANSFORM / 2 } else { TRANSFORM }
+    let reach_out = STEEP_REACH * n_out / TRANSFORM
+    let keep_in = USABLE * n_in / TRANSFORM
+    let keep_out = USABLE * n_out / TRANSFORM
+
+    let re = [lanes(source, i, keep_in) for i in 0..n_in]
+    let im = [lanes(source, i + 4 * keep_in, keep_in) for i in 0..n_in]
+    s.forward(mut re, mut im)
+
+    if halve {
+        for i in 0..TRANSFORM / 2 {
+            let h0 = std.simd.f64x4.splat(s.response[2 * i])
+            let h1 = std.simd.f64x4.splat(s.response[2 * i + 1])
+            re[i] = std.simd.f64x4.fma(h0, re[2 * i], std.simd.f64x4.mul(h1, re[2 * i + 1]))
+            im[i] = std.simd.f64x4.fma(h0, im[2 * i], std.simd.f64x4.mul(h1, im[2 * i + 1]))
+        }
+        re.truncate(TRANSFORM / 2)
+        im.truncate(TRANSFORM / 2)
+    } else {
+        re = [
+            std.simd.f64x4.mul(std.simd.f64x4.splat(s.response[i]), re[i / 2])
+            for i in 0..TRANSFORM
+        ]
+        im = [
+            std.simd.f64x4.mul(std.simd.f64x4.splat(s.response[i]), im[i / 2])
+            for i in 0..TRANSFORM
+        ]
+    }
+
+    s.backward(mut re, mut im)
+    for i in 0..keep_out {
+        let a = std.simd.f64x4.to_array(re[i + reach_out])
+        let b = std.simd.f64x4.to_array(im[i + reach_out])
+        for c in 0..4 {
+            out[c * keep_out + i] = a[c]
+            out[(c + 4) * keep_out + i] = b[c]
+        }
+    }
+}
+
+fn lanes(x: [f64], i: u64, apart: u64) -> simd<f64, 4> {
+    std.simd.f64x4.from_array([x[i], x[i + apart], x[i + 2 * apart], x[i + 3 * apart]])
+}
+
+fn SteepFilter.forward(s: SteepFilter, mut re: [simd<f64, 4>], mut im: [simd<f64, 4>]) {
+    let n = re.len()
+    let span = n / 2
+    while span > 0 {
+        for block in 0..n / (2 * span) {
+            let c = std.simd.f64x4.splat(s.cos[s.mirrored_bits[block]])
+            let d = std.simd.f64x4.splat(0.0 - s.sin[s.mirrored_bits[block]])
+            for i in 2 * span * block..2 * span * block + span {
+                butterfly(mut re, mut im, i, i + span, c, d)
+            }
+        }
+        span = span / 2
+    }
+}
+
+fn SteepFilter.backward(s: SteepFilter, mut re: [simd<f64, 4>], mut im: [simd<f64, 4>]) {
+    let n = re.len()
+    let span: u64 = 1
+    while span < n {
+        for block in 0..n / (2 * span) {
+            for j in 0..span {
+                let c = std.simd.f64x4.splat(s.cos[j * (TRANSFORM / (2 * span))])
+                let d = std.simd.f64x4.splat(s.sin[j * (TRANSFORM / (2 * span))])
+                let i = 2 * span * block + j
+                butterfly(mut re, mut im, i, i + span, c, d)
+            }
+        }
+        span = span * 2
+    }
+}
+
+@inline(always)
+fn butterfly(
+    mut re: [simd<f64, 4>],
+    mut im: [simd<f64, 4>],
+    p: u64,
+    q: u64,
+    c: simd<f64, 4>,
+    d: simd<f64, 4>,
+) {
+    let two = std.simd.f64x4.splat(2.0)
+    let ar = re[p]
+    let ai = im[p]
+    let br = re[q]
+    let bi = im[q]
+    let sr = std.simd.f64x4.fma(c, br, std.simd.f64x4.fma(std.simd.f64x4.neg(d), bi, ar))
+    let si = std.simd.f64x4.fma(c, bi, std.simd.f64x4.fma(d, br, ai))
+    re[p] = sr
+    im[p] = si
+    re[q] = std.simd.f64x4.fma(two, ar, std.simd.f64x4.neg(sr))
+    im[q] = std.simd.f64x4.fma(two, ai, std.simd.f64x4.neg(si))
+}
+
+const ATTENUATION: f64 = 122.5
+
+fn half_length(width: f64, decibels: f64) -> u64 {
+    let half: u64 = 1
+    while attenuation(half.to_f64(), width) < decibels { half = half + 1 }
+    half
+}
+
+fn attenuation(half: f64, width: f64) -> f64 { 7.95 + 2.285 * std.f64.TAU * width * 2.0 * half }
+
+fn lowpass(t: f64, cutoff: f64, half: f64, width: f64) -> f64 {
+    if t >= half || t <= 0.0 - half { return 0.0 }
+    let sinc = if t == 0.0 { 2.0 * cutoff } else { sin_turns(cutoff * t) / (std.f64.PI * t) }
+    let beta = 0.1102 * (attenuation(half, width) - 8.7)
+    let u = t / half
+    let q = beta * beta / 4.0
+    sinc * bessel_of_square(q * (1.0 - u * u)) / bessel_of_square(q)
+}
+
+fn bessel_of_square(q: f64) -> f64 {
+    let sum = 1.0
+    let k: u64 = 30
+    while k > 0 {
+        sum = std.f64.fma(q / (k * k).to_f64(), sum, 1.0)
+        k = k - 1
+    }
+    sum
+}
+
+fn sin_turns(x: f64) -> f64 {
+    let r = x - std.f64.floor(x + 0.5)
+    if r > 0.25 { r = 0.5 - r }
+    if r < -0.25 { r = -0.5 - r }
+    let y = std.f64.TAU * r
+    let sum = 1.0
+    let k: u64 = 11
+    while k > 0 {
+        sum = std.f64.fma(0.0 - y * y / (2 * k * (2 * k + 1)).to_f64(), sum, 1.0)
+        k = k - 1
+    }
+    y * sum
+}
+
+fn ratio(a: u64, b: u64) -> f64 { a.to_f64() / b.to_f64() }
+
+fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if q * b > a { q - 1 } else { q }
+}
+
+fn zeros(n: u64) -> Vec<f64> { [0.0 for _ in 0..n] }

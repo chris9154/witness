@@ -1,0 +1,189 @@
+namespace witness.get.voice
+
+const ROTARY_ROWS: u64 = 750
+
+fn table(mut o: witness.get.file.Out, name: str, runs: [u32], shape: [u64]) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    o.begin(name, "f32", shape)
+    let n = 1u64
+    for s in shape { n = n * s }
+    o.put(witness.get.file.table(runs, n))?
+}
+
+pub fn pack(
+    s: witness.get.file.Safe,
+    encoder: witness.get.file.Safe,
+    mut o: witness.get.file.Out,
+) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    table(mut o, "mel.s3gen", witness.get.tables.MEL_S3GEN, [80, 961])?
+    table(mut o, "window.1920", witness.get.tables.HANN_1920, [1920])?
+    table(mut o, "window.400", witness.get.tables.HANN_400, [400])?
+    table(mut o, "sinc.24000.16000", witness.get.tables.SINC, [2, 1, 23])?
+    rotary(mut o)?
+    table(mut o, "ve.mel", witness.get.tables.VE_MEL, [40, 201])?
+    o.begin("ve.fft", "i32", [1570])
+    o.put(witness.get.file.table(witness.get.recorded.VE_FFT, 1570))?
+    table(mut o, "window.kaldi", witness.get.recorded.KALDI_WINDOW, [400])?
+    table(mut o, "mel.kaldi", witness.get.recorded.KALDI_MEL, [80, 257])?
+    network(s, mut o, "speaker_encoder.", "camp.")?
+    if !s.has("tokenizer._mel_filters") {
+        table(mut o, "s3._mel_filters", witness.get.tables.S3_MEL, [128, 201])?
+    }
+    network(s, mut o, "tokenizer.", "s3.")?
+    for n in encoder.names {
+        if n.starts_with("lstm") || n.starts_with("proj") {
+            tensor(encoder, mut o, n, "ve.${n}", encoder.shape(n)?.len() == 2)?
+        }
+    }
+}
+
+fn network(
+    s: witness.get.file.Safe,
+    mut o: witness.get.file.Out,
+    prefix: str,
+    short_prefix: str,
+) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let names = [n.clone() for n in s.names if n.starts_with(prefix) && !is_unused(n)]
+    names.sort_by({ a, b => natural(a, b) })
+    for n in names {
+        let rest = n[prefix.len()..n.len()].clone()
+        for part in ["xvector.", "encoder.", "running_", "quantizer._codebook."] {
+            rest = rest.replace(part, "")
+        }
+        tensor(s, mut o, n, "${short_prefix}${rest}", prefix == "tokenizer." && is_matrix(n))?
+    }
+}
+
+fn is_unused(name: str) -> bool {
+    name.ends_with("num_batches_tracked") || name == "tokenizer.window"
+}
+
+fn is_matrix(n: str) -> bool {
+    for e in [
+        "attn.query.weight", "attn.key.weight", "attn.value.weight", "attn.out.weight",
+        "project_down.weight",
+    ] {
+        if n.ends_with(e) { return true }
+    }
+    let k = n.len()
+    k > 12
+        && n.ends_with(".weight")
+        && n[k - 12..k - 8] == "mlp."
+        && n.byte(k - 8) >= '0'
+        && n.byte(k - 8) <= '9'
+}
+
+fn tensor(
+    s: witness.get.file.Safe,
+    mut o: witness.get.file.Out,
+    from: str,
+    to: str,
+    turned: bool,
+) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let shape = s.shape(from)?
+    let x = s.f32(from)?
+    if !turned {
+        o.begin(to, "f32", shape)
+        o.put(x)?
+        return ()
+    }
+    if shape.len() != 2 { fail witness.get.file.stop("${from} of ${s.path} is no matrix") }
+    let (a, b) = (shape[0], shape[1])
+    let t: Vec<f32> = std.Vec.filled(x.len(), 0.0)
+    for i in 0..a {
+        for j in 0..b { t[j * a + i] = x[i * b + j] }
+    }
+    o.begin(to, "f32", [b, a])
+    o.put(t)?
+}
+
+pub fn natural(a: str, b: str) -> std.Ordering {
+    let i = 0u64
+    let j = 0u64
+    while i < a.len() && j < b.len() {
+        let x = digits(a, i)
+        let y = digits(b, j)
+        if x > i && y > j {
+            let (m, n) = (value(a, i, x), value(b, j, y))
+            if m != n {
+                return if m < n { std.Ordering.Less } else { std.Ordering.Greater }
+            }
+            i = x
+            j = y
+            continue
+        }
+        if x > i { return std.Ordering.Less }
+        if y > j { return std.Ordering.Greater }
+        if a.byte(i) != b.byte(j) {
+            return if a.byte(i) < b.byte(j) { std.Ordering.Less } else { std.Ordering.Greater }
+        }
+        i += 1
+        j += 1
+    }
+    let (left, right) = (a.len() - i, b.len() - j)
+    if left == right {
+        std.Ordering.Equal
+    } else {
+        if left < right { std.Ordering.Less } else { std.Ordering.Greater }
+    }
+}
+
+fn digits(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    i
+}
+
+fn value(s: str, from: u64, to: u64) -> u64 {
+    let n = 0u64
+    for i in from..to { n = n.saturating_mul(10).saturating_add((s.byte(i) - '0').to_u64()) }
+    n
+}
+
+fn rotary(mut o: witness.get.file.Out) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let steps = witness.get.file.table(witness.get.tables.TURN, 32)
+    let r: Vec<f32> = std.Vec.filled(ROTARY_ROWS * 128, 0.0)
+    for row in 0..ROTARY_ROWS {
+        for k in 0..32 {
+            let x = (row.to_f32() * steps[k]).to_f64()
+            let n = std.f64.round_ties_even(x * 0.6366197723675814)
+            let q = (x - n * 1.5707963109016418) - n * 1.5893254773528196e-08
+            let i = n.to_u64()
+            let c = quarter(q, i + 1)
+            let s = quarter(q, i)
+            for at in [row * 128 + k * 2, row * 128 + 64 + k * 2] {
+                r[at] = c
+                r[at + 1] = s
+            }
+        }
+    }
+    o.begin("rotary", "f32", [ROTARY_ROWS, 64, 2])
+    o.put(r)?
+}
+
+fn quarter(r: f64, n: u64) -> f32 {
+    let q = r * r
+    let p = q * q
+    let v = if n & 1 == 0 {
+        (r + r * q * -0.16666654943701084)
+            + r * q * q * (0.0083321781461388536 + q * -0.00019517298981385725)
+    } else {
+        ((1.0 + q * -0.49999999725108224) + p * 0.041666623324344516)
+            + p * q * (-0.0013886763794376041 + q * 2.4390450703564542e-05)
+    }
+    (if n & 2 != 0 { v * -1.0 } else { v }).to_f32()
+}

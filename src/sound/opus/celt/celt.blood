@@ -1,0 +1,245 @@
+namespace witness.sound.opus.celt
+
+const LINES: u64 = 960
+const PAST: u64 = 2048
+const OVERLAP: u64 = 120
+const ROW: u64 = 2168
+const PREDICTOR_TAPS: u64 = 24
+const LOUDNESS_OF_SILENCE: f32 = -28.0
+const FIXED_LOG_OF_E: f64 = 0.6931471805599453
+const DE_EMPHASIS: f32 = 0.85000610
+const PCM_SCALE: f32 = 1.0 / 32768.0
+const FULL_RATE: u64 = 48000
+
+pub struct Celt {
+    channels: u64,
+    pub decimation: u64,
+    pub window: Vec<f32>,
+    transform: Transform,
+    shapes: witness.sound.opus.bands.Shapes,
+    past: Vec<f32>,
+    predictor: Vec<f32>,
+    loudness: [f32; 42],
+    loudness_before: [f32; 42],
+    loudness_two_before: [f32; 42],
+    background: [f32; 42],
+    de_emphasis_memory: [f32; 2],
+    lost: u64,
+    has_only_one_block: bool,
+    lag: u64,
+    pitch: PitchFilter,
+    pitch_before: PitchFilter,
+}
+
+@derive(Copy)
+struct FrameHeader {
+    is_silent: bool,
+    pitch: PitchFilter,
+    is_transient: bool,
+    is_independent: bool,
+}
+
+pub fn Celt.new(channels: u64, rate: u64) -> Celt {
+    Celt.with_tables(
+        channels,
+        FULL_RATE / rate,
+        overlap_window(),
+        Transform.new(),
+        witness.sound.opus.bands.codeword_counts(),
+    )
+}
+
+pub fn Celt.reset(mut c: Celt) {
+    let window = std.mem.take(mut c.window)
+    let transform = Transform {
+        twiddles: std.mem.take(mut c.transform.twiddles),
+        circle: std.mem.take(mut c.transform.circle),
+        places: std.mem.take(mut c.transform.places),
+    }
+    let counts = std.mem.take(mut c.shapes.counts)
+    c = Celt.with_tables(c.channels, c.decimation, move window, move transform, move counts)
+}
+
+fn overlap_window() -> Vec<f32> {
+    let window: Vec<f32> = Vec.with_capacity(OVERLAP)
+    for i in 0..OVERLAP {
+        let s = std.f64.sin(0.5 * std.f64.PI * (i.to_f64() + 0.5) / 120.0)
+        window.push(std.f64.sin(0.5 * std.f64.PI * s * s).to_f32())
+    }
+    window
+}
+
+fn Celt.with_tables(
+    channels: u64,
+    decimation: u64,
+    move window: Vec<f32>,
+    move transform: Transform,
+    move counts: Vec<u32>,
+) -> Celt {
+    Celt {
+        channels: channels,
+        decimation: decimation,
+        window: move window,
+        transform: move transform,
+        shapes: witness.sound.opus.bands.Shapes.with_counts(channels, move counts),
+        past: Vec.filled(ROW * channels, 0.0),
+        predictor: Vec.filled(PREDICTOR_TAPS * channels, 0.0),
+        loudness: [0.0; 42],
+        loudness_before: [LOUDNESS_OF_SILENCE; 42],
+        loudness_two_before: [LOUDNESS_OF_SILENCE; 42],
+        background: [0.0; 42],
+        de_emphasis_memory: [0.0; 2],
+        lost: 0,
+        has_only_one_block: true,
+        lag: 0,
+        pitch: PitchFilter { period: 0, gain: 0.0, shape: 0 },
+        pitch_before: PitchFilter { period: 0, gain: 0.0, shape: 0 },
+    }
+}
+
+fn band_lines(band: u64, log_blocks: u64) -> u64 {
+    witness.sound.opus.bands.band_start(band + 1, log_blocks)
+        - witness.sound.opus.bands.band_start(band, log_blocks)
+}
+
+pub fn Celt.block(
+    mut c: Celt,
+    mut r: witness.sound.opus.range.Range,
+    bytes: u64,
+    coded_channels: u64,
+    start: u64,
+    end: u64,
+    samples: u64,
+) -> Vec<f32> {
+    let n = samples * c.decimation
+    let f = witness.sound.opus.bands.Frame {
+        start: start,
+        end: end,
+        channels: coded_channels,
+        log_blocks: (n / 120).trailing_zeros(),
+        is_transient: false,
+    }
+    if bytes <= 1 {
+        c.conceal(n, f)
+        return c.output(n)
+    }
+    c.has_only_one_block = c.lost != 0
+    if coded_channels == 1 {
+        for i in 0..21 { c.loudness[i] = std.f32.max(c.loudness[i], c.loudness[21 + i]) }
+    }
+    let bits = bytes.to_i64() * 8
+    let h = read_header(mut r, f, bits)
+    f.is_transient = h.is_transient
+    c.read_coarse_loudness(mut r, f, h.is_independent)
+    c.read_shapes_and_fine_loudness(mut r, f, bits)
+    if h.is_silent {
+        for i in 0..21 * coded_channels { c.loudness[i] = LOUDNESS_OF_SILENCE }
+    }
+    c.synthesize(f, h.is_silent)
+    c.apply_pitch_filters(n, h.pitch)
+    c.remember_loudness(f)
+    c.shapes.seed = r.range
+    c.lost = 0
+    c.output(n)
+}
+
+fn read_header(
+    mut r: witness.sound.opus.range.Range,
+    f: witness.sound.opus.bands.Frame,
+    bits: i64,
+) -> FrameHeader {
+    let is_silent = r.used() >= bits || (r.used() == 1 && r.read_flag(15))
+    if is_silent { r.used_bits = (r.used_bits.to_i64() + bits - r.used()).to_u64() }
+    let pitch = PitchFilter { period: 0, gain: 0.0, shape: 0 }
+    if f.start == 0 && r.used() + 16 <= bits && r.read_flag(1) {
+        pitch = read_pitch_filter(mut r, bits)
+    }
+    let is_transient = f.log_blocks > 0 && r.used() + 3 <= bits && r.read_flag(3)
+    FrameHeader {
+        is_silent: is_silent,
+        pitch: pitch,
+        is_transient: is_transient,
+        is_independent: r.used() + 3 <= bits && r.read_flag(3),
+    }
+}
+
+fn Celt.read_shapes_and_fine_loudness(
+    mut c: Celt,
+    mut r: witness.sound.opus.range.Range,
+    f: witness.sound.opus.bands.Frame,
+    bits: i64,
+) {
+    let n = 120u64 << f.log_blocks
+    let resolutions = read_resolution_changes(mut r, f)
+    let spread = if r.used() + 4 <= bits { r.read_symbol([25u8, 23, 2, 0][0..], 5) } else { 2 }
+    let allocation = read_allocation(mut r, f, bits)
+    let reserved = allocation.reserved
+    let band_bits = witness.sound.opus.bands.read_band_bits(mut allocation.bits, mut r)
+    c.read_fine_loudness(mut r, f, band_bits)
+    for channel in 0..c.channels { c.shift_past(ROW * channel, n, PAST - n + OVERLAP / 2) }
+    let masks = c.shapes.read_bands(mut r, f, band_bits, spread, resolutions, bits * 8 - reserved)
+    let refills_collapsed = reserved > 0 && r.read_plain(1) == 1
+    c.read_last_loudness_bits(mut r, f, band_bits, bits - r.used())
+    if refills_collapsed { c.refill_collapsed_blocks(f, masks, band_bits.shape) }
+}
+
+struct FrameAllocation { bits: witness.sound.opus.bands.Allocation, reserved: i64 }
+
+fn read_allocation(
+    mut r: witness.sound.opus.range.Range,
+    f: witness.sound.opus.bands.Frame,
+    bits: i64,
+) -> FrameAllocation {
+    let caps = witness.sound.opus.bands.band_caps(f.log_blocks, f.channels)
+    let boosts: [i64; 21] = [0; 21]
+    let first_cost = 6u32
+    let unboosted = bits * 8
+    for band in f.start..f.end {
+        let lines = (f.channels * band_lines(band, f.log_blocks)).to_i64()
+        let step = std.num.min(lines * 8, std.num.max(48, lines))
+        let cost = first_cost
+        while r.used_eighths() + cost.to_i64() * 8 < unboosted && boosts[band] < caps[band] {
+            if !r.read_flag(cost) { break }
+            boosts[band] += step
+            unboosted -= step
+            cost = 1
+        }
+        if boosts[band] > 0 { first_cost = std.num.max(2, first_cost - 1) }
+    }
+    let trim = if r.used_eighths() + 48 <= unboosted {
+        r.read_symbol([126u8, 124, 119, 109, 87, 41, 19, 9, 4, 2, 0][0..], 7).to_i64()
+    } else {
+        5
+    }
+    let left = bits * 8 - r.used_eighths() - 1
+    let has_refill_flag =
+        f.is_transient && f.log_blocks >= 2 && left >= (f.log_blocks.to_i64() + 2) * 8
+    let reserved = if has_refill_flag { 8 } else { 0 }
+    FrameAllocation {
+        bits: witness.sound.opus.bands.Allocation.new(
+            f.start, f.end, boosts, caps, trim, left - reserved, f.channels, f.log_blocks
+        ),
+        reserved: reserved,
+    }
+}
+
+fn Celt.shift_past(mut c: Celt, at: u64, n: u64, count: u64) {
+    for i in at..at + count { c.past[i] = c.past[i + n] }
+}
+
+fn Celt.output(mut c: Celt, n: u64) -> Vec<f32> {
+    let out = Vec.filled(n / c.decimation * c.channels, 0.0)
+    for channel in 0..c.channels {
+        let memory = c.de_emphasis_memory[channel]
+        let at = ROW * channel + PAST - n
+        for j in 0..n {
+            let v = c.past[at + j] + 1e-30 + memory
+            memory = DE_EMPHASIS * v
+            if j % c.decimation == 0 {
+                out[j / c.decimation * c.channels + channel] = v * PCM_SCALE
+            }
+        }
+        c.de_emphasis_memory[channel] = memory
+    }
+    out
+}

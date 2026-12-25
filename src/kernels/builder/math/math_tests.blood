@@ -1,0 +1,456 @@
+namespace witness.kernels
+
+@derive(Copy)
+priv struct Differ { bad: u64, of: u64, worst: u64, first: u32 }
+
+@overflow(wrap)
+priv fn proof_range(
+    name: str,
+    from: u64,
+    to: u64,
+    every: u64 = 1,
+    guess: u32 = 0,
+    fused: bool = true,
+    flush: bool = false,
+    mac: bool = false,
+) -> Differ {
+    let b = Kernel.new(Can { is_metal: mac, ..Can.most() }, "prove", 128)
+    let (out, input) = (b.arg(F32), b.table(F32))
+    let me = b.me()
+    let x = b.at(input, me)
+    let y = proof_build(mut b, name, x)
+    b.put(out, me, y)
+    let p = b.done()
+    assert p.wrong.is_empty()
+    let k = Tape.of(p)
+    k.guess = guess
+    k.fused = fused
+    k.flush = flush
+    let r = k.room()
+    let d = Differ { bad: 0, of: 0, worst: 0, first: 0 }
+    let at = from / 128 * 128
+    while at < to {
+        for j in 0..128 { r.input[j] = (at + j).to_u32() }
+        k.go(mut r)
+        for m in 0..16 {
+            let q = m * 8
+            let w = witness.cpu.math.bits(proof_want(
+                name,
+                witness.cpu.math.float(std.simd.u32x8.load_slice(r.input.view_of(), q)),
+            ))
+            let g = std.simd.u32x8.load_slice(r.output.view_of(), q)
+            if (w == g).all() { continue }
+            let (w, g) = (w.to_array(), g.to_array())
+            for j in 0..8 {
+                if w[j] == g[j]
+                    || (w[j] & 2147483647) > 2139095040 && (g[j] & 2147483647) > 2139095040
+                {
+                    continue
+                }
+                if name == "div"
+                    && (
+                        proof_exponent((at + q + j).to_u32()) % 255 == 0
+                            || proof_exponent(proof_other(std.f32.from_bits((at + q + j).to_u32())))
+                                % 255
+                                == 0
+                            || proof_exponent(w[j]) == 0
+                    )
+                {
+                    continue
+                }
+                if d.bad == 0 { d.first = (at + q + j).to_u32() }
+                d.bad = d.bad + 1
+                d.worst = std.num.max(
+                    d.worst, (if w[j] > g[j] { w[j] - g[j] } else { g[j] - w[j] }).to_u64()
+                )
+            }
+        }
+        at = at + 128 * every
+        d.of = d.of + 128
+    }
+    d
+}
+
+priv const RANGES: [(str, u64, u64); 37] = [
+    ("sqrt", 0, 2139095041),
+    ("rsqrt_near", 226492416, 1904214016),
+    ("div", 0, 4294967296),
+    ("div_plain", 813694976, 1317011456),
+    ("exp", 0, 2139095040),
+    ("exp", 2147483648, 4286578688),
+    ("exp_native", 0, 2139095040),
+    ("exp_native", 2147483648, 4286578688),
+    ("sin", 0, 1207959552),
+    ("sin", 2147483648, 3355443200),
+    ("cos", 0, 1207959552),
+    ("cos", 2147483648, 3355443200),
+    ("chip_rcp", 8388608, 2113929216),
+    ("rsqrt", 8388608, 2139095040),
+    ("log2", 8388608, 2139095040),
+    ("log", 8388608, 2139095040),
+    ("log10", 8388608, 2139095040),
+    ("tanh", 0, 2139095040),
+    ("tanh", 2147483648, 4286578688),
+    ("erf", 0, 2139095040),
+    ("erf", 2147483648, 4286578688),
+    ("expm1", 0, 1118830592),
+    ("expm1", 2147483648, 4286578688),
+    ("log1p", 0, 1904214016),
+    ("gelu", 0, 1120403456),
+    ("gelu", 2147483648, 3267887104),
+    ("gelu_new", 0, 1120403456),
+    ("gelu_new", 2147483648, 3267887104),
+    ("silu", 0, 1118830592),
+    ("silu", 2147483648, 3266314240),
+    ("mish", 0, 1120403456),
+    ("mish", 2147483648, 3266314240),
+    ("turn_sin", 0, 1065353217),
+    ("turn_cos", 0, 1065353217),
+    ("to_half", 0, 2139095040),
+    ("hypot", 536870912, 1610612736),
+    ("philox0", 0, 4294967296),
+]
+
+test "math: reference bits" {
+    let wrong = ""
+    for (name, from, to) in RANGES {
+        let d = proof_range(name, from, to, std.num.max((to - from) / 128 / 1021, 1) | 1)
+        if d.bad > 0 {
+            wrong.push("$name: ${d.bad} of ${d.of}, first ${d.first}, ${d.worst} last places. ")
+        }
+    }
+    assert wrong == ""
+}
+
+fn exponential_inputs() -> Vec<f32> {
+    let no_number = std.f32.from_bits(2143289344)
+    let all = [
+        no_number, std.f32.from_bits(4290772992), std.f32.INFINITY, -std.f32.INFINITY, 127.9, 128.0,
+        1.0e30, -1.0e30, 88.72283, 88.72284, 88.73, -87.33654, -87.4, -103.27893, -104.0, 0.0, -0.0,
+        0.3, -0.3, 1.0, -1.0, -7.25, -40.0,
+    ]
+    while all.len() < 128 { all.push(all.len().to_f32() * -0.37) }
+    all
+}
+
+fn exponentials(can: Can, own: bool, native: bool) -> Program {
+    let k = Kernel.new(can, "exponentials", 128)
+    let (out, input) = (k.arg(F32), k.table(F32))
+    let me = k.me()
+    let x = k.at(input, me)
+    let y = if native { math_exp_native(mut k, x, own) } else { math_exp(mut k, x, own) }
+    k.put(out, me, y)
+    k.done()
+}
+
+fn wrong_exponentials(got: Vec<f32>, native: bool, own: bool) -> str {
+    let wrong = ""
+    let xs = exponential_inputs()
+    for j in 0..16 {
+        let v = std.simd.f32x8.load_slice(xs, j * 8)
+        let want = proof_want(if native { "exp_native" } else { "exp" }, v).to_array()
+        for l in 0..8 {
+            let (x, y, w) = (xs[j * 8 + l], got[j * 8 + l], want[l])
+            let is_edge = x != x || x.abs() == std.f32.INFINITY
+            if own && !is_edge { continue }
+            if x != x && y != y { continue }
+            if proof_exponent(std.f32.to_bits(y)) == 0 && proof_exponent(std.f32.to_bits(w)) == 0 {
+                continue
+            }
+            if std.f32.to_bits(y) != std.f32.to_bits(w) || x != x {
+                wrong.push("native ${native}, own ${own}: ${x} gives ${y}, not ${w}. ")
+            }
+        }
+    }
+    wrong
+}
+
+test "math: exponentials keep what is no number" {
+    let wrong = ""
+    let xs = exponential_inputs()
+    for native in [false, true] {
+        let k = Tape.of(exponentials(Can.most(), false, native))
+        let r = k.room()
+        for i in 0..128 { r.input[i] = std.f32.to_bits(xs[i]) }
+        k.go(mut r)
+        wrong.push(wrong_exponentials(
+            [std.f32.from_bits(r.output[i]) for i in 0..128], native, false
+        ))
+    }
+    assert wrong == ""
+}
+
+priv const MAC_RANGES: [(str, u64, u64); 8] = [
+    ("exp", 0, 2139095041),
+    ("exp", 2147483648, 3266227279),
+    ("chip_rcp", 8388608, 2113929216),
+    ("tanh", 8388608, 2139095040),
+    ("gelu", 864026624, 1120403456),
+    ("gelu", 3011510272, 3242196992),
+    ("mish", 864026624, 1120403456),
+    ("mish", 3011510272, 3265265664),
+]
+
+test "math: 32-bit variants give the same bits" {
+    let wrong = ""
+    for (name, from, to) in MAC_RANGES {
+        let d = proof_range(
+            name, from, to, std.num.max((to - from) / 128 / 4099, 1) | 1, 0, true, true, true
+        )
+        if d.bad > 0 {
+            wrong.push("$name: ${d.bad} of ${d.of}, first ${d.first}, ${d.worst} last places. ")
+        }
+    }
+    assert wrong == ""
+}
+
+test "math: random numbers" {
+    for name in ["philox1", "philox2", "philox3", "uniform", "normal", "exponential"] {
+        for from in [0u64, 65536000, 4000000000] {
+            assert proof_range(name, from, from + 40000).bad == 0
+        }
+    }
+}
+
+test "math: known difficult inputs" {
+    for (name, at) in [
+        ("rsqrt_near", 1077549283u64), ("rsqrt_near", 1069165113), ("inverse", 1065785619),
+        ("log", 1050253722),
+    ] {
+        assert proof_range(name, at, at + 1).bad == 0
+    }
+    for x in witness.cpu.reference.tables.ODD_LOG[0..822] {
+        if x > 1000 && x < 2139095040 {
+            assert proof_range("log2", x.to_u64(), x.to_u64() + 1).bad == 0
+        }
+    }
+}
+
+test "math: roots and quotients with any first estimate" {
+    for off in [4294967293u32, 4294967294, 4294967295, 1, 2, 3] {
+        for name in ["sqrt", "rsqrt_near", "div_plain"] {
+            assert proof_range(name, 1065353216, 1082130432, 401, off).bad == 0
+        }
+        assert proof_range("div", 0, 4294967296, 32771, off).bad == 0
+    }
+}
+
+test "math: divisor with an all-ones significand" {
+    let one = 0x3f800000u64
+    for off in [4294967293u32, 4294967294, 4294967295, 0, 1, 2, 3] {
+        for name in ["inverse_of_ones", "div_by_ones"] {
+            assert proof_range(name, one, one + 128, 1, off).bad == 0
+        }
+    }
+}
+
+test "math: at most four special cases per table row" {
+    assert constants().len()
+        == (CONSTANT_BYTES / 4).to_u64() + voice_angles().len() + mac_tables().len()
+    for (t, digits, by) in [(witness.cpu.reference.tables.ODD_LOG.to_vec(), 8u32, ODD_LOG_HASH), (
+        witness.cpu.reference.tables.ODD_SIN.to_vec(),
+        7,
+        ODD_SIN_HASH,
+    )] {
+        let n: Vec<u32> = std.Vec.filled((1u32 << digits).to_u64(), 0)
+        for i in 0..t.len() / 2 - 1 {
+            let r = math_exception_row(t[2 * i], digits, by).to_u64()
+            n[r] = n[r] + 1
+            assert n[r] <= 4
+        }
+    }
+}
+
+@tag("gpu")
+test "math: same bits on the device" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            for (name, from, to) in RANGES {
+                if name == "turn_sin" || name == "turn_cos" || name == "philox0" { continue }
+                proof_bench(name, from, to)?
+            }
+            for name in ["normal", "exponential", "philox3"] {
+                proof_bench(name, 65536000, 65544192)?
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn proof_bench(name: str, from: u64, to: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let k = Kernel.new(witness.vulkan.abilities_for_tests()?, "prove", 128)
+    let (out, input) = (k.arg(F32), k.table(F32))
+    let i = k.add(k.times(k.group_x(), 128), k.me())
+    let x = k.at(input, i)
+    let y = proof_build(mut k, name, x)
+    k.put(out, i, y)
+    let every = std.num.max((to - from) / 8192, 1)
+    let xs: Vec<f32> = [
+        std.f32.from_bits((from + j / 8 * 8 * every + j % 8).to_u32())
+        for j in 0..8192
+    ]
+    let got = launched(k.done(), [64, 1, 1], [Given.Out(32768), Given.In(floats(xs))])?
+    let y = as_floats(got[0])
+    let bad = 0u64
+    for j in 0..1024 {
+        let w = proof_want(name, std.simd.f32x8.load_slice(xs, j * 8)).to_array()
+        for l in 0..8 {
+            let (a, b, at) = (std.f32.to_bits(y[j * 8 + l]), std.f32.to_bits(w[l]), xs[j * 8 + l])
+            if a == b || (a & 2147483647) > 2139095040 && (b & 2147483647) > 2139095040 { continue }
+            if name == "div"
+                && (
+                    proof_exponent(proof_other(at)) % 255 == 0
+                        || proof_exponent(b) == 0
+                        || proof_exponent(std.f32.to_bits(at)) == 0
+                )
+            {
+                continue
+            }
+            if proof_exponent(std.f32.to_bits(at)) == 0
+                || proof_exponent(b) == 0 && proof_exponent(a) == 0
+            {
+                continue
+            }
+            if bad == 0 { dbg("${name} of ${std.f32.to_bits(at)}: ${a} and not ${b}") }
+            bad = bad + 1
+        }
+    }
+    if bad > 0 { dbg("${name}: ${bad} of 8192") }
+    assert bad == 0
+}
+
+@tag("gpu")
+test "device check: exp2 and rsqrt counts" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            for name in ["check_exp2", "check_rsqrt"] {
+                let .Some(p) = kernel("math", name, witness.vulkan.abilities_for_tests()?, 0) else {
+                    assert false
+                    return ()
+                }
+                let got = launched(p, [CHECK_GROUPS, 1, 1], [
+                    Given.Out(CHECK_BYTES),
+                    Given.U32(125u32 << 23),
+                ])?
+                let n = as_ints(got[0])
+                for v in n { assert v >= 0 && v <= CHECK_RIGHT.cast_signed() }
+                assert n.any({ v => v > 0 })
+            }
+        }
+    }
+}
+
+test "math: native rsqrt" {
+    let size = [0u64; 2]
+    for own in [false, true] {
+        let k = Kernel.new(Can { own_rsqrt: own, ..Can.most() }, "root", 64)
+        let (out, input) = (k.arg(F32), k.table(F32))
+        let me = k.me()
+        let x = k.at(input, me)
+        let y = k.rsqrt(x)
+        k.put(out, me, y)
+        let p = k.done()
+        assert p.wrong.is_empty() && p.reads_tables != own
+        size[if own { 1u64 } else { 0 }] = p.words.len()
+    }
+    assert size[1] < size[0]
+}
+
+test "device check: kernels build" {
+    for name in MATH_CHECKS {
+        for can in [Can.least(), Can.most()] {
+            if kernel("math", name, can, 0) is .Some(p) {
+                assert p.wrong.is_empty()
+            } else {
+                assert false
+            }
+        }
+    }
+    assert math_checks().len() == 138 && math_rsqrt_checks().len() == 254
+}
+
+priv fn proof_build(mut k: Kernel, name: str, x: V) -> V {
+    match name {
+        "exp" => k.exp(x),
+        "sin" => k.sin(x),
+        "cos" => k.cos(x),
+        "chip_rcp" => k.chip_rcp(x),
+        "rsqrt" => k.rsqrt(x),
+        "log2" => k.chip_log2(x),
+        "log" => k.log(x),
+        "log10" => k.log10(x),
+        "tanh" => k.tanh(x),
+        "expm1" => k.expm1(x),
+        "log1p" => k.log1p(x),
+        "gelu" => k.gelu(x),
+        "silu" => k.silu(x),
+        "mish" => k.mish(x),
+        "turn_sin" => {
+            let q = k.no()
+            k.chip_turn(x, q)
+        },
+        "turn_cos" => {
+            let q = k.yes()
+            k.chip_turn(x, q)
+        },
+        "exp_native" => k.exp_native(x),
+        "philox0" | "philox1" | "philox2" | "philox3" | "normal" | "exponential" | "uniform" => {
+            let i = k.same_bits(U32, x)
+            let block = k.to(U64, k.shr(i, k.u(16)))
+            let seed = k.mul(
+                k.add(block, k.whole(U64, 1)),
+                k.mul(k.whole(U64, 2047483647), k.whole(U64, 1500000001)),
+            )
+            let offset = k.shl(k.mul(block, k.whole(U64, 262147)), k.whole(U64, 2))
+            if name == "normal" {
+                k.normal(seed, offset, i)
+            } else if name == "exponential" {
+                k.exponential(seed, offset, i)
+            } else if name == "uniform" {
+                k.uniform(i)
+            } else {
+                let r = k.philox(seed, offset, i)
+                k.same_bits(F32, r[name.byte(6).to_u64() - 48])
+            }
+        },
+        "to_half" => {
+            let h = k.to_half(x)
+            k.same_bits(F32, h)
+        },
+        "gelu_new" => k.gelu_new(x),
+        "hypot" => {
+            let y = k.same_bits(F32, proof_second(mut k, x))
+            k.hypot(x, y)
+        },
+        "erf" => k.erf(x),
+        "sqrt" => k.sqrt(x),
+        "rsqrt_near" => k.rsqrt_near(x),
+        "inverse" => k.inverse(x),
+        "div" => {
+            let i = k.same_bits(U32, x)
+            let b = k.add(k.mul(k.xor(i, k.shr(i, k.u(15))), k.u(2654435769)), k.u(12345))
+            k.div(x, k.same_bits(F32, k.xor(b, k.shr(b, k.u(13)))))
+        },
+        "div_by_ones" => k.div_plain(x, k.f(std.f32.from_bits(ALL_ONES))),
+        "inverse_of_ones" => k.mul(x, k.inverse(k.f(std.f32.from_bits(ALL_ONES)))),
+        "div_plain" => {
+            let i = k.same_bits(U32, x)
+            let b = k.mul(k.xor(i, k.shr(i, k.u(15))), k.u(2654435769))
+            k.div_plain(
+                x,
+                k.same_bits(
+                    F32, k.or(k.and(k.xor(b, k.shr(b, k.u(13))), k.u(8388607)), k.u(1065353216))
+                ),
+            )
+        },
+        _ => {
+            assert false
+            x
+        },
+    }
+}

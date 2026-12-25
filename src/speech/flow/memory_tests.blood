@@ -1,0 +1,20 @@
+namespace witness.speech.flow
+
+test "flow memory: the voice's own run" {
+    assert fast().voice_run_bytes(500) == 11448832
+    assert turbo_kept().voice_run_bytes(500) == 9744896
+    assert fast().voice_run_bytes(500, true) == 14201344
+    let turns = Solver { by_turns: true, ..fast() }
+    assert turns.room(500, .Cpu) == turns.room(500, .Vulkan) + 2752512
+    assert fast().room(500, .Cpu) == fast().room(500, .Vulkan)
+    let most = 2 * witness.device.expect.PROMPT_TOKENS + 1
+    assert fast().voice_run_bytes(most, true) <= ROOM_BESIDE
+}
+
+test "flow memory: pairs" {
+    let l = Layout { frames: 640 }
+    let pairs = Layout { pairs: true, ..l }
+    let one = fast().estimator_bytes(l)
+    assert one == 20 * 6048 * 128 + 256 + 14 * TIMES
+    assert fast().estimator_bytes(pairs) == one + 20 * (4928 - 320) * 128
+}

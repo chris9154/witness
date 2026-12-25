@@ -1,0 +1,120 @@
+namespace program_tests.work
+
+@derive(Copy)
+pub struct Work {
+    pub adds: u64 = 0,
+    pub read: u64 = 0,
+    pub written: u64 = 0,
+    pub exps: u64 = 0,
+    pub launches: u64 = 0,
+}
+
+pub fn Work.plus(a: Work, b: Work) -> Work {
+    Work {
+        adds: a.adds + b.adds,
+        read: a.read + b.read,
+        written: a.written + b.written,
+        exps: a.exps + b.exps,
+        launches: a.launches + b.launches,
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum Part { Weights, Recording, Tokens, Sound, Vocoder }
+
+pub const PARTS: [Part; 5] = [Part.Weights, Part.Recording, Part.Tokens, Part.Sound, Part.Vocoder]
+
+pub fn Part.name(p: Part) -> str {
+    match p {
+        .Weights => "weights",
+        .Recording => "recording",
+        .Tokens => "tokens",
+        .Sound => "sound stage",
+        .Vocoder => "vocoder",
+    }
+}
+
+const F: u64 = 4
+const LANES: u64 = 32
+const VOCAB: u64 = 8194
+const HALF_BYTES_OF_FLOAT: u64 = 8
+const HALF_BYTES_OF_16_BITS: u64 = 4
+const HALF_BYTES_OF_12_BITS: u64 = 3
+
+fn product(rows: u64, inputs: u64, outputs: u64, weight: u64) -> Work {
+    Work {
+        adds: rows * inputs * outputs,
+        read: rows * inputs * F + inputs * outputs * weight / 2,
+        written: rows * outputs * F,
+    }
+}
+
+fn attention(queries: u64, keys: u64, scores: u64, stored: u64) -> Work {
+    Work {
+        adds: queries * keys * 64 * (scores + 1),
+        read: queries * 64 * F + stored * 64 * F,
+        written: queries * 64 * F,
+        exps: queries * keys,
+    }
+}
+
+fn moved(read: u64, written: u64) -> Work { Work { read: read, written: written } }
+
+fn work_of_t3(l: program_tests.tape.Launch, half_bytes: u64) -> Option<Work> {
+    let w = match l.module {
+        "t3" | "t3_batch" | "many" => HALF_BYTES_OF_16_BITS,
+        "t3f32" | "t3_batchf32" => HALF_BYTES_OF_FLOAT,
+        _ => half_bytes,
+    }
+    if l.kernel.starts_with("batch_") || l.kernel.starts_with("many_") { return many(l, w) }
+    let step = step_of_one_line(l, w)
+    if step is .Some(_) { return step }
+    let first = first_pass(l, w)
+    if first is .Some(_) { return first }
+    conditioning(l, w)
+}
+
+pub fn of_launch(l: program_tests.tape.Launch, half_bytes: u64) -> Option<(Part, Work)> {
+    let candidates = match l.module {
+        "turbo" => [(Part.Tokens, small(l, 1024))].to_vec(),
+        "nano" => [(Part.Tokens, small(l, 768))].to_vec(),
+        "voice" => [(Part.Recording, recording(l))].to_vec(),
+        _ => [
+            (Part.Weights, work_of_weights(l)),
+            (Part.Tokens, work_of_t3(l, half_bytes)),
+            (Part.Sound, work_of_sound(l)),
+            (Part.Vocoder, work_of_vocoder(l)),
+        ].to_vec(),
+    }
+    for (part, work) in candidates {
+        if work is .Some(w) { return .Some((part, one(w))) }
+    }
+    .None
+}
+
+fn work_of_weights(l: program_tests.tape.Launch) -> Option<Work> {
+    match l.kernel {
+        "restore" | "restore_half" => {
+            let bits = 12
+                + (if l.address(16) == 0 { 0 } else { 4 })
+                + (if l.address(24) == 0 { 0 } else { 16 })
+            .Some(moved(
+                l.x * 2048 * bits / 8,
+                l.x * 2048 * (if l.kernel == "restore" { F } else { 2 }),
+            ))
+        },
+        "halve" => { .Some(moved(l.x * 1024 * F, l.x * 1024 * 2)) },
+        _ => .None,
+    }
+}
+
+fn one(w: Work) -> Work {
+    Work { adds: w.adds, read: w.read, written: w.written, exps: w.exps, launches: 1 }
+}
+
+pub fn number(s: str) -> u64 {
+    try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+}

@@ -1,0 +1,307 @@
+namespace witness.kernels
+
+priv const SIN_60: f32 = 0.8660254
+
+priv const COS_72: f32 = 0.309017
+priv const SIN_72: f32 = 0.95105654
+priv const SIN_36: f32 = 0.58778524
+priv const COS_36: f32 = 0.809017
+priv const COS_45: f32 = 0.70710677
+priv const COS_22_5: f32 = 0.9238795
+priv const SIN_22_5: f32 = 0.38268343
+
+priv fn voice_times_i(mut k: Kernel, a: VocC) -> VocC { VocC { x: k.neg(a.y), y: a.x } }
+
+priv fn voice_weighted_sum(mut k: Kernel, p: f32, a: V, q: f32, b: V) -> V {
+    k.fma(k.f(p), a, k.mul(k.f(q), b))
+}
+
+priv fn voice_pair(mut k: Kernel, mut r: [VocC; 16], i: u64, j: u64) -> () {
+    let d = voc_less(mut k, r[i], r[j])
+    r[i] = voc_twice_less(mut k, r[i], d)
+    r[j] = d
+}
+
+priv fn voice_pair_i(mut k: Kernel, mut r: [VocC; 16], i: u64, j: u64) -> () {
+    let t = voice_times_i(mut k, r[j])
+    let d = voc_plus(mut k, r[i], t)
+    r[i] = voc_twice_less(mut k, r[i], d)
+    r[j] = d
+}
+
+priv fn voice_pair_w(mut k: Kernel, mut r: [VocC; 16], i: u64, j: u64, p: f32, q: f32) -> () {
+    let (a, b) = (r[i], r[j])
+    let d = VocC {
+        x: k.fma(k.f(-q), b.y, k.fma(k.f(p), b.x, a.x)),
+        y: k.fma(k.f(q), b.x, k.fma(k.f(p), b.y, a.y)),
+    }
+    r[i] = voc_twice_less(mut k, a, d)
+    r[j] = d
+}
+
+priv fn voice_radix4(mut k: Kernel, mut r: [VocC; 16]) -> () {
+    voice_pair(mut k, mut r, 0, 2)
+    voice_pair(mut k, mut r, 1, 3)
+    voice_pair(mut k, mut r, 0, 1)
+    voice_pair_i(mut k, mut r, 2, 3)
+    let b = r[1]
+    r[1] = r[2]
+    r[2] = b
+}
+
+priv fn voice_radix16(mut k: Kernel, mut r: [VocC; 16]) -> () {
+    let (e, p, q) = (COS_45, COS_22_5, SIN_22_5)
+    for i in 0..8 { voice_pair(mut k, mut r, i, i + 8) }
+    for i in 0..4 {
+        voice_pair(mut k, mut r, i, i + 4)
+        voice_pair_i(mut k, mut r, i + 8, i + 12)
+    }
+    for i in 0..2 {
+        voice_pair(mut k, mut r, i, i + 2)
+        voice_pair_w(mut k, mut r, i + 8, i + 10, -e, e)
+        voice_pair_i(mut k, mut r, i + 4, i + 6)
+        voice_pair_w(mut k, mut r, i + 12, i + 14, e, e)
+    }
+    voice_pair(mut k, mut r, 0, 1)
+    voice_pair_w(mut k, mut r, 8, 9, -p, q)
+    voice_pair_w(mut k, mut r, 4, 5, -e, e)
+    voice_pair_w(mut k, mut r, 12, 13, -q, p)
+    voice_pair_i(mut k, mut r, 2, 3)
+    voice_pair_w(mut k, mut r, 10, 11, q, p)
+    voice_pair_w(mut k, mut r, 6, 7, e, e)
+    voice_pair_w(mut k, mut r, 14, 15, p, q)
+    let s = r
+    let to = [0u64, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
+    for i in 0..16 { r[to[i]] = s[i] }
+}
+
+priv fn voice_three(mut k: Kernel, a: VocC, b: VocC, d: VocC) -> [VocC; 3] {
+    let (s, t) = (voc_plus(mut k, b, d), voc_less(mut k, b, d))
+    let (half, p, m) = (k.f(-0.5), k.f(SIN_60), k.f(-SIN_60))
+    let (x, y) = (k.fma(half, s.x, a.x), k.fma(half, s.y, a.y))
+    let ab = voc_plus(mut k, a, b)
+    [voc_plus(mut k, ab, d), VocC { x: k.fma(p, t.y, x), y: k.fma(m, t.x, y) }, VocC {
+        x: k.fma(m, t.y, x),
+        y: k.fma(p, t.x, y),
+    }]
+}
+
+priv fn voice_radix6(mut k: Kernel, mut r: [VocC; 16]) -> () {
+    let a = voice_three(mut k, r[0], r[2], r[4])
+    let b = voice_three(mut k, r[1], r[3], r[5])
+    let c = SIN_60
+    let turned = [
+        b[0],
+        VocC {
+            x: voice_weighted_sum(mut k, 0.5, b[1].x, c, b[1].y),
+            y: voice_weighted_sum(mut k, 0.5, b[1].y, -c, b[1].x),
+        },
+        VocC {
+            x: voice_weighted_sum(mut k, c, b[2].y, -0.5, b[2].x),
+            y: voice_weighted_sum(mut k, -c, b[2].x, -0.5, b[2].y),
+        },
+    ]
+    for i in 0..3 {
+        r[i] = voc_plus(mut k, a[i], turned[i])
+        r[i + 3] = voc_less(mut k, a[i], turned[i])
+    }
+}
+
+priv fn voice_crossed(mut k: Kernel, s: VocC, p: f32, a: VocC, q: f32, b: VocC, d: VocC) -> VocC {
+    let c = k.f(COS_72)
+    VocC {
+        x: k.fma(c, d.x, k.fma(k.f(q), b.y, k.fma(k.f(p), a.y, s.x))),
+        y: k.fma(c, d.y, k.fma(k.f(-q), b.x, k.fma(k.f(-p), a.x, s.y))),
+    }
+}
+
+priv fn voice_five(mut k: Kernel, a: VocC, b: VocC, d: VocC, e: VocC, f: VocC) -> [VocC; 5] {
+    let (bf, de, m, n) = (
+        voc_less(mut k, b, f), voc_less(mut k, d, e), voc_plus(mut k, d, e), voc_plus(mut k, b, f)
+    )
+    let (bd, fe, db, ef) = (
+        voc_less(mut k, b, d), voc_less(mut k, f, e), voc_less(mut k, d, b), voc_less(mut k, e, f)
+    )
+    let (u, v) = (voc_plus(mut k, bd, fe), voc_plus(mut k, db, ef))
+    let half = k.f(-0.5)
+    let g = VocC { x: k.fma(half, m.x, a.x), y: k.fma(half, m.y, a.y) }
+    let h = VocC { x: k.fma(half, n.x, a.x), y: k.fma(half, n.y, a.y) }
+    let all = a
+    for x in [b, d, e, f] { all = voc_plus(mut k, all, x) }
+    let (p, q) = (SIN_72, SIN_36)
+    [
+        all,
+        voice_crossed(mut k, g, p, bf, q, de, u),
+        voice_crossed(mut k, h, -p, de, q, bf, v),
+        voice_crossed(mut k, h, p, de, -q, bf, v),
+        voice_crossed(mut k, g, -p, bf, -q, de, u),
+    ]
+}
+
+priv fn voice_radix10(mut k: Kernel, mut r: [VocC; 16], angles: bool) -> () {
+    let a = voice_five(mut k, r[0], r[2], r[4], r[6], r[8])
+    let b = voice_five(mut k, r[1], r[3], r[5], r[7], r[9])
+    let (ca, cb, cd, ce) = (COS_72, SIN_72, SIN_36, COS_36)
+    let first = if angles {
+        voice_weighted_sum(mut k, ce, b[1].x, cd, b[1].y)
+    } else {
+        voice_weighted_sum(mut k, cd, b[1].y, ce, b[1].x)
+    }
+    let turned = [
+        b[0],
+        VocC { x: first, y: voice_weighted_sum(mut k, ce, b[1].y, -cd, b[1].x) },
+        VocC {
+            x: voice_weighted_sum(mut k, ca, b[2].x, cb, b[2].y),
+            y: voice_weighted_sum(mut k, ca, b[2].y, -cb, b[2].x),
+        },
+        VocC {
+            x: voice_weighted_sum(mut k, cb, b[3].y, -ca, b[3].x),
+            y: voice_weighted_sum(mut k, -cb, b[3].x, -ca, b[3].y),
+        },
+        VocC {
+            x: voice_weighted_sum(mut k, cd, b[4].y, -ce, b[4].x),
+            y: voice_weighted_sum(mut k, -cd, b[4].x, -ce, b[4].y),
+        },
+    ]
+    for i in 0..5 {
+        r[i] = voc_plus(mut k, a[i], turned[i])
+        r[i + 5] = voc_less(mut k, a[i], turned[i])
+    }
+}
+
+fn voice_complex(mut k: Kernel, p: Ptr, i: V) -> VocC {
+    let c = k.at_many(p, k.times(i, 2), 2)
+    VocC { x: k.part(c, 0), y: k.part(c, 1) }
+}
+
+priv fn voice_put(mut k: Kernel, p: Ptr, i: V, c: VocC) -> () {
+    k.put(p, k.times(i, 2), k.vec([c.x, c.y]))
+}
+
+priv fn voice_rounds(mut k: Kernel, n: i32, threads: u32, body: (mut Kernel, V) -> ()) -> () {
+    let each = threads.to_i32()
+    k.loop_to(k.i(0), k.i((n + each - 1) / each), 1) { k, round =>
+        let j = k.add(k.times(round, each), k.me())
+        k.when(k.lt(j, k.i(n))) { k => body(mut k, j) }
+        k.wait()
+    }
+}
+
+fn voice_fft(can: Can, name: str, threads: u32, n: i32, radices: [i32; 4]) -> Program {
+    let k = Kernel.new(can, name, threads)
+    let (all, input, angles) = (k.arg(F32), k.table(F32), k.table(F32))
+    let out = k.skip(all, k.times(k.group_x(), 2 * (n + 1)))
+    let from = k.skip(input, k.times(k.group_x(), 2 * n))
+    let room = [k.shared(F32, 2 * n.to_u32()), k.shared(F32, 2 * n.to_u32())]
+    let turn = 0u64
+    let (l, w) = (1i32, 0i32)
+    for by in radices {
+        if by == 1 { break }
+        let to = room[turn]
+        let step = n / by
+        voice_rounds(mut k, step, threads) { k, j =>
+            let (m, block) = (k.rem(j, k.i(l)), k.div(j, k.i(l)))
+            let o = k.f(0.0)
+            let r: [VocC; 16] = [VocC { x: o, y: o }; 16]
+            let late_angles = angles
+            for i in 0..by {
+                let a = voice_complex(mut k, from, k.plus(j, i * step))
+                if l > 1 && i == 0 { late_angles = k.address_after(angles, a.x) }
+                if l > 1 && i > 0 {
+                    let t = voice_complex(mut k, late_angles, k.plus(k.times(m, by - 1), w + i - 1))
+                    a = VocC {
+                        x: k.fma(a.x, t.x, k.neg(k.mul(a.y, t.y))),
+                        y: k.fma(a.y, t.x, k.mul(a.x, t.y)),
+                    }
+                }
+                r[i.to_u64()] = a
+            }
+            if by == 16 {
+                voice_radix16(mut k, mut r)
+            } else if by == 10 {
+                voice_radix10(mut k, mut r, l > 1)
+            } else if by == 6 {
+                voice_radix6(mut k, mut r)
+            } else if by == 4 {
+                voice_radix4(mut k, mut r)
+            } else {
+                voice_pair(mut k, mut r, 0, 1)
+            }
+            for i in 0..by {
+                voice_put(mut k, to, k.add(k.times(block, l * by), k.plus(m, i * l)), r[i.to_u64()])
+            }
+        }
+        if l > 1 { w = w + l * (by - 1) }
+        l = l * by
+        from = to
+        turn = 1 - turn
+    }
+    voice_rounds(mut k, n / 2, threads) { k, i =>
+        let (o, half) = (k.f(0.0), k.f(0.5))
+        k.when_else(k.eq(i, k.i(0)), { k =>
+            let (p, q) =
+                (voice_complex(mut k, from, k.i(0)), voice_complex(mut k, from, k.i(n / 2)))
+            voice_put(mut k, out, k.i(0), VocC { x: k.add(p.x, p.y), y: o })
+            voice_put(mut k, out, k.i(n), VocC { x: k.sub(p.x, p.y), y: o })
+            voice_put(mut k, out, k.i(n / 2), VocC { x: q.x, y: k.neg(q.y) })
+        }) { k =>
+            let last = k.sub(k.i(n), i)
+            let (p, q) = (voice_complex(mut k, from, i), voice_complex(mut k, from, last))
+            let t = voice_complex(mut k, k.address_after(angles, p.x), k.plus(i, w))
+            let (u, d) = (voc_plus(mut k, p, q), voc_less(mut k, p, q))
+            let (uy, dx, dy) = (k.mul(half, u.y), k.mul(half, d.x), k.mul(half, d.y))
+            let (r, back) = (k.mul(dx, t.y), k.neg(t.x))
+            voice_put(mut k, out, i, VocC {
+                x: k.fma(t.x, uy, k.fma(half, u.x, r)),
+                y: k.fma(back, dx, k.fma(t.y, uy, dy)),
+            })
+            voice_put(mut k, out, last, VocC {
+                x: k.fma(back, uy, k.fma(half, u.x, k.neg(r))),
+                y: k.fma(back, dx, k.fma(t.y, uy, k.neg(dy))),
+            })
+        }
+    }
+    k.done()
+}
+
+priv const VOICE_ANGLES: u32 = CONSTANT_BYTES
+
+const VOICE_LENGTHS: [i32; 3] = [1424, 380, 290]
+
+pub fn voice_angles() -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in [[960u64, 16, 10, 6, 1], [256, 4, 4, 4, 4], [200, 10, 10, 2, 1]] {
+        let turn = -6.283185307179586
+        let l = p[1]
+        for q in 2..5 {
+            l = l * p[q]
+            if p[q] > 1 {
+                for i in 0..l / p[q] {
+                    for j in 1..p[q] {
+                        voice_angle(mut out, j.to_f64() * (turn * i.to_f64() / l.to_f64()))
+                    }
+                }
+            }
+        }
+        for i in 0..p[0] / 2 { voice_angle(mut out, turn * i.to_f64() / (2 * p[0]).to_f64()) }
+    }
+    out
+}
+
+priv fn voice_angle(mut out: Vec<u32>, x: f64) -> () {
+    for v in [std.f64.cos(x), std.f64.sin(x)] { out.push(std.f32.to_bits(std.f64.to_f32(v))) }
+}
+
+fn voice_tables(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 1)
+    let to = [k.arg(F32), k.arg(F32), k.arg(F32)]
+    let at = 0i32
+    for i in 0..3 {
+        let from = k.known(F32, VOICE_ANGLES + 8 * at.to_u32())
+        k.loop_to(k.i(0), k.i(2 * VOICE_LENGTHS[i]), 2) { k, j =>
+            k.put(to[i], j, k.at_many(from, j, 2))
+        }
+        at = at + VOICE_LENGTHS[i]
+    }
+    k.done()
+}

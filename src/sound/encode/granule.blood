@@ -1,0 +1,112 @@
+namespace witness.sound.encode
+
+@derive(Copy, std.Eq)
+pub enum Block { Long, Start, Short, Stop }
+
+pub fn Block.code(b: Block) -> u64 {
+    match b {
+        .Long => 0,
+        .Start => 1,
+        .Short => 2,
+        .Stop => 3,
+    }
+}
+
+@derive(Copy)
+pub struct Attacks { pending: bool, in_last_frame: bool, block: Block }
+
+pub fn Attacks.new() -> Attacks { Attacks { pending: false, in_last_frame: false, block: .Long } }
+
+pub fn Attacks.found(mut a: Attacks) { a.pending = true }
+
+pub fn Attacks.next_block(mut a: Attacks) -> Block {
+    a.block = if a.in_last_frame || a.block == .Short && a.pending {
+        .Short
+    } else if a.pending {
+        .Start
+    } else if a.block == .Short {
+        .Stop
+    } else {
+        .Long
+    }
+    a.in_last_frame = a.pending
+    a.pending = false
+    a.block
+}
+
+pub struct Spectrum {
+    pub lines: Vec<f64>,
+    pub three_quarter_powers: Vec<f64>,
+    pub starts: Vec<u64>,
+    pub allowed_noise: Vec<f64>,
+    pub energy: Vec<f64>,
+    pub mean_root: Vec<f64>,
+}
+
+pub fn Spectrum.new(
+    move lines: Vec<f64>,
+    move starts: Vec<u64>,
+    move allowed_noise: Vec<f64>,
+) -> Spectrum {
+    let powers = [std.f64.sqrt(v.abs() * std.f64.sqrt(v.abs())) for v in lines]
+    let energy: Vec<f64> = []
+    let mean_root: Vec<f64> = []
+    for b in 0..starts.len() - 1 {
+        let (sum, roots) = (0.0f64, 0.0f64)
+        for i in starts[b]..starts[b + 1] {
+            sum += lines[i] * lines[i]
+            roots += std.f64.sqrt(lines[i].abs())
+        }
+        energy.push(sum)
+        mean_root.push(roots / (starts[b + 1] - starts[b]).to_f64())
+    }
+    Spectrum {
+        lines: move lines,
+        three_quarter_powers: move powers,
+        starts: move starts,
+        allowed_noise: move allowed_noise,
+        energy: move energy,
+        mean_root: move mean_root,
+    }
+}
+
+pub fn Spectrum.is_masked(s: Spectrum, band: u64, noise: f64) -> bool {
+    s.energy[band] <= noise || s.mean_root[band] <= 0.0
+}
+
+pub fn Spectrum.quarter_steps(s: Spectrum, band: u64, noise: f64) -> i64 {
+    let noise_per_line = noise / (s.starts[band + 1] - s.starts[band]).to_f64()
+    std.f64.floor(8.0 / 3.0 * std.f64.log2(6.75 * noise_per_line / s.mean_root[band])).to_i64()
+}
+
+const LARGEST_QUANTIZED: u64 = 8191
+const ROUNDING: f64 = 0.4054
+
+pub fn step_scale(quarter_steps: i64) -> f64 { std.f64.exp2(-3.0 / 16.0 * quarter_steps.to_f64()) }
+
+@inline
+pub fn Spectrum.quantized(s: Spectrum, line: u64, scale: f64) -> u64 {
+    std.num.min((s.three_quarter_powers[line] * scale + ROUNDING).to_u64(), LARGEST_QUANTIZED)
+}
+
+pub fn finest_that_fits<T>(too_fine: f64, most_bits: u64, attempt: f64 -> T, bits: T -> u64) -> T {
+    let low = too_fine
+    let high = too_fine + 1.0
+    let best = attempt(high)
+    while bits(best) > most_bits {
+        low = high
+        high = high + 2.0
+        best = attempt(high)
+    }
+    for _ in 0..5 {
+        let middle = (low + high) / 2.0
+        let next = attempt(middle)
+        if bits(next) > most_bits {
+            low = middle
+        } else {
+            high = middle
+            best = move next
+        }
+    }
+    best
+}

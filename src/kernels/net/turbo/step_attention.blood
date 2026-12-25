@@ -1,0 +1,219 @@
+namespace witness.kernels
+
+const TURBO_STEP_TOKENS: u64 = 4
+priv const TURBO_POSITIONS_IN_ONE_PASS: i32 = 1952
+priv const TURBO_LONG_SOFTMAX: i32 = 2048
+
+struct TurboPlaces {
+    rows: Vec<V>,
+    positions: Vec<V>,
+    blocks: V,
+    pad: V,
+}
+
+struct TurboPass {
+    weights: Ptr,
+    spots: Ptr,
+    blocks: V,
+    starts: Vec<V>,
+    ends: Vec<V>,
+    tops: Vec<Var>,
+}
+
+fn turbo_places(mut k: Kernel, place: Ptr, first_token: V) -> TurboPlaces {
+    let rows = [k.at(place, k.times(k.plus(first_token, t), 2)) for t in 0i32..4]
+    let positions: Vec<V> = []
+    let last = k.i(-1)
+    for t in 0i32..4 {
+        let there = k.at(place, k.plus(k.times(k.plus(first_token, t), 2), 1))
+        let v = k.pick(k.eq(rows[t.to_u64()], k.i(TURBO_NONE)), k.i(-1), there)
+        positions.push(v)
+        last = k.max(last, v)
+    }
+    let blocks = k.plus(k.shr(last, k.i(5)), 1)
+    TurboPlaces { rows: rows, positions: positions, blocks: blocks, pad: k.times(blocks, 32) }
+}
+
+fn turbo_pass(
+    mut k: Kernel,
+    weights: Ptr,
+    spots: Ptr,
+    places: TurboPlaces,
+    whole: V,
+    turn: V,
+) -> TurboPass {
+    let here = [k.either(whole, k.eq(turn, k.i(t / 2))) for t in 0i32..4]
+    TurboPass {
+        weights: weights,
+        spots: spots,
+        blocks: places.blocks,
+        ends: [k.pick(here[t], places.positions[t], k.i(-1)) for t in 0..TURBO_STEP_TOKENS],
+        starts: [k.mul(k.pick(whole, k.i(t), k.i(t % 2)), places.pad) for t in 0i32..4],
+        tops: [k.var(k.turbo_none()) for _ in 0i32..4],
+    }
+}
+
+fn turbo_keep_scores_of_voice(mut k: Kernel, x: TurboPass, block: V, score: Vec<V>) -> () {
+    let position = k.add(k.times(block, 32), k.lane())
+    for t in 0..TURBO_STEP_TOKENS {
+        k.when(k.ge(x.ends[t], k.i(0))) { k =>
+            k.put(x.weights, k.add(x.starts[t], position), score[t])
+            k.set(x.tops[t], k.max(k.get(x.tops[t]), score[t]))
+        }
+    }
+}
+
+fn turbo_keep_score_of_line(mut k: Kernel, x: TurboPass, token: V, position: V, score: V) -> () {
+    k.put(x.weights, k.add(k.turbo_choose(x.starts.view_of(), token), position), score)
+    for e in 0i32..4 {
+        let top = x.tops[e.to_u64()]
+        k.set(top, k.pick(k.eq(token, k.i(e)), k.max(k.get(top), score), k.get(top)))
+    }
+}
+
+fn turbo_change_weights(mut k: Kernel, x: TurboPass, change: (mut Kernel, u64, V) -> V) -> () {
+    let lane = k.lane()
+    k.loop_to(k.team(), x.blocks, 8) { k, block =>
+        for t in 0..TURBO_STEP_TOKENS {
+            k.when(k.le(k.times(block, 32), x.ends[t])) { k =>
+                let at = k.add(x.starts[t], k.add(k.times(block, 32), lane))
+                let weight = k.at(x.weights, at)
+                k.put(x.weights, at, change(mut k, t, weight))
+            }
+        }
+    }
+    k.wait()
+}
+
+fn turbo_put_sums(mut k: Kernel, x: TurboPass) -> () {
+    let (team, lane) = (k.team(), k.lane())
+    let has_token = k.lt(team, k.i(4))
+    let end = k.pick(has_token, k.turbo_choose(x.ends.view_of(), team), k.i(-1))
+    let start = k.turbo_choose(x.starts.view_of(), team)
+    let sum = k.var(k.f(0.0))
+    k.loop_to(k.i(0), k.plus(k.shr(end, k.i(5)), 1), 1) { k, block =>
+        let at = k.add(start, k.add(k.times(block, 32), lane))
+        k.set(sum, k.add(k.get(sum), k.at(x.weights, at)))
+    }
+    let all = k.sum32(k.get(sum))
+    k.when(k.both(k.eq(lane, k.i(0)), has_token)) { k => k.put(x.spots, team, all) }
+    k.wait()
+}
+
+fn turbo_attend_step(can: Can, name: str, s: TurboSize, most_positions: i32) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let out = k.arg(F32)
+    let q = k.table(F32)
+    let (voice, kv) = (k.table(F32), k.table(F32))
+    let (place, live) = (k.table(I32), k.table(I32))
+    let c = TurboCache {
+        size: s,
+        voice: voice,
+        kv: kv,
+        voice_cap: k.arg_i32(),
+        cap: k.arg_i32(),
+        shared: k.arg_i32(),
+    }
+    let weights = k.shared(F32, (4 * TURBO_POSITIONS_IN_ONE_PASS).to_u32())
+    let spots = k.shared(F32, 64)
+    k.turbo_leave_unless(live)
+    let h = k.group_y()
+    let t0 = k.times(k.group_x(), 4)
+    let places = turbo_places(mut k, place, t0)
+    k.leave_if(k.either(k.eq(places.blocks, k.i(0)), k.gt(places.pad, k.i(most_positions))))
+    let whole = k.le(places.pad, k.i(TURBO_POSITIONS_IN_ONE_PASS))
+    let queries = [k.skip(q, k.add(k.times(k.plus(t0, t), s.dim), k.times(h, 64))) for t in 0i32..4]
+    let held = k.turbo_hold(queries[0], s.dim, 4)
+    k.loop_to(k.i(0), k.pick(whole, k.i(1), k.i(2)), 1) { k, turn =>
+        let x = turbo_pass(mut k, weights, spots, places, whole, turn)
+        t3_team_rounds(mut k, c.shared) { k, block =>
+            let from = k.turbo_block(c, k.i(TURBO_VOICE), h, block, false)
+            let key = k.turbo_keys(from, k.times(k.lane(), 4))
+            turbo_keep_scores_of_voice(mut k, x, block, k.turbo_scores(key, queries, held))
+        }
+        turbo_step_scores_of_lines(mut k, x, c, places, h, k.skip(q, k.times(t0, s.dim)))
+        turbo_step_softmax(mut k, x, h, most_positions > TURBO_LONG_SOFTMAX)
+        let token = k.shr(k.team(), k.i(1))
+        let length = k.plus(k.turbo_choose(x.ends.view_of(), token), 1)
+        k.when(k.gt(length, k.i(0))) { k =>
+            let place_in_block = k.add(k.and(t0, k.i(15)), token)
+            let to = turbo_result_of(mut k, out, s, k.shr(t0, k.i(4)), h, place_in_block)
+            let row = k.turbo_choose(places.rows.view_of(), token)
+            turbo_step_values(mut k, x, c, row, h, token, length, to)
+        }
+        k.wait()
+    }
+    k.done()
+}
+
+priv fn turbo_step_scores_of_lines(
+    mut k: Kernel,
+    x: TurboPass,
+    c: TurboCache,
+    places: TurboPlaces,
+    head: V,
+    queries: Ptr,
+) -> () {
+    t3_team_rounds(mut k, k.times(k.sub(x.blocks, c.shared), 4)) { k, unit =>
+        let block = k.add(c.shared, k.shr(unit, k.i(2)))
+        let token = k.and(unit, k.i(3))
+        let end = k.turbo_choose(x.ends.view_of(), token)
+        k.when(k.le(k.times(block, 32), end)) { k =>
+            let position = k.add(k.times(block, 32), k.lane())
+            let row = k.turbo_choose(places.rows.view_of(), token)
+            let key = k.turbo_keys(k.turbo_block(c, row, head, block, false), k.times(k.lane(), 4))
+            let query = k.skip(queries, k.add(k.times(token, c.size.dim), k.times(head, 64)))
+            let score = k.turbo_scores(key, [query], [])
+            let v = k.pick(k.gt(position, end), k.turbo_none(), score[0])
+            turbo_keep_score_of_line(mut k, x, token, position, v)
+        }
+    }
+}
+
+priv fn turbo_step_softmax(mut k: Kernel, x: TurboPass, head: V, long_lines: bool) -> () {
+    let highest = highest_of_tokens(mut k, x.tops, x.spots)
+    if !long_lines {
+        turbo_change_weights(mut k, x) { k, t, score => k.exp(k.sub(score, highest[t])) }
+        turbo_put_sums(mut k, x)
+        let sums = [k.at(x.spots, k.i(t)) for t in 0i32..4]
+        turbo_change_weights(mut k, x) { k, t, weight => k.div(weight, sums[t]) }
+        return ()
+    }
+    let long = [k.ge(end, k.i(TURBO_LONG_SOFTMAX)) for end in x.ends]
+    turbo_change_weights(mut k, x) { k, t, score =>
+        let below = k.sub(score, highest[t])
+        k.pick(long[t], k.exp_native(below), k.exp(below))
+    }
+    turbo_put_sums(mut k, x)
+    let sums = [k.at(x.spots, k.i(t)) for t in 0i32..4]
+    let inverse_or_sum: Vec<V> = []
+    for t in 0..TURBO_STEP_TOKENS {
+        let n = k.plus(x.ends[t], 1)
+        let shift = k.and(k.mul(head, n), k.i(3))
+        let long_sum = k.turbo_long_sum(x.weights, x.starts[t], n, shift, k.skip(x.spots, k.i(32)))
+        inverse_or_sum.push(k.pick(long[t], k.div(k.f(1.0), long_sum), sums[t]))
+    }
+    turbo_change_weights(mut k, x) { k, t, weight =>
+        k.pick(long[t], k.mul(weight, inverse_or_sum[t]), k.div(weight, inverse_or_sum[t]))
+    }
+}
+
+priv fn turbo_step_values(
+    mut k: Kernel,
+    x: TurboPass,
+    c: TurboCache,
+    row: V,
+    head: V,
+    token: V,
+    length: V,
+    to: Ptr,
+) -> () {
+    let d = k.add(k.times(k.and(k.team(), k.i(1)), 32), k.lane())
+    let start = k.turbo_choose(x.starts.view_of(), token)
+    let a = k.var(k.f(0.0))
+    k.loop_to(k.i(0), k.shr(k.plus(length, 31), k.i(5)), 1) { k, block =>
+        let values = k.turbo_block(c, row, head, block, true)
+        k.turbo_mix([a], x.weights, [start], values, d, k.times(block, 32), length)
+    }
+    k.put(to, turbo_result_at(mut k, d), k.get(a))
+}

@@ -1,0 +1,85 @@
+namespace witness.speech.t3
+
+priv const TRIALS: u64 = 400
+
+priv const REFUSED: u64 = 2000
+
+@derive(Eq)
+priv struct Choice { token: u64, state: u64, ranks: u64 }
+
+priv fn knobs(trial: u64) -> witness.speech.settings.Knobs {
+    let min_p: [f64; 4] = [0.0, 0.05, 0.2, 1.0]
+    let top_p: [f64; 6] = [1.0, 0.95, 0.5, 0.0, 0.8, 0.999]
+    (witness.speech.settings.Settings {
+        min_p: min_p[trial / 5 % 4],
+        top_p: top_p[trial / 3 % 6],
+    }).knobs()
+}
+
+priv fn chosen(kind: witness.device.Kind, held: witness.os.Held) -> Vec<Choice>
+    needs { std.Unsafe, witness.device.Drivers, witness.os.Io, std.sys.Env }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let pack = witness.pack.open("${models()}/t3.cbw")?
+    defer pack.close()
+    let gpu = witness.device.open(
+        kind, held, (if kind.is_card() { pack.on_card() } else { 0 }) + workspace(2) + 1048576
+    )?
+    defer gpu.deinit()
+    pack.place(gpu)?
+    let t = prepare(gpu, pack)?
+    let k = kernels_named(gpu, gpu.load_kernels(kernels(unit(pack)?))?, "", .None)?
+    pack.upload(gpu)?
+    let base = gpu.alloc(workspace(2))?
+    let out: Vec<Choice> = []
+    for trial in 0..TRIALS {
+        let j = place(base, 2, 1, trial, knobs(trial))
+        gpu.upload_f32(j.z, made_up(trial).view_of())?
+        gpu.upload_i32(j.state, ([0i32; 128])[0..128])?
+        gpu.upload_i32(j.tokens, [-1])?
+        let zero: Vec<i32> = Vec.filled(2 * VOCAB, 0)
+        gpu.upload_i32(j.ranked, zero.view_of())?
+        if j.knobs.tail > 0.0 { phase(gpu, t, j, t.rank, 17, 0, 0)? }
+        phase(gpu, t, j, k.sample, 1, 0, 0)?
+        let state: [i32; 128] = [0; 128]
+        gpu.download_i32(mut state, j.state)?
+        let token: [i32; 1] = [0; 1]
+        gpu.download_i32(mut token, j.tokens)?
+        gpu.download_i32(mut zero.items.slice_mut(0, 2 * VOCAB), j.ranked)?
+        let sum: u64 = 0
+        for i in 0..2 * VOCAB {
+            sum = (sum ^ (zero[i].to_i64() + 2147483648).to_u64()).wrapping_mul(1099511628211)
+        }
+        out.push(Choice {
+            token: (token[0] + 1).to_u64(),
+            state: state[STOP_FLAG].to_u64() * 1000 + state[DRAWN].to_u64(),
+            ranks: sum,
+        })
+    }
+    out
+}
+
+@tag("models", "gpu")
+test "sampler: same tokens as the processor" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["t3.cbw"]) { return () }
+            let held = witness.device.hold()?
+            let kind = witness.device.choose()?
+            let a = chosen(kind, held)?
+            let b = chosen(.Cpu, held)?
+            let wrong = 0u64
+            let kinds: Vec<u64> = []
+            for i in 0..TRIALS {
+                let (got, want) = (a[i], b[i])
+                if got == want || got.state == want.state && got.state >= REFUSED {
+                    if !kinds.contains(got.token) { kinds.push(got.token) }
+                } else {
+                    wrong = wrong + 1
+                }
+            }
+            assert wrong == 0 && kinds.len() > TRIALS / 2
+        }
+    }
+}

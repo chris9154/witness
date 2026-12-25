@@ -1,0 +1,126 @@
+namespace program_tests.failure
+
+priv const NAMED: (str, str) = ("WITNESS_DEVICE", "vulkan")
+
+priv fn with(env: Vec<(str, str)>, fails: str) -> Vec<(str, str)> {
+    program_tests.stage.with(program_tests.stage.with(env, NAMED.0, NAMED.1), "STANDIN_FAIL", fails)
+}
+
+priv fn failing(call: str, given_back: bool) -> str
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    let name = "fail-${call.replace(":", "-")}"
+    let r = program_tests.program.speak(
+        name, "Hello.", with(program_tests.program.slow_card(), call)
+    )?
+    if r.code != 1 || r.err.contains("does this") {
+        return "${call}: exit code ${r.code}, ${r.err}"
+    }
+    if r.count("wrong") != 0 { return "${call}: a call the card would not have taken well" }
+    if (r.count("DestroyInstance") == r.count("CreateInstance")) != given_back {
+        return "${call}: ${r.last_calls(9)}"
+    }
+    if program_tests.stage.exists(program_tests.stage.out(name)) {
+        return "${call}: it left a file"
+    }
+    ""
+}
+
+test "driver: a call fails during the start" {
+    provide { program_tests.stage.Host } {
+        for call in [
+            "vkCreateDevice:1:-3", "vkCreateSemaphore:1:-2", "vkAllocateMemory:1:-2",
+            "vkCreateCommandPool:2:-1",
+        ] {
+            let said = failing(call, true)?
+            assert said == ""
+        }
+    }
+}
+
+test "driver: a kernel that fails ahead of its launch is made at its launch" {
+    provide { program_tests.stage.Host } {
+        let sounds: Vec<Vec<u8>> = []
+        for (name, env) in [("shader", program_tests.program.slow_card()), (
+            "shader-again",
+            with(program_tests.program.slow_card(), "vkCreateShaderModule:2:-1"),
+        )] {
+            let r = program_tests.program.run(
+                name, ["Hello.", "--seed", "1", "-o", program_tests.stage.out(name)], env
+            )?
+            assert r.code == 0 && r.fault() == ""
+            sounds.push(std.sys.Fs.read(program_tests.stage.out(name))?)
+        }
+        assert sounds[0] == sounds[1]
+    }
+}
+
+test "driver: a call fails while speaking" {
+    provide { program_tests.stage.Host } {
+        for (call, given_back) in [
+            ("vkQueueSubmit:9:-1", true),
+            ("vkBeginCommandBuffer:9:-1", true),
+            ("vkEndCommandBuffer:9:-1", true),
+            ("vkQueueSubmit:9:-4", false),
+            ("vkGetSemaphoreCounterValue:9:-4", false),
+        ] {
+            let said = failing(call, given_back)?
+            assert said == ""
+        }
+    }
+}
+
+test "driver: a lost card is not called again" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.load("lost", with([], "vkQueueSubmit:3:-4"))?
+        assert r.code == 1 && r.err.contains("the driver has lost the graphics card")
+        assert r.count("DestroyDevice") == 0
+    }
+}
+
+test "driver: silent or invalid audio gives no file" {
+    provide { program_tests.stage.Host } {
+        for how in ["silent", "odd"] {
+            let r = program_tests.program.speak(
+                "sound-${how}",
+                "Hello.",
+                program_tests.stage.with(
+                    program_tests.program.short_speech(), "STANDIN_SOUND", how
+                ),
+            )?
+            assert r.code == 1
+                && r.last_line() == "Chatterbox returned silent or invalid audio"
+                && r.fault() == ""
+            assert !program_tests.stage.exists(program_tests.stage.out("sound-${how}"))
+        }
+    }
+}
+
+@target(os: "macos")
+test "failure: failing commands and too little memory on a Mac's chip leave no file" {
+    provide { program_tests.stage.Host } {
+        let models = "${program_tests.stage.dir()}/models"
+        program_tests.stage.vouch_metal([
+            ("WITNESS_MODELS", models.clone()),
+            ("WITNESS_KERNELS", "${program_tests.stage.dir()}/bin/kernels"),
+        ])?
+        let whole = program_tests.mode.speak_on_chip("chip-whole", models)?
+        assert whole.code == 0 && program_tests.stage.exists(program_tests.stage.out("chip-whole"))
+        for (setting, value) in [
+            ("STANDIN_FAIL_AT_COMMIT", "1"),
+            ("STANDIN_FAIL_AT_COMMIT", "2"),
+            ("STANDIN_FAIL_AT_COMMIT", "9"),
+            ("STANDIN_WORKING_SET_MIB", "256"),
+        ] {
+            let name = "chip-fails-${setting}-${value}"
+            let r = program_tests.mode.speak_on_chip(name, models, [(
+                setting.clone(),
+                value.clone(),
+            )])?
+            assert r.code == 1
+                && !r.err.is_empty()
+                && !program_tests.stage.exists(program_tests.stage.out(name))
+        }
+    }
+}

@@ -1,0 +1,508 @@
+namespace witness.sound.mp4
+
+@derive(Copy)
+pub struct Interval { pub from: u64, pub count: u64 }
+
+pub struct Track {
+    pub kind: str,
+    pub config: Vec<u8>,
+    pub time_scale: u64,
+    pub packets: Vec<witness.sound.Packet>,
+    pub heard: Vec<Interval>,
+}
+
+const TO_THE_END: u64 = 1u64 << 62
+
+pub fn is_mp4(b: [u8]) -> bool {
+    for w in ["ftyp", "moov", "mdat", "wide", "free", "skip", "pnot", "styp"] {
+        if witness.sound.has(b, 4, w) { return true }
+    }
+    false
+}
+
+@derive(Copy)
+struct Atom { name: u64, start: u64, from: u64, to: u64 }
+
+fn atoms(b: [u8], from: u64, to: u64) -> Vec<Atom> {
+    let out: Vec<Atom> = []
+    let at = from
+    while at + 8 <= to {
+        let size = witness.sound.be(b, at, 4)
+        let head = 8u64
+        if size == 1 {
+            if at + 16 > to { break }
+            size = witness.sound.be(b, at + 8, 8)
+            head = 16
+        } else if size == 0 {
+            size = to - at
+        }
+        if size < head { break }
+        let end = if size > to - at { to } else { at + size }
+        out.push(Atom { name: witness.sound.be(b, at + 4, 4), start: at, from: at + head, to: end })
+        at = end
+    }
+    out
+}
+
+fn name_of(w: str) -> u64 { witness.sound.be(std.bytes.of_str(w), 0, 4) }
+
+fn child(b: [u8], x: Atom, w: str) -> Option<Atom> {
+    let name = name_of(w)
+    for y in atoms(b, x.from, x.to) {
+        if y.name == name { return .Some(y) }
+    }
+    .None
+}
+
+fn descendant(b: [u8], x: Atom, path: [str]) -> Option<Atom> {
+    let at = x
+    for w in path {
+        match child(b, at, w) {
+            .Some(y) => { at = y },
+            .None => { return .None },
+        }
+    }
+    .Some(at)
+}
+
+fn row_count(b: [u8], x: Atom, before_count: u64, row_bytes: u64) -> u64 {
+    let first_row = x.from + before_count + 4
+    if first_row > x.to { return 0 }
+    let said = witness.sound.be(b, x.from + before_count, 4)
+    std.num.min(said, (x.to - first_row) / row_bytes)
+}
+
+struct Format { kind: str, object_type: u64, config: Vec<u8> }
+
+const MPEG_4_AUDIO: u64 = 64
+const MPEG_2_AAC_MAIN: u64 = 102
+const MPEG_2_AAC_SCALABLE: u64 = 104
+
+fn Format.is_known(f: Format) -> bool {
+    let is_mpeg_2_aac = f.object_type >= MPEG_2_AAC_MAIN && f.object_type <= MPEG_2_AAC_SCALABLE
+    f.kind == "alac" || f.kind == "mp4a" && (f.object_type == MPEG_4_AUDIO || is_mpeg_2_aac)
+}
+
+fn Format.description(f: Format) -> str {
+    if f.kind == "mp4a" { "mp4a ${f.object_type}" } else { f.kind.clone() }
+}
+
+const STREAM_DESCRIPTOR: u8 = 3
+const DECODER_DESCRIPTOR: u8 = 4
+const DECODER_CONFIG: u8 = 5
+const DECODER_FIELDS_BYTES: u64 = 13
+
+fn end_of_stream_fields(b: [u8], from: u64) -> u64 {
+    let flags = witness.sound.be(b, from + 2, 1)
+    let depends_on_stream = flags & 128 != 0
+    let has_url = flags & 64 != 0
+    let has_clock_stream = flags & 32 != 0
+    let at = from + 3
+    if depends_on_stream { at += 2 }
+    if has_url { at += 1 + witness.sound.be(b, at, 1) }
+    if has_clock_stream { at += 2 }
+    at
+}
+
+fn Format.read_descriptors(mut f: Format, b: [u8], esds: Atom) {
+    let at = esds.from + 4
+    while at + 2 <= esds.to {
+        let tag = b[at]
+        at += 1
+        let size = 0u64
+        for _ in 0..4 {
+            if at >= esds.to { return () }
+            let v = b[at].to_u64()
+            at += 1
+            size = size << 7 | v & 127
+            let is_last = v < 128
+            if is_last { break }
+        }
+        match tag {
+            STREAM_DESCRIPTOR => { at = end_of_stream_fields(b, at) },
+            DECODER_DESCRIPTOR => {
+                f.object_type = witness.sound.be(b, at, 1)
+                at += DECODER_FIELDS_BYTES
+            },
+            DECODER_CONFIG => {
+                f.config = b[std.num.min(at, esds.to)..std.num.min(at + size, esds.to)].to_vec()
+                return ()
+            },
+            _ => { at += size },
+        }
+    }
+}
+
+const SOUND_ENTRY_BYTES: u64 = 28
+
+fn quicktime_extension_bytes(version: u64) -> u64 {
+    match version {
+        1 => 16,
+        2 => 36,
+        _ => 0,
+    }
+}
+
+fn first_format(b: [u8], stsd: Atom) -> Option<Format> {
+    let entries = atoms(b, stsd.from + 8, stsd.to)
+    if stsd.from + 8 > stsd.to || entries.is_empty() { return .None }
+    let e = entries[0]
+    if e.from + SOUND_ENTRY_BYTES > e.to { return .None }
+    let f = Format { kind: witness.sound.four_letters(b, e.start + 4), object_type: 0, config: [] }
+    let version = witness.sound.be(b, e.from + 8, 2)
+    let from = e.from + SOUND_ENTRY_BYTES + quicktime_extension_bytes(version)
+    if from > e.to { return .Some(f) }
+    let details = atoms(b, from, e.to)
+    if child(b, Atom { name: 0, start: from, from: from, to: e.to }, "wave") is .Some(wave) {
+        for x in atoms(b, wave.from, wave.to) { details.push(x) }
+    }
+    for x in details {
+        if x.name == name_of("esds") && f.config.is_empty() { f.read_descriptors(b, x) }
+        if x.name == name_of("alac") && f.kind == "alac" && x.from + 4 < x.to {
+            f.config = b[x.from + 4..x.to].to_vec()
+        }
+    }
+    .Some(f)
+}
+
+struct Found {
+    id: u64,
+    packets: Vec<witness.sound.Packet>,
+    duration: u64,
+    bytes_left: u64,
+}
+
+fn Found.add(mut f: Found, at: u64, size: u64) -> bool {
+    if size > f.bytes_left { return false }
+    f.bytes_left = f.bytes_left - size
+    f.packets.push(witness.sound.Packet { at: at, size: size })
+    true
+}
+
+fn packet_sizes(b: [u8], stbl: Atom) -> Vec<u64> {
+    if child(b, stbl, "stsz") is .Some(x) {
+        let size_of_all = witness.sound.be(b, x.from + 4, 4)
+        if size_of_all == 0 {
+            return [witness.sound.be(b, x.from + 12 + 4 * i, 4) for i in 0..row_count(b, x, 8, 4)]
+        }
+        let count = witness.sound.be(b, x.from + 8, 4)
+        return Vec.filled(std.num.min(count, b.len() / size_of_all), size_of_all)
+    }
+    if child(b, stbl, "stz2") is .Some(x) { return compact_sizes(b, x) }
+    []
+}
+
+fn compact_sizes(b: [u8], stz2: Atom) -> Vec<u64> {
+    let bits = witness.sound.be(b, stz2.from + 7, 1)
+    let first = stz2.from + 12
+    if first > stz2.to || bits != 4 && bits != 8 && bits != 16 { return [] }
+    let said = witness.sound.be(b, stz2.from + 8, 4)
+    let r = witness.sound.Bits { at: 8 * first, end: 8 * stz2.to }
+    [r.read(b, bits) for _ in 0..std.num.min(said, (stz2.to - first) * 8 / bits)]
+}
+
+fn Found.read_tables(mut f: Found, b: [u8], stbl: Atom) {
+    let long_offsets = child(b, stbl, "co64")
+    let has_long_offsets = long_offsets is .Some(_)
+    let offsets = if has_long_offsets { long_offsets } else { child(b, stbl, "stco") }
+    let .Some(chunks) = offsets else { return () }
+    let .Some(stsc) = child(b, stbl, "stsc") else { return () }
+    f.read_chunks(b, chunks, if has_long_offsets { 8 } else { 4 }, stsc, packet_sizes(b, stbl))
+    if child(b, stbl, "stts") is .Some(x) {
+        for i in 0..row_count(b, x, 4, 8) {
+            let packets = witness.sound.be(b, x.from + 8 + 8 * i, 4)
+            let duration = witness.sound.be(b, x.from + 12 + 8 * i, 4)
+            f.duration = f.duration.saturating_add(packets * duration)
+        }
+    }
+}
+
+fn Found.read_chunks(
+    mut f: Found,
+    b: [u8],
+    chunks: Atom,
+    offset_bytes: u64,
+    stsc: Atom,
+    sizes: [u64],
+) {
+    let run_bytes = 12u64
+    let runs = row_count(b, stsc, 4, run_bytes)
+    let run = 0u64
+    let next = 0u64
+    for c in 0..row_count(b, chunks, 4, offset_bytes) {
+        while run + 1 < runs
+            && witness.sound.be(b, stsc.from + 8 + run_bytes * (run + 1), 4) <= c + 1
+        {
+            run += 1
+        }
+        if run >= runs || next >= sizes.len() { break }
+        let at = witness.sound.be(b, chunks.from + 8 + offset_bytes * c, offset_bytes)
+        let packets = witness.sound.be(b, stsc.from + 12 + run_bytes * run, 4)
+        for size in sizes[next..next + std.num.min(packets, sizes.len() - next)] {
+            if !f.add(at, size) { return () }
+            at = at.saturating_add(size)
+            next += 1
+        }
+    }
+}
+
+@derive(Copy)
+struct Defaults { duration: u64, size: u64 }
+
+fn defaults_of_track(b: [u8], moov: Atom, id: u64) -> Defaults {
+    let d = Defaults { duration: 0, size: 0 }
+    let .Some(mvex) = child(b, moov, "mvex") else { return d }
+    for x in atoms(b, mvex.from, mvex.to) {
+        if x.name == name_of("trex") && witness.sound.be(b, x.from + 4, 4) == id {
+            d.duration = witness.sound.be(b, x.from + 12, 4)
+            d.size = witness.sound.be(b, x.from + 16, 4)
+        }
+    }
+    d
+}
+
+fn Found.read_fragments(mut f: Found, b: [u8], all: [Atom], moov: Atom) {
+    let defaults = defaults_of_track(b, moov, f.id)
+    for moof in all {
+        if moof.name != name_of("moof") { continue }
+        for traf in atoms(b, moof.from, moof.to) {
+            if traf.name != name_of("traf") { continue }
+            if !f.read_fragment(b, moof.start, traf, defaults) { return () }
+        }
+    }
+}
+
+const HAS_BASE: u64 = 1
+const HAS_DESCRIPTION: u64 = 2
+const HAS_DEFAULT_DURATION: u64 = 8
+const HAS_DEFAULT_SIZE: u64 = 16
+
+fn Found.read_fragment(
+    mut f: Found,
+    b: [u8],
+    start_of_moof: u64,
+    traf: Atom,
+    of_track: Defaults,
+) -> bool {
+    let .Some(header) = child(b, traf, "tfhd") else { return true }
+    if witness.sound.be(b, header.from + 4, 4) != f.id { return true }
+    let flags = witness.sound.be(b, header.from + 1, 3)
+    let at = header.from + 8
+    let base = start_of_moof
+    let defaults = of_track
+    if flags & HAS_BASE != 0 {
+        base = witness.sound.be(b, at, 8)
+        at += 8
+    }
+    if flags & HAS_DESCRIPTION != 0 { at += 4 }
+    if flags & HAS_DEFAULT_DURATION != 0 {
+        defaults.duration = witness.sound.be(b, at, 4)
+        at += 4
+    }
+    if flags & HAS_DEFAULT_SIZE != 0 { defaults.size = witness.sound.be(b, at, 4) }
+    let place = base
+    for trun in atoms(b, traf.from, traf.to) {
+        if trun.name != name_of("trun") { continue }
+        if !f.read_run(b, trun, base, defaults, mut place) { return false }
+    }
+    true
+}
+
+const HAS_OFFSET: u64 = 1
+const HAS_FIRST_FLAGS: u64 = 4
+const HAS_DURATIONS: u64 = 256
+const HAS_SIZES: u64 = 512
+const HAS_FLAGS: u64 = 1024
+const HAS_TIME_OFFSETS: u64 = 2048
+
+fn offset_from(base: u64, signed_offset: u64) -> u64 {
+    let offset = witness.sound.sign_extended(signed_offset, 32)
+    if offset < 0 {
+        base.saturating_sub((-offset).to_u64())
+    } else {
+        base.saturating_add(offset.to_u64())
+    }
+}
+
+fn Found.read_run(
+    mut f: Found,
+    b: [u8],
+    trun: Atom,
+    base: u64,
+    defaults: Defaults,
+    mut place: u64,
+) -> bool {
+    let flags = witness.sound.be(b, trun.from + 1, 3)
+    let count = witness.sound.be(b, trun.from + 4, 4)
+    let at = trun.from + 8
+    if flags & HAS_OFFSET != 0 {
+        place = offset_from(base, witness.sound.be(b, at, 4))
+        at += 4
+    }
+    if flags & HAS_FIRST_FLAGS != 0 { at += 4 }
+    let row_bytes = 0u64
+    for field in [HAS_DURATIONS, HAS_SIZES, HAS_FLAGS, HAS_TIME_OFFSETS] {
+        if flags & field != 0 { row_bytes += 4 }
+    }
+    if row_bytes > 0 { count = std.num.min(count, trun.to.saturating_sub(at) / row_bytes) }
+    let size_at = if flags & HAS_DURATIONS != 0 { 4 } else { 0 }
+    for i in 0..count {
+        let row = at + row_bytes * i
+        let duration = if flags & HAS_DURATIONS != 0 {
+            witness.sound.be(b, row, 4)
+        } else {
+            defaults.duration
+        }
+        let size = if flags & HAS_SIZES != 0 {
+            witness.sound.be(b, row + size_at, 4)
+        } else {
+            defaults.size
+        }
+        if size == 0 || !f.add(place, size) { return false }
+        f.duration = f.duration.saturating_add(duration)
+        place = place.saturating_add(size)
+    }
+    true
+}
+
+fn rescaled(n: u64, to: u64, from: u64) -> u64 {
+    if to == from || from == 0 { return n }
+    let rounded_rest = (n % from * to + from / 2) / from
+    (n / from).saturating_mul(to).saturating_add(rounded_rest)
+}
+
+const LONGEST_EDIT: u64 = 1u64 << 48
+
+fn edits(b: [u8], trak: Atom, movie_scale: u64, time_scale: u64) -> Vec<Interval> {
+    let out: Vec<Interval> = []
+    let .Some(x) = descendant(b, trak, ["edts", "elst"]) else { return out }
+    let has_long_fields = version(b, x) == 1
+    let field = if has_long_fields { 8 } else { 4 }
+    let row_bytes = 2 * field + 4
+    let first_negative = if has_long_fields { LONGEST_EDIT } else { 1u64 << 31 }
+    for i in 0..row_count(b, x, 4, row_bytes) {
+        let at = x.from + 8 + row_bytes * i
+        let count = witness.sound.be(b, at, field)
+        let from = witness.sound.be(b, at + field, field)
+        let is_pause = from >= first_negative
+        if is_pause || count >= LONGEST_EDIT { continue }
+        let lasts_to_the_end = count == 0
+        out.push(Interval {
+            from: from,
+            count: if lasts_to_the_end {
+                TO_THE_END
+            } else {
+                rescaled(count, time_scale, movie_scale)
+            },
+        })
+    }
+    out
+}
+
+fn version(b: [u8], x: Atom) -> u64 { witness.sound.be(b, x.from, 1) }
+
+fn field_after_dates(b: [u8], header: Option<Atom>) -> u64 {
+    let x = header ?? return 0
+    let has_long_dates = version(b, x) == 1
+    witness.sound.be(b, x.from + (if has_long_dates { 20 } else { 12 }), 4)
+}
+
+fn movie(all: [Atom]) -> Option<Atom> {
+    for x in all {
+        if x.name == name_of("moov") { return .Some(x) }
+    }
+    .None
+}
+
+struct SoundTrack { trak: Atom, stbl: Atom, format: Format }
+
+fn sound_track(b: [u8], trak: Atom) -> Option<SoundTrack> {
+    if trak.name != name_of("trak") { return .None }
+    let handler = descendant(b, trak, ["mdia", "hdlr"]) ?? return .None
+    if !witness.sound.has(b, handler.from + 8, "soun") { return .None }
+    let stbl = descendant(b, trak, ["mdia", "minf", "stbl"]) ?? return .None
+    let stsd = child(b, stbl, "stsd") ?? return .None
+    let .Some(f) = first_format(b, stsd) else { return .None }
+    .Some(SoundTrack { trak: trak, stbl: stbl, format: move f })
+}
+
+pub fn read(b: [u8]) -> Track fails { witness.sound.Refused } {
+    let all = atoms(b, 0, b.len())
+    let .Some(moov) = movie(all) else {
+        fail witness.sound.damaged(
+            "an MP4 file that was cut off, or not finished: the list of what is in it is missing"
+        )
+    }
+    let unknown = ""
+    for x in atoms(b, moov.from, moov.to) {
+        let .Some(s) = sound_track(b, x) else { continue }
+        if s.format.is_known() { return read_track(b, all, moov, s)? }
+        if unknown.is_empty() { unknown = s.format.description() }
+    }
+    if unknown.is_empty() { fail witness.sound.damaged("an MP4 file without sound") }
+    fail witness.sound.unsupported("an MP4 file with sound of the kind \"${unknown}\"")
+}
+
+fn read_track(b: [u8], all: [Atom], moov: Atom, s: SoundTrack) -> Track
+    fails { witness.sound.Refused }
+{
+    let time_scale = field_after_dates(b, descendant(b, s.trak, ["mdia", "mdhd"]))
+    let movie_scale = field_after_dates(b, child(b, moov, "mvhd"))
+    let f = Found {
+        id: field_after_dates(b, child(b, s.trak, "tkhd")),
+        packets: [],
+        duration: 0,
+        bytes_left: b.len(),
+    }
+    f.read_tables(b, s.stbl)
+    f.bytes_left = b.len()
+    f.read_fragments(b, all, moov)
+    if f.packets.is_empty() { fail witness.sound.damaged("an MP4 file without sound in it") }
+    Track {
+        kind: s.format.kind.clone(),
+        config: s.format.config.clone(),
+        time_scale: time_scale,
+        heard: within(edits(b, s.trak, movie_scale, time_scale), f.duration),
+        packets: move f.packets,
+    }
+}
+
+fn within(edits: [Interval], duration: u64) -> Vec<Interval> {
+    let end = if duration == 0 { TO_THE_END } else { duration }
+    let out: Vec<Interval> = []
+    for p in edits {
+        if p.from < end {
+            out.push(Interval { from: p.from, count: std.num.min(p.count, end - p.from) })
+        }
+    }
+    if out.is_empty() { out.push(Interval { from: 0, count: TO_THE_END }) }
+    out
+}
+
+pub fn heard_samples(
+    x: [f32],
+    channels: u64,
+    rate: u64,
+    t: Track,
+    limit: witness.sound.Limit,
+) -> Vec<f32>
+    fails { witness.sound.Refused }
+{
+    let n = x.len() / channels
+    let all = 0u64
+    let out: Vec<f32> = []
+    for p in t.heard {
+        let from = std.num.min(rescaled(p.from, rate, t.time_scale), n)
+        let to = if p.count >= TO_THE_END {
+            n
+        } else {
+            std.num.min(from.saturating_add(rescaled(p.count, rate, t.time_scale)), n)
+        }
+        all += to - from
+        limit.check_length(all, rate)?
+        limit.check_decoded(all * channels)?
+        for i in from * channels..to * channels { out.push(x[i]) }
+    }
+    if out.is_empty() { fail witness.sound.damaged("an MP4 file without sound in it") }
+    out
+}

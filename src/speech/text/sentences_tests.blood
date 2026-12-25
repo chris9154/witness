@@ -1,0 +1,462 @@
+namespace witness.speech.text.sentences
+
+test "cuts as Python makes them" {
+    provide { std.sys.Host } {
+        let cases = std.json.Value.parse(std.sys.Fs.read_text("tests/data/sentences.json")?)?
+        assert cases.len() > 1000
+        let bad: u64 = 0
+        let others: u64 = 0
+        for i in 0..cases.len() {
+            let .Some(c) = cases.at_view(i) else { continue }
+            let text = match c.at_view(0) {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            if c.len() > 3 { others = others + 1 }
+            for english in [false, true] {
+                let at = if english && c.len() > 3 { 3 } else { 1 }
+                let count = match c.at_view(at) {
+                    .Some(v) => v.encode(),
+                    .None => "",
+                }
+                let want = match c.at_view(at + 1) {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                let got = split(text, english)
+                let all: Vec<u8> = []
+                for p in got {
+                    for b in std.bytes.of_str(p) { all.push(b) }
+                    all.push(0)
+                }
+                if want.is_empty() || !witness.device.guard.sha256_hex(all).starts_with(want) {
+                    bad = bad + 1
+                    if bad <= 3 {
+                        std.sys.Stdio.eprintln(
+                            "text ${i}, English ${english}: ${std.json.encode(text)}\n  ${got.len()} pieces instead of ${count}: ${std.json.encode(std.text.join(got, "|"))}",
+                        )
+                    }
+                }
+            }
+        }
+        assert bad == 0 && others > 200
+    }
+}
+
+test "English abbreviations" {
+    provide { std.sys.Host } {
+        for (text, want) in [
+            (
+                "Dr. Smith is here. Mr. and Mrs. Jones are not.",
+                "Dr. Smith is here.|Mr. and Mrs. Jones are not.",
+            ),
+            (
+                "Ask Prof. Lee, Gen. Grant or Sen. Kim. They know.",
+                "Ask Prof. Lee, Gen. Grant or Sen. Kim.|They know.",
+            ),
+            ("We flew to St. Paul. It rained.", "We flew to St. Paul.|It rained."),
+            (
+                "Martin Luther King Jr. was born in Atlanta.",
+                "Martin Luther King Jr. was born in Atlanta.",
+            ),
+            ("\"Dr. Smith?\" (Mr. Jones asked.)", "\"Dr. Smith?\" (Mr. Jones asked.)"),
+            (
+                "J. R. R. Tolkien wrote it. J.K. Rowling did not.",
+                "J. R. R. Tolkien wrote it.|J.K. Rowling did not.",
+            ),
+            ("George W. Bush met I. M. Pei.", "George W. Bush met I. M. Pei."),
+            ("So am I. John left.", "So am I.|John left."),
+            ("Then plan B. The others wait.", "Then plan B.|The others wait."),
+            ("Take room 2B. Go left.", "Take room 2B.|Go left."),
+            ("It was cats vs. dogs, i.e. war.", "It was cats vs. dogs, i.e. war."),
+            ("France vs. Germany, e.g. Berlin.", "France vs. Germany, e.g. Berlin."),
+            (
+                "Pens, paper, etc. are here. Bring food, etc. We start soon.",
+                "Pens, paper, etc. are here.|Bring food, etc.|We start soon.",
+            ),
+            (
+                "See No. 5 and no. 6. No. That is wrong. Oh no. i was late.",
+                "See No. 5 and no. 6.|No.|That is wrong.|Oh no.|i was late.",
+            ),
+            (
+                "Come at 3:45 p.m. on Monday, or 9 a.m. if you can.",
+                "Come at 3:45 p.m. on Monday, or 9 a.m. if you can.",
+            ),
+            (
+                "It opens at 9 a.m. Bring a coat. It ends at 5 P.M. Then we eat.",
+                "It opens at 9 a.m.|Bring a coat.|It ends at 5 P.M.|Then we eat.",
+            ),
+            ("The U.S. economy and the U.S. Senate.", "The U.S. economy and the U.S. Senate."),
+            (
+                "She lives in the U.S. He lives in the U.K. “They write,” I said.",
+                "She lives in the U.S.|He lives in the U.K.|“They write,” I said.",
+            ),
+            (
+                "One more rep. Then stop. That is a gen. Of what?",
+                "One more rep.|Then stop.|That is a gen.|Of what?",
+            ),
+            ("Really?! Yes... Dr.\nSmith", "Really?!|Yes...|Dr.|Smith"),
+        ] {
+            let got = std.text.join(split(text, true), "|")
+            if got != want { std.sys.Stdio.eprintln("${text}\n  got  ${got}\n  want ${want}") }
+            assert got == want
+        }
+    }
+    assert split("El Dr. Damadian. Fin.").len() == 3
+}
+
+priv fn letters(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let n = std.text.scalar_len(s.byte(i))
+        let c = std.text.scalar_at(s, i)
+        if !witness.speech.lang.unicode.is_space(c) { std.text.push_scalar(mut out, c) }
+        i = i + n
+    }
+    out
+}
+
+priv fn width(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        i = i + std.text.scalar_len(s.byte(i))
+        n = n + 1
+    }
+    n
+}
+
+test "long sentences are cut at pauses" {
+    for (text, want) in [
+        (
+            "“It is a disgrace, and I shall write to the paper about it, tonight.” He rose, took his hat from the table, and walked to the door, where he turned round once more and looked at us all, one after the other, as if he had never seen us before in his life.",
+            "“It is a disgrace, and I shall write to the paper about it, tonight.”|He rose, took his hat from the table, and walked to the door, where he turned round once more and looked at us all, one after the other, as if he had never seen us before in his life.",
+        ),
+        (
+            "Three invalids.—Sufferings of George and Harris.—A victim to one hundred and seven fatal maladies.—Useful prescriptions.—Cure for liver complaint in children.—We agree that we are overworked, and need rest.—A week on the rolling deep?—George suggests the River.—Montmorency lodges an objection.",
+            "Three invalids.—Sufferings of George and Harris.—A victim to one hundred and seven fatal maladies.—Useful prescriptions.—Cure for liver complaint in children.—|We agree that we are overworked, and need rest.—A week on the rolling deep?—George suggests the River.—Montmorency lodges an objection.",
+        ),
+        (
+            "“Where did you put the letters that came for me this morning?” she asked, without so much as looking up from the long grey stocking she was knitting; and I, who had quite forgotten them, went out into the hall, and up the stairs, and looked in every room of the house.",
+            "“Where did you put the letters that came for me this morning?” she asked, without so much as looking up from the long grey stocking she was knitting;|and I, who had quite forgotten them, went out into the hall, and up the stairs, and looked in every room of the house.",
+        ),
+        (
+            "The river, playing round the boat, prattles strange old tales and secrets, sings low the old child’s song that it has sung so many thousand years—will sing so many thousand years to come, before its voice grows harsh and old—a song that we, who have learnt to love its changing face, who have so often nestled on its yielding bosom, think, somehow, we understand, though we could not tell you in mere words the story that we listen to, not one of us, whoever asked.",
+            "The river, playing round the boat, prattles strange old tales and secrets, sings low the old child’s song that it has sung so many thousand years—will sing so many thousand years to come, before its voice grows harsh and old—|a song that we, who have learnt to love its changing face, who have so often nestled on its yielding bosom, think, somehow,|we understand, though we could not tell you in mere words the story that we listen to, not one of us, whoever asked.",
+        ),
+    ] {
+        let got = std.text.join(split(text, true, true), "|")
+        if got != want {
+            provide { std.sys.Host } { std.sys.Stdio.eprintln("  got  ${got}\n  want ${want}") }
+        }
+        assert got == want
+    }
+    let many = ""
+    for _ in 0..100 { many.push("harbour ") }
+    for l in split(many, true, true) {
+        assert width(l) <= LINE_WIDTH
+            && width(l) >= SHORTEST_PART
+            && !l.starts_with(" ")
+            && !l.ends_with(" ")
+    }
+    let solid = ""
+    for _ in 0..600 { solid.push("a") }
+    assert [width(l) for l in split(solid, true, true)] == [235, 235, 130]
+}
+
+priv fn torn(l: str) -> bool {
+    for m in ["”", ")", "]", "»", "」", "』", "）", "’ ", "\" ", "' "] {
+        if l.starts_with(m) { return true }
+    }
+    for m in ["“", "‘", "(", "[", "«", "「", "『", "（", "“—", "(—", " \"—"] {
+        if l.ends_with(m) { return true }
+    }
+    false
+}
+
+test "quotes and brackets stay beside their words" {
+    let long = "all the way down the river to the sea, past the mill and the old stone bridge and the house where nobody had lived since the war and the three tall trees beside it and the field"
+    let texts: Vec<(str, str, str)> = [(
+        "en",
+        "Let me see: that would be four thousand miles down, I think—” (for, you see, Clara had learnt several things of this sort in her lessons in the schoolroom, and though this was not a very good opportunity for showing off her knowledge, as there was no one to listen to her, still it was good practice to say it over) “—yes, that’s about the right distance—but then I wonder what Latitude or Longitude I’ve got to?” (Clara had no idea what Latitude was, or Longitude either, but thought they were nice grand words to say.)",
+        "Let me see: that would be four thousand miles down, I think—”|(for, you see, Clara had learnt several things of this sort in her lessons in the schoolroom, and though this was not a very good opportunity for showing off her knowledge, as there was no one to listen to her,|still it was good practice to say it over) “—yes, that’s about the right distance—but then I wonder what Latitude or Longitude I’ve got to?”|(Clara had no idea what Latitude was, or Longitude either, but thought they were nice grand words to say.)",
+    )]
+    for (open, close) in [
+        ("“", "”"), ("‘", "’"), ("\"", "\""), ("'", "'"), ("(", ")"), ("[", "]"), ("«", "»")
+    ] {
+        texts.push((
+            "en",
+            "They went ${open}${long} —${close} and nobody has seen them since that morning, although we have asked in every village on the way",
+            "",
+        ))
+        texts.push((
+            "en",
+            "They went ${long} ${open}—and nobody has seen them since that morning, although we have asked in every village on the way${close}, he said to us",
+            "",
+        ))
+        texts.push((
+            "en",
+            "CHAPTER X.\n\nThey went ${open}down the river to the sea, past the mill and the old stone bridge and the house where nobody had lived since the war —${close} and nobody has seen them since that morning, although we have asked in every village on the way",
+            "",
+        ))
+        for language in ["en", "", "fr"] {
+            texts.push((
+                language.clone(),
+                "${open}We went down to the river. ${close} Then nobody spoke for a while.",
+                "",
+            ))
+            for more in 0..12 {
+                texts.push((
+                    language.clone(),
+                    "${"harbour ".repeat(27)}${"a".repeat(more + 1)} ${open} harbour ${"harbour ".repeat(27)}${"a".repeat(more + 1)} ${close} harbour town",
+                    "",
+                ))
+            }
+        }
+    }
+    texts.push(("ja", "${"港".repeat(57)}、「${"港".repeat(57)}、」${"港".repeat(30)}", ""))
+    let wrong: u64 = 0
+    for (language, text, want) in texts {
+        let got = lines(text, language)
+        let bad = letters(std.text.join(got, "")) != letters(text)
+            || !want.is_empty() && std.text.join(got, "|") != want
+        for l in got { bad = bad || torn(l) || width(l) > LINE_WIDTH + 4 }
+        if bad {
+            wrong = wrong + 1
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("  ${language}  ${std.text.join(got, "|")}")
+            }
+        }
+    }
+    assert wrong == 0
+    assert lines("They left the house. ’Twas night by then. “’Tis late,” he said.", "en")
+        == ["They left the house.", "’Twas night by then.", "“’Tis late,” he said."]
+    assert lines(
+        "They left the house. \"Come with me now,\" he said. 'No, not today,' she said.", "en"
+    )
+        == ["They left the house.", "\"Come with me now,\" he said.", "'No, not today,' she said."]
+}
+
+test "a long run of marks does not grow a line without end" {
+    for (marks, before, behind) in [(")", "Word", ""), ("(", "", "word")] {
+        let run = std.text.join([marks.clone() for _ in 0..5000], "")
+        for language in ["", "en", "ja"] {
+            for line in lines("${before}${run}${behind}", language) {
+                assert witness.speech.lang.unicode.points(line).len() <= MOST_WITH_MARKS
+            }
+        }
+    }
+}
+
+test "wrapped paragraphs" {
+    provide { std.sys.Host } {
+        let want = lines(std.sys.Fs.read_text("tests/data/long/5.txt")?, "en")
+        assert want.len() > 60
+        assert lines(std.sys.Fs.read_text("tests/data/long/5-wrapped.txt")?, "en") == want
+        assert lines(
+            std.sys.Fs.read_text("tests/data/long/5-wrapped.txt")?.replace("\n", "\r\n"), "en"
+        )
+            == want
+    }
+}
+
+test "poems, lists and addresses keep their lines" {
+    for text in [
+        "Shall I compare thee to a summer's day?\nThou art more lovely and more temperate:\nRough winds do shake the darling buds of May,\nAnd summer's lease hath all too short a date;",
+        "Eggs\nTwo loaves of the dark bread from the corner shop\nsalt",
+        "221B Baker Street\nLondon\nEngland",
+        "The first point is that the harbour is closed\nThe second point is that nobody has been told\nThe third is the weather",
+        "One line that is a good deal longer than a hundred and twenty characters, as every paragraph is in a text that was written in a word processor or copied from a web page.\nand another one",
+    ] {
+        assert flowing(text) == text
+    }
+    let letter = "Dear Mr. Holmes, I am in great trouble and do not know to whom I\nshould turn if not to you, whose name everybody in this town knows.\n\nMy brother is gone. He was last seen on Thursday at the station in\nReading, with a black bag.\n\nYours,\nMary"
+    assert flowing(letter)
+        == "Dear Mr. Holmes, I am in great trouble and do not know to whom I should turn if not to you, whose name everybody in this town knows.\n\nMy brother is gone. He was last seen on Thursday at the station in Reading, with a black bag.\n\nYours,\nMary"
+    assert flowing(
+        "an old-world spot, far from the madding crowd, some half-\nforgotten nook, hidden away by the fairies, out of reach—\nwe thought—of the noisy world",
+    )
+        == "an old-world spot, far from the madding crowd, some half-forgotten nook, hidden away by the fairies, out of reach—we thought—of the noisy world"
+}
+
+test "lines without words" {
+    assert lines("He left the house.\n\n* * *\n\n———————\n\nIt rained all day.\n___", "en")
+        == ["He left the house.", "It rained all day."]
+    assert lines("He left the house.\n***\nIt rained all day.", "")
+        == ["He left the house.", "It rained all day."]
+    assert lines("...", "en") == ["..."] && lines("* * *\n—", "en") == ["* * * —"]
+    assert lines("7\n第一章开始", "zh") == ["7。第一章开始"]
+}
+
+test "very short lines are joined" {
+    let hour = "The river was quiet, and so were we, for nobody had slept, and the bread was gone; and George, who had promised to wake us at half past six, lay on his back in the bottom of the boat, with his mouth open, and let the rain fall in"
+    provide { std.sys.Host } {
+        for (language, text, want) in [
+            (
+                "en",
+                "CHAPTER I.\n\nThe Period\n\nIt was the best of times.",
+                "CHAPTER I. The Period|It was the best of times.",
+            ),
+            (
+                "",
+                "I said:\n\n“Well, what is the matter with me?”",
+                "I said: “Well, what is the matter with me?”",
+            ),
+            (
+                "en",
+                "“Stolen.”\n\n“My own seal.”\n\n“Imitated.”\n\n“We were both in the photograph.”",
+                "“Stolen.” “My own seal.”|“Imitated.” “We were both in the photograph.”",
+            ),
+            ("en", "Prologue\n\nIt was dark.", "Prologue. It was dark."),
+            ("en", "“Hum”\n\nHe went away at once.", "“Hum”. He went away at once."),
+            ("en", "He went away at once.\n\nThe End", "He went away at once. The End"),
+            ("en", "He went away.\n\nYours,\nMary", "He went away. Yours, Mary"),
+            ("en", "Hi.", "Hi."),
+            ("en", "Hi.\nYes.", "Hi. Yes."),
+            ("en", "Nails, 3.90\nLaths, 1.25", "Nails, 3.90|Laths, 1.25"),
+            ("nl", "600 km (1.\n500 mijl) verder.", "600 km (1.|500 mijl) verder."),
+            ("zh", "你好。今天天气很好！我们去公园吧？", "你好。今天天气很好！|我们去公园吧？"),
+            ("ja", "はい\n今日は天気がいいです。", "はい。今日は天気がいいです。"),
+        ] {
+            let got = std.text.join(lines(text, language), "|")
+            if got != want { std.sys.Stdio.eprintln("  got  ${got}\n  want ${want}") }
+            assert got == want
+        }
+    }
+    assert width(hour) < LINE_WIDTH && width("CHAPTER X. ${hour}") > LINE_WIDTH
+    let first = lines("CHAPTER X.\n\n${hour}\n\nNo more of it.", "en")
+    assert first.len() == 3
+        && first[0].starts_with("CHAPTER X. The river")
+        && first[0].ends_with(";")
+        && first[1].starts_with("and George, ")
+    let last = lines("${hour}\n\nThe End", "en")
+    assert last.len() == 2
+        && last[0].ends_with("gone;")
+        && last[1].ends_with("rain fall in. The End")
+    for l in first { assert width(l) <= LINE_WIDTH }
+    let row = ""
+    for _ in 0..600 { row.push("-") }
+    for language in ["", "en", "de"] {
+        assert [width(l) for l in lines(row, language)] == [235, 235, 130]
+    }
+}
+
+test "the short rest of a long sentence" {
+    let long = "${"harbour ".repeat(29)}ab"
+    for language in ["de", "en", ""] {
+        assert std.text.join(lines("${long} town.", language), " ") == "${long} town."
+    }
+    assert lines("Two loaves of the dark bread\nsalt", "en")
+        == ["Two loaves of the dark bread. salt"]
+}
+
+test "silence between paragraphs" {
+    let (short, long) = (witness.speech.text.pace.GAP, witness.speech.text.pace.GAP + 9600)
+    let cases: Vec<(str, Vec<u64>)> = [
+        (
+            "The first chapter\n\nThe first one. The second one.\nThe third one.\n \n\r\nThe fourth one.",
+            [0, long, short, short, long],
+        ),
+        ("\n\nThe first one.\r\nThe second one.\r\n\r\nThe third one.\n\n", [0, short, long]),
+        ("The first one.\n\n* * *\n\nThe second one.", [0, long]),
+        ("CHAPTER I.\n\nThe first one.\n\nCHAPTER II.\n\nThe second one. The third one.", [
+            0,
+            long,
+            short,
+        ]),
+        ("The first one of these lines.\n\nThe second.\n\nNo.\n\nThe third one.", [0, long, long]),
+        ("...", [0]),
+        ("", []),
+    ]
+    for (text, want) in cases {
+        let s = script(text, "en")
+        assert s.lines.len() == s.quiet.len() && s.quiet == want
+    }
+}
+
+test "units after figures" {
+    for (text, want) in [
+        (
+            "Take 1 lb. of flour, 2 oz. of butter and ½ pt. of milk. Stir.",
+            "Take 1 lb. of flour, 2 oz. of butter and ½ pt. of milk.|Stir.",
+        ),
+        (
+            "He is 6 ft. tall. She weighs 9 lb. The cat is 2 ft. long.",
+            "He is 6 ft. tall.|She weighs 9 lb.|The cat is 2 ft. long.",
+        ),
+        ("Come in. sit down. Give me 5 min. please.", "Come in.|sit down.|Give me 5 min. please."),
+    ] {
+        assert std.text.join(split(text, true), "|") == want
+    }
+}
+
+priv struct Spoken { text: str, language: str }
+
+priv fn golden_cases() -> Vec<Spoken>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed }
+{
+    let found: Vec<Spoken> = []
+    for name in ["english", "settings", "multilingual", "pace", "sound", "turbo"] {
+        let all = std.json.Value.parse(std.sys.Fs.read_text("tests/golden/cases/${name}.json")?)?
+        for i in 0..all.len() {
+            let .Some(one) = all.at_view(i) else { continue }
+            let .Some(text) = one.get_view("text") else { continue }
+            let .Some(args) = one.get_view("args") else { continue }
+            let options = [(args.at_view(k) ?? continue).as_str() ?? "" for k in 0..args.len()]
+            if options.contains("--whole") { continue }
+            let language = ""
+            for k in 1..options.len() {
+                if options[k - 1] == "--language" { language = options[k].clone() }
+            }
+            found.push(Spoken { text: text.as_str() ?? "", language: move language })
+        }
+    }
+    found
+}
+
+test "a script without marks is cut like a plain text" {
+    provide { std.sys.Host } {
+        let cases = golden_cases()?
+        assert cases.len() > 150
+        for one in cases {
+            let s = script(one.text, one.language)
+            let plain = if one.language.is_empty() {
+                split(one.text, true)
+            } else {
+                witness.speech.text.multilingual.split(one.text, one.language == "en")
+            }
+            assert s.lines == plain && lines(one.text, "") == split(one.text, true)
+            for k in 0..s.quiet.len() {
+                assert s.quiet[k] == if k == 0 { 0 } else { witness.speech.text.pace.GAP }
+            }
+        }
+    }
+}
+
+test "no word is lost in any text" {
+    provide { std.sys.Host } {
+        let texts: Vec<str> = []
+        let listed = std.json.Value.parse(std.sys.Fs.read_text("tests/data/sentences.json")?)?
+        for i in 0..listed.len() {
+            let .Some(one) = listed.at_view(i) else { continue }
+            let .Some(text) = one.at_view(0) else { continue }
+            texts.push(text.as_str() ?? "")
+        }
+        let listed_texts = texts.len()
+        for one in golden_cases()? { texts.push(one.text.clone()) }
+        assert listed_texts > 1000 && texts.len() > listed_texts + 180
+        for i in 0..texts.len() {
+            let t = texts[i]
+            let flowed = split(flowing(t), true, true)
+            assert letters(std.text.join(flowed, "")) == letters(t)
+            for line in flowed { assert width(line) <= LINE_WIDTH }
+            let plain = split(t, true)
+            let short = plain.all { line => width(line) < LINE_WIDTH - 60 }
+            if i < listed_texts && short && flowing(t) == t {
+                assert [letters(line) for line in flowed] == [letters(line) for line in plain]
+            }
+        }
+    }
+}

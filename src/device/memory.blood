@@ -1,0 +1,67 @@
+namespace witness.device.memory
+
+priv const MOST_FILE_BYTES: u64 = 1048576
+pub const OWN: u64 = 314572800
+pub const TOGETHER: u64 = 367001600
+
+pub fn free() -> Option<u64> needs { witness.os.Machine } {
+    let system = available_in_system()
+    let group = own_control_group()
+    loop {
+        if group == "/" { group = "" }
+        if available_in_group("/sys/fs/cgroup${group}") is .Some(bytes) {
+            system = .Some(std.num.min(bytes, system ?? bytes))
+        }
+        if group.is_empty() { return system }
+        group = std.path.parent(group) ?? ""
+    }
+}
+
+priv fn available_in_system() -> Option<u64> needs { witness.os.Machine } {
+    .Some((witness.os.Machine.memory() ?? return .None).available)
+}
+
+priv fn own_control_group() -> str needs { witness.os.Machine } {
+    for line in text("/proc/self/cgroup").lines() {
+        if line.starts_with("0::") { return line[3..line.len()].trim() }
+    }
+    ""
+}
+
+priv fn available_in_group(folder: str) -> Option<u64> needs { witness.os.Machine } {
+    let limit = number_in("${folder}/memory.max")
+    if limit == 0 { return .None }
+    let used = number_in("${folder}/memory.current").saturating_sub(reclaimable(folder))
+    .Some(limit.saturating_sub(used))
+}
+
+priv fn reclaimable(folder: str) -> u64 needs { witness.os.Machine } {
+    let bytes = 0u64
+    for line in text("${folder}/memory.stat").lines() {
+        let fields = line.split(" ")
+        if fields.len() == 2 && (fields[0] == "active_file" || fields[0] == "inactive_file") {
+            bytes = bytes.saturating_add(std.num.parse_u64(fields[1].trim()) ?? 0)
+        }
+    }
+    bytes
+}
+
+priv fn number_in(path: str) -> u64 needs { witness.os.Machine } {
+    std.num.parse_u64(text(path).trim()) ?? 0
+}
+
+priv fn text(path: str) -> str needs { witness.os.Machine } {
+    let content = witness.os.Machine.read(path, MOST_FILE_BYTES)
+    (content ?? std.bytes.Bytes.new()).into_str_lossy()
+}
+
+pub fn needed(words: u64, sound: u64) -> u64 { OWN + std.num.max(words, sound) }
+
+pub fn gigabytes(bytes: u64) -> str {
+    let tenths = (bytes + 50000000) / 100000000
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+pub fn in_windows() -> bool needs { witness.os.Machine } {
+    std.text.lower(text("/proc/sys/kernel/osrelease")).contains("microsoft")
+}

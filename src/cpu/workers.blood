@@ -1,0 +1,223 @@
+namespace witness.cpu
+
+priv const UNITS: u64 = 1u64 << 24
+priv const LAUNCH_NUMBERS: u64 = 1u64 << 16
+priv const MS_BETWEEN_LOOKS: u64 = 100
+
+priv fn turn_of(launch: u64, units: u64) -> u64 { launch * UNITS * UNITS + units * UNITS }
+
+priv fn launch_in(turn: u64) -> u64 { turn / UNITS / UNITS }
+
+priv fn units_in(turn: u64) -> u64 { turn / UNITS % UNITS }
+
+priv fn next_unit(turn: u64) -> u64 { turn % UNITS }
+
+priv fn units_left(turn: u64) -> bool { next_unit(turn) < units_in(turn) }
+
+priv fn Cpu.has_units(c: Cpu) -> bool { units_left(c.turn.value.load(IN_ORDER)) }
+
+priv fn Cpu.has_list_units(c: Cpu, turn: u64) -> bool {
+    units_left(turn) && c.list_number.load(IN_ORDER) == launch_in(turn)
+}
+
+pub fn Cpu.next_launch_number(c: Cpu) -> u64 {
+    (launch_in(c.turn.value.load(IN_ORDER)) + 1) % LAUNCH_NUMBERS
+}
+
+pub fn Cpu.publish_units(c: Cpu, units: u64) -> () needs { Memory, witness.cpu.raw.Raw } {
+    assert units < UNITS
+    c.units_done.value.store(0, IN_ORDER)
+    c.turn.value.store(turn_of(c.next_launch_number(), units), IN_ORDER)
+    c.notify_waiters()
+}
+
+pub fn Cpu.run_units(c: Cpu, units: u64) -> () needs { witness.device.Processor } {
+    let number = c.next_launch_number()
+    c.publish_units(units)
+    if units > 1 { c.wake_sleepers() }
+    if c.list_number.load(IN_ORDER) == number { c.wake_slow_sleepers() }
+    c.claim_units(0)
+    c.wait_for_all(units, number)
+}
+
+pub fn Cpu.busy(c: Cpu) -> bool {
+    c.units_done.value.load(IN_ORDER) < units_in(c.turn.value.load(IN_ORDER))
+}
+
+pub fn Cpu.claim_units(c: Cpu, thread: u64) -> () needs { witness.device.Processor } {
+    let room = c.room(thread)
+    while true {
+        let seen = c.turn.value.load(IN_ORDER)
+        if !units_left(seen) { return }
+        let mine = c.turn.value.fetch_add(1, IN_ORDER)
+        if !units_left(mine) { return }
+        c.run_claimed(thread, mine, room)
+    }
+}
+
+priv fn Cpu.run_claimed(c: Cpu, thread: u64, mine: u64, room: u64) -> ()
+    needs { witness.device.Processor }
+{
+    c.record_claim(thread, mine)
+    let j = job_at(c.launch_at)
+    if j.kernel == WHOLE_LIST {
+        c.joined.work(c, c.launch_at + JOB_BYTES, thread, room, c.slow_threads)
+    } else if j.kernel == WHOLE_LIST_OF_CONVOLUTIONS {
+        c.chains.work(c, c.launch_at + JOB_BYTES, thread, c.threads, room)
+    } else {
+        let before = witness.cpu.kernels.after(j, next_unit(mine))
+        if before > 0 { c.wait_for(before, j, mine, room) }
+        if !c.is_stopped(thread) { witness.cpu.kernels.run(j, next_unit(mine), room) }
+    }
+    let _ = c.units_done.value.fetch_add(1, IN_ORDER)
+    c.notify_waiters()
+    c.record_claim(thread, NEVER)
+}
+
+pub fn Cpu.is_stopped(c: Cpu, thread: u64) -> bool needs { witness.os.Machine } {
+    if thread == 0 && !c.beside_gpu {
+        let now = witness.os.Machine.now_ms()
+        if now >= c.looked_at.load(std.sync.Ordering.Relaxed) + MS_BETWEEN_LOOKS {
+            c.looked_at.store(now, std.sync.Ordering.Relaxed)
+            if witness.os.Machine.asked_to_stop(c.held) != 0 { c.stopped.store(true, IN_ORDER) }
+        }
+    }
+    c.stopped.load(std.sync.Ordering.Relaxed)
+}
+
+pub fn Cpu.worker_count(c: Cpu) -> u64 {
+    if c.beside_gpu {
+        c.threads
+    } else if c.threads > 0 {
+        c.threads + c.slow_threads - 1
+    } else {
+        0
+    }
+}
+
+pub fn Cpu.worker_loop(c: Cpu, worker: u64) -> () needs { witness.device.Processor } {
+    assert worker < c.worker_count()
+    if !c.beside_gpu && worker + 1 >= c.threads {
+        c.slow_worker_loop(worker + 1)
+        return
+    }
+    give_way()
+    if c.beside_gpu { step_back() }
+    let thread = if c.beside_gpu { worker } else { worker + 1 }
+    let w = waiting()
+    while !c.workers_stopped.load(IN_ORDER) {
+        let t = c.turn.value.load(std.sync.Ordering.Acquire)
+        if units_left(t) {
+            c.claim_units(thread)
+            w.looks = 0
+            continue
+        }
+        if c.pause(mut w) && !c.beside_gpu { c.give_core_to(0) }
+        if w.looks < looks_before_sleep() { continue }
+        let _ = c.sleepers.fetch_add(1, IN_ORDER)
+        let t = c.turn.value.load(IN_ORDER)
+        if units_left(t) || c.workers_stopped.load(IN_ORDER) { c.wake_sleepers() }
+        c.wake_up.acquire(1)
+        w.looks = 0
+    }
+}
+
+pub fn Cpu.shared_worker_loop(c: Cpu, other: Cpu, worker: u64) -> ()
+    needs { witness.device.Processor }
+{
+    assert worker < c.worker_count()
+        && other.threads == c.threads
+        && other.slow_threads == c.slow_threads
+    give_way()
+    let thread = worker + 1
+    if thread >= c.threads {
+        c.prefault_files()
+        other.slow_worker_loop(thread)
+        return
+    }
+    let (w, was_mine) = (waiting(), true)
+    while !c.workers_stopped.load(IN_ORDER) {
+        let mine = thread < c.first_lent_thread.load(std.sync.Ordering.Acquire)
+        if mine != was_mine {
+            w = waiting()
+            was_mine = mine
+        }
+        if mine { c.work_or_pause(thread, mut w) } else { other.work_or_pause(thread, mut w) }
+        if w.looks < looks_before_sleep() { continue }
+        let _ = if mine {
+            c.sleepers.fetch_add(1, IN_ORDER)
+        } else {
+            other.sleepers.fetch_add(1, IN_ORDER)
+        }
+        if c.workers_stopped.load(IN_ORDER)
+            || mine != (thread < c.first_lent_thread.load(IN_ORDER))
+            || (if mine { c.has_units() } else { other.has_units() })
+        {
+            if mine { c.wake_sleepers() } else { other.wake_sleepers() }
+        }
+        if mine { c.wake_up.acquire(1) } else { other.wake_up.acquire(1) }
+        w.looks = 0
+    }
+}
+
+priv fn Cpu.work_or_pause(c: Cpu, thread: u64, mut w: Waiting) -> ()
+    needs { witness.device.Processor }
+{
+    let t = c.turn.value.load(std.sync.Ordering.Acquire)
+    if units_left(t) {
+        c.claim_units(thread)
+        w.looks = 0
+        return
+    }
+    if c.pause(mut w) { c.give_core_to(0) }
+}
+
+priv fn Cpu.slow_worker_loop(c: Cpu, thread: u64) -> () needs { witness.device.Processor } {
+    c.prefault_files()
+    let w = waiting()
+    while !c.workers_stopped.load(IN_ORDER) {
+        let t = c.turn.value.load(IN_ORDER)
+        if c.has_list_units(t) {
+            let (_, mine) = c.turn.value.compare_exchange(t, t + 1, IN_ORDER, IN_ORDER)
+            if mine { c.run_claimed(thread, t, c.room(thread)) }
+            w.looks = 0
+            continue
+        }
+        let _ = c.pause(mut w)
+        if w.looks < SLOW_CORE_LOOKS_BEFORE_SLEEP { continue }
+        let _ = c.slow_sleepers.fetch_add(1, IN_ORDER)
+        let t = c.turn.value.load(IN_ORDER)
+        if c.has_list_units(t) || c.workers_stopped.load(IN_ORDER) { c.wake_slow_sleepers() }
+        c.slow_wake_up.acquire(1)
+        w.looks = 0
+    }
+}
+
+pub fn Cpu.lend_threads(c: Cpu, other: Cpu, own: u64) -> () needs { Memory, witness.cpu.raw.Raw } {
+    c.first_lent_thread.store(own, IN_ORDER)
+    c.notify_waiters()
+    other.notify_waiters()
+    c.wake_sleepers()
+    other.wake_sleepers()
+}
+
+pub fn Cpu.thread_count(c: Cpu) -> u64 { c.threads }
+
+pub fn Cpu.wake_slow_sleepers(c: Cpu) -> () {
+    if c.slow_sleepers.load(IN_ORDER) == 0 { return }
+    let n = c.slow_sleepers.swap(0, IN_ORDER)
+    if n > 0 { c.slow_wake_up.release(n) }
+}
+
+pub fn Cpu.wake_sleepers(c: Cpu) -> () {
+    if c.sleepers.load(IN_ORDER) == 0 { return }
+    let n = c.sleepers.swap(0, IN_ORDER)
+    if n > 0 { c.wake_up.release(n) }
+}
+
+pub fn Cpu.stop_workers(c: Cpu) -> () needs { Memory, witness.cpu.raw.Raw } {
+    c.workers_stopped.store(true, IN_ORDER)
+    c.notify_waiters()
+    c.wake_sleepers()
+    c.wake_slow_sleepers()
+}

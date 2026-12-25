@@ -1,0 +1,287 @@
+namespace witness.speech.flow
+
+pub struct Flow {
+    pub way: Solver,
+    priv module: witness.device.Module,
+    priv k: Kernels,
+    priv w: Weights,
+    priv positions: witness.device.DevPtr,
+    priv reach: u64,
+    priv beside: Vec<Flow>,
+    priv away: u64,
+}
+
+pub fn prepare(
+    gpu: witness.device.Device,
+    weights: witness.device.DevPtr,
+    way: Solver = original(),
+) -> Flow
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let beside: Vec<Flow> = []
+    let away = 0u64
+    if !gpu.beside.is_empty() && (way.is_shared() || way.lets_take_in()) {
+        try {
+            if gpu.beside_at(weights) is .Some(seen) {
+                let sample = gpu.alloc(256)?
+                away = (gpu.beside_at(sample) ?? sample).raw.wrapping_sub(sample.raw)
+                let same = way.clone()
+                same.quick = false
+                beside.push(prepare(gpu.beside[0], seen, same)?)
+            }
+        } catch {
+            witness.device.Error { msg, .. } => witness.os.Notices.say(
+                "The processor cannot help with the sound: ${msg}"
+            ),
+        }
+    }
+    let module = gpu.load_kernels("flow")?
+    if way.quick { module = gpu.quick(module) }
+    let w = weights_at(weights, way.mean)
+    Flow {
+        way: way.clone(),
+        module: module,
+        k: kernels(gpu, module, way)?,
+        positions: w.positions,
+        reach: POSITION_TILES,
+        w: move w,
+        beside: move beside,
+        away: away,
+    }
+}
+
+pub fn Flow.far(mut m: Flow, gpu: witness.device.Device, positions: witness.device.DevPtr) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    m.k.attention[3] = gpu.function(m.module, "attention2")?
+    m.k.attention_rel[3] = gpu.function(m.module, "attention_rel2")?
+    if m.k.attention_half is .Some(half) {
+        let kernels = half
+        kernels[3] = gpu.function(m.module, "attention_half2")?
+        m.k.attention_half = .Some(kernels)
+    }
+    m.positions = positions
+    m.reach = FAR_TILES
+}
+
+pub fn Flow.most(m: Flow) -> u64 { m.reach * 16 }
+
+const IN_ONE: u64 = 1024
+
+const IN_PARTS: u64 = 2560
+
+priv fn part(gpu: witness.device.Device, frames: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if frames > IN_PARTS { gpu.sync_card()? }
+}
+
+pub const SHORT_FRAMES: u64 = 1000
+priv const MIDDLE_FRAMES: u64 = 2048
+priv const LAUNCHES_OF_SHORT_STEP: u64 = 32
+pub const LAUNCHES_OF_MIDDLE: u64 = 6
+priv const LAUNCHES_OF_LONG: u64 = 1
+
+priv fn launches_a_buffer(gpu: witness.device.Device, frames: u64, of_short: u64 = 0) -> () {
+    gpu.pace(
+        if frames <= SHORT_FRAMES {
+            of_short
+        } else if frames <= MIDDLE_FRAMES {
+            LAUNCHES_OF_MIDDLE
+        } else {
+            LAUNCHES_OF_LONG
+        },
+    )
+}
+
+@derive(Copy)
+pub struct Mel { pub at: witness.device.DevPtr, pub frames: u64 }
+
+pub fn after(m: Flow, voice: Voice, tokens: u64, offset: u64) -> u64 {
+    witness.speech.text.philox.after_normal(
+        noise(m, voice, tokens, offset), 80 * (voice.mel_frames + frames_of(m, voice, tokens))
+    )
+}
+
+priv fn noise(m: Flow, voice: Voice, tokens: u64, offset: u64) -> u64 {
+    if m.way.mean {
+        witness.speech.text.philox.after_normal(offset, 80 * own(m, voice, tokens))
+    } else {
+        offset
+    }
+}
+
+priv fn own(m: Flow, voice: Voice, tokens: u64) -> u64 {
+    if m.way.pace == 1.0 { 2 * tokens } else { frames_of(m, voice, tokens) }
+}
+
+pub fn frames_of(m: Flow, voice: Voice, tokens: u64) -> u64 {
+    witness.speech.text.pace.frames(encoded(voice, tokens), voice.mel_frames, m.way.pace)
+}
+
+priv fn encoded(voice: Voice, tokens: u64) -> u64 {
+    2 * (voice.token_count + tokens) - voice.mel_frames
+}
+
+pub struct Run {
+    pub mel: Mel,
+    priv s: Estimator,
+    priv voice: Voice,
+    priv mu: witness.device.DevPtr,
+    priv tokens: u64,
+    priv seed: u64,
+    priv offset: u64,
+    priv steps: u64,
+    priv workspace: u64,
+}
+
+pub fn Flow.encoder_bytes(m: Flow) -> u64 { m.w.time1.w.raw - m.w.table.raw }
+
+pub fn run(
+    gpu: witness.device.Device,
+    m: Flow,
+    voice: Voice,
+    tokens: [i32],
+    seed: u64,
+    offset: u64,
+) -> Mel
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let r = begin(gpu, m, voice, tokens, seed, offset)?
+    let last = witness.os.Machine.now_ms()
+    for i in 0..r.steps() {
+        step(gpu, m, r, i)?
+        let said = word(gpu.kind, i + 1, r.steps(), last)
+        if said != last { gpu.heard() }
+        last = said
+    }
+    end(gpu, m, r)?
+}
+
+pub fn word(kind: witness.device.Kind, done: u64, of: u64, last: u64) -> u64
+    needs { witness.os.Notices, witness.os.Machine }
+{
+    let now = witness.os.Machine.now_ms()
+    if kind != .Cpu || done == of || now - last < 5000 { return last }
+    witness.os.Notices.say("Step ${done} of ${of} is done")
+    now
+}
+
+pub fn begin(
+    gpu: witness.device.Device,
+    m: Flow,
+    voice: Voice,
+    tokens: [i32],
+    seed: u64,
+    offset: u64,
+    apart: bool = false,
+) -> Run
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let count = voice.token_count + tokens.len()
+    if count > m.most() || tokens.is_empty() {
+        fail witness.device.Error {
+            op: "flow",
+            code: 1,
+            msg: "${tokens.len()} speech tokens after ${voice.token_count} of the voice, the limit is ${m.most()} together",
+        }
+    }
+    let spoken = frames_of(m, voice, tokens.len())
+    let frames = voice.mel_frames + spoken
+    let mel = Mel { at: gpu.alloc(320 * spoken)?, frames: spoken }
+    let mark = gpu.mark()
+    let sent = sent_of(gpu, m, voice, tokens)
+    let ids = gpu.alloc(sent.len() * 4)?
+    gpu.upload_i32(ids, sent.view_of())?
+
+    let mu = buffer(gpu, tiles_of(std.num.max(frames, 2 * count)), 80)?
+    let inner = gpu.mark()
+    encode(gpu, m, mu, voice, ids, count)?
+    gpu.checkpoint()?
+    gpu.reset(inner)
+    if m.way.pace != 1.0 {
+        let old = encoded(voice, tokens.len())
+        if gpu.stretches() {
+            let made = buffer(gpu, tiles_of(voice.mel_frames + old), 80)?
+            gpu.copy_within(made, mu, tiles_of(voice.mel_frames + old) * 10240)?
+            stretch_there(
+                gpu, m, made, mu, ids.add(tokens.len() * 4), voice.mel_frames, old, spoken
+            )?
+            gpu.reset(inner)
+        } else {
+            stretch(gpu, mu, mu, voice.mel_frames, old, spoken)?
+        }
+    }
+    let s = memory(gpu, m, frames - 32 * voice.kept.tiles, voice.kept, apart)?
+    s.recorded = voice.mel_frames - 32 * voice.kept.tiles
+    Run {
+        mel: mel,
+        s: s,
+        voice: voice,
+        mu: mu,
+        tokens: tokens.len(),
+        seed: seed,
+        offset: offset,
+        steps: m.way.steps(),
+        workspace: mark,
+    }
+}
+
+pub fn Run.steps(r: Run) -> u64 { r.steps }
+
+pub fn step(gpu: witness.device.Device, m: Flow, r: Run, i: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    launches_a_buffer(gpu, 32 * r.s.kept_tiles + r.s.frames, LAUNCHES_OF_SHORT_STEP)
+    defer { gpu.pace(0) }
+    if i == 0 {
+        noise_and_times(gpu, m, r.s, r.voice, r.mu, r.tokens, r.seed, r.offset)?
+    } else if r.s.frames > IN_ONE {
+        gpu.sync_card()?
+    }
+    if r.voice.run is .Some(a) {
+        if i == 0 { a.begin(gpu, m, r.voice)? }
+        solver_step(gpu, m, a.s, i)?
+    }
+    solver_step(gpu, m, r.s, i)?
+    gpu.checkpoint()?
+}
+
+pub fn end(gpu: witness.device.Device, m: Flow, r: Run) -> Mel
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    give(gpu, m, r.mel, r.s.x, r.voice.mel_frames - 32 * r.s.kept_tiles, r.s.frames)?
+    gpu.reset(r.workspace)
+    r.mel
+}
+
+priv fn give(
+    gpu: witness.device.Device,
+    m: Flow,
+    mel: Mel,
+    x: witness.device.DevPtr,
+    first: u64,
+    frames: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(24)
+    a.ptr(mel.at)
+    a.ptr(x)
+    a.int(first)
+    a.int(frames)
+    gpu.launch(
+        m.k.mel_out,
+        witness.device.Dim3.d2(((mel.frames + 255) / 256).to_u32(), 80),
+        witness.device.Dim3.d1(256),
+        a.bytes(),
+    )?
+}

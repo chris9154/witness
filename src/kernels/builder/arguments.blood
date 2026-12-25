@@ -1,0 +1,105 @@
+namespace witness.kernels
+
+priv const BUILTIN_NUM_WORKGROUPS: u32 = 24
+priv const BUILTIN_WORKGROUP_ID: u32 = 26
+priv const BUILTIN_LOCAL_INVOCATION_INDEX: u32 = 29
+
+priv fn Kernel.take_args(mut k: Kernel, t: Type, count: u32) -> u32 {
+    let size = t.bytes()
+    let at = (k.argument_bytes + size - 1) / size * size
+    k.argument_bytes = at + size * count
+    at
+}
+
+priv fn Kernel.next_arg(mut k: Kernel, t: Type) -> V {
+    let at = k.take_args(t, 1)
+    k.read_at(k.argument_address, k.u(at).ids[0], t, true)
+}
+
+pub fn Kernel.arg_row(mut k: Kernel, t: Type, count: u32) -> (Ptr, i32) {
+    let first = k.take_args(t, count) / t.bytes()
+    let all = Ptr { shared: false, id: k.argument_address, from: 0, t: t, own: t, fixed: true }
+    (all, first.cast_signed())
+}
+
+pub fn Kernel.arg(mut k: Kernel, t: Type) -> Ptr {
+    let v = k.next_arg(U64)
+    if k.argument_bytes > 512 {
+        k.bad("more than 512 bytes of arguments")
+    } else {
+        k.address_mask = k.address_mask | 1u64 << (k.argument_bytes / 8 - 1)
+    }
+    Ptr { shared: false, id: v.ids[0], from: 0, t: t, own: t }
+}
+
+pub fn Kernel.table(mut k: Kernel, t: Type) -> Ptr {
+    let p = k.arg(t)
+    k.only_read(p)
+}
+
+pub fn Kernel.only_read(mut k: Kernel, p: Ptr) -> Ptr {
+    if p.shared { k.bad("only_read of shared memory") }
+    Ptr { fixed: true, ..p }
+}
+
+pub fn Kernel.seen_by_all(mut k: Kernel, p: Ptr) -> Ptr {
+    if p.shared || p.fixed {
+        k.bad(
+            "seen_by_all of ${if p.shared { "shared memory, which `wait` orders" } else { "a table, which nobody writes" }}",
+        )
+    }
+    Ptr { coherent: true, ..p }
+}
+
+pub fn Kernel.arg_i32(mut k: Kernel) -> V { k.next_arg(I32) }
+
+pub fn Kernel.arg_u32(mut k: Kernel) -> V { k.next_arg(U32) }
+
+pub fn Kernel.arg_f32(mut k: Kernel) -> V { k.next_arg(F32) }
+
+pub fn Kernel.arg_u64(mut k: Kernel) -> V { k.next_arg(U64) }
+
+pub fn Kernel.known(mut k: Kernel, t: Type, from: u32) -> Ptr {
+    k.reads_tables = true
+    let p = Ptr { shared: false, id: k.table_address, from: 0, t: t, own: t, fixed: true }
+    k.skip_bytes(p, from.to_u64())
+}
+
+fn Kernel.builtin(mut k: Kernel, number: u32, t: Type) -> u32 {
+    let name = "has ${number}"
+    let new = !k.once.contains("global ${name}")
+    let of = k.type_id(t)
+    let i = k.global(name, STORAGE_CLASS_INPUT, of)
+    if new { put_op(mut k.words.marks, OP_DECORATE, [i, DECORATION_BUILTIN, number]) }
+    i
+}
+
+priv fn Kernel.builtin_axis(mut k: Kernel, number: u32, axis: u32) -> V {
+    let all = k.builtin(number, U32.by(3))
+    let v = k.emit(U32.by(3), OP_LOAD, [all])
+    k.same_bits(I32, scalar(k.emit(U32, OP_COMPOSITE_EXTRACT, [v, axis]), U32))
+}
+
+pub fn Kernel.me(mut k: Kernel) -> V {
+    let i = k.builtin(BUILTIN_LOCAL_INVOCATION_INDEX, U32)
+    k.same_bits(I32, scalar(k.emit(U32, OP_LOAD, [i]), U32))
+}
+
+pub fn Kernel.lane(mut k: Kernel) -> V { k.and(k.me(), k.i(31)) }
+
+pub fn Kernel.team(mut k: Kernel) -> V {
+    let t = k.shr(k.me(), k.i(5))
+    if !k.can.subgroups_of_32 { return t }
+    k.need_capability(CAP_GROUP_NON_UNIFORM)
+    k.need_capability(CAP_GROUP_NON_UNIFORM_BALLOT)
+    let near = k.u(SCOPE_SUBGROUP).ids[0]
+    scalar(k.emit(I32, OP_GROUP_NON_UNIFORM_BROADCAST_FIRST, [near, t.ids[0]]), I32)
+}
+
+pub fn Kernel.group_x(mut k: Kernel) -> V { k.builtin_axis(BUILTIN_WORKGROUP_ID, 0) }
+
+pub fn Kernel.group_y(mut k: Kernel) -> V { k.builtin_axis(BUILTIN_WORKGROUP_ID, 1) }
+
+pub fn Kernel.group_z(mut k: Kernel) -> V { k.builtin_axis(BUILTIN_WORKGROUP_ID, 2) }
+
+pub fn Kernel.groups_x(mut k: Kernel) -> V { k.builtin_axis(BUILTIN_NUM_WORKGROUPS, 0) }

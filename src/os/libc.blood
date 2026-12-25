@@ -1,0 +1,165 @@
+namespace witness.os
+
+pub shareable extern service Libc {
+    fn getenv(name: std.ffi.CStr) -> u64 = "getenv"
+    fn strlen(text: u64) -> std.ffi.CSize = "strlen"
+    fn copy_in(@ptr mut to: [u8], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+    fn exit(code: i32) = "exit"
+    fn exit_now(code: i32) = "_exit"
+
+    @target(os: "linux", os: "macos")
+    fn posix_write(fd: i32, @ptr text: [u8], bytes: std.ffi.CSize) -> i64 = "write"
+    @target(os: "linux", os: "macos")
+    fn posix_readlink(
+        path: std.ffi.CStr,
+        @ptr mut to: [u8],
+        bytes: std.ffi.CSize,
+    ) -> i64 = "readlink"
+    @target(os: "linux", os: "macos") fn posix_getuid() -> u32 = "getuid"
+    @target(os: "linux", os: "macos")
+    fn posix_open(
+        path: std.ffi.CStr,
+        flags: i32,
+        ...mode: u32,
+    ) -> i32 fails { std.os.Errno } = "open"
+    @target(os: "linux", os: "macos") fn posix_close(fd: i32) -> i32 = "close"
+    @target(os: "linux", os: "macos")
+    fn posix_mmap(
+        address: u64,
+        bytes: std.ffi.CSize,
+        protection: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> u64 = "mmap"
+    @target(os: "linux", os: "macos")
+    fn posix_munmap(address: u64, bytes: std.ffi.CSize) -> i32 = "munmap"
+    @target(os: "linux", os: "macos")
+    fn posix_sigmask(how: i32, @ptr set: [u64], @ptr mut old: [u64]) -> i32 = "pthread_sigmask"
+    @target(os: "linux", os: "macos") fn posix_sigpending(@ptr mut set: [u64]) -> i32 = "sigpending"
+    @target(os: "linux", os: "macos")
+    fn posix_sigaction(signal: i32, action: u64, @ptr mut old: [u64]) -> i32 = "sigaction"
+
+    @target(os: "windows") fn win_write(fd: i32, @ptr text: [u8], bytes: u32) -> i32 = "_write"
+    @target(os: "windows") fn get_last_error() -> u32 = "GetLastError"
+    @target(os: "windows")
+    fn create_file(
+        @ptr path: [u16],
+        access: u32,
+        share: u32,
+        security: u64,
+        creation: u32,
+        attributes: u32,
+        template: u64,
+    ) -> u64 = "CreateFileW"
+    @target(os: "windows") fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    @target(os: "windows")
+    fn virtual_alloc(address: u64, bytes: u64, kind: u32, protection: u32) -> u64 = "VirtualAlloc"
+    @target(os: "windows")
+    fn virtual_free(address: u64, bytes: u64, kind: u32) -> i32 = "VirtualFree"
+    @target(os: "windows")
+    fn global_memory_status(@ptr mut status: [u64]) -> i32 = "GlobalMemoryStatusEx"
+    @target(os: "windows") fn set_event(event: u64) -> i32 = "SetEvent"
+    @target(os: "windows")
+    fn create_event(
+        security: u64,
+        manual_reset: i32,
+        initially_set: i32,
+        @ptr name: [u16],
+    ) -> u64 = "CreateEventW"
+    @target(os: "windows")
+    fn wait_for_single_object(event: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    @target(os: "windows")
+    fn set_console_handler(
+        handler: std.ffi.CFn<fn(u32) -> i32>,
+        add: i32,
+    ) -> i32 = "SetConsoleCtrlHandler"
+    @target(os: "windows") @c_symbol("witness_console")
+    fn console_handler() -> std.ffi.CFn<fn(u32) -> i32>
+}
+
+pub fn Libc.write(fd: i32, text: [u8], bytes: std.ffi.CSize) -> i64 needs { Libc } {
+    if std.os.target() is .Windows {
+        Libc.win_write(fd, text, bytes.to_u64().to_u32()).to_i64()
+    } else {
+        Libc.posix_write(fd, text, bytes)
+    }
+}
+
+pub fn Libc.getuid() -> u32 needs { Libc } {
+    if std.os.target() is .Windows { 0 } else { Libc.posix_getuid() }
+}
+
+pub fn Libc.open(path: std.ffi.CStr, flags: i32, mode: u32) -> i32
+    needs { Libc }
+    fails { std.os.Errno }
+{
+    if std.os.target() is .Windows {
+        let name = witness.os.wide(path)
+        let fd = witness.os.descriptor(Libc.create_file(
+            name.view_of(),
+            witness.os.access_rights(flags),
+            witness.os.SHARE_EVERYTHING,
+            0,
+            witness.os.creation(flags),
+            witness.os.FILE_ATTRIBUTE_NORMAL,
+            0,
+        ))
+        if fd < 0 {
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(Libc.get_last_error()) }
+        }
+        fd
+    } else {
+        Libc.posix_open(path, flags, mode)?
+    }
+}
+
+pub fn Libc.close(fd: i32) -> i32 needs { Libc } {
+    if std.os.target() is .Windows {
+        Libc.close_handle(witness.os.handle(fd)) - 1
+    } else {
+        Libc.posix_close(fd)
+    }
+}
+
+priv const MOST_TEXT_BYTES: u64 = 4096
+
+pub fn Libc.sigmask(how: i32, set: [u64], mut old: [u64]) -> i32 needs { Libc } {
+    if std.os.target() is .Windows { -1 } else { Libc.posix_sigmask(how, set, mut old) }
+}
+
+pub fn Libc.sigpending(mut set: [u64]) -> i32 needs { Libc } {
+    if std.os.target() is .Windows { -1 } else { Libc.posix_sigpending(mut set) }
+}
+
+pub fn Libc.sigaction(signal: i32, action: u64, mut old: [u64]) -> i32 needs { Libc } {
+    if std.os.target() is .Windows { -1 } else { Libc.posix_sigaction(signal, action, mut old) }
+}
+
+pub fn text_at(address: u64) -> str needs { Libc } {
+    if address == 0 { return "" }
+    let bytes = std.num.min(Libc.strlen(address).to_u64(), MOST_TEXT_BYTES)
+    let text = std.bytes.Bytes.zeroed(bytes)
+    if bytes > 0 { let _ = Libc.copy_in(mut text.slice_mut(0, bytes), address, size(bytes)) }
+    text.into_str_lossy()
+}
+
+priv fn size(bytes: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(bytes) }
+
+priv fn c_text(text: str) -> std.ffi.CStr needs { std.mem.Arena } {
+    try { std.ffi.CStr.from_str(text)? } catch { std.Malformed { .. } => c"" }
+}
+
+priv const MOST_PATH_BYTES: u64 = 4096
+
+pub fn Libc.readlink(path: str) -> Option<str> needs { Libc } {
+    if std.os.target() is .Windows {
+        .None
+    } else {
+        let target: [u8; 4096] = [0; 4096]
+        let count = provide { std.mem.Arena } {
+            Libc.posix_readlink(c_text(path), mut target, size(MOST_PATH_BYTES))
+        }
+        if count <= 0 { .None } else { .Some(std.text.from_utf8_lossy(target[0..count.to_u64()])) }
+    }
+}

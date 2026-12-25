@@ -1,0 +1,70 @@
+namespace witness.cli
+
+struct Given { pub name: str, pub value: str }
+
+struct WrongSetting { pub why: str }
+
+fn turbo_settings(given: Vec<Given>) -> witness.speech.turbo.t3.Settings fails { WrongSetting } {
+    let s = witness.speech.turbo.t3.Settings {}
+    for g in given {
+        if g.name == "--top-k" {
+            s.top_k = try { std.num.parse_i64(g.value)? } catch {
+                std.Malformed { .. } => fail WrongSetting {
+                    why: "--top-k needs a whole number, not ${g.value}",
+                },
+                std.Overflow { .. } => fail WrongSetting {
+                    why: "--top-k ${g.value} is out of range",
+                },
+            }
+            continue
+        }
+        let x = try {
+            std.num.parse_f64(g.value)?
+        } catch {
+            std.Malformed { .. } => fail WrongSetting {
+                why: "${g.name} needs a number, not ${g.value}",
+            },
+        }
+        if x.is_nan() { fail WrongSetting { why: "${g.name} needs a number, not ${g.value}" } }
+        match g.name {
+            "--temperature" => {
+                if x > 0.0 && !divides(x) {
+                    fail WrongSetting {
+                        why: "--temperature ${g.value} is out of range, usually it is from 0.05 to 5",
+                    }
+                }
+                s.temperature = x
+            },
+            "--top-p" => {
+                if x < 0.0 { fail WrongSetting { why: "--top-p has to be from 0 to 1 (off)" } }
+                s.top_p = x
+            },
+            "--repetition-penalty" => {
+                if !(x > 0.0 && divides(x)) {
+                    fail WrongSetting {
+                        why: "--repetition-penalty has to be above 0, usually from 1 (none) to 2",
+                    }
+                }
+                s.repetition_penalty = x
+            },
+            _ => (),
+        }
+    }
+    s
+}
+
+fn turbo_warning(model: str, given: Vec<Given>) -> str {
+    let ignored = false
+    for g in given {
+        let x = try { std.num.parse_f64(g.value)? } catch { std.Malformed { .. } => 0.0 }
+        ignored = ignored || x > 0.0 && match g.name {
+            "--min-p" | "--cfg-weight" | "--exaggeration" => true,
+            _ => false,
+        }
+    }
+    if ignored {
+        "CFG, min_p and exaggeration are not supported by the ${if model == "nano" { "Nano" } else { "Turbo" }} version and will be ignored."
+    } else {
+        ""
+    }
+}

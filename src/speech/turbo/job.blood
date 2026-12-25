@@ -1,0 +1,237 @@
+namespace witness.speech.turbo.t3
+
+pub const MAX_PROMPT: u64 = 375
+priv const UNEVEN_PROMPT: u64 = 350
+priv const PASS: u64 = 4096
+
+@derive(Copy)
+struct Plan {
+    prompt: u64,
+    text: u64,
+    rows: u64,
+    small: bool = false,
+    checked: bool = false,
+    cut: bool = false,
+}
+
+@derive(Copy)
+struct Job {
+    size: Size,
+    prefix: u64,
+    shared: u64,
+    voice_cap: u64,
+    capacity: u64,
+    rows: u64,
+    places: u64,
+    most_tokens: u64,
+    voice_kv: witness.device.DevPtr,
+    kv: witness.device.DevPtr,
+    step_x: witness.device.DevPtr,
+    step_xb: witness.device.DevPtr,
+    step_q: witness.device.DevPtr,
+    step_a: witness.device.DevPtr,
+    step_h: witness.device.DevPtr,
+    step_where: witness.device.DevPtr,
+    step_list: witness.device.DevPtr,
+    z: witness.device.DevPtr,
+    seen: witness.device.DevPtr,
+    tokens: witness.device.DevPtr,
+    state: witness.device.DevPtr,
+    live: witness.device.DevPtr,
+    prefill_live: witness.device.DevPtr,
+    seats: witness.device.DevPtr,
+    x: witness.device.DevPtr,
+    normed: witness.device.DevPtr,
+    q: witness.device.DevPtr,
+    a: witness.device.DevPtr,
+    h: witness.device.DevPtr,
+    ids: witness.device.DevPtr,
+    row_and_position: witness.device.DevPtr,
+    list: witness.device.DevPtr,
+    given_rows: witness.device.DevPtr,
+    speaker: witness.device.DevPtr,
+    most_kept: u64,
+    past: witness.device.DevPtr,
+    desks: witness.device.DevPtr,
+    who: witness.device.DevPtr,
+    most_checked: u64,
+    check_logits: witness.device.DevPtr,
+    check_live: witness.device.DevPtr,
+    check_rows: witness.device.DevPtr,
+    check_steps: witness.device.DevPtr,
+    check_tokens: witness.device.DevPtr,
+    cut: witness.device.DevPtr,
+    bytes: u64,
+}
+
+priv fn length(prefix: u64, text: u64) -> u64 { prefix + text + MAX_TOKENS }
+
+fn place(
+    base: witness.device.DevPtr,
+    size: Size,
+    plan: Plan,
+    voice: Option<witness.device.DevPtr> = .None,
+) -> Job {
+    let prefix = plan.prompt + 1
+    let shared = prefix / 32
+    let voice_cap = witness.device.round_up(prefix, 32)
+    let capacity = witness.device.round_up(
+        (if plan.small && !plan.checked {
+            prefix + plan.text + 1
+        } else {
+            length(prefix, plan.text)
+        })
+            - shared * 32,
+        32,
+    )
+    let most_kept = if plan.small {
+        witness.device.round_up(length(prefix, plan.text), 32)
+    } else {
+        0
+    }
+    let places = witness.device.round_up(plan.rows, 16)
+    let one_line = witness.device.round_up(plan.text + 1, 16)
+    let most_looks = if plan.checked {
+        witness.device.round_up(
+            plan.rows * (if plan.cut { GUESS } else { witness.cpu.turbo.MOST_TOKENS_AHEAD } + 1),
+            16,
+        )
+    } else {
+        0
+    }
+    let most = std.num.max(
+        witness.device.round_up(prefix, 16)
+            + std.num.max(one_line, std.num.min(plan.rows * one_line, PASS)),
+        most_looks,
+    )
+    let row = size.dim * 4
+    let s = witness.device.Space.at(base)
+    Job {
+        size: size,
+        prefix: prefix,
+        shared: shared,
+        voice_cap: voice_cap,
+        capacity: capacity,
+        rows: plan.rows,
+        places: places,
+        most_tokens: most,
+        voice_kv: match voice {
+            .Some(at) => at,
+            .None => s.take(past_bytes(size, plan.prompt)),
+        },
+        kv: s.take(size.layers * plan.rows * size.heads() * capacity * 512),
+        step_x: s.take(places * row),
+        step_xb: s.take(places * row),
+        step_q: s.take(places * row),
+        step_a: s.take(places * row),
+        step_h: s.take(places * row * 4),
+        step_where: s.take(places * 8),
+        step_list: s.take(places / 4),
+        z: s.take(places * LOGITS * 4),
+        seen: s.take(places * LOGITS * 4),
+        tokens: s.take(places * 4096),
+        state: s.take(places * 16),
+        live: s.take(8),
+        prefill_live: s.take(8),
+        seats: s.take(places * 24),
+        x: s.take(most * row),
+        normed: s.take(most * row),
+        q: s.take(most * row),
+        a: s.take(most * row),
+        h: s.take(most * row * 4),
+        ids: s.take(most * 4),
+        row_and_position: s.take(most * 8),
+        list: s.take((most / 16 + plan.rows) * 4),
+        given_rows: s.take((most + 1) * row),
+        speaker: s.take(1024),
+        most_kept: most_kept,
+        past: s.take(
+            plan.rows * size.layers * size.heads() * most_kept * witness.cpu.turbo.POSITION_BYTES
+        ),
+        desks: s.take(if plan.small { 8 * witness.cpu.turbo.DESK_BYTES } else { 0 }),
+        who: s.take(plan.rows * 12),
+        most_checked: most_looks,
+        check_logits: s.take(most_looks * LOGITS * 4),
+        check_live: s.take(if plan.checked { 8 } else { 0 }),
+        check_rows: s.take(if plan.checked { places * 16 } else { 0 }),
+        check_steps: s.take(if plan.cut { most_looks * 4 } else { 0 }),
+        check_tokens: s.take(if plan.cut { most_looks * 4 } else { 0 }),
+        cut: s.take(if plan.cut { size.cut_all() } else { 0 }),
+        bytes: s.used,
+    }
+}
+
+fn new_job(
+    gpu: witness.device.Device,
+    size: Size,
+    plan: Plan,
+    voice: Option<witness.device.DevPtr>,
+) -> Job
+    fails { witness.device.Error }
+{
+    let bytes = place(witness.device.DevPtr.null(), size, plan, voice).bytes
+    place(gpu.alloc(bytes)?, size, plan, voice)
+}
+
+pub fn past_bytes(size: Size, prompt: u64) -> u64 {
+    size.layers * size.heads() * witness.device.round_up(prompt + 1, 32) * 512
+}
+
+pub fn workspace(
+    size: Size,
+    text: u64,
+    rows: u64,
+    few: bool = false,
+    checked: bool = false,
+    cut: bool = false,
+    has_voice: bool = false,
+) -> u64 {
+    let null = witness.device.DevPtr.null()
+    let voice: Option<witness.device.DevPtr> = if has_voice { .Some(null) } else { .None }
+    let bytes: u64 = 0
+    for prompt in [MAX_PROMPT, UNEVEN_PROMPT] {
+        let plan = Plan {
+            prompt: prompt,
+            text: text,
+            rows: rows,
+            small: few,
+            checked: checked,
+            cut: cut,
+        }
+        bytes = std.num.max(bytes, place(null, size, plan, voice).bytes)
+    }
+    bytes
+}
+
+fn Job.layer_voice(j: Job, i: u64) -> witness.device.DevPtr {
+    j.voice_kv.add(i * j.size.heads() * j.voice_cap * 512)
+}
+
+fn Job.layer_kv(j: Job, i: u64) -> witness.device.DevPtr {
+    j.kv.add(i * j.rows * j.size.heads() * j.capacity * 512)
+}
+
+fn Job.voice_to_lines(j: Job, gpu: witness.device.Device) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if j.prefix % 32 == 0 { return () }
+    for l in 0..j.size.layers {
+        for r in 0..j.rows {
+            for h in 0..j.size.heads() {
+                for half in 0..2 {
+                    let from = j.layer_voice(l).add(
+                        h * j.voice_cap * 512 + half * j.voice_cap * 256 + j.shared * 8192
+                    )
+                    gpu.upload_raw(
+                        j.layer_kv(l).add(
+                            (r * j.size.heads() + h) * j.capacity * 512 + half * j.capacity * 256
+                        ),
+                        from.raw,
+                        8192,
+                    )?
+                }
+            }
+        }
+    }
+}

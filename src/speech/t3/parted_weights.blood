@@ -1,0 +1,104 @@
+namespace witness.speech.t3
+
+priv const PARTS: [str; 3] = ["draft", "more", "rest"]
+
+fn joined_parts(p: witness.pack.Pack, half: bool) -> Vec<str> {
+    if half { ["draft"] } else { [part.clone() for part in PARTS if p.has("t3.${part}.0")] }
+}
+
+pub fn joined_count(p: witness.pack.Pack) -> u64 { 1 + (LAYERS + 1) * joined_parts(p, false).len() }
+
+priv fn joined_room(half: bool) -> u64 {
+    if half { HALF } else { ROOM }
+}
+
+priv fn joined_place(i: u64, half: bool) -> u64 { (i + 1) * joined_room(half) }
+
+pub fn joined_layers_bytes(half: bool) -> u64 { (LAYERS + 1) * joined_room(half) }
+
+pub fn joined_on_card(p: witness.pack.Pack, half: bool = false) -> u64
+    fails { witness.pack.PackError }
+{
+    for i in 0..LAYERS + 1 {
+        if joined_waiting(p, i, half)? > joined_room(half) {
+            fail witness.pack.PackError {
+                path: p.path.clone(),
+                msg: "the parts of layer ${i} are larger than the layer",
+            }
+        }
+    }
+    joined_place(LAYERS, half)
+        + joined_waiting(p, LAYERS, half)?
+        + p.tensors[p.find("t3.draft.0")?].offset
+}
+
+priv fn joined_waiting(p: witness.pack.Pack, i: u64, half: bool) -> u64
+    fails { witness.pack.PackError }
+{
+    let bytes: u64 = 0
+    for part in joined_parts(p, half) {
+        let part = p.tensors[p.find("t3.${part}.${i}")?].bytes
+        bytes = bytes + witness.device.round_up(part, 4096)
+    }
+    bytes
+}
+
+pub fn tables_half(p: witness.pack.Pack) -> u64 {
+    for t in p.tensors {
+        if t.name == "t3.draft.0" { return t.offset / 2 }
+    }
+    0
+}
+
+pub fn place_joined(gpu: witness.device.Device, p: witness.pack.Pack, half: bool = false) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let cut = p.tensors[p.find("t3.draft.0")?].offset
+    let layers = gpu.alloc(joined_on_card(p, half)? - cut)?
+    p.place_until(gpu, cut)?
+    for i in 0..LAYERS + 1 {
+        let at = layers.add(joined_place(i, half))
+        for part in joined_parts(p, half) {
+            p.put_at("t3.${part}.${i}", at)?
+            at = at.add(witness.device.round_up(p.tensors[p.find("t3.${part}.${i}")?].bytes, 4096))
+        }
+    }
+}
+
+pub fn joined_spans(p: witness.pack.Pack) -> Vec<witness.pack.ahead.Span>
+    fails { witness.pack.PackError }
+{
+    let out: Vec<witness.pack.ahead.Span> = [witness.pack.ahead.Span {
+        path: p.path.clone(),
+        to: p.tensors[p.find("t3.draft.0")?].offset,
+    }]
+    for i in 0..LAYERS + 1 {
+        for part in joined_parts(p, false) {
+            let t = p.tensors[p.find("t3.${part}.${i}")?]
+            out.push(witness.pack.ahead.Span {
+                path: p.path.clone(),
+                from: t.offset,
+                to: t.offset + t.bytes,
+            })
+        }
+    }
+    out
+}
+
+pub fn queue_joined(
+    p: witness.pack.Pack,
+    mut to: Vec<witness.device.feed.Piece>,
+    half: bool = false,
+) -> ()
+    fails { witness.pack.PackError }
+{
+    p.queue_until(mut to, 0, p.tensors[p.find("t3.draft.0")?].offset)
+    let number = if half { 0 } else { 1 }
+    for i in 0..LAYERS + 1 {
+        for part in joined_parts(p, half) {
+            p.queue_tensor(mut to, number, "t3.${part}.${i}")?
+            if !half { number = number + 1 }
+        }
+    }
+}

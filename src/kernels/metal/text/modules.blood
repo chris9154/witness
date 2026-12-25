@@ -1,0 +1,82 @@
+namespace witness.kernels
+
+pub fn metal_names(module: str) -> Vec<str> {
+    match module {
+        "flow" => [
+            "attention16", "attention8", "attention4", "attention_rel16", "attention_rel8",
+            "attention_rel4", "blend", "conv1_res", "conv3", "conv3_res", "copy_tile", "embed",
+            "estimator_input", "halves", "linear_act", "linear_gelu", "linear_res", "lookahead",
+            "mean_input", "mean_start", "mean_step", "mean_times", "mel_out", "norm256",
+            "norm256_mish", "norm256_mish_add", "norm512", "norm512_scale", "normalize192",
+            "part_input", "project_step", "qkv", "qkv_bias", "recall", "stretch", "time_table",
+            "upsample",
+        ].to_vec(),
+        "vocoder" => [
+            "voc_conv_11_1", "voc_conv_11_3", "voc_conv_11_5", "voc_conv_1_1", "voc_conv_3_1",
+            "voc_conv_3_3", "voc_conv_3_5", "voc_conv_7_1", "voc_conv_7_3", "voc_conv_7_5",
+            "voc_cumsum", "voc_down", "voc_f0", "voc_frames", "voc_join", "voc_mel", "voc_overlap",
+            "voc_source", "voc_stft", "voc_up",
+        ].to_vec(),
+        "t3" | "t3f32" => [
+            "attend", "begin", "cond_attention", "cond_embed", "cond_linear", "cond_norm",
+            "cond_small", "contract", "expand", "head", "pre_attention", "pre_down", "pre_embed",
+            "pre_gate_up", "pre_head", "pre_norm", "pre_out", "pre_qkv", "project", "rank",
+            "sample",
+        ].to_vec(),
+        "draft" => {
+            let names = metal_names("t3")
+            for name in [
+                "check_attention", "check_contract", "check_embed", "check_expand", "check_logits",
+                "check_norm", "check_project", "check_qkv", "check_sample", "draft_attend",
+                "draft_contract", "draft_expand", "draft_head", "draft_pre_head", "draft_project",
+                "draft_resume", "draft_sample", "halve", "restore", "restore_half",
+            ] {
+                names.push(name.clone())
+            }
+            names
+        },
+        "t3_batch" | "t3_batchf32" => [
+            "batch_attention", "batch_begin", "batch_contract", "batch_contract16",
+            "batch_contract8", "batch_copy", "batch_draft_sample", "batch_embed", "batch_expand",
+            "batch_expand16", "batch_expand8", "batch_head", "batch_head16", "batch_head8",
+            "batch_norm", "batch_pre_attention", "batch_pre_embed", "batch_pre_head",
+            "batch_pre_qkv", "batch_project", "batch_project16", "batch_project8", "batch_qkv",
+            "batch_qkv16", "batch_qkv8", "batch_rope", "batch_sample",
+        ].to_vec(),
+        "proof" => proof_names(),
+        "smoke" => ["smoke_chain"].to_vec(),
+        "turbo" | "nano" => [
+            "attention16", "attention8", "attention_long", "attention_step", "cut", "down",
+            "down_step", "draft_attend", "draft_down", "draft_head", "draft_out", "draft_sample",
+            "draft_up", "embed", "head", "look", "norm", "out", "out_step", "qkv", "sample", "seat",
+            "settle", "speaker", "up", "up_step",
+        ].to_vec(),
+        _ => Vec.new<str>(),
+    }
+}
+
+pub fn metal_sized(module: str, name: str) -> bool { module == "vocoder" && name == "voc_cumsum" }
+
+pub fn metal_module(module: str) -> MetalText {
+    let names = metal_names(module)
+    if names.is_empty() {
+        return MetalText { text: "", wrong: "there is no module ${module} for Metal" }
+    }
+    let text = metal_head()
+    for name in names {
+        for threads in if metal_sized(module, name) {
+            [16u32, 32, 64, 128, 256, 512].to_vec()
+        } else {
+            [0u32].to_vec()
+        } {
+            let .Some(p) = kernel(module, name, Can.apple(), threads) else {
+                return MetalText { text: "", wrong: "the builder has no ${module}.${name}" }
+            }
+            if threads > 0 { p.name = "${name}_${threads}" }
+            let one = metal_text(p)
+            if !one.wrong.is_empty() { return one }
+            text.push(one.text)
+        }
+    }
+    MetalText { text: move text, wrong: "" }
+}

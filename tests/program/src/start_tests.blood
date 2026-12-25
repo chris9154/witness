@@ -1,0 +1,266 @@
+namespace program_tests.start
+
+test "start: weights arrive whole and everything is given back" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.load("loading", [])?
+        assert r.code == 0
+        assert r.fault() == ""
+        assert r.sum("to-card") >= program_tests.program.bytes_of_weights()?
+    }
+}
+
+test "start: T3 speaks while other weights arrive" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.speak(
+            "sentence", "Hello.", program_tests.program.slow_card()
+        )?
+        assert r.code == 0
+        assert r.fault() == ""
+        assert r.out == "${program_tests.stage.out("sentence")}\n"
+        let last: u64 = 0
+        for i in 0..r.calls.len() {
+            if r.calls[i] == "to-card" { last = i }
+        }
+        assert r.sum("to-card") >= program_tests.program.bytes_of_weights()?
+        assert r.first("launch") < last && r.first("from-card") < last
+        let quick = program_tests.program.speak("sentence-quick", "Hello.", [(
+            "STANDIN_TOKENS",
+            "100",
+        )])?
+        assert quick.code == 0 && quick.fault() == ""
+        assert std.sys.Fs.read(program_tests.stage.out("sentence"))?
+            == std.sys.Fs.read(program_tests.stage.out("sentence-quick"))?
+    }
+}
+
+test "start: one to three processors give the same files" {
+    provide { program_tests.stage.Host } {
+        let many = std.text.join(
+            ["This is sentence number ${i} of a long text." for i in 0..23], " "
+        )
+        let speaker_a = "${program_tests.stage.dir()}/home/.local/share/witness/voices/SpeakerA.wav"
+        let kinds: [(str, Vec<str>); 3] = [
+            ("sentence", ["Hello.", "--seed", "1"]),
+            ("text", [many, "--seed", "1"]),
+            ("convert", ["convert", speaker_a, "--voice", "SpeakerB", "--seed", "1"]),
+        ]
+        for (kind, args) in kinds {
+            let runs: Vec<program_tests.program.Run> = []
+            for n in 0..4 {
+                let env = program_tests.stage.with(
+                    program_tests.program.short_speech(), "STANDIN_READ_AHEAD_US", "300"
+                )
+                if n > 0 { env.push(("BLOOD_THREADS", "${n}")) }
+                let all = args.clone()
+                for a in ["-o", program_tests.stage.out("small-${kind}-${n}")] {
+                    all.push(a.clone())
+                }
+                runs.push(
+                    program_tests.program.start(
+                        "small-${kind}-${n}", program_tests.program.Options { args: all, env: env }
+                    )?,
+                )
+            }
+            let n: u64 = 0
+            for r in move runs {
+                let r = program_tests.program.Run.end(move r)?
+                if r.code != 0 {
+                    std.sys.Stdio.eprintln("${kind}, ${n} processors: ${r.last_line()}")
+                }
+                assert r.code == 0
+                assert std.sys.Fs.read(program_tests.stage.out("small-${kind}-${n}"))?
+                    == std.sys.Fs.read(program_tests.stage.out("small-${kind}-0"))?
+                n = n + 1
+            }
+        }
+    }
+}
+
+test "start: progress and the time at the end" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.start_speaking("when", "One is here now. Two are here.", [
+            ("STANDIN_TOKENS", "40"),
+            ("STANDIN_LAUNCH_US", "100"),
+            ("STANDIN_READ_AHEAD_US", "50"),
+        ])?
+        assert r.wait_for_message("Speaking 1/2")
+        assert r.wait_for_message("Speaking 2/2")
+        let at = program_tests.proc.now_ms()
+        let r = program_tests.program.Run.end(move r)?
+        assert r.code == 0
+        assert program_tests.proc.now_ms() - at > 300
+        let l = r.err.lines()
+        assert l.slice(0, l.len() - 1) == ["Speaking 1/2", "Speaking 2/2"]
+        let w = l[2].split(" ")
+        assert w.len() == 7
+            && std.text.join(w.slice(1, 5), " ") == "seconds of speech in"
+            && w[6] == "s"
+        assert w[0]
+            == std.text.fmt_f64_fixed_ties_even(
+                program_tests.wav.seconds(
+                    std.sys.Fs.read(program_tests.stage.out("when"))?.view_of()
+                ),
+                2,
+            )
+        let took = std.num.parse_f64(w[5])?
+        assert took > 0.0 && took <= r.ms / 1000.0 + 0.05
+    }
+}
+
+test "start: --timeline" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.run(
+            "timeline",
+            ["Hello.", "-o", program_tests.stage.out("timeline"), "--timeline"],
+            program_tests.program.short_speech(),
+        )?
+        assert r.code == 0
+        for stage in [
+            "files tested", "device started", "t3", "flow+vocoder", "watermark", "GPU given back",
+            "total",
+        ] {
+            assert r.err.contains("  ${stage}\n") || r.err.contains(" ${stage}\n")
+        }
+    }
+}
+
+test "--check: tests files and memory without starting a card" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.run("check", ["--check"], [program_tests.stage.card_with(
+            7317,
+        )])?
+        assert r.code == 0 && r.started_no_device() && r.out.is_empty()
+        for said in ["packs       whole", "voice       whole", "free are 7317 of 8176 MiB"] {
+            assert r.err.contains(said)
+        }
+    }
+}
+
+priv fn models_with(name: str, not: str) -> str
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let d = "${program_tests.stage.dir()}/models-${name}"
+    std.sys.Fs.make_dir_all(d)?
+    for f in ["t3.cbw", "flow.cbw", "vocoder.cbw", "watermark.cbw", "voice.cbw", "voices"] {
+        if f != not { std.os.symlink("${program_tests.stage.dir()}/models/${f}", "${d}/${f}")? }
+    }
+    d
+}
+
+test "start: missing or damaged weights are named" {
+    provide { program_tests.stage.Host } {
+        for (case, file, said) in [
+            ("missing", "flow.cbw", "witness get english"),
+            ("cut", "t3.cbw", ""),
+            ("other", "vocoder.cbw", "vocoder is f32[20824831] and should be f32[20824832]"),
+            ("text", "watermark.cbw", ""),
+            ("empty", "flow.cbw", ""),
+        ] {
+            let m = models_with(case, file)?
+            match case {
+                "cut" => {
+                    program_tests.packs.write_pack("${m}/${file}", program_tests.packs.t3_pack())?
+                    program_tests.proc.truncate("${m}/${file}", 500000000)
+                },
+                "other" => {
+                    program_tests.packs.write_pack(
+                        "${m}/${file}", [program_tests.packs.hole("vocoder", "f32", [20824831])]
+                    )?
+                },
+                "text" => {
+                    program_tests.stage.write(
+                        "${m}/${file}",
+                        "This is no pack, but it is long enough to have a head like one.\n",
+                    )?
+                },
+                "empty" => { program_tests.stage.write("${m}/${file}", "")? },
+                _ => (),
+            }
+            for how in ["--check", "--load-only"] {
+                let r = program_tests.program.run("weights-${case}${how}", [how.clone()], [(
+                    "WITNESS_MODELS",
+                    m.clone(),
+                )])?
+                assert r.code == 1 && r.started_no_device()
+                assert how == "--check" || r.err.lines().len() == 1
+                assert if case == "missing" {
+                    r.last_line()
+                        == "${file} is not in ${m}. This loads the original's files and makes it: ${said}"
+                } else {
+                    r.last_line().starts_with("${m}/${file}: ${said}")
+                        && r.last_line().ends_with(
+                            ". If the file is damaged, this makes it again: witness get english",
+                        )
+                }
+            }
+        }
+    }
+}
+
+test "--check: refuses a pack that is not as it was made" {
+    provide { program_tests.stage.Host } {
+        let m = models_with("changed", "vocoder.cbw")?
+        let pack = "${m}/vocoder.cbw"
+        program_tests.packs.write_pack(pack, [program_tests.packs.hole("vocoder", "f32", [
+            20824832,
+        ])])?
+        let sum = program_tests.stage.sum_of(pack)?
+        let other = program_tests.stage.sha256(std.bytes.of_str("other").view_of())
+        for (name, noted, code) in [("nowhere", "", 1i32), ("wrong", other, 1), ("right", sum, 0)] {
+            if !noted.is_empty() { program_tests.stage.note_sum(m, "vocoder.cbw", noted)? }
+            let r = program_tests.program.run("changed-${name}", ["--check"], [(
+                "WITNESS_MODELS",
+                m.clone(),
+            )])?
+            assert r.code == code && r.started_no_device()
+            assert code == 0
+                || r.last_line().contains(pack) && r.last_line().contains("witness get english")
+        }
+    }
+}
+
+test "start: a file that shrinks while speaking" {
+    provide { program_tests.stage.Host } {
+        let m = models_with("shrinking", "flow.cbw")?
+        program_tests.packs.write_pack("${m}/flow.cbw", [program_tests.packs.hole("flow", "f32", [
+            115170944,
+        ])])?
+        let r = program_tests.program.start_speaking(
+            "shorter",
+            "Hello.",
+            program_tests.stage.with(program_tests.program.slow_card(), "WITNESS_MODELS", m),
+        )?
+        assert r.wait_for_call("launch", 1)
+        program_tests.proc.truncate("${m}/flow.cbw", 314572800)
+        let r = program_tests.program.Run.end(move r)?
+        assert r.code == 1 && r.err.contains("a file became shorter")
+        assert r.fault() == ""
+    }
+}
+
+test "--check: refuses Metal without its kernels" {
+    provide { program_tests.stage.Host } {
+        let k = "${program_tests.stage.dir()}/gone/kernels"
+        program_tests.stage.write_kernels(
+            k,
+            program_tests.proc.text("${program_tests.stage.dir()}/bin/kernels/MANIFEST")
+                .lines()[0]
+                .split(" ")[1],
+        )?
+        for f in ["turbo.metallib", "vocoder.metallib"] { std.sys.Fs.remove("${k}/${f}")? }
+        for (model, lacks) in [("english", "vocoder"), ("turbo", "turbo")] {
+            let said = if std.os.linux() {
+                "Only a Mac has Metal. This machine can take --device "
+            } else {
+                "Cannot read ${k}/${lacks}.metallib"
+            }
+            let r = program_tests.program.run(
+                "gone-${model}",
+                ["--check", "--device", "metal", "--model", model.clone()],
+                [("WITNESS_KERNELS", k.clone())],
+            )?
+            assert r.code == 1 && r.started_no_device() && r.last_line().starts_with(said)
+        }
+    }
+}

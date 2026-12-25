@@ -1,0 +1,144 @@
+namespace program_tests.long
+
+fn say(
+    name: str,
+    text: str,
+    seed: u64,
+    env: Vec<(str, str)>,
+    silent: str,
+    way: str = "--exact",
+) -> program_tests.program.Run
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, program_tests.proc.Failed }
+{
+    let e = env.clone()
+    e.push(("STANDIN_SILENT_SOUNDS", silent.clone()))
+    e.push(("WITNESS_EXACT", ""))
+    let args: Vec<str> = if way.is_empty() { [] } else { [way.clone()] }
+    for a in [
+        "--model",
+        "english",
+        "--seed",
+        "${seed}",
+        "-o",
+        program_tests.stage.out(name),
+        "--",
+        text.clone(),
+    ] {
+        args.push(a.clone())
+    }
+    program_tests.program.start(name, program_tests.program.Options { args: args, env: e })?
+}
+
+fn heard(name: str) -> Vec<u8> needs { program_tests.stage.Machine } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read("${program_tests.stage.dir()}/${name}.wav")?
+    b.slice(program_tests.wav.HEADER, b.len())
+}
+
+fn swapped(before: Vec<u8>, got: Vec<u8>, own: Vec<u8>, other: Vec<u8>) -> bool {
+    if got.len() + own.len() != before.len() + other.len() { return false }
+    let (a, g) = (before.view_of(), got.view_of())
+    for i in 0..(a.len() - own.len()) / 2 + 1 {
+        let at = 2 * i
+        if std.bytes.starts_with(a[at..a.len()], own.view_of())
+            && std.bytes.eq(a[0..at], g[0..at])
+            && std.bytes.starts_with(g[at..g.len()], other.view_of())
+            && std.bytes.eq(a[at + own.len()..a.len()], g[at + other.len()..g.len()])
+        {
+            return true
+        }
+    }
+    false
+}
+
+test "long text: a silent sentence gets another seed" {
+    provide { program_tests.stage.Host } {
+        let env = lines("again", 7000, "24", [])
+        let all = std.text.join(EIGHT.to_vec(), " ")
+        assert program_tests.program.Run.end(say("again-as", all, 1, env, "")?)?.code == 0
+        for i in [0u64, 3, 7] {
+            let r = program_tests.program.Run.end(say("again-${i}", all, 1, env, "${i + 1}")?)?
+            assert r.code == 0
+                && r.err.contains(
+                    "Sentence ${i + 1} is silent, so it is spoken again with the seed ${1000001 + i}.",
+                )
+                && r.fault() == ""
+            assert program_tests.program.Run.end(say(
+                "again-own-${i}",
+                EIGHT[i],
+                1 + i,
+                env,
+                "",
+            )?)?.code
+                == 0
+            assert program_tests.program.Run.end(say(
+                "again-other-${i}",
+                EIGHT[i],
+                1000001 + i,
+                env,
+                "",
+            )?)?.code
+                == 0
+            assert swapped(
+                heard("again-as")?,
+                heard("again-${i}")?,
+                heard("again-own-${i}")?,
+                heard("again-other-${i}")?,
+            )
+        }
+        let r = program_tests.program.Run.end(say("again-stays", all, 1, env, "4,9,10,11")?)?
+        assert r.code == 3
+            && r.out.trim() == "${program_tests.stage.dir()}/again-stays.wav"
+            && r.fault() == ""
+        assert r.err.ends_with(
+            "1 of 8 sentences is missing. Chatterbox stayed silent with 4 seeds, so there is a pause in its place. The file has all the others\nSentence 4: ${EIGHT[3]}\n",
+        )
+        assert heard("again-stays")?.len() + heard("again-own-3")?.len()
+            == heard("again-as")?.len() + 2 * program_tests.wav.PARAGRAPH_PAUSE
+    }
+}
+
+test "long text: a silent sentence is repeated the same way" {
+    provide { program_tests.stage.Host } {
+        let all = std.text.join(EIGHT.to_vec(), " ")
+        for (name, way) in [("fast", "--fast"), ("itself", ""), ("exact", "--exact")] {
+            assert program_tests.program.Run.end(say(
+                "way-${name}",
+                all,
+                1,
+                lines("way-${name}", 7000, "24", []),
+                "4",
+                way,
+            )?)?.code
+                == 0
+        }
+        assert heard("way-itself")? == heard("way-fast")?
+            && heard("way-itself")? != heard("way-exact")?
+        let need = program_tests.mode.needed_for("way-need", [
+            all.clone(),
+            "--model",
+            "english",
+            "--exact",
+            "--pace",
+            "0.9",
+        ])?
+        assert need > 0
+        for more in [false, true] {
+            let name = "way-room-${more}"
+            let budget = if more { "${need + 1},1500,7000" } else { "${need + 1}" }
+            let env = program_tests.stage.with(
+                lines(name, need + 1, "24", [("STANDIN_LAUNCH_US", "10")]),
+                "STANDIN_FREE_MIB",
+                budget,
+            )
+            let r = program_tests.program.Run.end(say(name, all, 1, env, "4", "")?)?
+            assert r.code == 0
+                && r.fault() == ""
+                && r.err.contains("Way: exact, at pace 0.9.")
+                && r.err.split("Way: ").len() == 2
+                && r.err.split("Too little video memory is free").len() == 2
+            assert r.err.contains(" is silent, so it is spoken again with the seed 100000")
+        }
+        assert heard("way-room-false")? == heard("way-room-true")?
+    }
+}

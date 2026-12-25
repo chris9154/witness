@@ -1,0 +1,84 @@
+namespace witness.sound.opus.silk
+
+const FADE_MS: u64 = 8
+
+@derive(Copy)
+struct Stereo { mid: [i32; 2], side: [i32; 2], weights: [i32; 2] }
+
+fn Stereo.new() -> Stereo { Stereo { mid: [0; 2], side: [0; 2], weights: [0; 2] } }
+
+@overflow(wrap)
+fn read_stereo_weights(mut r: witness.sound.opus.range.Range) -> [i32; 2] {
+    let joint = r.read_symbol(witness.sound.opus.tables.STEREO_JOINT[0..])
+    let high = [joint / 5, joint % 5]
+    let weights: [i32; 2] = [0; 2]
+    for i in 0..2 {
+        let at = r.read_symbol([171u8, 85, 0][0..]) + 3 * high[i]
+        let step = r.read_symbol([205u8, 154, 102, 51, 0][0..]).to_i32()
+        let low = witness.sound.opus.tables.STEREO_WEIGHTS[at]
+        let width = witness.sound.opus.fixed.times_low_q16(
+            witness.sound.opus.tables.STEREO_WEIGHTS[at + 1] - low, 6554
+        )
+        weights[i] = low + witness.sound.opus.fixed.times_low(width, 2 * step + 1)
+    }
+    weights[0] -= weights[1]
+    weights
+}
+
+fn Stereo.join_mid(mut s: Stereo, mut mid: Vec<i32>) {
+    let n = mid.len() - 2
+    for i in 0..2 {
+        mid[i] = s.mid[i]
+        s.mid[i] = mid[n + i]
+    }
+}
+
+@overflow(wrap)
+fn Stereo.mid_side_to_left_right(
+    mut s: Stereo,
+    mut mid: Vec<i32>,
+    mut side: Vec<i32>,
+    weights: [i32; 2],
+    khz: u64,
+) {
+    let n = mid.len() - 2
+    s.join_mid(mut mid)
+    for i in 0..2 {
+        side[i] = s.side[i]
+        s.side[i] = side[n + i]
+    }
+    let fade = FADE_MS * khz
+    let part = 65536 / fade.to_i32()
+    let now = s.weights
+    let step: [i32; 2] = [
+        witness.sound.opus.fixed.round_shift(
+            witness.sound.opus.fixed.times_low(weights[0] - now[0], part), 16
+        ),
+        witness.sound.opus.fixed.round_shift(
+            witness.sound.opus.fixed.times_low(weights[1] - now[1], part), 16
+        ),
+    ]
+    for i in 0..n {
+        if i < fade {
+            now[0] += step[0]
+            now[1] += step[1]
+        } else {
+            now = weights
+        }
+        let smoothed = (mid[i] + mid[i + 2] + 2 * mid[i + 1]) << 9
+        let v = (side[i + 1] << 8)
+            + witness.sound.opus.fixed.times_low_q16(smoothed, now[0])
+            + witness.sound.opus.fixed.times_low_q16(mid[i + 1] << 11, now[1])
+        side[i + 1] = witness.sound.opus.fixed.saturate_16(witness.sound.opus.fixed.round_shift(
+            v,
+            8,
+        ))
+    }
+    s.weights = weights
+    for i in 1..n + 1 {
+        let a = mid[i]
+        let b = side[i]
+        mid[i] = witness.sound.opus.fixed.saturate_16(a + b)
+        side[i] = witness.sound.opus.fixed.saturate_16(a - b)
+    }
+}

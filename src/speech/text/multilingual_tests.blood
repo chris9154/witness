@@ -1,0 +1,36 @@
+namespace witness.speech.text.multilingual
+
+test "lines in other scripts" {
+    assert split("Guten Tag. Wie geht es?") == ["Guten Tag.", "Wie geht es?"]
+    assert split("你好。今天天气很好！我们去公园吧？好") == ["你好。", "今天天气很好！", "我们去公园吧？", "好"]
+    assert split("「はい。」と言った。") == ["「はい。」", "と言った。"]
+    assert split("नमस्ते। आप कैसे हैं?") == ["नमस्ते।", "आप कैसे हैं?"]
+    assert split("3.14 und z.B.so") == ["3.14 und z.B.so"]
+    assert split("  \n ").is_empty()
+    let long = ""
+    for i in 0..40 { long.push("天地，") }
+    let parts = split(long)
+    assert parts.len() == 2 && parts[0].ends_with("，") && std.text.join(parts, "") == long
+    let words = ""
+    for i in 0..60 { words.push("안녕 ") }
+    for p in split(words) {
+        assert !p.starts_with(" ")
+            && !p.ends_with(" ")
+            && witness.speech.lang.unicode.points(p).len() <= 100
+    }
+    let solid = ""
+    for i in 0..100 { solid.push("天") }
+    assert [witness.speech.lang.unicode.points(p).len() for p in split(solid)] == [58, 42]
+}
+
+test "model names and their files" {
+    assert (model("multilingual") is .Some(m))
+        && m.t3 == "t3-v2"
+        && m.vocoder == "vocoder"
+        && m.language.is_empty()
+    assert (model("pt-br") is .Some(p))
+        && p.t3 == "t3-pt-br"
+        && p.vocoder == "vocoder-v3"
+        && p.language == "pt"
+    assert model("german") is .None
+}

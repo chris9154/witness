@@ -1,0 +1,166 @@
+namespace witness.sound.ogg
+
+const PAGE_HEADER: u64 = 27
+const CHECKSUM_AT: u64 = 22
+const CONTINUED: u8 = 1
+const FIRST: u8 = 2
+const LAST: u8 = 4
+const NO_PACKET_ENDS_HERE: u64 = 18446744073709551615
+const FURTHEST_POSITION: u64 = 1u64 << 60
+const MOST_PACKETS: u64 = 1u64 << 24
+
+@derive(Copy)
+pub struct OggPacket { from: u64, to: u64, position: Option<u64>, ends_stream: bool }
+
+pub struct Stream {
+    pub bytes: Vec<u8>,
+    pub packets: Vec<OggPacket>,
+    pub packets_after_page: Vec<u64>,
+    pub end: Option<u64>,
+}
+
+@derive(Copy)
+pub enum Unreadable { Damaged, SeveralStreams }
+
+@overflow(wrap)
+fn checksum_table() -> [u32; 256] {
+    let table = [0u32; 256]
+    for i in 0..256 {
+        let r = i.to_u32() << 24
+        for _ in 0..8 {
+            r = if r & 0x80000000 != 0 { (r << 1) ^ 0x04c11db7 } else { r << 1 }
+        }
+        table[i] = r
+    }
+    table
+}
+
+const CHECKSUM: [u32; 256] = checksum_table()
+
+@overflow(wrap)
+fn checksum(page: [u8]) -> u32 {
+    let crc = 0u32
+    for i in 0..page.len() {
+        let v = if i >= CHECKSUM_AT && i < CHECKSUM_AT + 4 { 0 } else { page[i].to_u32() }
+        crc = (crc << 8) ^ CHECKSUM[((crc >> 24) ^ v).to_u64()]
+    }
+    crc
+}
+
+fn is_page(b: [u8], at: u64) -> bool {
+    at + PAGE_HEADER <= b.len() && witness.sound.has(b, at, "OggS")
+}
+
+pub fn is_ogg(b: [u8]) -> bool { is_page(b, 0) }
+
+pub fn first_packet_at(b: [u8]) -> u64 { PAGE_HEADER + b[PAGE_HEADER - 1].to_u64() }
+
+struct Page {
+    flags: u8,
+    position: Option<u64>,
+    serial: u64,
+    number: u64,
+    lengths: witness.sound.Packet,
+    body: witness.sound.Packet,
+}
+
+fn page_at(b: [u8], at: u64) -> Option<Page> fails { Unreadable } {
+    if !is_page(b, at) { return .None }
+    let count = b[at + PAGE_HEADER - 1].to_u64()
+    let lengths = witness.sound.Packet { at: at + PAGE_HEADER, size: count }
+    let body_at = lengths.at + count
+    if body_at > b.len() { return .None }
+    let size = 0u64
+    for v in b[lengths.at..body_at] { size += v.to_u64() }
+    if body_at + size > b.len() { return .None }
+    let stated = witness.sound.le(b, at + CHECKSUM_AT, 4)
+    if checksum(b[at..body_at + size]).to_u64() != stated { fail .Damaged }
+    let position = witness.sound.le(b, at + 6, 8)
+    if position != NO_PACKET_ENDS_HERE && position > FURTHEST_POSITION { fail .Damaged }
+    .Some(Page {
+        flags: b[at + 5],
+        position: if position == NO_PACKET_ENDS_HERE { .None } else { .Some(position) },
+        serial: witness.sound.le(b, at + 14, 4),
+        number: witness.sound.le(b, at + 18, 4),
+        lengths: lengths,
+        body: witness.sound.Packet { at: body_at, size: size },
+    })
+}
+
+pub fn read(b: [u8]) -> Stream fails { Unreadable } {
+    let s = Stream {
+        bytes: Vec.with_capacity(b.len()),
+        packets: [],
+        packets_after_page: [],
+        end: .None,
+    }
+    let at = 0u64
+    let packet_from = 0u64
+    let serial = 0u64
+    let next = 0u64
+    let ended = false
+    while page_at(b, at)? is .Some(page) {
+        if next == 0 { serial = page.serial }
+        if serial != page.serial || ended { fail .SeveralStreams }
+        let continues = page.flags & CONTINUED != 0
+        if page.number != next || continues != (packet_from < s.bytes.len()) { fail .Damaged }
+        next += 1
+        if page.position is .Some(_) { s.end = page.position }
+        ended = page.flags & LAST != 0
+        let before = s.packets.len()
+        let end_of_body = s.bytes.len()
+        s.bytes.push_bytes(b[page.body.at..page.body.at + page.body.size])
+        for length in b[page.lengths.at..page.lengths.at + page.lengths.size] {
+            end_of_body += length.to_u64()
+            if length == 255 { continue }
+            s.packets.push(OggPacket {
+                from: packet_from,
+                to: end_of_body,
+                position: .None,
+                ends_stream: false,
+            })
+            packet_from = end_of_body
+        }
+        let count = s.packets.len()
+        if count > MOST_PACKETS { fail .Damaged }
+        if count > before {
+            s.packets[count - 1].position = page.position
+            s.packets[count - 1].ends_stream = ended && packet_from == s.bytes.len()
+        }
+        s.packets_after_page.push(count)
+        at = page.body.at + page.body.size
+    }
+    if next == 0 { fail .Damaged }
+    s
+}
+
+@derive(Copy)
+pub enum PageKind { First, Middle, Last }
+
+pub fn write_page(
+    mut out: std.bytes.Bytes,
+    packets: Vec<Vec<u8>>,
+    position: u64,
+    kind: PageKind,
+    serial: u32,
+    number: u64,
+) {
+    let page = std.bytes.Bytes.new()
+    page.push_str("OggS")
+    page.push_byte(0)
+    page.push_byte(match kind {
+        .First => FIRST,
+        .Middle => 0,
+        .Last => LAST,
+    })
+    page.push_u64_le(position)
+    page.push_u32_le(serial)
+    page.push_u32_le(number.to_u32())
+    page.push_u32_le(0)
+    page.push_byte(packets.len().to_u8())
+    for p in packets { page.push_byte(p.len().to_u8()) }
+    for p in packets { page.push_bytes(p) }
+    let crc = checksum(page.view_of())
+    page.put_u32_le(CHECKSUM_AT, crc)
+    out.push_bytes(page.view_of())
+}

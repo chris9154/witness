@@ -1,0 +1,78 @@
+namespace witness.cli
+
+priv const EXAMPLE: str = "witness \"The ferry leaves at seven.\" -o ferry.wav"
+
+priv const USAGE: str = "usage: witness TEXT -o OUT.wav [options]                      speaks
+       witness --file TEXT.txt -o OUT.wav [options]           the same with the text of a file, or of standard input: --file -
+       witness convert SPEECH -o OUT.wav [--voice VOICE] [--seed N]            the same words in another voice
+       witness voice RECORDING|NAME -o VOICE.pt [--model MODEL] [--exaggeration 0.5]
+                                               a voice file that Chatterbox reads too
+       witness watermark RECORDING             1.0 if Perth's detector finds its watermark, else 0.0, and nan for silence
+       witness get MODEL ... [--fast]          loads the original's files and makes the models of them
+       witness get MODEL --from FOLDER         the same with files you have, also fine-tuned ones
+       witness serve [--port 7860] [--no-open]                a page in your browser, for this computer only
+       witness devices                         which devices this computer has, and which one would speak
+       witness --check [options]               whether all is there, without using the device
+       witness --load-only [options]           loads the models and says nothing
+       witness --version
+
+VOICE is a recording (turbo and nano: more than 5 seconds), the name of one in your folder of voices (NAME.wav), or a voice file:
+Chatterbox's (.pt) or this program's (.cbv).
+MODEL is ${witness.get.list.DEFAULT} if you name none, or one of ${witness.speech.text.multilingual.MODELS}, english, ${witness.speech.turbo.MODELS}.
+`get` knows ${witness.get.list.MODELS}, and convert, for speech in another voice.${witness.get.list.light_said()}
+DEVICE is vulkan (a graphics card), metal (a Mac's GPU) or cpu (the processor). Without it the program takes the first of these that works.
+If that one fails, the processor does the work.
+OUT.f32 in place of OUT.wav gives float32 samples, little-endian, 24000 per second, without a header.
+The exit code is 0 if all went well, 1 for an error, 2 for wrong arguments, and 3 if a sentence stayed silent and has a pause in its place.
+
+options:
+  --voice VOICE              the model's own voice if you name none
+  --model MODEL              ${witness.get.list.DEFAULT}
+  --language CODE            en, for v3 and v2: ${std.text.join([n.clone() for n in witness.speech.lang.NAMES], " ")}
+  --seed N                   a new one each time
+  --device DEVICE            for all commands but watermark
+  --card NAME                the graphics card with NAME in its name, otherwise the one with the most memory
+  --threads N                threads of the processor, otherwise about one for each core
+  --weights FOLDER           speaks with a fine-tuned MODEL: its files under the original's names, or the file with T3 itself
+  --vocoder v1|v3            instead of the one that belongs to the model
+  --timeline                 how long each part of the work took
+  --events                   what happens as JSON, one object in a line of standard error
+  --first-soon               the first sentence as soon as it can be, for whoever listens meanwhile; the whole text can take longer then
+
+two ways to speak. Without either, English is spoken the fast way and every other language the exact way:
+  --exact                    the original's bytes with the built-in voices, at the original's pace and in one piece; not for Japanese.
+                             A text that takes longer than 40 seconds is spoken in parts, and a line says so
+  --fast                     for English: the same text in the same voice, sooner, with other bytes
+  --sound WAY                only how the sound is made: ${witness.speech.flow.WAYS}
+
+settings, with what they are if not given:
+  --exaggeration 0.5         how expressive; 0.25 is calm, 1 and more is dramatic
+  --cfg-weight 0.5           how strongly the text guides the speech; 0 is no guidance
+  --temperature 0.8          how much varies from seed to seed
+  --repetition-penalty 1.2   1 is none
+  --min-p 0.05               leaves out sounds less likely than this share of the likeliest; 0 is off
+  --top-p 1                  keeps only the likeliest sounds that make up this share; 1 is off
+  --pace ${witness.speech.text.pace.NORMAL}                 from ${witness.speech.text.pace.SLOWEST} (slow) to ${witness.speech.text.pace.FASTEST} (fast), with the same voice and pitch; 1 with --exact
+  --whole                    speaks a text of up to about 40 seconds in one piece instead of sentence by sentence
+
+settings of turbo and nano: --temperature 0.8 --top-k 1000 --top-p 0.95 --repetition-penalty 1.2, and
+  --no-norm-loudness         leaves the loudness of a new voice as it is
+
+The man page has the rest.
+"
+
+priv const SAID_BY: str = "witness: "
+
+priv fn option_at_start(msg: str) -> str {
+    if msg.starts_with("--") { msg.split(" ")[0].replace("--", "") } else { "" }
+}
+
+priv fn usage(msg: str) -> Stop {
+    Stop {
+        option: option_at_start(msg),
+        msg: "${SAID_BY}${msg}\nwitness --help shows everything it can do",
+        code: WRONG_ARGUMENTS,
+    }
+}
+
+priv fn help() -> Stop { Stop { msg: USAGE.clone(), code: 0 } }

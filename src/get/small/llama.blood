@@ -1,0 +1,257 @@
+namespace witness.get.small
+
+const DIM: u64 = 1024
+const HIDDEN: u64 = 4096
+const QUERIES: u64 = 32
+const CONDITION: u64 = QUERIES + 2
+const EXAGGERATION: f32 = 0.5
+const POSITIONS_IN_LINES: u64 = 1024
+const TILED_TOKENS: u64 = 8192
+
+fn condition(s: witness.get.file.Safe, v: Voice, speech: Vec<f32>, places: Vec<f32>) -> Vec<f32>
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { witness.get.file.Failed }
+{
+    let out: Vec<f32> = Vec.with_capacity(CONDITION * DIM)
+    let w = s.matrix("cond_enc.spkr_enc.weight", DIM, SPEAKER)?
+    let bias = s.values("cond_enc.spkr_enc.bias", DIM)?
+    for d in 0..DIM {
+        let sum = bias[d]
+        for i in 0..256 { sum = std.f32.fma(w[d * 256 + i], v.speaker[i], sum) }
+        out.push(sum)
+    }
+    let query = s.values("cond_enc.perceiver.pre_attention_query", QUERIES * DIM)?
+    let prompt: Vec<f32> = []
+    for i in 0..v.prompt.len() { add(mut prompt, of(speech, DIM, v.prompt[i]), of(places, DIM, i)) }
+    let first = across(s, query, prompt)?
+    for i in 0..query.len() { first[i] = first[i] + query[i] }
+    let second = across(s, first, first)?
+    for i in 0..first.len() { out.push(second[i] + first[i]) }
+    for e in s.values("cond_enc.emotion_adv_fc.weight", DIM)? { out.push(e * EXAGGERATION) }
+    out
+}
+
+fn across(s: witness.get.file.Safe, q: Vec<f32>, x: Vec<f32>) -> Vec<f32>
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { witness.get.file.Failed }
+{
+    let p = "cond_enc.perceiver.attn."
+    let (w, bias) = (s.values("${p}norm.weight", DIM)?, s.values("${p}norm.bias", DIM)?)
+    let made: Vec<Vec<f32>> = []
+    for (name, of_q) in [("to_q", true), ("to_k", false), ("to_v", false)] {
+        made.push(linear(s, "${p}${name}", if of_q { q } else { x }, w, bias)?)
+    }
+    let (n, m) = (q.len() / DIM, x.len() / DIM)
+    let y: Vec<f32> = std.Vec.filled(n * DIM, 0.0)
+    for h in 0..4 {
+        for i in 0..n {
+            let e: Vec<f32> = std.Vec.filled((m + 7) / 8 * 8, std.f32.NEG_INFINITY)
+            let top = std.f32.NEG_INFINITY
+            for j in 0..m {
+                let sum = 0.0f32
+                for d in h * 256..(h + 1) * 256 {
+                    sum = std.f32.fma(made[0][i * DIM + d], made[1][j * DIM + d], sum)
+                }
+                e[j] = sum / 16.0
+                top = std.f32.max(top, e[j])
+            }
+            let all = 0.0f32
+            for j in 0..e.len() / 8 {
+                witness.cpu.math.exp_native(
+                    std.simd.f32x8.load_slice(e, j * 8) - std.simd.f32x8.splat(top)
+                )
+                    .store_slice(mut e, j * 8)
+            }
+            for j in 0..m { all = all + e[j] }
+            for d in h * 256..(h + 1) * 256 {
+                let sum = 0.0f32
+                for j in 0..m { sum = std.f32.fma(e[j], made[2][j * DIM + d], sum) }
+                y[i * DIM + d] = sum / all
+            }
+        }
+    }
+    linear(s, "${p}proj_out", y, [], [])?
+}
+
+fn linear(s: witness.get.file.Safe, name: str, x: Vec<f32>, w: Vec<f32>, bias: Vec<f32>) -> Vec<f32>
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { witness.get.file.Failed }
+{
+    let n = x.len() / DIM
+    let blocks = (n + 15) / 16
+    let (a, b, y) = (
+        witness.get.fit.field(DIM, blocks),
+        witness.get.fit.field(DIM, blocks),
+        witness.get.fit.field(DIM, blocks),
+    )
+    for i in 0..n { a.put(i, of(x, DIM, i)) }
+    let m = s.matrix("${name}.weight", DIM, DIM)?
+    if w.is_empty() {
+        witness.get.fit.product(mut y, a, m)
+    } else {
+        witness.get.fit.layer_norm(mut b, a, w, bias)
+        witness.get.fit.product(mut y, b, m)
+    }
+    witness.get.fit.shift(mut y, s.values("${name}.bias", DIM)?)
+    let out: Vec<f32> = []
+    for i in 0..n {
+        for v in y.get(i) { out.push(v) }
+    }
+    out
+}
+
+fn spoken(s: witness.get.file.Safe, l: Lines) -> Rows
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { witness.get.file.Failed }
+{
+    let speech = rows_of(s, "speech_emb.weight", START + 1, DIM)?
+    let words = rows_of(s, "text_emb.weight", l.text_rows(), DIM)?
+    let places = rows_of(s, "speech_pos_emb.emb.weight", POSITIONS_IN_LINES, DIM)?
+    let seats = rows_of(s, "text_pos_emb.emb.weight", POSITIONS_IN_LINES, DIM)?
+    let rows: Vec<Row> = [
+        row(CONDITION, witness.get.fit.NONE, condition(s, v, speech, places)?, CONDITION, 0.0)
+        for v in l.voices
+    ]
+    for one in l.said {
+        for free in [false, true] {
+            let x: Vec<f32> = []
+            for i in 0..one.text.len() {
+                if free {
+                    for v in of(seats, DIM, i) { x.push(v) }
+                } else {
+                    add(mut x, of(words, DIM, one.text[i]), of(seats, DIM, i))
+                }
+            }
+            for _ in 0..2 { add(mut x, of(speech, DIM, START), of(places, DIM, 0)) }
+            for i in 1..one.tokens.len() {
+                add(mut x, of(speech, DIM, one.tokens[i - 1]), of(places, DIM, i))
+            }
+            rows.push(row(
+                x.len() / DIM,
+                one.voice,
+                x,
+                one.text.len() + 1,
+                if free { FREE } else { GUIDED },
+            ))
+        }
+    }
+    together(rows, DIM)
+}
+
+struct Llama {
+    rows: Rows,
+    frequencies: Vec<f32>,
+    hidden: witness.get.fit.Field,
+    q: witness.get.fit.Field,
+    k: witness.get.fit.Field,
+    v: witness.get.fit.Field,
+    wide: witness.get.fit.Field,
+}
+
+pub fn llama(s: witness.get.file.Safe, mut o: witness.get.file.Out, table: str, l: Lines) -> ()
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock }
+    fails { witness.get.file.Failed }
+{
+    let bits = bits_of(table)
+    begin(mut o, LLAMA, bits)?
+    let time = watch(bits.len())
+    let rows = spoken(s, l)?
+    let n = rows.x.blocks
+    let m = Llama {
+        rows: move rows,
+        frequencies: witness.get.file.table(witness.get.tables.ROPE, 32),
+        hidden: witness.get.fit.field(DIM, n),
+        q: witness.get.fit.field(DIM, n),
+        k: witness.get.fit.field(DIM, n),
+        v: witness.get.fit.field(DIM, n),
+        wide: witness.get.fit.field(HIDDEN, n),
+    }
+    for i in 0..bits.len() {
+        let p = "tfmr.layers.${i}."
+        let before = s.values("${p}input_layernorm.weight", DIM)?
+        let between = s.values("${p}post_attention_layernorm.weight", DIM)?
+        let all: Vec<u8> = []
+        bytes_of(mut all, before)
+        bytes_of(mut all, between)
+        m.attention(s, p, before, bits[i], mut all)?
+        m.feed_forward(s, p, between, bits[i], mut all)?
+        done(mut o, i, all)?
+        time.look(i + 1)
+    }
+    done(mut o, bits.len(), m.head(s)?)?
+}
+
+fn Llama.attention(
+    mut m: Llama,
+    s: witness.get.file.Safe,
+    p: str,
+    norm: Vec<f32>,
+    bits: Vec<u64>,
+    mut all: Vec<u8>,
+) -> ()
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { witness.get.file.Failed }
+{
+    witness.get.fit.rms(mut m.hidden, m.rows.x, norm)
+    let up = rounding(m.hidden, m.rows.seen)
+    let wq = s.matrix("${p}self_attn.q_proj.weight", DIM, DIM)?
+    let wk = s.matrix("${p}self_attn.k_proj.weight", DIM, DIM)?
+    let wv = s.matrix("${p}self_attn.v_proj.weight", DIM, DIM)?
+    let parts: Vec<Vec<u8>> = [
+        matrix(wq, DIM, up, bits[0]),
+        matrix(wk, DIM, up, bits[1]),
+        matrix(wv, DIM, up, bits[2]),
+    ]
+    turns(mut all, parts, 16)
+    m.q.zero()
+    m.k.zero()
+    m.v.zero()
+    witness.get.fit.product(mut m.q, m.hidden, wq)
+    witness.get.fit.product(mut m.k, m.hidden, wk)
+    witness.get.fit.product(mut m.v, m.hidden, wv)
+    witness.get.fit.turn(mut m.q, m.rows.lines, m.frequencies)
+    witness.get.fit.turn(mut m.k, m.rows.lines, m.frequencies)
+    witness.get.fit.attend(mut m.hidden, m.q, m.k, m.v, m.rows.lines)
+    let w = s.matrix("${p}self_attn.o_proj.weight", DIM, DIM)?
+    all.append_move(matrix(w, DIM, rounding(m.hidden, m.rows.seen), bits[3]))
+    witness.get.fit.product(mut m.rows.x, m.hidden, w)
+}
+
+fn Llama.feed_forward(
+    mut m: Llama,
+    s: witness.get.file.Safe,
+    p: str,
+    norm: Vec<f32>,
+    bits: Vec<u64>,
+    mut all: Vec<u8>,
+) -> ()
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { witness.get.file.Failed }
+{
+    witness.get.fit.rms(mut m.hidden, m.rows.x, norm)
+    let up = rounding(m.hidden, m.rows.seen)
+    let gate = s.matrix("${p}mlp.gate_proj.weight", HIDDEN, DIM)?
+    let more = s.matrix("${p}mlp.up_proj.weight", HIDDEN, DIM)?
+    let parts: Vec<Vec<u8>> = [matrix(gate, DIM, up, bits[4]), matrix(more, DIM, up, bits[5])]
+    turns(mut all, parts, 64)
+    m.wide.zero()
+    witness.get.fit.gated(mut m.wide, m.hidden, gate, more)
+    let w = s.matrix("${p}mlp.down_proj.weight", DIM, HIDDEN)?
+    all.append_move(matrix(w, HIDDEN, rounding(m.wide, m.rows.seen), bits[6]))
+    witness.get.fit.product(mut m.rows.x, m.wide, w)
+}
+
+fn Llama.head(mut m: Llama, s: witness.get.file.Safe) -> Vec<u8>
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { witness.get.file.Failed }
+{
+    let norm = s.values("tfmr.norm.weight", DIM)?
+    let w = s.matrix("speech_head.weight", TILED_TOKENS + 2, DIM)?
+    let all: Vec<u8> = []
+    bytes_of(mut all, norm)
+    bytes_of(mut all, witness.get.t3.last_two_rows(w))
+    witness.get.fit.rms(mut m.hidden, m.rows.x, norm)
+    let up = rounding(m.hidden, m.rows.seen)
+    all.append_move(matrix(w.view_of()[0..TILED_TOKENS * DIM], DIM, up, 8))
+    all
+}

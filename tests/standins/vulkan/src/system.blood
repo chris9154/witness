@@ -1,0 +1,80 @@
+namespace vulkan_standin
+
+pub shareable extern service Sys {
+    fn mmap(at: u64, n: std.ffi.CSize, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn munmap(at: u64, n: std.ffi.CSize) -> i32 = "munmap"
+    fn getenv(name: std.ffi.CStr) -> u64 = "getenv"
+    fn getpid() -> i32 = "getpid"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    fn usleep(us: u32) -> i32 = "usleep"
+    fn open(path: u64, flags: i32, ...mode: u32) -> i32 = "open"
+    fn write(fd: i32, @ptr b: [u8], n: std.ffi.CSize) -> i64 = "write"
+    fn dlopen(path: u64, flags: i32) -> u64 = "dlopen"
+    fn dlsym(lib: u64, name: u64) -> u64 = "dlsym"
+    fn find(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn starts(fp: u64) -> ()
+    @indirect fn sleeps(fp: u64, seconds: i32) -> ()
+    fn copy(to: u64, from: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn fill(to: u64, byte: i32, n: std.ffi.CSize) -> u64 = "memset"
+    fn quit(code: i32) -> () = "_exit"
+}
+
+bundle Host = { Sys, std.Unsafe }
+
+fn r64(at: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.read_at(std.ffi.Ptr.from_raw<u64>(at), 0)
+}
+
+fn w64(at: u64, v: u64) -> () needs { std.Unsafe } {
+    std.ffi.MutPtr.write_at(std.ffi.MutPtr.from_raw<u64>(at), 0, v)
+}
+
+fn r32(at: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.read_at(std.ffi.Ptr.from_raw<u32>(at), 0)
+}
+
+fn w32(at: u64, v: u32) -> () needs { std.Unsafe } {
+    std.ffi.MutPtr.write_at(std.ffi.MutPtr.from_raw<u32>(at), 0, v)
+}
+
+fn r8(at: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.read_at(std.ffi.Ptr.from_raw<u8>(at), 0) }
+
+fn w8(at: u64, v: u8) -> () needs { std.Unsafe } {
+    std.ffi.MutPtr.write_at(std.ffi.MutPtr.from_raw<u8>(at), 0, v)
+}
+
+fn text_at(at: u64) -> str needs { std.Unsafe } {
+    let b = std.bytes.Bytes.new()
+    let i = at
+    while at != 0 && r8(i) != 0 {
+        b.push_byte(r8(i))
+        i = i + 1
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn put_text(at: u64, s: str, room: u64) -> () needs { std.Unsafe } {
+    let b = std.bytes.of_str(s)
+    let n = std.num.min(b.len(), room - 1)
+    for i in 0..n { w8(at + i, b[i]) }
+    w8(at + n, 0)
+}
+
+fn size(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
+
+fn say(s: str) -> () needs { Sys } {
+    let b = std.bytes.of_str(s)
+    let _ = Sys.write(2, b.view_of(), size(b.len()))
+}
+
+fn stop(why: str) -> () needs { Sys } {
+    say("tests/standins/vulkan ${why}\n")
+    Sys.quit(97)
+}
+
+const PRIVATE_ANONYMOUS: i32 = if std.os.linux() { 16418 } else { 4162 }
+const READ_WRITE: i32 = 3
+
+fn mapped_at(place: u64, bytes: u64) -> u64 needs { Host } {
+    Sys.mmap(place, size(bytes), READ_WRITE, PRIVATE_ANONYMOUS, -1, 0)
+}

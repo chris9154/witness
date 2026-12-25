@@ -1,0 +1,178 @@
+namespace witness.kernels
+
+fn msl_builds(module: str, name: str, threads: u32) -> bool needs { std.sys.Stdio } {
+    let .Some(p) = kernel(module, name, Can.apple(), threads) else {
+        std.sys.Stdio.eprintln("there is no ${module} ${name}")
+        return false
+    }
+    msl_is_right(p)
+}
+
+priv fn msl_is_right(p: Program) -> bool needs { std.sys.Stdio } {
+    let t = metal_text(p)
+    if !t.wrong.is_empty() {
+        std.sys.Stdio.eprintln(t.wrong)
+        return false
+    }
+    true
+}
+
+test "metal text: small kernels and T3's step" {
+    provide { std.sys.Host } {
+        for p in [bench_fill(Can.apple()), bench_example(Can.apple()), bench_tables(Can.apple())] {
+            assert msl_is_right(p)
+        }
+        for module in ["t3", "t3f32", "draft"] {
+            for name in ["attend", "project", "expand", "contract", "head", "rank", "sample"] {
+                assert msl_builds(module, name, 512)
+            }
+        }
+    }
+}
+
+test "metal text: alignment of vector loads" {
+    for (module, name) in [
+        ("t3", "sample"), ("t3", "rank"), ("draft", "check_sample"), ("t3_batch", "batch_sample"),
+        ("turbo", "sample"),
+    ] {
+        let .Some(p) = kernel(module, name, Can.apple(), 0) else {
+            assert false
+            return ()
+        }
+        let t = metal_text(p)
+        assert t.wrong.is_empty() && t.text.contains("packed_float4*")
+        for bare in ["device float4*", "device float2*", "device float3*", "device int4*"] {
+            assert !t.text.contains(bare)
+        }
+    }
+}
+
+pub fn scale_and_add() -> Program {
+    let k = Kernel.new(Can.apple(), "scale_and_add", 256)
+    let (out, a, b) = (k.arg(F32), k.table(F32), k.table(F32))
+    let (scale, n) = (k.arg_f32(), k.arg_i32())
+    let i = k.add(k.times(k.group_x(), 256), k.me())
+    k.when(k.lt(i, n)) { k => k.put(out, i, k.add(k.mul(k.at(a, i), scale), k.at(b, i))) }
+    k.done()
+}
+
+fn msl_run(g: witness.metal.Gpu, p: Program, groups: [u32; 3], given: Vec<Given>) -> Vec<Vec<u8>>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(256)
+    let places: Vec<witness.device.DevPtr> = []
+    let before = g.arena.mark()
+    for one in given {
+        let place = witness.device.DevPtr.null()
+        match one {
+            .In(b) | .InOut(b) => {
+                place = g.arena.alloc(b.len())?
+                g.upload(place, b.view_of())?
+                a.ptr(place)
+            },
+            .Out(n) => {
+                place = g.arena.alloc(n)?
+                a.ptr(place)
+            },
+            .Ref(n, into) => {
+                place = places[n].add(into)
+                a.ptr(place)
+            },
+            .Null => a.ptr(place),
+            .I32(v) => a.i32(v),
+            .U32(v) => a.i32(v.to_i32()),
+            .U64(v) => a.u64(v),
+            .F32(v) => a.f32(v),
+        }
+        places.push(place)
+    }
+    g.launch(
+        g.from_program(p)?,
+        witness.device.Dim3.d3(groups[0], groups[1], groups[2]),
+        witness.device.Dim3.d1(p.threads),
+        0,
+        a.bytes(),
+    )?
+    let out: Vec<Vec<u8>> = []
+    for i in 0..given.len() {
+        let n = match given[i] {
+            .InOut(b) => b.len(),
+            .Out(n) => n,
+            _ => 0,
+        }
+        if n > 0 {
+            let b: Vec<u8> = Vec.filled(n, 0)
+            g.download(mut b.items.slice_mut(0, n), places[i])?
+            out.push(move b)
+        }
+    }
+    g.arena.reset(before)
+    out
+}
+
+fn msl_gpu() -> witness.metal.Gpu needs { witness.device.Drivers } fails { witness.device.Error } {
+    witness.metal.open(witness.device.hold()?, 268435456)?
+}
+
+@tag("gpu")
+test "metal text: a kernel with tables runs" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !witness.device.may_use_graphics_card(.Some(.Metal)) { return () }
+            let g = msl_gpu()?
+            let x = [(i % 7).to_f32() + 0.5 for i in 0..1000]
+            let y = as_floats(
+                msl_run(g, bench_example(Can.apple()), [4, 1, 1], [
+                    Given.Out(4000),
+                    Given.In(floats(x)),
+                    Given.F32(2.0),
+                    Given.I32(1000),
+                ])?[0],
+            )
+            for i in 0..1000 {
+                let near = 0.0f32
+                for j in i / 32 * 32..std.num.min(i / 32 * 32 + 32, 1000) { near = near + x[j] }
+                assert y[i] == x[i] * 2.0 + near
+            }
+            let t = as_ints(msl_run(g, bench_tables(Can.apple()), [16, 1, 1], [Given.Out(4096)])?[
+                0
+            ])
+            let want = constants()
+            for i in 0..1024 { assert t[i].to_u32() == want[i] }
+            let _ = g.end()
+        }
+    }
+}
+
+@tag("gpu")
+test "metal text: exponentials keep what is no number" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !witness.device.may_use_graphics_card(.Some(.Metal)) { return () }
+            let g = msl_gpu()?
+            let wrong = ""
+            for native in [false, true] {
+                for own in [false, true] {
+                    let y = as_floats(
+                        msl_run(g, exponentials(Can.apple(), own, native), [1, 1, 1], [
+                            Given.Out(512),
+                            Given.In(floats(exponential_inputs())),
+                        ])?[0],
+                    )
+                    wrong.push(wrong_exponentials(y, native, own))
+                }
+            }
+            let _ = g.end()
+            assert wrong == ""
+        }
+    }
+}
+
+test "metal text: T3, flow and vocoder" {
+    provide { std.sys.Host } {
+        for module in ["t3", "t3f32", "flow", "vocoder", "turbo", "nano"] {
+            for name in metal_names(module) { assert msl_builds(module, name, 256) }
+        }
+    }
+}

@@ -1,0 +1,124 @@
+namespace witness.speech.t3
+
+fn lend(gpu: witness.device.Device) -> ()
+    needs { witness.device.Drivers, witness.os.Io, std.tasks.Tasks }
+{
+    let helpers = if gpu.kind == .Cpu { gpu.helpers() } else { 0 }
+    std.tasks.parallel_for(helpers, { i => gpu.worker_loop(i, witness.pack.ahead.none()) })
+}
+
+fn sample_text(count: u64) -> Vec<i32> {
+    let ids: Vec<i32> = [255]
+    for i in 2..count { ids.push((14 + i * 37 % 600).to_i32()) }
+    ids.push(0)
+    ids
+}
+
+fn usual_knobs() -> witness.speech.settings.Knobs { (witness.speech.settings.Settings {}).knobs() }
+
+fn job_for(at: witness.device.DevPtr, text: u64, v: Voice) -> Job {
+    place(at, text, v.prompt.len(), 7, usual_knobs())
+}
+
+fn default_voice() -> Voice needs { witness.os.Io, std.sys.Env } fails { witness.pack.PackError } {
+    voice_named("default")?
+}
+
+fn voice_named(name: str) -> Voice
+    needs { witness.os.Io, std.sys.Env }
+    fails { witness.pack.PackError }
+{
+    let own = witness.pack.open("${models()}/voices/${name}.cbv")?
+    defer own.close()
+    voice(own)?
+}
+
+fn floats(gpu: witness.device.Device, at: witness.device.DevPtr, count: u64) -> Vec<f32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let out: Vec<f32> = Vec.filled(count, 0.0)
+    gpu.download_f32(mut out.items.slice_mut(0, count), at)?
+    out
+}
+
+fn differing(got: [f32], want: [f32]) -> u64 {
+    assert got.len() == want.len()
+    let count = 0u64
+    for i in 0..got.len() {
+        if got[i].to_bits() != want[i].to_bits() { count = count + 1 }
+    }
+    count
+}
+
+fn speak_blindly(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    j: Job,
+    v: Voice,
+    ids: Vec<i32>,
+    steps: u64,
+) -> Vec<i32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    first_pass(gpu, t, pack, j, v, ids, witness.speech.settings.Settings {})?
+    for step in 0..steps {
+        generate(gpu, t, j, step, step + 1)?
+        clear_stop(gpu, j)?
+    }
+    witness.speech.draft.drawn_steps(gpu, j, 0, steps)?
+}
+
+fn clear_stop(gpu: witness.device.Device, j: Job) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    gpu.upload_i32(j.state.add(128), [0])?
+}
+
+fn copies(lines: Vec<Reading>) -> Vec<Reading> {
+    [Reading { index: l.index, seed: l.seed, ids: l.ids.clone() } for l in lines]
+}
+
+fn run(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    voice: Voice,
+    text: str,
+    seed: u64,
+    how: witness.speech.settings.Settings,
+) -> Job
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    start(gpu, t, pack, voice, witness.speech.text.tokens(tokenizer_of(pack)?, text), seed, how)?
+}
+
+fn voice(pack: witness.pack.Pack) -> Voice
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    voice_of(
+        pack.read_f32("t3.speaker_emb")?, pack.read_i32("t3.cond_prompt_speech_tokens")?, pack.path
+    )?
+}
+
+fn voice_cache_bytes(room: u64) -> u64 { LAYERS * 16 * room * 512 }
+
+fn tokenizer_of(pack: witness.pack.Pack) -> witness.speech.text.Tokenizer
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let json = pack.read_bytes("tokenizer.json")?
+    try {
+        witness.speech.text.parse(json.view_of())?
+    } catch {
+        std.json.Bad { .. } => fail witness.pack.PackError {
+            path: pack.path.clone(),
+            msg: "damaged tokenizer.json",
+        },
+    }
+}

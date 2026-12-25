@@ -1,0 +1,124 @@
+namespace witness.kernels
+
+priv const LOG2_E: f32 = 1.442695
+priv const EXP_CLOSE: f32 = 0.016
+
+fn math_power(mut k: Kernel, a: V, low: V, x: V, outside: V) -> V {
+    let below = k.same_bits(U32, k.shr(math_int(mut k, a), k.i(31)))
+    let y = k.xor(k.to(U32, k.mul(k.abs(a), k.f(536870912.0))), below)
+    let table = k.known(U32, AT_EXP)
+    let row = k.at_many(
+        table,
+        math_int(mut k, math_left(mut k, math_and(mut k, math_right(mut k, y, 24), 31), 2)),
+        4,
+    )
+    let r = math_and(mut k, y, LOW_24_BITS)
+    let f = k.to(F32, r)
+    let h = k.to(F32, math_right(mut k, r, 6))
+    let p = math_product(mut k, k.part(row, 1), r)
+    let more = k.pick(
+        k.ge(math_upper(mut k, p), k.u(MANTISSA_UNIT)), k.u(SIGN_BIT), k.u(0x4000_0000)
+    )
+    let first = k.add(k.part(row, 0), math_upper(mut k, k.add(p, k.to(U64, more))))
+    let w = k.mul(
+        k.fma(math_float(mut k, k.part(row, 3)), f, math_float(mut k, k.part(row, 2))), k.mul(h, h)
+    )
+    let near = k.round(w)
+    let over = k.sub(w, near)
+    let sum = k.add(first, k.to(U32, near))
+    let minus = k.le(over, k.f(0.0))
+    let v = math_right(mut k, k.sub(sum, k.pick(minus, k.u(1), k.u(0))), 5)
+    let n = math_bits(mut k, low)
+    let close = k.both(k.eq(math_and(mut k, sum, 31), k.u(0)), k.lt(k.abs(over), k.f(0.0166)))
+    let tiny = k.gt(y, k.u(0xffff_ffdf))
+    let y_out = k.var(math_float(mut k, k.add(math_left(mut k, k.add(n, below), 23), v)))
+    k.when(k.either(close, k.either(tiny, outside))) { k =>
+        let known = k.known(U32, AT_BITS_EXP)
+        let bit = math_pick(
+            mut k, known, witness.cpu.reference.tables.THIRD_EXP, math_and(mut k, y, 0x1fff_ffff)
+        )
+        let inside = k.pick(
+            minus, k.ge(k.add(over, k.f(1.0)), k.f(1.0 - EXP_CLOSE)), k.le(over, k.f(EXP_CLOSE))
+        )
+        let chosen = k.sub(
+            math_right(mut k, sum, 5), k.pick(k.isnt(minus), bit, k.xor(bit, k.u(1)))
+        )
+        let m = k.pick(tiny, k.u(MANTISSA_UNIT), k.pick(k.both(close, inside), chosen, v))
+        let e = k.pick(tiny, n, k.add(n, below))
+        let small = k.lt(x, k.f(0.0))
+        let part = math_float(
+            mut k,
+            k.add(math_left(mut k, k.add(e, k.pick(small, k.u(64), k.u(0xffff_ffff))), 23), m),
+        )
+        k.set(y_out, k.mul(part, k.pick(small, k.f(TWO_TO_MINUS_64), k.f(2.0))))
+    }
+    k.get(y_out)
+}
+
+pub fn Kernel.exp(mut k: Kernel, x: V) -> V {
+    if k.can.is_metal { return mac_exp(mut k, x) }
+    let own = k.can.own_exp2
+    math_exp(mut k, x, own)
+}
+
+fn math_exp(mut k: Kernel, x: V, own: bool) -> V {
+    let p = k.mul(x, k.f(LOG2_E))
+    let low = k.add(p, k.f(ROUNDING_SHIFT_BIASED))
+    let n = k.sub(low, k.f(ROUNDING_SHIFT_BIASED))
+    let a = k.sub(k.sub(p, n), k.fma(x, k.f(-0.000000019259629), k.fma(x, k.f(-LOG2_E), p)))
+    let y = if own {
+        k.ldexp(k.own_exp2(a), k.to(I32, n))
+    } else {
+        math_power(mut k, a, low, x, k.gt(k.abs(x), k.f(87.0)))
+    }
+    k.pick(
+        k.lt(x, k.f(-103.27893)),
+        k.f(0.0),
+        if own {
+            k.pick(k.gt(x, k.f(88.72284)), k.f(std.f32.INFINITY), y)
+        } else {
+            k.pick(k.le(x, k.f(88.72284)), y, k.add(x, k.f(std.f32.INFINITY)))
+        },
+    )
+}
+
+pub fn Kernel.exp_native(mut k: Kernel, x: V) -> V {
+    let own = k.can.own_exp2
+    math_exp_native(mut k, x, own)
+}
+
+fn math_exp_native(mut k: Kernel, x: V, own: bool) -> V {
+    let p = k.mul(x, k.f(LOG2_E))
+    if own { k.own_exp2(p) } else { math_two_power(mut k, p) }
+}
+
+fn math_two_power(mut k: Kernel, p: V) -> V {
+    let n = math_signed(mut k, k.floor(k.abs(p)), p)
+    let y = math_power(
+        mut k,
+        math_signed(mut k, k.abs(k.sub(p, n)), p),
+        k.add(n, k.f(ROUNDING_SHIFT_BIASED)),
+        p,
+        k.no(),
+    )
+    k.pick(
+        k.lt(p, k.f(-126.0)),
+        k.f(0.0),
+        k.pick(k.lt(p, k.f(128.0)), y, k.add(p, k.f(std.f32.INFINITY))),
+    )
+}
+
+pub fn Kernel.expm1(mut k: Kernel, x: V) -> V {
+    let n = k.round(k.mul(x, k.f(LOG2_E)))
+    let t = k.fma(n, k.f(0.0000000019046542), k.fma(n, k.f(-0.6931472), x))
+    let q = k.fma(
+        t,
+        k.mul(
+            t,
+            math_poly(mut k, t, [0.5, 0.16666667, 0.04166651, 0.0083332, 0.00139305, 0.0001995105]),
+        ),
+        t,
+    )
+    let s = math_two_to(mut k, k.to(I32, k.max(n, k.f(-126.0))))
+    k.pick(k.lt(x, k.f(-17.0)), k.f(-1.0), k.fma(s, q, k.sub(s, k.f(1.0))))
+}

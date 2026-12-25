@@ -1,0 +1,162 @@
+namespace witness.cpu.raw
+
+pub shareable extern service Raw {
+    fn entry(
+        f: fn(mut [f32], [f32], [f32], [f32], [f32], [u64]) -> (),
+        @ptr from: [u8],
+        n: std.ffi.CSize,
+    ) -> u64 = "memcpy"
+    fn entry_half(
+        f: fn(mut [f32], [f16], [f32], [f32], [f32], [u64]) -> (),
+        @ptr from: [u8],
+        n: std.ffi.CSize,
+    ) -> u64 = "memcpy"
+    fn entry_to_half(
+        f: fn(mut [f16], [f32], [f32], [f32], [f32], [u64]) -> (),
+        @ptr from: [u8],
+        n: std.ffi.CSize,
+    ) -> u64 = "memcpy"
+    fn entry_draft(
+        f: fn(mut [f32], [u8], [f32], [f16], [f32], [u64]) -> (),
+        @ptr from: [u8],
+        n: std.ffi.CSize,
+    ) -> u64 = "memcpy"
+    fn of_bytes(@ptr v: [u8], @ptr from: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn of_words(@ptr v: [u32], @ptr from: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn of_longs(@ptr v: [u64], @ptr from: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn of_floats(@ptr v: [f32], @ptr from: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn of_scratch(@ptr mut v: [f32], @ptr from: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn floats(@ptr mut to: [f32], from: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn put_floats(to: u64, @ptr from: [f32], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn words(@ptr mut to: [u32], from: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn put_words(to: u64, @ptr from: [u32], n: std.ffi.CSize) -> u64 = "memcpy"
+    @indirect
+    fn call(
+        f: u64,
+        out: u64,
+        on: u64,
+        a: u64,
+        an: u64,
+        b: u64,
+        bn: u64,
+        c: u64,
+        cn: u64,
+        d: u64,
+        dn: u64,
+        @ptr p: [u64],
+        pn: u64,
+    ) -> ()
+}
+
+pub const NOTHING: std.ffi.CSize = std.ffi.CSize.from_u64(0)
+
+pub fn address_of_bytes(v: [u8]) -> u64 needs { Raw } { Raw.of_bytes(v, b"\0", NOTHING) }
+
+pub fn address_of_words(v: [u32]) -> u64 needs { Raw } { Raw.of_words(v, b"\0", NOTHING) }
+
+pub fn address_of(v: [f32]) -> u64 needs { Raw } { Raw.of_floats(v, b"\0", NOTHING) }
+
+pub fn address_of_scratch(mut v: [f32]) -> u64 needs { Raw } {
+    Raw.of_scratch(mut v, b"\0", NOTHING)
+}
+
+@inline(never)
+pub fn keep(v: [f32]) -> () needs { Raw } { let _ = address_of(v) }
+
+@derive(Copy)
+pub struct Span { pub at: u64, pub n: u64 }
+
+pub fn span(at: u64, n: u64) -> Span { Span { at: at, n: n } }
+
+pub fn none() -> Span { Span { at: 0, n: 0 } }
+
+@inline(always)
+pub fn go(f: u64, out: Span, a: Span, b: Span, c: Span, d: Span, p: [u64]) -> () needs { Raw } {
+    Raw.call(f, out.at, out.n, a.at, a.n, b.at, b.n, c.at, c.n, d.at, d.n, p, p.len())
+}
+
+pub struct Loop { out: Span, reads: [Span; 4], count: u64 }
+
+@inline(always)
+pub fn write_span(out: Span) -> Loop { Loop { out: out, reads: [none(); 4], count: 0 } }
+
+@inline(always)
+pub fn write(at: u64, n: u64) -> Loop { write_span(span(at, n)) }
+
+@inline(always)
+pub fn Loop.read_span(l: Loop, s: Span) -> Loop {
+    let more = l
+    more.reads[l.count] = s
+    more.count = l.count + 1
+    more
+}
+
+@inline(always)
+pub fn Loop.read(l: Loop, at: u64, n: u64) -> Loop { l.read_span(span(at, n)) }
+
+@inline(always)
+pub fn Loop.run(l: Loop, body: u64, p: [u64]) -> () needs { Raw } {
+    go(body, l.out, l.reads[0], l.reads[1], l.reads[2], l.reads[3], p)
+}
+
+pub fn copy(to: u64, from: u64, n: u64) -> () needs { Raw } {
+    write(to, n).read(from, n).run(Raw.entry(copy_body, b"\0", NOTHING), [])
+}
+
+fn copy_body(mut out: [f32], x: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..out.len() { out[i] = x[i] }
+}
+
+pub fn clear(at: u64, n: u64) -> () needs { Raw } {
+    write(at, n).run(Raw.entry(clear_body, b"\0", NOTHING), [])
+}
+
+fn clear_body(mut out: [f32], a: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for x in mut out { x = 0.0 }
+}
+
+pub fn sum(to: u64, x: u64, y: u64, n: u64) -> () needs { Raw } {
+    write(to, n).read(x, n).read(y, n).run(Raw.entry(sum_body, b"\0", NOTHING), [])
+}
+
+fn sum_body(mut out: [f32], x: [f32], y: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..out.len() { out[i] = x[i] + y[i] }
+}
+
+pub fn read_u32(at: u64) -> u32 needs { Raw } {
+    let v: [u32; 1] = [0]
+    let _ = Raw.words(mut v, at, std.ffi.CSize.from_u64(4))
+    v[0]
+}
+
+pub fn read_floats(mut to: [f32], from: u64) -> () needs { Raw } {
+    let n = to.len() * 4
+    let _ = Raw.floats(mut to, from, std.ffi.CSize.from_u64(n))
+}
+
+pub fn write_floats(to: u64, from: [f32]) -> () needs { Raw } {
+    let _ = Raw.put_floats(to, from, std.ffi.CSize.from_u64(from.len() * 4))
+}
+
+pub fn write_u32(at: u64, v: u32) -> () needs { Raw } { write_words(at, [v]) }
+
+pub fn write_words(at: u64, v: [u32]) -> () needs { Raw } {
+    let _ = Raw.put_words(at, v, std.ffi.CSize.from_u64(v.len() * 4))
+}
+
+@derive(Copy)
+pub struct Words { pub w: [u32; 48] }
+
+pub const MOST_WORDS: u64 = 48
+
+pub fn words(at: u64) -> Words needs { Raw } { first_words(at, MOST_WORDS) }
+
+pub fn first_words(at: u64, n: u64) -> Words needs { Raw } requires n <= MOST_WORDS {
+    let w: [u32; 48] = [0; 48]
+    let _ = Raw.words(mut w, at, std.ffi.CSize.from_u64(n * 4))
+    Words { w: w }
+}
+
+pub fn Words.ptr(a: Words, i: u64) -> u64 { a.w[i].to_u64() | (a.w[i + 1].to_u64() << 32u32) }
+
+pub fn Words.int(a: Words, i: u64) -> u64 { a.w[i].to_u64() }

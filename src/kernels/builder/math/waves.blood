@@ -1,0 +1,185 @@
+namespace witness.kernels
+
+priv fn math_quadrant(mut k: Kernel, x: V) -> (V, V, V) {
+    let a = k.abs(x)
+    let low = k.add(k.mul(a, k.f(0.63661975)), k.f(ROUNDING_SHIFT))
+    let n = k.sub(low, k.f(ROUNDING_SHIFT))
+    let r = k.fma(
+        n,
+        k.f(-0.0000000000000053903025),
+        k.fma(n, k.f(-0.000000075497894), k.fma(n, k.f(-1.5707963), a)),
+    )
+    let t = k.mul(r, r)
+    let s = k.fma(r, k.mul(t, math_poly(mut k, t, [-0.16666646, 0.00833172, -0.00019464458])), r)
+    let c = math_poly(mut k, t, [1.0, -0.50000024, 0.041667905, -0.001390911, 0.000025668742])
+    (s, c, math_bits(mut k, low))
+}
+
+priv fn math_wave(mut k: Kernel, q: (V, V, V), quarter: u32, sign: V) -> V {
+    let n = if quarter == 0 { q.2 } else { k.add(q.2, k.u(1)) }
+    let v = k.pick(k.eq(math_and(mut k, n, 1), k.u(0)), q.0, q.1)
+    math_float(
+        mut k,
+        k.xor(k.xor(math_bits(mut k, v), math_and(mut k, math_left(mut k, n, 30), SIGN_BIT)), sign),
+    )
+}
+
+pub fn Kernel.sin(mut k: Kernel, x: V) -> V {
+    let q = math_quadrant(mut k, x)
+    math_wave(mut k, q, 0, math_and(mut k, math_bits(mut k, x), SIGN_BIT))
+}
+
+pub fn Kernel.cos(mut k: Kernel, x: V) -> V {
+    let q = math_quadrant(mut k, x)
+    math_wave(mut k, q, 1, k.u(0))
+}
+
+pub fn Kernel.sin_cos(mut k: Kernel, x: V) -> (V, V) {
+    let q = math_quadrant(mut k, x)
+    (
+        math_wave(mut k, q, 0, math_and(mut k, math_bits(mut k, x), SIGN_BIT)),
+        math_wave(mut k, q, 1, k.u(0)),
+    )
+}
+
+pub fn Kernel.chip_turn(mut k: Kernel, x: V, quarter: V) -> V {
+    let (none, one) = (k.u(0), k.u(1))
+    let q = math_and(
+        mut k,
+        k.add(k.to(U32, k.mul(x, k.f(2147483648.0))), k.pick(quarter, k.u(0x2000_0000), none)),
+        MAGNITUDE_BITS,
+    )
+    let minus = math_and(mut k, math_left(mut k, q, 1), SIGN_BIT)
+    let p = math_and(mut k, q, 0x3fff_ffff)
+    let eighth = math_right(mut k, p, 28)
+    let back = math_and(mut k, eighth, 1)
+    let inside = math_and(mut k, p, 0xfff_ffff)
+    let is_back = k.eq(back, one)
+    let d = k.pick(is_back, k.sub(k.u(0x1000_0000), inside), inside)
+    let cosine = k.eq(math_and(mut k, k.xor(eighth, math_right(mut k, eighth, 1)), 1), one)
+    let from = k.sub(d, back)
+    let piece = math_right(mut k, from, 24)
+    let at = math_and(mut k, from, LOW_24_BITS)
+    let key = k.add(math_left(mut k, eighth, 28), math_and(mut k, d, 0xfff_ffff))
+    let fine = k.both(k.isnt(cosine), k.lt(piece, k.u(2)))
+    let first_piece = k.eq(piece, none)
+    let extra = k.pick(fine, k.pick(first_piece, k.u(4), k.u(2)), none)
+    let unit = k.shr(k.u(16), extra)
+    let half = math_right(mut k, unit, 1)
+    let r = k.sub(d, math_left(mut k, piece, 24))
+    let rounds = k.both(k.isnt(is_back), k.ne(k.and(r, half), none))
+    r = k.and(k.add(r, k.pick(rounds, half, none)), k.neg(unit))
+    let finest = k.both(k.both(fine, first_piece), k.lt(at, k.u(0x10_0000)))
+    let zeros = k.sub(k.shl(one, k.pick(finest, k.u(16), k.sub(k.u(24), extra))), one)
+    let lost = k.both(k.either(is_back, rounds), k.eq(k.and(r, zeros), none))
+    r = k.sub(r, k.pick(k.both(lost, k.isnt(finest)), unit, none))
+    let position = TurnPosition {
+        piece: piece,
+        at: at,
+        r: r,
+        key: key,
+        from: from,
+        first_piece: first_piece,
+        finest: finest,
+        lost: lost,
+        cosine: cosine,
+    }
+    let out = k.var(k.f(1.0))
+    k.when_else(fine, { k => k.set(out, math_turn_near_zero(mut k, position)) }) { k =>
+        k.set(out, math_turn_elsewhere(mut k, position))
+    }
+    let y = k.pick(
+        k.both(k.isnt(cosine), k.eq(d, none)),
+        k.f(0.0),
+        math_float(mut k, k.xor(math_bits(mut k, k.get(out)), minus)),
+    )
+    k.pick(
+        k.both(k.isnt(quarter), k.lt(math_bits(mut k, x), k.u(0x39c0_0000))),
+        k.mul(x, k.f(6.2831826)),
+        y,
+    )
+}
+
+@derive(Copy)
+priv struct TurnPosition {
+    piece: V,
+    at: V,
+    r: V,
+    key: V,
+    from: V,
+    first_piece: V,
+    finest: V,
+    lost: V,
+    cosine: V,
+}
+
+priv fn math_turn_error(mut k: Kernel, size: V, relative: V) -> V {
+    let scaled = k.mul(k.mul(size, relative), k.f(8388608.0))
+    math_left64(mut k, k.to(I64, k.to(I32, scaled)), 8)
+}
+
+priv fn math_turn_near_zero(mut k: Kernel, t: TurnPosition) -> V {
+    let table = k.known(I32, AT_SIN)
+    let c = k.at_many(table, math_int(mut k, math_left(mut k, t.piece, 2)), 4)
+    let (c0, c1, c2, c3) = (
+        k.to(I64, k.part(c, 0)),
+        k.to(I64, k.part(c, 1)),
+        k.to(I64, k.part(c, 2)),
+        k.to(I64, k.part(c, 3)),
+    )
+    let zero = k.whole(I64, 0)
+    let h = k.to(I64, math_right(mut k, t.at, 7))
+    let square = k.mul(
+        math_right64(mut k, k.add(math_left64(mut k, c2, 24), k.mul(c3, k.to(I64, t.at))), 6),
+        math_right64(mut k, k.mul(h, h), 9),
+    )
+    let total = k.sub(
+        k.add(math_left64(mut k, c0, 24), k.mul(c1, k.to(I64, t.r))),
+        k.pick(k.both(t.lost, t.finest), math_right64(mut k, c1, 4), zero),
+    )
+    let step = k.pick(
+        t.first_piece, k.pick(t.finest, k.whole(I64, 8), k.whole(I64, 4)), k.whole(I64, 2)
+    )
+    let eights = k.pick(
+        t.first_piece,
+        k.pick(k.lt(t.at, k.u(MANTISSA_UNIT)), k.whole(I64, 8), k.whole(I64, 16)),
+        zero,
+    )
+    let middle = k.add(square, k.shl(eights, k.sub(k.whole(I64, 37), step)))
+    let size = k.to(
+        F32, k.add(math_right(mut k, t.at, 12), k.pick(t.first_piece, k.u(128), k.u(1024)))
+    )
+    let below = math_turn_error(mut k, size, k.pick(t.first_piece, k.f(0.025), k.f(0.001)))
+    let above = math_turn_error(mut k, size, k.pick(t.first_piece, k.f(0.028), k.f(0.045)))
+    let (down, up) = (k.sub(k.whole(I64, 43), step), k.sub(k.whole(I64, 24), step))
+    let low = math_cut(
+        mut k,
+        k.sub(k.add(total, k.shl(k.shr(k.sub(middle, below), down), up)), k.whole(I64, 1)),
+        -52,
+    )
+    let high = math_cut(mut k, k.add(total, k.shl(k.shr(k.add(middle, above), down), up)), -52)
+    let v = math_table_choice(
+        mut k, low, high, AT_BITS_SIN, witness.cpu.reference.tables.THIRD_SIN, t.key
+    )
+    math_exceptions(mut k, AT_EXCEPTIONS_SIN, 7, ODD_SIN_HASH, t.key, low, v)
+}
+
+priv const ROWS_OF_SINE: u32 = (AT_COS - AT_SIN) / 16
+
+priv fn math_turn_elsewhere(mut k: Kernel, t: TurnPosition) -> V {
+    let long = k.to(I64, t.r)
+    let row = k.add(t.piece, k.pick(t.cosine, k.u(ROWS_OF_SINE), k.u(0)))
+    let (first, c2, c3, tie) = math_line(mut k, AT_SIN, row, long, 23)
+    let sum = math_square(
+        mut k, first, c2, c3, k.to(I64, t.at), k.to(I64, math_right(mut k, t.at, 7))
+    )
+    let low = k.min(math_cut(mut k, k.sub(sum, k.whole(I64, 10485)), -48), k.f(1.0))
+    let high = k.min(
+        math_cut(mut k, k.add(sum, k.pick(tie, k.whole(I64, 1106247), k.whole(I64, 57671))), -48),
+        k.f(1.0),
+    )
+    let v = math_table_choice(
+        mut k, low, high, AT_BITS_SIN, witness.cpu.reference.tables.THIRD_SIN, t.key
+    )
+    k.pick(k.both(t.cosine, k.lt(t.from, k.u(46592))), k.f(1.0), v)
+}

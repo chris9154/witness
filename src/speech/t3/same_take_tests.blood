@@ -1,0 +1,236 @@
+namespace witness.speech.t3
+
+@derive(std.Json)
+struct Case { model: str, language: str, text: str, seed: u64 }
+
+@derive(std.Json)
+struct Take { line: u64, seed: u64, text: u64, sampled: u64, tokens: str }
+
+priv fn Take.speech(t: Take, l: Reading) -> Speech {
+    assert t.line == l.index && t.seed == l.seed && t.text == l.ids.len()
+    let told = [n.clone() for n in t.tokens.split(" ") if !n.is_empty()]
+    Speech {
+        tokens: [(std.num.parse_u64(n) ?? 0).to_i32() for n in told],
+        sampled: t.sampled,
+        offset: 0,
+        ended: true,
+    }
+}
+
+priv fn reference_lines(pack: witness.pack.Pack) -> Vec<Reading>
+    needs { witness.os.Io, std.os.Libc, std.sys.Env, std.sys.Fs }
+    fails { witness.pack.PackError, std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let cases = std.sys.Fs.read_text("tests/data/v3_lines.json")?
+    let out: Vec<Reading> = []
+    for c in std.json.decode<Vec<Case>>(cases)? {
+        let ids = witness.device.expect.lines(pack, [c.text.clone()], "en", models())?
+        out.push(Reading { index: out.len(), seed: c.seed, ids: ids[0].clone() })
+    }
+    out
+}
+
+priv fn reference_takes(lines: Vec<Reading>) -> Vec<Speech>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let takes = std.json.decode<Vec<Take>>(std.sys.Fs.read_text("tests/data/old_takes.json")?)?
+    [takes[l.index].speech(l) for l in lines]
+}
+
+priv fn other_take(got: Speech, want: Speech) -> bool {
+    got.tokens != want.tokens || got.sampled != want.sampled
+}
+
+priv fn small_weights() -> witness.pack.Pack
+    needs { witness.os.Io, std.sys.Env }
+    fails { witness.pack.PackError }
+{
+    let few = opened("t3-v3-split")?
+    few.end_before("t3.rest.0")?
+    few
+}
+
+priv fn takes_of_one() -> ()
+    needs {
+        std.Unsafe,
+        witness.device.Drivers,
+        witness.os.Io,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Stdio,
+        std.os.Libc,
+    }
+    fails {
+        witness.device.Error,
+        witness.pack.PackError,
+        std.sys.IoError,
+        std.Malformed,
+        std.json.Bad,
+    }
+{
+    let own = witness.device.choose()?.is_card()
+    let few = small_weights()?
+    defer few.close()
+    let weights = if own { few.on_card() } else { 0 }
+    let gpu = witness.device.start(
+        weights + 2 * ROOM + witness.speech.draft.workspace_two(max_text(4), true) + 1048576
+    )?
+    defer gpu.deinit()
+    few.place(gpu)?
+    let near = witness.speech.draft.prepare_two(gpu, few, few, true)?
+    let draft = prepare_draft(gpu, few)?
+    few.upload(gpu)?
+    let v = default_voice()?
+    let how = witness.speech.settings.Settings {}
+    let lines = reference_lines(few)?
+    let want = reference_takes(lines)?
+    let mark = gpu.mark()
+    let (wrong, still, spoiled) = (0u64, 0u64, 0u64)
+    for l in lines {
+        gpu.reset(mark)
+        let room = gpu.alloc(witness.speech.draft.workspace_two(l.ids.len(), true))?
+        let line = witness.speech.draft.begin_draft(
+            gpu, near, few, few, room, v, l.ids, l.seed, how
+        )?
+        witness.speech.draft.speak(gpu, near, few, mut line)?
+        assert line.is_right()
+        gpu.reset(mark)
+        let first = finish(gpu, draft, start(gpu, draft, few, v, l.ids, l.seed, how)?)?
+        let was_wrong = other_take(first, want[l.index])
+        let is_wrong = other_take(line.speech(), want[l.index])
+        if was_wrong { wrong = wrong + 1 }
+        if is_wrong { still = still + 1 }
+        if is_wrong && !was_wrong { spoiled = spoiled + 1 }
+    }
+    std.sys.Stdio.eprintln(
+        "one by one: of ${lines.len()} lines ${wrong} are another take, ${still} after a review"
+    )
+    assert spoiled == 0 && (wrong == 0 || still < wrong)
+}
+
+@tag("models", "gpu")
+test "review: right takes stay right" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.tasks.PoolTasks,
+            witness.device.Drivers,
+            witness.os.Io,
+            std.os.Libc,
+        } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["t3-v3-split.cbw", "voices/default.cbv"]) { return () }
+            takes_of_one()?
+        }
+    }
+}
+
+priv const PLACES: u64 = 4
+
+priv fn all_said(gpu: witness.device.Device, t: T3, mut b: Many) -> Vec<Finished>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let said: Vec<Finished> = []
+    while b.busy() { said.append_move(next_said(gpu, t, mut b)?) }
+    said
+}
+
+priv fn takes_of_many() -> ()
+    needs {
+        std.Unsafe,
+        witness.device.Drivers,
+        witness.os.Io,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Stdio,
+        std.os.Libc,
+    }
+    fails {
+        witness.device.Error,
+        witness.pack.PackError,
+        std.sys.IoError,
+        std.Malformed,
+        std.json.Bad,
+    }
+{
+    let own = witness.device.choose()?.is_card()
+    let few = small_weights()?
+    defer few.close()
+    let weights = if own { few.on_card() } else { 0 }
+    let .Some(gpu) = witness.device.start_if_it_fits(
+        weights
+            + joined_layers_bytes(true)
+            + 2 * ROOM
+            + PLACES * witness.speech.draft.workspace_two(max_text(4), true)
+            + ROOM_FOR_LINES,
+    )? else { return () }
+    defer gpu.deinit()
+    few.place(gpu)?
+    let half = prepare_half(gpu, few)?
+    let two = witness.speech.draft.prepare_two(gpu, few, few, true)?
+    few.upload(gpu)?
+    let rooms = [
+        gpu.alloc(witness.speech.draft.workspace_two(max_text(4), true))?
+        for _ in 0..PLACES
+    ]
+    let lines = reference_lines(few)?
+    let want = reference_takes(lines)?
+    let texts = [l.ids.clone() for l in lines]
+    let .Some(room) = room_for(texts, ROOM_FOR_LINES, shape(gpu.kind, 2, true)) else {
+        assert false
+        return ()
+    }
+    let v = default_voice()?
+    let how = witness.speech.settings.Settings {}
+    let b = many_of(gpu, half, few, v, copies(lines), how, room, NEARLY_MANY)?
+    let said = all_said(gpu, half, mut b)?
+    let wrong = [s.index for s in said if other_take(s.speech, want[s.index])].len()
+    let still = [s.index for s in said if s.close == 0 && other_take(s.speech, want[s.index])].len()
+    let spoiled = 0u64
+    let doubt = [i for i in 0..said.len() if said[i].close > 0]
+    for group in 0..witness.device.round_up(doubt.len(), PLACES) / PLACES {
+        let from = group * PLACES
+        let some = doubt.view_of()[from..std.num.min(from + PLACES, doubt.len())].to_vec()
+        let whole = [
+            witness.speech.draft.FinishedLine {
+                ids: lines[said[i].index].ids.clone(),
+                seed: lines[said[i].index].seed,
+                told: said[i].told.clone(),
+            }
+            for i in some
+        ]
+        let seen = witness.speech.draft.review(gpu, two, few, rooms, v, whole, how)?
+        for k in 0..some.len() {
+            let before = said[some[k]]
+            if !other_take(seen[k].speech(), want[before.index]) { continue }
+            still = still + 1
+            if !other_take(before.speech, want[before.index]) { spoiled = spoiled + 1 }
+        }
+    }
+    std.sys.Stdio.eprintln(
+        "many at once: of ${said.len()} lines ${wrong} are another take, ${still} after a review"
+    )
+    let seen_lines = [s.index for s in said]
+    seen_lines.sort()
+    assert seen_lines == [i for i in 0..lines.len()]
+    assert spoiled == 0 && (wrong == 0 || still < wrong)
+}
+
+@tag("models", "gpu")
+test "review: many right takes stay right" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.tasks.PoolTasks,
+            witness.device.Drivers,
+            witness.os.Io,
+            std.os.Libc,
+        } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["t3-v3-split.cbw", "voices/default.cbv"]) { return () }
+            takes_of_many()?
+        }
+    }
+}

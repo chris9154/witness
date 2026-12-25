@@ -1,0 +1,119 @@
+namespace witness.kernels
+
+fn flow_mean_input(can: Can) -> Program {
+    let k = Kernel.new(can, "mean_input", 32)
+    let (x, mu, speaker, cond) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (seed, offset, offset_said) = (k.arg_u64(), k.arg_u64(), k.arg_u64())
+    let (frames, prompt_frames, said) = (k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let (tile, lane, none) = (k.group_y(), k.lane(), k.f(0.0))
+    let frame = k.add(k.times(tile, 32), lane)
+    let first = k.sub(frames, said)
+    let (own, there, old) = (k.ge(frame, first), k.lt(frame, frames), k.lt(frame, prompt_frames))
+    let draw = k.pick(own, offset_said, offset)
+    let across = k.same_bits(U32, k.pick(own, said, frames))
+    let place = k.same_bits(U32, k.pick(own, k.sub(frame, first), frame))
+    let begin = k.times(k.group_x(), 16)
+    let to = k.skip(x, k.times(tile, 320 * 32))
+    let from = k.skip(mu, k.times(tile, 80 * 32))
+    k.loop_to(begin, k.plus(begin, 16), 1) { k, c =>
+        let number = k.add(k.mul(k.same_bits(U32, c), across), place)
+        let z = k.pick(there, k.normal(seed, draw, number), none)
+        flow_mean_put(
+            mut k, to, c, z, k.at(flow_channel(mut k, from, c), lane), speaker, cond, old, frame
+        )
+    }
+    k.done()
+}
+
+priv fn flow_mean_put(
+    mut k: Kernel,
+    to: Ptr,
+    c: V,
+    z: V,
+    m: V,
+    speaker: Ptr,
+    cond: Ptr,
+    old: V,
+    frame: V,
+) -> () {
+    let mel = k.var(k.f(0.0))
+    k.when(old) { k => k.set(mel, k.at(cond, k.add(k.times(frame, 80), c))) }
+    let (here, lane) = (flow_channel(mut k, to, c), k.lane())
+    k.put(here, lane, z)
+    k.put(k.skip_bytes(here, 80 * 128), lane, m)
+    k.put(k.skip_bytes(here, 160 * 128), lane, k.at(speaker, c))
+    k.put(k.skip_bytes(here, 240 * 128), lane, k.get(mel))
+}
+
+fn flow_mean_start(can: Can) -> Program {
+    let k = Kernel.new(can, "mean_start", 32)
+    let (x, mu, speaker, cond) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (seed, offset) = (k.arg_u64(), k.arg_u64())
+    let (first, frames, given, old, own) =
+        (k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let (tile, lane, none, zero, nothing) =
+        (k.group_y(), k.lane(), k.f(0.0), k.i(0), k.whole(U64, 0))
+    let frame = k.add(k.add(first, k.times(tile, 32)), lane)
+    let spoken = k.sub(frame, given)
+    let (voice, there) = (k.lt(spoken, zero), k.lt(frame, k.add(first, frames)))
+    let at = k.max(
+        k.sub(
+            k.div(k.mul(k.add(k.to(F32, spoken), k.f(0.5)), k.to(F32, old)), k.to(F32, own)),
+            k.f(0.5),
+        ),
+        none,
+    )
+    let low = k.to(I32, at)
+    let over = k.ge(low, k.plus(old, -1))
+    let weight = k.pick(k.either(voice, over), none, k.sub(at, k.to(F32, low)))
+    let a = k.pick(voice, frame, k.add(k.pick(over, k.plus(old, -1), low), given))
+    let b = k.pick(k.gt(weight, none), k.plus(a, 1), a)
+    let place_a = flow_mean_place(mut k, k.pick(there, a, zero))
+    let place_b = flow_mean_place(mut k, k.pick(there, b, zero))
+    let (draw_seed, draw) = (k.pick(voice, nothing, seed), k.pick(voice, nothing, offset))
+    let across = k.same_bits(U32, k.pick(voice, given, own))
+    let place = k.same_bits(U32, k.pick(voice, frame, spoken))
+    let begin = k.times(k.group_x(), 16)
+    let to = k.skip(x, k.times(tile, 320 * 32))
+    let mel = k.both(there, voice)
+    k.loop_to(begin, k.plus(begin, 16), 1) { k, c =>
+        let number = k.add(k.mul(k.same_bits(U32, c), across), place)
+        let z = k.pick(there, k.normal(draw_seed, draw, number), none)
+        let from = flow_channel(mut k, mu, c)
+        let m = k.pick(there, k.at(from, place_a), none)
+        let n = k.pick(there, k.at(from, place_b), none)
+        flow_mean_put(mut k, to, c, z, k.fma(weight, k.sub(n, m), m), speaker, cond, mel, frame)
+    }
+    k.done()
+}
+
+priv fn flow_mean_place(mut k: Kernel, frame: V) -> V {
+    k.add(k.times(k.shr(frame, k.i(5)), 80 * 32), k.and(frame, k.i(31)))
+}
+
+fn flow_mean_step(can: Can) -> Program {
+    let k = Kernel.new(can, "mean_step", 32)
+    let (x, h, w, b) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let dt = k.arg_f32()
+    let frames = k.arg_i32()
+    let (column, tile, c256) = (k.times(k.group_x(), 16), k.group_y(), k.i(256))
+    let acc = flow_conv(mut k, h, c256, w, 1, c256, column, tile, frames, 0)
+    let d = flow_plus(mut k, acc, flow_weight_row(mut k, k.skip(b, column)))
+    let to = k.skip(x, k.times(k.add(k.times(tile, 320), column), 32))
+    let old = flow_get(mut k, to)
+    flow_put(mut k, to, [k.add(old[c], k.mul(dt, d[c])) for c in 0..16])
+    k.done()
+}
+
+fn flow_recall(can: Can) -> Program {
+    let k = Kernel.new(can, "recall", 32)
+    let (keys, v, kept) = (k.arg(F32), k.arg(F32), k.table(F32))
+    let (had, tiles) = (k.arg_i32(), k.arg_i32())
+    let (which, tile, at) = (k.group_x(), k.group_y(), k.times(k.lane(), 4))
+    let place = k.times(k.add(k.mul(k.and(which, k.i(7)), tiles), tile), 2048)
+    let from = k.skip(kept, k.times(k.add(k.mul(which, had), tile), 2048))
+    let x = [k.at_many(k.skip_bytes(from, i * 512), at, 4) for i in 0..16]
+    let to = k.skip(k.pick_at(k.lt(which, k.i(8)), keys, v), place)
+    for i in 0..16 { k.put(k.skip_bytes(to, i * 512), at, x[i]) }
+    k.done()
+}

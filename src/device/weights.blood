@@ -1,0 +1,119 @@
+namespace witness.device
+
+pub fn Device.release_file_pages(d: Device, p: DevPtr) -> () needs { Drivers } {
+    if d.kind == .Cpu { d.cpu[0].release_file_pages(p) }
+}
+
+pub fn Device.map_file(d: Device, fd: i32, bytes: u64) -> Option<DevPtr>
+    needs { Drivers }
+    fails { Error }
+{
+    match d.kind {
+        .Vulkan => .None,
+        .Metal => .Some(d.metal[0].map_file(fd, bytes)?),
+        .Cpu => .Some(d.cpu[0].map_file(fd, bytes)?),
+    }
+}
+
+pub fn Device.feeds_mapped(d: Device) -> bool { d.kind == .Metal }
+
+pub fn Device.map_later(d: Device, fd: i32, from: u64, bytes: u64) -> DevPtr
+    needs { Drivers }
+    fails { Error }
+{
+    d.metal[0].map_later(fd, from, bytes)?
+}
+
+pub fn Device.feed_start(mut d: Device, move pieces: Vec<witness.device.feed.Piece>) -> ()
+    needs { Drivers }
+    fails { Error }
+{
+    match d.kind {
+        .Vulkan => d.vulkan[0].feed_start(move pieces)?,
+        .Metal => d.metal[0].feed_start(pieces)?,
+        .Cpu => (),
+    }
+}
+
+pub fn Device.helpers(d: Device) -> u64 {
+    match d.kind {
+        .Vulkan => witness.device.feed.READERS + d.vulkan[0].compilers(),
+        .Metal => 1 + if d.beside.is_empty() { 0 } else { d.beside[0].helpers() },
+        .Cpu => d.cpu[0].worker_count(),
+    }
+}
+
+pub fn Device.worker_loop(d: Device, helper: u64, ahead: witness.pack.ahead.Ahead) -> ()
+    needs { witness.os.Io, Drivers }
+{
+    match d.kind {
+        .Vulkan => {
+            let reads = helper < witness.device.feed.READERS
+            if reads { d.vulkan[0].feed.read_all(ahead) }
+            if !reads || d.vulkan[0].reader_may_compile(helper) { d.vulkan[0].compile_ahead() }
+        },
+        .Metal => if helper == 0 {
+            d.metal[0].feed_wire(ahead)
+        } else {
+            d.beside[0].worker_loop(helper - 1, ahead)
+        },
+        .Cpu => if d.beside.is_empty() {
+            d.cpu[0].worker_loop(helper)
+        } else {
+            d.cpu[0].shared_worker_loop(d.beside[0].cpu[0], helper)
+        },
+    }
+}
+
+pub fn Device.stop_workers(d: Device) -> () needs { Drivers } {
+    if !d.beside.is_empty() && d.kind != .Cpu { d.beside[0].stop_workers() }
+    match d.kind {
+        .Vulkan => {
+            d.vulkan[0].feed.stop_reading()
+            d.vulkan[0].compile_no_more()
+        },
+        .Metal => d.metal[0].feed_stop(),
+        .Cpu => {
+            d.cpu[0].stop_workers()
+            if !d.beside.is_empty() { d.beside[0].stop_workers() }
+        },
+    }
+}
+
+pub fn Device.feed_until(d: Device, count: u64) -> () needs { Drivers } fails { Error } {
+    match d.kind {
+        .Vulkan => d.vulkan[0].feed_until(count)?,
+        .Metal => d.metal[0].feed_until(count)?,
+        .Cpu => (),
+    }
+}
+
+pub fn Device.feed_landed(d: Device, count: u64) -> bool {
+    match d.kind {
+        .Vulkan => d.vulkan[0].feed_landed(count),
+        .Metal => d.metal[0].feed_landed(count),
+        .Cpu => true,
+    }
+}
+
+pub fn Device.feed_near(d: Device, count: u64) -> bool {
+    match d.kind {
+        .Vulkan => d.vulkan[0].feed_landed(count),
+        .Metal => d.metal[0].feed_near(count),
+        .Cpu => true,
+    }
+}
+
+pub fn Device.stake(d: Device) -> () needs { Drivers } fails { Error } {
+    match d.kind {
+        .Vulkan => d.vulkan[0].stake()?,
+        .Metal | .Cpu => (),
+    }
+}
+
+pub fn Device.passed(d: Device) -> bool needs { Drivers } fails { Error } {
+    match d.kind {
+        .Vulkan => d.vulkan[0].passed()?,
+        .Metal | .Cpu => true,
+    }
+}

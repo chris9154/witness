@@ -1,0 +1,230 @@
+namespace witness.metal
+
+const PROT_READ: i32 = 1
+const MAP_SHARED: i32 = 1
+priv const MOST_MAPPINGS: u64 = 48
+priv const MOST_PARTS: u64 = 24
+priv const STALL_MS: u64 = 60000
+priv const NOBODY_LOADS: i32 = -15
+
+struct Mappings {
+    address: Vec<std.sync.Atomic<u64>>,
+    host: Vec<std.sync.Atomic<u64>>,
+    bytes: Vec<std.sync.Atomic<u64>>,
+    buffer: Vec<std.sync.Atomic<u64>>,
+    count: std.sync.Atomic<u64>,
+}
+
+fn Mappings.none() -> Mappings {
+    Mappings {
+        address: std.Vec.zeroed_atomic_u64(MOST_MAPPINGS),
+        host: std.Vec.zeroed_atomic_u64(MOST_MAPPINGS),
+        bytes: std.Vec.zeroed_atomic_u64(MOST_MAPPINGS),
+        buffer: std.Vec.zeroed_atomic_u64(MOST_MAPPINGS),
+        count: std.sync.Atomic.new(0),
+    }
+}
+
+fn Mappings.host_place(m: Mappings, address: u64) -> Option<witness.device.DevPtr> {
+    for i in 0..get(m.count) {
+        let from = get(m.address[i])
+        if address >= from && address - from < get(m.bytes[i]) {
+            return .Some(witness.device.DevPtr { raw: get(m.host[i]) + (address - from) })
+        }
+    }
+    .None
+}
+
+fn Mappings.release(m: Mappings, api: Api) -> () needs { Lib } {
+    for i in 0..get(m.count) { api.free(get(m.buffer[i])) }
+}
+
+fn Mappings.unmap(m: Mappings) -> () needs { witness.os.Libc } {
+    for i in 0..get(m.count) { witness.os.unmap(get(m.host[i]), get(m.bytes[i])) }
+}
+
+struct Parts {
+    buffer: Vec<std.sync.Atomic<u64>>,
+    address: Vec<std.sync.Atomic<u64>>,
+    file: Vec<std.sync.Atomic<u64>>,
+    end: Vec<std.sync.Atomic<u64>>,
+    read: Vec<std.sync.Atomic<u64>>,
+    set: Vec<std.sync.Atomic<u64>>,
+    attached: Vec<std.sync.Atomic<u64>>,
+    mapped: std.sync.Atomic<u64>,
+    fed: std.sync.Atomic<u64>,
+    dismissed: std.sync.Atomic<bool>,
+}
+
+fn Parts.none() -> Parts {
+    Parts {
+        buffer: std.Vec.zeroed_atomic_u64(MOST_PARTS),
+        address: std.Vec.zeroed_atomic_u64(MOST_PARTS),
+        file: std.Vec.zeroed_atomic_u64(MOST_PARTS),
+        end: std.Vec.zeroed_atomic_u64(MOST_PARTS),
+        read: std.Vec.zeroed_atomic_u64(MOST_PARTS),
+        set: std.Vec.zeroed_atomic_u64(MOST_PARTS),
+        attached: std.Vec.zeroed_atomic_u64(MOST_PARTS),
+        mapped: std.sync.Atomic.new(0),
+        fed: std.sync.Atomic.new(0),
+        dismissed: std.sync.Atomic.new(false),
+    }
+}
+
+fn Parts.release(p: Parts, api: Api) -> () needs { Lib } {
+    for k in 0..get(p.fed) { api.free(get(p.set[k])) }
+}
+
+priv fn Gpu.map(g: Gpu, fd: i32, from: u64, bytes: u64) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let i = get(g.mappings.count)
+    if i == MOST_MAPPINGS {
+        fail failed("a mapping", "more than ${MOST_MAPPINGS} pieces of weight files")
+    }
+    let whole = (bytes + PAGE - 1) / PAGE * PAGE
+    let at = if std.os.target() is .Windows {
+        witness.os.NONE
+    } else {
+        witness.os.Libc.posix_mmap(0, size(whole), PROT_READ, MAP_SHARED, fd, from.to_i64())
+    }
+    if at == witness.os.NONE {
+        fail witness.device.refused("Cannot map the weights into memory", witness.os.NO_ROOM)
+    }
+    let buffer = Lib.send(
+        g.api.send,
+        g.device,
+        Lib.named(g.api.selector, c"newBufferWithBytesNoCopy:length:options:deallocator:"),
+        at,
+        whole,
+        0,
+        0,
+    )
+    if buffer == 0 {
+        witness.os.unmap(at, whole)
+        fail witness.device.refused(
+            "Metal does not take ${whole / 1048576} MiB of weights in one piece",
+            witness.os.NOT_HERE,
+        )
+    }
+    put(g.mappings.address[i], g.api.tell(buffer, c"gpuAddress"))
+    put(g.mappings.host[i], at)
+    put(g.mappings.bytes[i], whole)
+    put(g.mappings.buffer[i], buffer)
+    put(g.mappings.count, i + 1)
+    i
+}
+
+pub fn Gpu.map_file(g: Gpu, fd: i32, bytes: u64) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let i = g.map(fd, 0, bytes)?
+    g.api.reside(g.resident, get(g.mappings.buffer[i]))
+    witness.device.DevPtr { raw: get(g.mappings.address[i]) }
+}
+
+pub fn Gpu.map_later(g: Gpu, fd: i32, from: u64, bytes: u64) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let k = get(g.parts.mapped)
+    if k == MOST_PARTS {
+        fail failed("a mapping", "more than ${MOST_PARTS} pieces of weights to wait for")
+    }
+    let i = g.map(fd, from, bytes)?
+    put(g.parts.buffer[k], get(g.mappings.buffer[i]))
+    put(g.parts.address[k], get(g.mappings.address[i]))
+    put(g.parts.mapped, k + 1)
+    witness.device.DevPtr { raw: get(g.mappings.address[i]) }
+}
+
+priv fn exchange(a: std.sync.Atomic<u64>, b: std.sync.Atomic<u64>) -> () {
+    let before = get(a)
+    put(a, get(b))
+    put(b, before)
+}
+
+pub fn Gpu.feed_start(g: Gpu, pieces: Vec<witness.device.feed.Piece>) -> ()
+    fails { witness.device.Error }
+{
+    let mapped = get(g.parts.mapped)
+    for i in 0..pieces.len() {
+        let k = i
+        while k < mapped && get(g.parts.address[k]) != pieces[i].to { k = k + 1 }
+        if k >= mapped { fail failed("feed_start", "a piece that was not mapped") }
+        exchange(g.parts.buffer[i], g.parts.buffer[k])
+        exchange(g.parts.address[i], g.parts.address[k])
+        put(g.parts.file[i], pieces[i].pack)
+        put(g.parts.end[i], pieces[i].from + pieces[i].bytes)
+    }
+    put(g.parts.fed, pieces.len())
+}
+
+pub fn Gpu.feed_wire(g: Gpu, ahead: witness.pack.ahead.Ahead) -> ()
+    needs { witness.device.Drivers }
+{
+    let pool = g.api.pool()
+    defer g.api.drain(pool)
+    for k in 0..get(g.parts.fed) {
+        g.parts.look(ahead)
+        while get(g.parts.read[k]) == 0 {
+            if g.parts.dismissed.load(std.sync.Ordering.Acquire) { return () }
+            witness.os.Machine.sleep_us(PAUSE_US)
+            g.parts.look(ahead)
+        }
+        let set = try { g.api.residency_set(g.device)? } catch {
+            witness.device.Error { .. } => {
+                g.feed_stop()
+                return ()
+            },
+        }
+        g.api.reside(set, get(g.parts.buffer[k]))
+        g.parts.look(ahead)
+        put(g.parts.set[k], set)
+    }
+}
+
+priv fn Parts.look(p: Parts, ahead: witness.pack.ahead.Ahead) -> () {
+    for k in 0..get(p.fed) {
+        if ahead.has(get(p.file[k]), get(p.end[k])) { put(p.read[k], 1) }
+    }
+}
+
+pub fn Gpu.feed_stop(g: Gpu) -> () { g.parts.dismissed.store(true, std.sync.Ordering.Release) }
+
+pub fn Gpu.feed_until(g: Gpu, count: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    for k in 0..count {
+        if get(g.parts.attached[k]) == 1 { continue }
+        let since = witness.os.Machine.now_ms()
+        while get(g.parts.set[k]) == 0 {
+            if g.parts.dismissed.load(std.sync.Ordering.Acquire) || k >= get(g.parts.fed) {
+                fail witness.device.refused("Waiting for weights that nobody loads", NOBODY_LOADS)
+            }
+            witness.device.go_on(g.held)?
+            if g.patience.waited(since) > STALL_MS {
+                fail witness.device.refused(
+                    "Reading the weights made no progress for ${STALL_MS / 1000} s", NOBODY_LOADS
+                )
+            }
+            witness.os.Machine.sleep_us(PAUSE_US)
+        }
+        let _ = g.api.tell_with(g.queue, c"addResidencySet:", get(g.parts.set[k]))
+        put(g.parts.attached[k], 1)
+    }
+}
+
+pub fn Gpu.feed_landed(g: Gpu, count: u64) -> bool { all_set(g.parts.set, count) }
+
+pub fn Gpu.feed_near(g: Gpu, count: u64) -> bool { all_set(g.parts.read, count) }
+
+priv fn all_set(parts: Vec<std.sync.Atomic<u64>>, count: u64) -> bool {
+    for k in 0..count {
+        if get(parts[k]) == 0 { return false }
+    }
+    true
+}

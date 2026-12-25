@@ -1,0 +1,379 @@
+namespace witness.sound.aac
+
+const LARGEST_QUANTIZED: u64 = 8191
+const BANDS_PER_GROUP: u64 = 64
+const MOST_GROUPS: u64 = 8
+const NO_BOOK: u64 = 0
+const LAST_PAIR_BOOK: u64 = 11
+const RESERVED_BOOK: u64 = 12
+const NOISE_BOOK: u64 = 13
+const INTENSITY_OPPOSITE_BOOK: u64 = 14
+
+struct Layout {
+    windows: Windows,
+    shape: u64,
+    bands: u64,
+    groups: u64,
+    windows_in_group: [u64; 8],
+    band_starts: Vec<u64>,
+    bands_of_rate: u64,
+    bands_with_noise_shaping: u64,
+}
+
+fn Layout.is_short(l: Layout) -> bool { l.windows == .Short }
+
+fn Layout.window_count(l: Layout) -> u64 {
+    if l.is_short() { SHORT_WINDOWS } else { 1 }
+}
+
+fn row(table: [u16], from: u64, count: u64) -> Vec<u64> {
+    [v.to_u64() for v in table[from..from + count]]
+}
+
+fn layout(h: Header, mut r: witness.sound.Bits, b: [u8]) -> Layout fails { Broken } {
+    let reserved = r.flag(b)
+    if reserved { fail Broken {} }
+    let l = Layout {
+        windows: windows_of_code(r.read(b, 2)),
+        shape: r.read(b, 1),
+        bands: 0,
+        groups: 1,
+        windows_in_group: [1, 0, 0, 0, 0, 0, 0, 0],
+        band_starts: [],
+        bands_of_rate: 0,
+        bands_with_noise_shaping: 0,
+    }
+    if l.is_short() {
+        l.bands = r.read(b, 4)
+        let same_group_flags = r.read(b, 7)
+        for w in 0..7 {
+            if same_group_flags >> (6 - w) & 1 == 0 { l.groups += 1 }
+            l.windows_in_group[l.groups - 1] += 1
+        }
+        l.bands_of_rate = witness.sound.aac.tables.SHORT_BANDS[h.rate_row]
+        l.bands_with_noise_shaping = witness.sound.aac.tables.SHORT_SHAPED[h.rate_row]
+        l.band_starts = row(
+            witness.sound.aac.tables.SHORT[0..],
+            witness.sound.aac.tables.SHORT_AT[h.rate_row],
+            l.bands_of_rate + 1,
+        )
+    } else {
+        l.bands = r.read(b, 6)
+        let has_prediction = r.flag(b)
+        if has_prediction { fail Broken {} }
+        l.bands_of_rate = witness.sound.aac.tables.LONG_BANDS[h.rate_row]
+        l.bands_with_noise_shaping = witness.sound.aac.tables.LONG_SHAPED[h.rate_row]
+        l.band_starts = row(
+            witness.sound.aac.tables.LONG[0..],
+            witness.sound.aac.tables.LONG_AT[h.rate_row],
+            l.bands_of_rate + 1,
+        )
+    }
+    if l.bands > l.bands_of_rate { fail Broken {} }
+    l
+}
+
+struct ShapingFilter {
+    from: u64,
+    to: u64,
+    runs_down: bool,
+    coefficients: Vec<f64>,
+}
+
+struct Channel {
+    name: u64,
+    layout: Layout,
+    books: Vec<u64>,
+    scales: Vec<i64>,
+    filters: Vec<ShapingFilter>,
+    x: Vec<f64>,
+}
+
+@derive(Copy)
+struct Pulse { line: u64, amplitude: i64 }
+
+fn channel(
+    t: Tables,
+    h: Header,
+    common: Option<Layout>,
+    mut r: witness.sound.Bits,
+    b: [u8],
+) -> Channel
+    fails { Broken }
+{
+    let gain = r.read(b, 8).to_i64()
+    let l = match common {
+        .Some(both) => both.clone(),
+        .None => layout(h, mut r, b)?,
+    }
+    let c = Channel {
+        name: 0,
+        layout: move l,
+        books: Vec.filled(MOST_GROUPS * BANDS_PER_GROUP, NO_BOOK),
+        scales: Vec.filled(MOST_GROUPS * BANDS_PER_GROUP, 0),
+        filters: [],
+        x: Vec.filled(LONG_BLOCK, 0.0),
+    }
+    c.read_books(mut r, b)?
+    c.read_scales(t, gain, mut r, b)?
+    let pulses = c.pulses(mut r, b)?
+    let has_noise_shaping = r.flag(b)
+    if has_noise_shaping { c.read_filters(mut r, b)? }
+    let has_gain_control = r.flag(b)
+    if has_gain_control { fail Broken {} }
+    c.read_spectrum(t, pulses, mut r, b)?
+    c
+}
+
+fn Channel.read_books(mut c: Channel, mut r: witness.sound.Bits, b: [u8]) -> () fails { Broken } {
+    let length_bits = if c.layout.is_short() { 3 } else { 5 }
+    let length_goes_on = (1u64 << length_bits) - 1
+    for g in 0..c.layout.groups {
+        let band = 0u64
+        while band < c.layout.bands {
+            let book = r.read(b, 4)
+            let n = 0u64
+            loop {
+                let more = r.read(b, length_bits)
+                n += more
+                if more != length_goes_on { break }
+            }
+            if book == RESERVED_BOOK || band + n > c.layout.bands || r.at > r.end { fail Broken {} }
+            for k in band..band + n { c.books[BANDS_PER_GROUP * g + k] = book }
+            band += n
+        }
+    }
+}
+
+fn Channel.read_scales(
+    mut c: Channel,
+    t: Tables,
+    gain: i64,
+    mut r: witness.sound.Bits,
+    b: [u8],
+) -> ()
+    fails { Broken }
+{
+    let loudness = gain
+    let noise = gain - 90
+    let intensity = 0i64
+    let is_first_noise = true
+    for g in 0..c.layout.groups {
+        for band in 0..c.layout.bands {
+            let k = BANDS_PER_GROUP * g + band
+            let book = c.books[k]
+            if book == NO_BOOK { continue }
+            if book == NOISE_BOOK && is_first_noise {
+                is_first_noise = false
+                noise += r.read(b, 9).to_i64() - 256
+                c.scales[k] = noise
+                continue
+            }
+            let step = decoded(t.scale_book, mut r, b).to_i64() - 60
+            if book == NOISE_BOOK {
+                noise += step
+                c.scales[k] = noise
+            } else if book > NOISE_BOOK {
+                intensity += step
+                c.scales[k] = intensity
+            } else {
+                loudness += step
+                if loudness < 0 || loudness > 255 { fail Broken {} }
+                c.scales[k] = loudness
+            }
+        }
+    }
+    if r.at > r.end { fail Broken {} }
+}
+
+fn Channel.pulses(c: Channel, mut r: witness.sound.Bits, b: [u8]) -> Vec<Pulse> fails { Broken } {
+    let pulses: Vec<Pulse> = []
+    let has_pulses = r.flag(b)
+    if !has_pulses { return pulses }
+    if c.layout.is_short() { fail Broken {} }
+    let n = r.read(b, 2) + 1
+    let band = r.read(b, 6)
+    if band >= c.layout.bands_of_rate { fail Broken {} }
+    let line = c.layout.band_starts[band]
+    for _ in 0..n {
+        line += r.read(b, 5)
+        let amplitude = r.read(b, 4).to_i64()
+        if line >= LONG_BLOCK { fail Broken {} }
+        pulses.push(Pulse { line: line, amplitude: amplitude })
+    }
+    pulses
+}
+
+fn Channel.read_filters(mut c: Channel, mut r: witness.sound.Bits, b: [u8]) -> () fails { Broken } {
+    let is_short = c.layout.is_short()
+    let end_band = std.num.min(c.layout.bands_with_noise_shaping, c.layout.bands)
+    for w in 0..c.layout.window_count() {
+        let n = r.read(b, if is_short { 1 } else { 2 })
+        if n == 0 { continue }
+        let has_4_bits = r.read(b, 1)
+        let bottom = c.layout.bands_of_rate
+        for _ in 0..n {
+            let length = r.read(b, if is_short { 4 } else { 6 })
+            let order = r.read(b, if is_short { 3 } else { 5 })
+            let top = bottom
+            bottom = bottom.saturating_sub(length)
+            if order == 0 { continue }
+            if order > 12 { fail Broken {} }
+            let runs_down = r.flag(b)
+            let is_compressed = r.read(b, 1)
+            let coefficients = direct_form(
+                order, has_4_bits + 3, has_4_bits + 3 - is_compressed, mut r, b
+            )
+            let from = c.layout.band_starts[std.num.min(bottom, end_band)]
+            let to = c.layout.band_starts[std.num.min(top, end_band)]
+            if from < to {
+                c.filters.push(ShapingFilter {
+                    from: SHORT_BLOCK * w + from,
+                    to: SHORT_BLOCK * w + to,
+                    runs_down: runs_down,
+                    coefficients: move coefficients,
+                })
+            }
+        }
+    }
+    if r.at > r.end { fail Broken {} }
+}
+
+fn direct_form(
+    order: u64,
+    resolution_bits: u64,
+    coded_bits: u64,
+    mut r: witness.sound.Bits,
+    b: [u8],
+) -> Vec<f64> {
+    let a = Vec.filled(order + 1, 0.0)
+    a[0] = 1.0
+    for m in 1..order + 1 {
+        let v = witness.sound.sign_extended(r.read(b, coded_bits), coded_bits)
+        let quarter_turn = (1u64 << (resolution_bits - 1)).to_f64()
+        let steps = if v >= 0 { quarter_turn - 0.5 } else { quarter_turn + 0.5 }
+        let reflection = std.f64.sin(v.to_f64() * (std.f64.PI / 2.0) / steps)
+        let before = a.clone()
+        for j in 1..m { a[j] = before[j] + reflection * before[m - j] }
+        a[m] = reflection
+    }
+    a
+}
+
+fn ShapingFilter.run(f: ShapingFilter, mut x: [f64]) {
+    let order = f.coefficients.len() - 1
+    for n in 0..f.to - f.from {
+        let at = if f.runs_down { f.to - 1 - n } else { f.from + n }
+        let v = x[at]
+        for k in 1..std.num.min(order, n) + 1 {
+            v = v - f.coefficients[k] * (if f.runs_down { x[at + k] } else { x[at - k] })
+        }
+        x[at] = v
+    }
+}
+
+fn Channel.shape_noise(mut c: Channel) {
+    for f in c.filters { f.run(mut c.x[0..]) }
+}
+
+const VALUES_IN_BOOK: [u64; 11] = [3, 3, 3, 3, 9, 9, 8, 8, 13, 13, 17]
+const HAS_SIGNS_IN_BOOK: [bool; 11] = [
+    true, true, false, false, true, true, false, false, false, false, false
+]
+const LAST_QUAD_BOOK: u64 = 4
+const ESCAPE: i64 = 16
+
+fn power_of_2_in_quarters(q: i64) -> f64 { std.f64.exp2(q.to_f64() / 4.0) }
+
+fn quantized(t: Tables, book: u64, n: u64, mut r: witness.sound.Bits, b: [u8]) -> [i64; 4]
+    fails { Broken }
+{
+    let v = [0i64; 4]
+    let values = VALUES_IN_BOOK[book - 1]
+    let has_signs = HAS_SIGNS_IN_BOOK[book - 1]
+    let code = decoded(t.spectrum_books[book - 1], mut r, b)
+    for k in 0..n {
+        let j = n - 1 - k
+        v[j] = (code % values).to_i64()
+        code = code / values
+        if has_signs { v[j] = v[j] - (values / 2).to_i64() }
+    }
+    if has_signs { return v }
+    let is_negative = [false; 4]
+    for k in 0..n {
+        if v[k] != 0 { is_negative[k] = r.flag(b) }
+    }
+    for k in 0..n {
+        if book == LAST_PAIR_BOOK && v[k] == ESCAPE { v[k] = escaped(mut r, b)? }
+    }
+    for k in 0..n {
+        if is_negative[k] { v[k] = -v[k] }
+    }
+    v
+}
+
+fn escaped(mut r: witness.sound.Bits, b: [u8]) -> i64 fails { Broken } {
+    let bits = 4u64
+    while r.flag(b) {
+        bits += 1
+        if bits > 12 { fail Broken {} }
+    }
+    ((1u64 << bits) + r.read(b, bits)).to_i64()
+}
+
+fn Channel.read_spectrum(
+    mut c: Channel,
+    t: Tables,
+    pulses: [Pulse],
+    mut r: witness.sound.Bits,
+    b: [u8],
+) -> ()
+    fails { Broken }
+{
+    let first_window = 0u64
+    for g in 0..c.layout.groups {
+        let end_window = first_window + c.layout.windows_in_group[g]
+        for band in 0..c.layout.bands {
+            let book = c.books[BANDS_PER_GROUP * g + band]
+            if book == NO_BOOK || book > LAST_PAIR_BOOK { continue }
+            for w in first_window..end_window {
+                c.read_band(t, g, band, w, pulses, mut r, b)?
+                if r.at > r.end { fail Broken {} }
+            }
+        }
+        first_window = end_window
+    }
+}
+
+fn Channel.read_band(
+    mut c: Channel,
+    t: Tables,
+    g: u64,
+    band: u64,
+    window: u64,
+    pulses: [Pulse],
+    mut r: witness.sound.Bits,
+    b: [u8],
+) -> ()
+    fails { Broken }
+{
+    let book = c.books[BANDS_PER_GROUP * g + band]
+    let gain = power_of_2_in_quarters(c.scales[BANDS_PER_GROUP * g + band] - 100)
+    let n = if book <= LAST_QUAD_BOOK { 4 } else { 2 }
+    let line = c.layout.band_starts[band]
+    while line < c.layout.band_starts[band + 1] {
+        let v = quantized(t, book, n, mut r, b)?
+        for k in 0..n {
+            for p in pulses {
+                if p.line == line + k {
+                    v[k] = if v[k] > 0 { v[k] + p.amplitude } else { v[k] - p.amplitude }
+                }
+            }
+            let size = v[k].abs().to_u64()
+            if size > LARGEST_QUANTIZED { fail Broken {} }
+            let y = t.four_third_powers[size] * gain
+            c.x[SHORT_BLOCK * window + line + k] = if v[k] < 0 { -y } else { y }
+        }
+        line += n
+    }
+}

@@ -1,0 +1,154 @@
+namespace witness.cli
+
+priv const SEVERAL_LINES: str = "several lines at once"
+
+priv fn sentence_request(sample: witness.device.proof.Sample, r: Request) -> Request
+    fails { Stop }
+{
+    let beside = if r.output.is_empty() { "${r.models.folder}/check" } else { r.output.clone() }
+    let short = Request {
+        text: sample.text.clone(),
+        model: sample.model.clone(),
+        language: sample.language.clone(),
+        seed: Seed { value: sample.seed, was_given: true },
+        mode: witness.speech.mode.Mode { way: .Exact, was_asked_for: true },
+        pace: .Some(1.0),
+        device: r.device.clone(),
+        card: r.card.clone(),
+        threads: r.threads,
+        output: "${beside}.wav",
+        models: r.models.clone(),
+    }
+    check_model(mut short)?
+    short
+}
+
+priv fn says_like_original(
+    sample: witness.device.proof.Sample,
+    r: Request,
+    on: witness.device.choice.Seen,
+    slowdown: u64,
+    held: witness.os.Held,
+) -> bool
+    needs { SpeakingOnDevice }
+    fails { Stop, witness.device.Error }
+{
+    let short = sentence_request(sample, r)?
+    let parts = reserve_parts(short.output)?
+    defer parts.remove()
+    let job = Job {
+        request: short.clone(),
+        reading: Reading { script: witness.speech.text.sentences.whole(short.text) },
+        goal: .MatchSum { sha256: sample.sum.clone() },
+        parts: parts.clone(),
+    }
+    let progress = Progress { on: on.clone(), slowdown: slowdown }
+    match speak_unverified(job, mut progress, held, witness.base.timeline.Timeline.new())? {
+        .Ok(_) => true,
+        .Err(e) => if e.reason is .OtherBytes | .Silent { false } else { fail e.clone() },
+    }
+}
+
+priv fn comparison_of_lines(r: Request, in_half_precision: bool) -> Job
+    needs { std.sys.Fs }
+    fails { Stop }
+{
+    let language = match witness.device.proof.sample(r.model) {
+        .Some(sample) => sample.language.clone(),
+        .None => r.language.clone(),
+    }
+    let several = Request {
+        command: .Load,
+        text: witness.device.proof.TOGETHER_SAY,
+        model: r.model.clone(),
+        language: language,
+        seed: Seed { value: witness.device.proof.TOGETHER_SEED, was_given: true },
+        mode: witness.speech.mode.Mode {
+            way: if in_half_precision { .Fast } else { .Exact },
+            was_asked_for: true,
+        },
+        pace: .Some(1.0),
+        device: r.device.clone(),
+        card: r.card.clone(),
+        threads: r.threads,
+        models: r.models.clone(),
+    }
+    check_model(mut several)?
+    if in_half_precision && !several.is_small() && !several.models.have_own_flow() {
+        several.sound = witness.speech.flow.fast().name.clone()
+    }
+    let lines = witness.speech.t3.TOGETHER
+    Job {
+        request: several.clone(),
+        reading: Reading {
+            script: witness.speech.text.sentences.Script {
+                lines: std.Vec.filled(lines, several.text.clone()),
+                quiet: std.Vec.filled(lines, 0),
+            },
+        },
+        goal: .CompareLines,
+    }
+}
+
+priv fn compare_several_lines(
+    r: Request,
+    on: witness.device.choice.Seen,
+    in_half_precision: bool,
+    slowdown: u64,
+    held: witness.os.Held,
+) -> Option<witness.device.proof.Known>
+    needs { SpeakingOnDevice }
+    fails { Stop, witness.device.Error }
+{
+    let job = comparison_of_lines(r, in_half_precision)?
+    let progress = Progress { on: on.clone(), slowdown: slowdown }
+    match speak_unverified(job, mut progress, held, witness.base.timeline.Timeline.new())? {
+        .Ok(_) => .Some(right()),
+        .Err(e) => match e.reason {
+            .NotCompared => .None,
+            .OtherBytes => .Some(wrong(SEVERAL_LINES)),
+            _ => if unfit_kernel(e.msg, e.reason is .UnfitKernel) is .Some(k) {
+                .Some(k)
+            } else {
+                fail e.clone()
+            },
+        },
+    }
+}
+
+priv fn right() -> witness.device.proof.Known { witness.device.proof.Known { wrong: "" } }
+
+priv fn wrong(what: str) -> witness.device.proof.Known {
+    witness.device.proof.Known { wrong: what.clone() }
+}
+
+priv fn unfit_kernel(msg: str, is_unfit: bool) -> Option<witness.device.proof.Known> {
+    if !is_unfit { return .None }
+    let at = msg.find(witness.device.guard.UNFIT) ?? 0
+    .Some(wrong(msg[at..msg.len()].clone().replace("\n", " ")))
+}
+
+priv fn batches_to_compare(r: Request, p: Plan, lines: u64) -> Vec<bool> {
+    if r.is_small()
+        || r.converts()
+        || p.t3.is_empty()
+        || lines == 1
+        || !witness.speech.t3.takes_many(r.settings)
+    {
+        return []
+    }
+    if !is_split_pack(p.t3[0]) || p.batches_exact { return [false] }
+    if p.last_word == .TwelveBits || p.batches_draft { [true] } else { [] }
+}
+
+priv fn speech_kernels(r: Request, t3: Vec<str>) -> str needs { witness.os.Io, std.sys.Fs } {
+    if r.is_small() { return r.model.clone() }
+    if t3.len() == 2 || is_split_pack(t3[0]) { return "draft" }
+    if r.model != "english" { return "t3f32" }
+    if !r.models.are_fine_tuned() { return "t3" }
+    try {
+        let p = witness.pack.open(t3[0])?
+        defer p.close()
+        witness.speech.t3.kernels(witness.speech.t3.unit(p)?)
+    } catch { witness.pack.PackError { .. } => "t3" }
+}

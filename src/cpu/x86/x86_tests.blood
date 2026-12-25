@@ -1,0 +1,156 @@
+namespace witness.cpu.x86
+
+test "x86-64 code has the bytes that clang gave its listing" {
+    let n = witness.cpu.x86.START[20]
+    assert n == 38497
+    assert witness.cpu.testing.checksum(witness.cpu.x86.CODE.view_of()[0..n])
+        == 16248002840509311881
+}
+
+test "generated exponentials have the bits of the plain ones" {
+    provide { std.Unsafe } {
+        provide { witness.cpu.native.Exp, witness.cpu.product.Matrix, witness.cpu.raw.Raw } {
+            assert witness.cpu.x86.ready()
+            let (wrong, seen, first) = (0u64, 0u64, 0u32)
+            for round in 0..200 {
+                let n = if round % 2 == 0 { 4096 } else { 1120 + 32 * (round % 7) }
+                let subtract = round % 4 > 1
+                let x = [0.0f32; 4096]
+                let less = [0.0f32; 32]
+                defer witness.cpu.raw.keep(less)
+                for i in 0..32 {
+                    less[i] = if subtract { (i % 3).to_f32() * 0.5 + 1.0 } else { 0.0 }
+                }
+                for i in 0..n { x[i] = sample_of(round, i, subtract) }
+                let (v, sums, want) = (x, [0.0f32; 1024], [0.0f32; 1024])
+                defer witness.cpu.raw.keep(sums)
+                defer witness.cpu.raw.keep(v)
+                witness.cpu.native.exps_less(
+                    witness.cpu.raw.address_of_scratch(mut v),
+                    n,
+                    if subtract { witness.cpu.raw.address_of_scratch(mut less) } else { 0 },
+                    if subtract { witness.cpu.raw.address_of_scratch(mut sums) } else { 0 },
+                )
+                for g in 0..n / 8 {
+                    let a = std.simd.f32x8.load_slice(x, g * 8)
+                        - std.simd.f32x8.load_slice(less, g * 8 % 32)
+                    let e = witness.cpu.math.exp(a).to_array()
+                    for l in 0..8 {
+                        let i = g * 8 + l
+                        want[i % 1024] = want[i % 1024] + e[l]
+                        seen = seen + 1
+                        if std.f32.to_bits(v[i]) != std.f32.to_bits(e[l]) {
+                            if wrong == 0 { first = std.f32.to_bits(a.to_array()[l]) }
+                            wrong = wrong + 1
+                        }
+                    }
+                }
+                if subtract {
+                    for i in 0..1024 {
+                        if std.f32.to_bits(sums[i]) != std.f32.to_bits(want[i]) {
+                            wrong = wrong + 1
+                        }
+                    }
+                }
+            }
+            assert seen > 500000
+            assert first == 0
+            assert wrong == 0
+        }
+    }
+}
+
+@overflow(wrap)
+fn sample_of(round: u64, i: u64, below: bool) -> f32 {
+    let r = ((round * 4096 + i + 1) * 11400714819323198485u64 >> 32u32).to_u32()
+    let small = -((r % 1000003).to_f32() / 20000.0)
+    if below || i % 3 == 0 { return small }
+    if i % 3 == 1 { return 0.0 - small }
+    let x = std.f32.from_bits(r)
+    if x == x { x } else { 1.0 }
+}
+
+test "a generated softmax is the plain one" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.raw.Raw,
+        } {
+            if witness.cpu.native.is_arm() {
+                std.sys.Stdio.eprintln("SKIPPED: this code is for x86")
+                return ()
+            }
+            assert witness.cpu.x86.ready()
+            for rows in [1u64, 5, 33, 127] {
+                let e = [0.0f32; 4096]
+                for i in 0..rows * 32 { e[i] = sample_of(rows, i, true) }
+                let (v, sums) = (e, [0.0f32; 1024])
+                defer witness.cpu.raw.keep(v)
+                witness.cpu.native.softmax(witness.cpu.raw.address_of_scratch(mut v), rows)
+                for c in 0..32 {
+                    let most = e[c]
+                    for r in 1..rows {
+                        if e[r * 32 + c] > most { most = e[r * 32 + c] }
+                    }
+                    for r in 0..rows {
+                        let i = r * 32 + c
+                        e[i] = witness.cpu.math.exp(std.simd.f32x8.splat(e[i] - most)).to_array()[0]
+                        sums[i % 1024] = sums[i % 1024] + e[i]
+                    }
+                }
+                for half in [512u64, 256, 128, 64, 32] {
+                    for i in 0..half { sums[i] = sums[i] + sums[i + half] }
+                }
+                for i in 0..rows * 32 {
+                    assert std.f32.to_bits(v[i]) == std.f32.to_bits(e[i] / sums[i % 32])
+                }
+            }
+        }
+    }
+}
+
+priv shareable extern service Start {
+    @target(os: "linux")
+    fn lacks(@ptr mut out: [u8], c1: u32, b7: u32, c8: u32, xcr0: u32) -> u32 = "witness_lacks"
+}
+
+test "an old processor is told what it lacks" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Start } {
+            if !(std.os.target() is .Linux) {
+                std.sys.Stdio.eprintln("SKIPPED: only the start on Linux asks the processor")
+                return ()
+            }
+            let (v3, new) = (953159680u32, 296u32)
+            for (who, c1, b7, c8, xcr0, want) in [
+                ("everything that is needed", v3, new, 32u32, 7u32, ""),
+                ("SSE4.2 only", 9437184, 0, 0, 0, "MOVBE, AVX, F16C, FMA, AVX2, BMI, BMI2, LZCNT"),
+                (
+                    "AVX without AVX2, FMA and BMI",
+                    948961280,
+                    0,
+                    0,
+                    7,
+                    "MOVBE, FMA, AVX2, BMI, BMI2, LZCNT",
+                ),
+                ("FMA without AVX2", 948965376, 8, 32, 7, "MOVBE, AVX2, BMI2"),
+                ("a system that does not save the wide registers", v3, new, 32, 3, "AVX, AVX2"),
+                (
+                    "QEMU's qemu64",
+                    0,
+                    0,
+                    0,
+                    0,
+                    "SSE4.2, POPCNT, MOVBE, AVX, F16C, FMA, AVX2, BMI, BMI2, LZCNT",
+                ),
+            ] {
+                let out = [0u8; 128]
+                let n = Start.lacks(mut out, c1, b7, c8, xcr0).to_u64()
+                let said = std.bytes.Bytes.from_vec(out[0..n].to_vec()).into_str_lossy()
+                assert "${who}: ${said}" == "${who}: ${want}"
+            }
+        }
+    }
+}

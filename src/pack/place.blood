@@ -1,0 +1,253 @@
+namespace witness.pack
+
+pub fn Pack.on_card(p: Pack) -> u64 { p.size - p.first }
+
+pub fn Pack.place(p: Pack, gpu: witness.device.Device) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if get(p.device) != 0 { return () }
+    if gpu.map_file(p.fd, p.size)? is .Some(file) {
+        p.mapped.store(true, std.sync.Ordering.Release)
+        put(p.device, file.raw + p.first)
+    } else {
+        put(p.device, gpu.alloc(p.size - p.first)?.raw)
+    }
+}
+
+pub fn Pack.place_until(p: Pack, gpu: witness.device.Device, cut: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    put(p.device, gpu.alloc(cut - p.first)?.raw)
+}
+
+pub fn Pack.put_at(p: Pack, name: str, to: witness.device.DevPtr) -> () fails { PackError } {
+    put(p.own[p.find(name)?].address, to.raw)
+}
+
+pub fn Pack.is_put(p: Pack, name: str) -> bool fails { PackError } {
+    let at = get(p.own[p.find(name)?].address)
+    at != 0 && at != TAKEN
+}
+
+pub fn Pack.take(p: Pack, name: str) -> bool fails { PackError } {
+    let k = p.find(name)?
+    let first = get(p.own[k].address) != TAKEN
+    put(p.own[k].address, TAKEN)
+    first
+}
+
+pub fn Pack.place_in_feed(p: Pack, gpu: witness.device.Device, cuts: Vec<u64>) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if !gpu.feeds_mapped() {
+        p.place(gpu)?
+        return ()
+    }
+    let parts = p.cut_at(cuts)
+    let at: Vec<u64> = []
+    for x in parts { at.push(gpu.map_later(p.fd, x.page, x.end - x.page)?.raw) }
+    p.lie(parts, at)
+}
+
+pub struct Part { pub from: u64, pub page: u64, pub end: u64 }
+
+pub fn Pack.cut_at(p: Pack, cuts: Vec<u64>) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let from: u64 = 0
+    for i in 0..cuts.len() + 1 {
+        let end = if i < cuts.len() { cuts[i] } else { p.size }
+        if end <= from || end < p.size && parts.len() + 1 == MOST_PARTS { continue }
+        parts.push(Part { from: from, page: from / MAP_BOUNDARY * MAP_BOUNDARY, end: end })
+        from = end
+    }
+    parts
+}
+
+pub fn Pack.lie(p: Pack, parts: Vec<Part>, at: Vec<u64>) -> () {
+    for k in 0..parts.len() {
+        put(p.parts[k].from, parts[k].from)
+        put(p.parts[k].address, at[k].wrapping_sub(parts[k].page))
+    }
+    put(p.part_count, parts.len())
+    put(p.device, get(p.parts[0].address) + p.first)
+    p.mapped.store(true, std.sync.Ordering.Release)
+    p.later.store(true, std.sync.Ordering.Release)
+}
+
+pub fn Pack.part_of(p: Pack, at: u64) -> u64 {
+    let k = get(p.part_count).saturating_sub(1)
+    while k > 0 && get(p.parts[k].from) > at { k = k - 1 }
+    k
+}
+
+pub fn Pack.is_later(p: Pack) -> bool { p.later.load(std.sync.Ordering.Acquire) }
+
+pub fn Pack.is_mapped(p: Pack) -> bool { p.mapped.load(std.sync.Ordering.Acquire) }
+
+pub fn Pack.upload(p: Pack, gpu: witness.device.Device) -> ()
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, PackError }
+{
+    p.place(gpu)?
+    if p.is_mapped() { return }
+    let address = get(p.device)
+    let at = p.first
+    let piece = std.bytes.Bytes.zeroed(std.num.min(p.size - p.first, BYTES_PER_UPLOAD))
+    while at < p.size {
+        let count = std.num.min(p.size - at, BYTES_PER_UPLOAD)
+        p.read_at(mut piece.slice_mut(0, count), at)?
+        gpu.upload(
+            witness.device.DevPtr.from_u64(address + at - p.first), piece.view_range(0, count)
+        )?
+        at += count
+    }
+}
+
+pub fn Pack.queue(p: Pack, mut to: Vec<witness.device.feed.Piece>, number: u64) -> () {
+    p.queue_until(mut to, number, p.size)
+}
+
+pub fn Pack.queue_until(
+    p: Pack,
+    mut to: Vec<witness.device.feed.Piece>,
+    number: u64,
+    cut: u64,
+) -> () {
+    if p.is_later() {
+        put(p.fed, to.len() + 1)
+        let n = get(p.part_count)
+        for k in 0..n {
+            let from = get(p.parts[k].from) / MAP_BOUNDARY * MAP_BOUNDARY
+            let end = if k + 1 < n { get(p.parts[k + 1].from) } else { p.size }
+            to.push(witness.device.feed.Piece {
+                fd: p.fd,
+                from: from,
+                bytes: end - from,
+                to: get(p.parts[k].address).wrapping_add(from),
+                pack: number,
+            })
+        }
+        return ()
+    }
+    if p.is_mapped() { return () }
+    put(p.fed, to.len() + 1)
+    put(p.cut, cut)
+    p.pieces(mut to, number, p.first, cut, get(p.device))
+}
+
+pub fn Pack.queue_rest(p: Pack, mut to: Vec<witness.device.feed.Piece>, number: u64) -> () {
+    if p.is_mapped() { return () }
+    put(p.fed_rest, to.len() + 1)
+    p.pieces(mut to, number, get(p.cut), p.size, get(p.device) + get(p.cut) - p.first)
+}
+
+pub fn Pack.queue_tensor(
+    p: Pack,
+    mut to: Vec<witness.device.feed.Piece>,
+    number: u64,
+    name: str,
+) -> ()
+    fails { PackError }
+{
+    let k = p.find(name)?
+    p.pieces(
+        mut to,
+        number,
+        p.tensors[k].offset,
+        p.tensors[k].offset + p.tensors[k].bytes,
+        get(p.own[k].address),
+    )
+    put(p.own[k].pieces, to.len())
+}
+
+priv fn Pack.pieces(
+    p: Pack,
+    mut to: Vec<witness.device.feed.Piece>,
+    number: u64,
+    from: u64,
+    end: u64,
+    address: u64,
+) -> () {
+    let at = from
+    while at < end {
+        let n = std.num.min(end - at, witness.device.feed.SLOT)
+        to.push(witness.device.feed.Piece {
+            fd: p.fd,
+            from: at,
+            bytes: n,
+            to: address + at - from,
+            pack: number,
+        })
+        at = at + n
+    }
+}
+
+priv fn Pack.needs_pieces(p: Pack, at: u64, end: u64) -> u64 {
+    if end <= p.first { return 0 }
+    if p.is_later() {
+        return if get(p.fed) == 0 { 0 } else { get(p.fed) + p.part_of(end - 1) }
+    }
+    if at >= get(p.cut) {
+        return if get(p.fed_rest) == 0 {
+            0
+        } else {
+            get(p.fed_rest) + (end - 1 - get(p.cut)) / witness.device.feed.SLOT
+        }
+    }
+    if get(p.fed) == 0 { 0 } else { get(p.fed) + (end - 1 - p.first) / witness.device.feed.SLOT }
+}
+
+priv fn Pack.needs(p: Pack, k: u64, bytes: u64) -> u64 {
+    let own = get(p.own[k].pieces)
+    if own != 0 {
+        own
+    } else {
+        p.needs_pieces(
+            p.tensors[k].offset, p.tensors[k].offset + std.num.min(bytes, p.tensors[k].bytes)
+        )
+    }
+}
+
+pub fn Pack.wait(p: Pack, gpu: witness.device.Device) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    gpu.feed_until(p.needs_all())?
+}
+
+pub fn Pack.is_there(p: Pack, gpu: witness.device.Device) -> bool { gpu.feed_landed(p.needs_all()) }
+
+priv fn Pack.needs_all(p: Pack) -> u64 {
+    if p.tensors.is_empty() { return 0 }
+    let last = p.tensors.len() - 1
+    if get(p.own[last].address) != 0 {
+        p.needs(last, p.size)
+    } else {
+        p.needs_pieces(p.size - 1, p.size)
+    }
+}
+
+pub fn Pack.wait_first(p: Pack, gpu: witness.device.Device, name: str, bytes: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, PackError }
+{
+    gpu.feed_until(p.needs(p.find(name)?, bytes))?
+}
+
+pub fn Pack.wait_through(p: Pack, gpu: witness.device.Device, name: str) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, PackError }
+{
+    gpu.feed_until(p.needs(p.find(name)?, p.size))?
+}
+
+pub fn Pack.landed(p: Pack, gpu: witness.device.Device, name: str) -> bool fails { PackError } {
+    gpu.feed_landed(p.needs(p.find(name)?, p.size))
+}
+
+pub fn Pack.near(p: Pack, gpu: witness.device.Device, name: str) -> bool fails { PackError } {
+    gpu.feed_near(p.needs(p.find(name)?, p.size))
+}

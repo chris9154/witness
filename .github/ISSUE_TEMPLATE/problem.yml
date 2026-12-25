@@ -1,0 +1,45 @@
+name: Problem
+description: An error, a wrong sound or a crash
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. Do not attach a recording of somebody's voice. Report a security problem [privately](https://github.com/chris9154/witness/security/advisories/new) instead.
+  - type: textarea
+    id: version
+    attributes:
+      label: Version
+      description: The output of `witness --version`.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: devices
+    attributes:
+      label: Devices
+      description: The output of `witness devices`.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system
+      description: Its name and version, and the version of the graphics driver if you use one.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: The command with all its options, and `--seed` with the number the program printed. If the text or a file name is private, try a harmless one first and send that.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what did you expect?
+      description: The whole message, or what you hear and at which second.
+    validations:
+      required: true

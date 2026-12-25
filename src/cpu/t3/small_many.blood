@@ -1,0 +1,261 @@
+namespace witness.cpu.t3
+
+pub const PAIR_BYTES: u64 = 56
+pub const SENTENCE_BYTES: u64 = 16
+pub const DESK_BYTES: u64 = 28672
+priv const ARG_MANY_MAP: u64 = 9
+priv const HIDDEN_AT: u64 = 4352
+priv const STRIP_RESULTS_AT: u64 = 1048576
+priv const STRIP_RESULT_BYTES: u64 = 1536
+priv const QUERY_BYTES: u64 = 512
+priv const ROTATED_AT: u64 = STRIP_RESULTS_AT + MOST_ROWS * STRIP_RESULT_BYTES
+
+@derive(Copy)
+struct Many {
+    w: u64,
+    table: u64,
+    sentence_table: u64,
+    desks: u64,
+    map: u64,
+    size: u64,
+    pairs: u64,
+    sentences: u64,
+}
+
+struct Pair {
+    words: witness.cpu.raw.Words,
+    past: u64,
+    x: u64,
+    apart: u64,
+    rope: u64,
+    cap: u64,
+    heard: u64,
+    hidden: u64,
+}
+
+fn many_of(j: witness.cpu.kernels.Job, a: witness.cpu.raw.Words) -> Many {
+    Many {
+        w: a.ptr(0),
+        table: a.ptr(2),
+        sentence_table: a.ptr(4),
+        desks: a.ptr(6),
+        map: j.args + ARG_MANY_MAP * 4,
+        size: a.int(8),
+        pairs: j.y,
+        sentences: j.z,
+    }
+}
+
+fn Many.pair(m: Many, p: u64) -> Pair needs { witness.cpu.raw.Raw } {
+    let a = witness.cpu.raw.first_words(m.table + p * PAIR_BYTES, PAIR_BYTES / 4)
+    let desk = m.desks + p * DESK_BYTES
+    Pair {
+        words: a,
+        past: a.ptr(0),
+        x: a.ptr(2),
+        apart: a.ptr(4),
+        rope: a.ptr(6),
+        cap: a.int(8),
+        heard: desk,
+        hidden: desk + HIDDEN_AT,
+    }
+}
+
+fn Pair.pos(p: Pair, r: u64) -> u64 needs { witness.cpu.raw.Raw } { p.words.int(9 + r) }
+
+fn Pair.row(p: Pair, r: u64) -> u64 needs { witness.cpu.raw.Raw } { p.words.int(11 + r) }
+
+fn Pair.normed(p: Pair, room: u64) -> Normed needs { witness.cpu.kernels.Kernels } {
+    write(room, 2)
+        .read(p.hidden + SQUARES_AT, 512)
+        .run(witness.cpu.raw.Raw.entry(factors_body, b"\0", NOTHING), [])
+    Normed {
+        x: p.hidden + NORMED_AT,
+        one: witness.cpu.raw.read_u32(room),
+        two: witness.cpu.raw.read_u32(room + 4),
+    }
+}
+
+priv const STEP_WORDS: u64 = ARG_STEP + 1
+
+fn sentence_in(table: u64, s: u64) -> (witness.cpu.raw.Words, u64) needs { witness.cpu.raw.Raw } {
+    let entry = witness.cpu.raw.first_words(table + s * SENTENCE_BYTES, SENTENCE_BYTES / 4)
+    (witness.cpu.raw.first_words(entry.ptr(0), STEP_WORDS), entry.int(2))
+}
+
+fn Many.sentence(m: Many, s: u64) -> (witness.cpu.raw.Words, Pair) needs { witness.cpu.raw.Raw } {
+    let (step, pair) = sentence_in(m.sentence_table, s)
+    (step, m.pair(pair))
+}
+
+fn many_units(j: witness.cpu.kernels.Job) -> u64 {
+    if j.x == 0 { return j.z }
+    EMBED_UNITS + j.x * UNITS_OF_A_SMALL_LAYER + if j.z > 0 { SAMPLER_UNIT + j.z } else { 0 }
+}
+
+fn many_after(j: witness.cpu.kernels.Job, unit: u64) -> u64 {
+    if unit < EMBED_UNITS || j.x == 0 { return 0 }
+    let head = EMBED_UNITS + j.x * UNITS_OF_A_SMALL_LAYER
+    if unit >= head {
+        return if unit >= head + SAMPLER_UNIT { head + SAMPLER_UNIT } else { head }
+    }
+    let u = (unit - EMBED_UNITS) % UNITS_OF_A_SMALL_LAYER
+    unit - u + small_phase_of(u)
+}
+
+fn many_run(j: witness.cpu.kernels.Job, a: witness.cpu.raw.Words, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let m = many_of(j, a)
+    if j.x == 0 { return many_sample(m, unit, room) }
+    if unit < EMBED_UNITS {
+        for i in 0..m.pairs {
+            let p = m.pair(i)
+            small_weighed(
+                p.x + unit * 256, p.apart, m.w, unit, p.hidden + NORMED_AT, p.hidden + SQUARES_AT
+            )
+        }
+        return
+    }
+    let layer = (unit - EMBED_UNITS) / UNITS_OF_A_SMALL_LAYER
+    if layer >= j.x {
+        let u = unit - EMBED_UNITS - j.x * UNITS_OF_A_SMALL_LAYER
+        let head = m.w + on_map(m.map, j.x, 0)
+        if u < LAST_TWO_UNIT {
+            many_head(m, head, u, room)
+        } else if u == LAST_TWO_UNIT {
+            many_tail(m, head, room)
+        } else {
+            many_sample(m, u - SAMPLER_UNIT, room)
+        }
+        return
+    }
+    let u = (unit - EMBED_UNITS) % UNITS_OF_A_SMALL_LAYER
+    let s = strips_of(m.w, m.map, layer, u)
+    if u < SMALL_OUT_PHASE {
+        many_attend(m, s, layer, u, room)
+    } else if u < SMALL_EXPAND_PHASE {
+        many_add(m, s, m.w + on_map(m.map, layer, 0) + 4096, u - SMALL_OUT_PHASE, room)
+    } else if u < SMALL_DOWN_PHASE {
+        many_expand(m, s, u - SMALL_EXPAND_PHASE, room)
+    } else {
+        many_add(m, s, m.w + on_map(m.map, layer + 1, 0), u - SMALL_DOWN_PHASE, room)
+    }
+}
+
+fn many_strips(m: Many, s: Strips, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let at = s.at
+    for i in 0..s.n {
+        rows(room + STRIP_RESULTS_AT + i * 512, s.n * 512, at, s.k, s.bits[i], room, m.pairs)
+        at = at + strip_bytes(s.k, s.bits[i])
+    }
+}
+
+fn many_normed(m: Many, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    for i in 0..m.pairs { row(room, i, m.pair(i).normed(room)) }
+}
+
+fn many_attend(m: Many, s: Strips, layer: u64, h: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    assert ROTATED_AT + m.pairs * QUERY_BYTES <= witness.cpu.kernels.ROOM_BYTES
+    many_normed(m, room)
+    many_strips(m, s, room)
+    let k = room + PLACE_OUT
+    for i in 0..m.pairs {
+        for r in 0..2 {
+            let p = m.pair(i)
+            let rope = span(p.rope + p.pos(r) * 256, 64)
+            let made = room + STRIP_RESULTS_AT + i * STRIP_RESULT_BYTES + r * 256
+            write(room + ROTATED_AT + i * QUERY_BYTES + r * 256, 64)
+                .read(made, 64)
+                .read_span(rope)
+                .run(witness.cpu.raw.Raw.entry(small_turn_body, b"\0", NOTHING), [])
+            write(k, 64)
+                .read(made + 512, 64)
+                .read_span(rope)
+                .run(witness.cpu.raw.Raw.entry(small_turn_body, b"\0", NOTHING), [])
+            for row in 0..2 {
+                if p.row(r) == row || p.row(r) == 2 {
+                    keep(past_of(p.past, p.cap, layer, h, row), p.cap, p.pos(r), k, 1, made + 1024)
+                }
+            }
+        }
+    }
+    for i in 0..m.pairs {
+        let p = m.pair(i)
+        small_fours(room + ROTATED_AT + i * QUERY_BYTES, 64, room + PLACE_FOURS)
+        for r in 0..2 {
+            small_hear(past_of(p.past, p.cap, layer, h, p.row(r) % 2), p.cap, p.pos(r), r, room)
+        }
+        small_fours(room, 64, p.heard + h * 2 * WORDS_OF_A_GROUP * 4)
+    }
+}
+
+fn many_add(m: Many, s: Strips, norm: u64, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    for i in 0..m.pairs {
+        let p = m.pair(i)
+        row(room, i, plain_inputs(if s.k == DIM { p.heard } else { p.hidden }))
+    }
+    many_strips(m, s, room)
+    for i in 0..m.pairs {
+        let p = m.pair(i)
+        small_added(
+            p.x + unit * 256, p.apart, room + STRIP_RESULTS_AT + i * 512, norm, unit, p.hidden
+        )
+    }
+}
+
+fn many_expand(m: Many, s: Strips, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    many_normed(m, room)
+    many_strips(m, s, room)
+    for i in 0..m.pairs {
+        small_gated(
+            room + STRIP_RESULTS_AT + i * 2048,
+            m.pair(i).hidden + unit * 4 * WORDS_OF_A_GROUP * 4,
+            room,
+        )
+    }
+}
+
+fn many_head(m: Many, w: u64, unit: u64, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    for i in 0..m.sentences {
+        let (_, p) = m.sentence(i)
+        row(room, i, p.normed(room))
+    }
+    for s in 0..4 {
+        rows(
+            room + STRIP_RESULTS_AT,
+            512,
+            w + SMALL_PLAIN_HEAD + (unit * 4 + s) * HEAD_STRIP,
+            DIM,
+            8,
+            room,
+            m.sentences,
+        )
+        for i in 0..m.sentences {
+            let (a, _) = sentence_in(m.sentence_table, i)
+            process_logits(a, unit * 256 + s * 64, 64, room + STRIP_RESULTS_AT + i * 512)
+        }
+    }
+}
+
+fn many_tail(m: Many, w: u64, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    for i in 0..m.sentences {
+        let (a, p) = m.sentence(i)
+        for r in 0..2 {
+            witness.cpu.raw.copy(room + STRIP_RESULTS_AT + r * 4096, p.x + r * p.apart, DIM)
+        }
+        small_tail(a, room + STRIP_RESULTS_AT, w, room)
+    }
+}
+
+fn many_sample(m: Many, s: u64, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let (a, _) = sentence_in(m.sentence_table, s)
+    if float(a.int(ARG_TAIL)) > 0.0 { rank(a, room) }
+    sample(a, room, m.size)
+}

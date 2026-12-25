@@ -1,0 +1,12 @@
+namespace witness.sound.vorbis
+
+test "codebook larger than the limit" {
+    let b: Vec<u8> = [0x42, 0x43, 0x56, 1, 0, 255, 255, 63, 255, 255, 255, 255, 255]
+    let r = Bits { at: 0, end: 8 * b.len() }
+    let room = 1000u64
+    let refused = try {
+        let _ = read_book(mut r, b, mut room)?
+        false
+    } catch { witness.sound.Refused { .. } => true }
+    assert refused && room == 1000
+}

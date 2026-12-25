@@ -1,0 +1,77 @@
+namespace witness.speech.watermark
+
+priv fn noise(n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let state = 30u64
+    for i in 0..n {
+        state = state.wrapping_add(0x9E3779B97F4A7C15)
+        let z = (state ^ state >> 30).wrapping_mul(0xBF58476D1CE4E5B9)
+        z = (z ^ z >> 27).wrapping_mul(0x94D049BB133111EB)
+        let x = ((z ^ z >> 31) >> 40).to_f32() / 4194304.0 - 2.0
+        out.push(x * ((i / 6000 + 3) % 5).to_f32() * 0.125)
+    }
+    out
+}
+
+@tag("models") @timeout(secs: 3600)
+test "watermark: Perth's bits at every length" {
+    provide { std.sys.Host, std.tasks.PoolTasks, witness.os.Io } {
+        if !witness.device.has_weights(["watermark.cbw"]) { return () }
+        let cases = std.json.Value.parse(std.sys.Fs.read_text("tests/data/watermark.json")?)?
+        assert cases.len() > 20
+        let pack = witness.pack.open("${witness.os.places.models()}/watermark.cbw")?
+        defer pack.close()
+        let weights = pack.read_f32("perth")?
+        for i in 0..cases.len() {
+            let .Some(c) = cases.at_view(i) else { continue }
+            let n = match c.at_view(0) {
+                .Some(v) => (v.as_i64() ?? 0).to_u64(),
+                .None => 0,
+            }
+            let want = match c.at_view(1) {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            let b = std.bytes.Bytes.new()
+            for x in run(noise(n), weights) { b.push_u32_le(x.to_bits()) }
+            let got = witness.device.guard.sha256_hex(b.view_of())
+            if !got.starts_with(want) { std.sys.Stdio.eprintln("${n} samples: another watermark") }
+            assert n > 0 && !want.is_empty() && got.starts_with(want)
+        }
+    }
+}
+
+@tag("models") @timeout(secs: 3600)
+test "detector: Perth's bits with and without mark" {
+    provide { std.sys.Host, std.tasks.PoolTasks, witness.os.Io } {
+        if !witness.device.has_weights(["watermark.cbw", "detector.cbw"]) { return () }
+        let cases = std.json.Value.parse(std.sys.Fs.read_text("tests/data/marks.json")?)?
+        assert cases.len() == 16
+        let dir = witness.os.places.models()
+        let mark_pack = witness.pack.open("${dir}/watermark.cbw")?
+        defer mark_pack.close()
+        let perth = mark_pack.read_f32("perth")?
+        let detector_pack = witness.pack.open("${dir}/detector.cbw")?
+        defer detector_pack.close()
+        let detector = detector_pack.read_f32("detector")?
+        for i in 0..cases.len() {
+            let .Some(c) = cases.at_view(i) else { continue }
+            let v: Vec<u64> = [
+                match c.at_view(k) {
+                    .Some(x) => (x.as_i64() ?? 0).to_u64(),
+                    .None => 0,
+                }
+                for k in 0..4
+            ]
+            let sound = noise(v[0])
+            let x = to_32k(if v[2] == 1 { run(sound, perth) } else { sound }, v[1])
+            let got = find(x, perth, detector)
+            if got.to_bits().to_u64() != v[3] {
+                std.sys.Stdio.eprintln(
+                    "${v[0]} samples at ${v[1]} Hz${if v[2] == 1 { ", marked" } else { "" }}: ${got}, and Perth says ${f32.from_bits(v[3].to_u32())}",
+                )
+            }
+            assert got.to_bits().to_u64() == v[3]
+        }
+    }
+}

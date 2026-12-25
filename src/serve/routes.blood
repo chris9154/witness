@@ -1,0 +1,176 @@
+namespace witness.serve
+
+fn Server.answer_connections(server: Server, connections: std.sync.Channel<std.os.Fd>) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    loop {
+        let fd = try { connections.recv()? } catch { std.sync.ChannelClosed { .. } => return () }
+        let c = Connection { fd: move fd }
+        server.answer(c)
+        let Connection { fd } = move c
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+fn Server.answer(server: Server, c: Connection) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let body = std.bytes.Bytes.new()
+    let r = try { c.request(server.config.port, mut body, server.ending)? } catch {
+        witness.serve.http.Refusal { status, why } => {
+            let refusal = witness.serve.http.Refusal { status, why }
+            return c.refuse_before_the_body(refusal, server.ending)
+        },
+        HungUp { .. } => return (),
+    }
+    if r.method == "POST" && r.path == witness.serve.http.SPEECH {
+        return server.answer_with_speech(c, r.takes_chunks, body)
+    }
+    if r.path.starts_with(TAKES) { return server.answer_about_take(c, r) }
+    c.reply(server.answer_to(r, body), server.ending)
+}
+
+const TAKES: str = "/api/takes/"
+const NOTHING_HERE: str = "There is nothing here"
+
+fn Server.answer_to(server: Server, r: witness.serve.http.Request, body: std.bytes.Bytes) -> Answer
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    match "${r.method} ${r.path}" {
+        "GET /" => server.config.page(),
+        "GET /api/state" => json(std.json.encode(server.config.catalog())),
+        "GET /api/now" => {
+            let now = now_ms()
+            json(std.json.encode(server.takes.with { mut l => l.active_at(now) }))
+        },
+        "GET /api/takes" => json(std.json.encode(server.takes_now())),
+        "POST /api/takes" => server.speak(body),
+        "POST /api/conversions" => server.convert(r, body),
+        "POST /api/voices" => server.add_voice(r, body),
+        "DELETE /api/voices" => server.remove_voice(r.parameter("id")),
+        _ => plain_text(404, NOTHING_HERE),
+    }
+}
+
+fn Server.takes_now(server: Server) -> Vec<Take> needs { std.sys.Clock } {
+    let now = now_ms()
+    server.takes.with { mut l => l.as_seen_at(now) }
+}
+
+fn Server.answer_about_take(server: Server, c: Connection, r: witness.serve.http.Request) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+{
+    let rest = r.path[TAKES.len()..r.path.len()].clone()
+    let end = rest.find_from("/", 0) ?? rest.len()
+    let name = rest[0..end].clone()
+    let id = if name.ends_with(".wav") { name[0..name.len() - 4].clone() } else { name.clone() }
+    let action = "${r.method} ${rest[id.len()..rest.len()]}"
+    if !is_id(id) { return c.reply(plain_text(404, NOTHING_HERE), server.ending) }
+    let from = std.num.parse_u64(r.parameter("from")) ?? 0
+    match action {
+        "GET .wav" => server.answer_with_file(c, id),
+        "GET /sound" => server.answer_with_samples(
+            c, id, from, std.num.parse_u64(r.parameter("n")) ?? MOST_SAMPLES
+        ),
+        "GET /shape" => server.answer_with_peaks(c, id, from),
+        "POST /stop" => c.reply(server.stop(id), server.ending),
+        "DELETE " => c.reply(server.discard(id), server.ending),
+        _ => c.reply(plain_text(404, NOTHING_HERE), server.ending),
+    }
+}
+
+fn answer_to_entry(e: Entered, folder: str) -> Answer {
+    match e {
+        .Id { id } => json(std.json.encode(id)),
+        .Full => plain_text(409, "There are ${MOST_WAITING} waiting already"),
+        .NotWritten => plain_text(500, "Cannot write into ${folder}"),
+    }
+}
+
+fn Server.speak(server: Server, body: std.bytes.Bytes) -> Answer
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let r: TakeRequest = try {
+        std.json.decode_bytes(body.view_of())?
+    } catch {
+        std.json.Bad { .. } => return plain_text(400, "This is not a request for speech"),
+    }
+    if r.kind != .Speak { return plain_text(400, "A recording comes to /api/conversions") }
+    if r.refusal() is .Some(why) { return plain_text(400, why) }
+    let request = r.with_pace(server.config.is_exact_by_default())
+    let entered = server.enter(request, std.bytes.of_str(r.text), false)
+    answer_to_entry(entered, server.config.folder)
+}
+
+fn Server.convert(server: Server, r: witness.serve.http.Request, body: std.bytes.Bytes) -> Answer
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let source = filename(r.parameter("name"))
+    if source.is_empty() { return plain_text(400, UNKNOWN_ENDING) }
+    if body.is_empty() { return plain_text(400, "This recording is empty") }
+    let request = TakeRequest {
+        kind: .Convert,
+        text: "",
+        model: "",
+        language: "",
+        voice: r.parameter("voice"),
+        seed: r.parameter("seed"),
+        settings: [],
+        source: source,
+        device: r.parameter("device"),
+    }
+    if request.refusal() is .Some(why) { return plain_text(400, why) }
+    answer_to_entry(server.enter(request, body.view_of(), false), server.config.folder)
+}
+
+fn Config.expected_sentences(s: Config, r: TakeRequest) -> Vec<str> {
+    if r.kind == .Convert { return [] }
+    let is_exact = r.is_exact(s.is_exact_by_default())
+    let is_one_piece = is_exact && s.exact_is_one_piece || r.setting("whole") is .Some(_)
+    if is_one_piece { [r.text.clone()] } else { sentences_of(r) }
+}
+
+pub fn sentences_of(r: TakeRequest) -> Vec<str> {
+    let of_model = match witness.speech.text.multilingual.model(r.model) {
+        .Some(m) => if m.language.is_empty() { "en" } else { m.language.clone() },
+        .None => "",
+    }
+    let is_fixed = of_model.is_empty() || r.language.is_empty()
+    witness.speech.text.sentences.lines(
+        r.text, if is_fixed { of_model } else { r.language.clone() }
+    )
+}
+
+fn Config.page(s: Config) -> Answer {
+    Answer {
+        status: 200,
+        kind: "text/html; charset=utf-8",
+        body: std.bytes.Bytes.from_vec(std.bytes.of_str(witness.serve.page.TEXT)),
+        more_headers: "Content-Security-Policy: ${s.page_policy}\r\nX-Frame-Options: DENY\r\n",
+    }
+}
+
+fn policy_of(page: str) -> str {
+    std.text.join(
+        [
+            "default-src 'none'",
+            "style-src 'sha256-${hash_of(page, "style")}'",
+            "script-src 'sha256-${hash_of(page, "script")}'",
+            "connect-src 'self'",
+            "img-src data:",
+            "base-uri 'none'",
+            "form-action 'none'",
+            "frame-ancestors 'none'",
+        ],
+        "; ",
+    )
+}
+
+fn hash_of(page: str, element: str) -> str {
+    std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(inside(page, element))), .Standard)
+}
+
+fn inside(page: str, element: str) -> str {
+    let from = (page.find("<${element}>") ?? return "") + element.len() + 2
+    page[from..page.find_from("</${element}>", from) ?? return ""].clone()
+}

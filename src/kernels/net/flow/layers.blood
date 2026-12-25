@@ -1,0 +1,157 @@
+namespace witness.kernels
+
+fn flow_linear_res(can: Can) -> Program {
+    let k = Kernel.new(can, "linear_res", FLOW_THREADS)
+    let (y, x, w, b, r) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (inputs, y_channels) = (k.arg_i32(), k.arg_i32())
+    let (column, tile, n) =
+        (k.times(flow_team_block(mut k), 16), k.group_y(), k.times(k.groups_x(), 32))
+    let acc = flow_linear(mut k, k.skip(x, k.times(k.mul(tile, inputs), 32)), w, inputs, column)
+    let bias = flow_weight_row(mut k, k.skip(b, column))
+    let rest = flow_get(mut k, flow_columns(mut k, r, tile, n, column))
+    let out = flow_plus(mut k, flow_plus(mut k, acc, bias), rest)
+    flow_put(mut k, flow_columns(mut k, y, tile, y_channels, column), out)
+    k.done()
+}
+
+priv const FLOW_QUERY_SCALE: f32 = 0.35355339059327373
+
+@derive(Copy, Eq)
+priv enum FlowProjection { Estimator, EstimatorOfSeveralSentences, Encoder }
+
+fn flow_qkv(can: Can, name: str, kind: FlowProjection) -> Program {
+    let bias = kind == .Encoder
+    let parts = kind == .EstimatorOfSeveralSentences
+    let inputs = if bias { 512 } else { 256 }
+    let k = Kernel.new(can, name, FLOW_THREADS)
+    let (q, keys, v, x, w) = (k.arg(F32), k.arg(F32), k.arg(F32), k.table(F32), k.table(F32))
+    let b: Option<Ptr> = if bias { .Some(k.table(F32)) } else { .None }
+    let part: Option<FlowPart> = if parts {
+        let row = k.group_y()
+        .Some(flow_part(mut k, 32, row))
+    } else {
+        .None
+    }
+    let tiles = if part is .Some(p) { p.tiles } else { k.arg_i32() }
+    let first = if bias || parts { k.i(0) } else { k.arg_i32() }
+    let block = flow_team_block(mut k)
+    let (which, column, at) =
+        (k.shr(block, k.i(5)), k.times(k.and(block, k.i(31)), 16), k.group_y())
+    let k_in = k.i(inputs)
+    let acc = flow_linear(
+        mut k,
+        k.skip(x, k.times(at, inputs * 32)),
+        k.skip(w, k.times(which, 512 * inputs)),
+        k_in,
+        column,
+    )
+    if b is .Some(b) {
+        acc = flow_plus(
+            mut k, acc, flow_weight_row(mut k, k.skip(b, k.add(k.times(which, 512), column)))
+        )
+    }
+    let inner = k.shr(column, k.i(6))
+    let from = if part is .Some(p) {
+        k.add(k.add(k.times(p.first, 8), k.mul(inner, tiles)), p.row)
+    } else {
+        let own = k.sub(tiles, first)
+        let batch = k.div(at, own)
+        let tile = k.add(k.sub(at, k.mul(batch, own)), first)
+        k.add(k.mul(k.add(k.times(batch, 8), inner), tiles), tile)
+    }
+    let place = k.times(from, 64 * 32)
+    let inside = k.and(column, k.i(63))
+    let looks = if bias { acc.clone() } else { [k.mul(a, k.f(FLOW_QUERY_SCALE)) for a in acc] }
+    let turned = k.add(place, k.times(inside, 32))
+    k.when_else(k.lt(which, k.i(2)), { k =>
+        k.when_else(k.eq(which, k.i(0)), { k => flow_put(mut k, k.skip(q, turned), looks) }) { k =>
+            flow_put(mut k, k.skip(keys, turned), looks)
+        }
+    }) { k =>
+        let to = k.skip(v, k.add(place, inside))
+        let lane = k.times(k.lane(), 64)
+        for c in 0..4 {
+            k.put(
+                k.skip_bytes(to, c * 16),
+                lane,
+                k.vec([acc[4 * c], acc[4 * c + 1], acc[4 * c + 2], acc[4 * c + 3]]),
+            )
+        }
+    }
+    k.done()
+}
+
+fn flow_conv3(can: Can, name: str, pair: bool) -> Program {
+    let k = Kernel.new(can, name, FLOW_THREADS)
+    let (y, x, w, b) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (inputs, x_channels, y_channels, frames, tiles) =
+        (k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let before = k.table(F32)
+    let (column, at) = (k.times(flow_team_block(mut k), 16), k.group_y())
+    let second = k.pick(k.ge(at, tiles), tiles, k.i(0))
+    if pair {
+        let other = k.table(F32)
+        before = k.pick_at(k.ge(at, tiles), other, before)
+    }
+    let half = k.skip(x, k.times(k.mul(second, x_channels), 32))
+    let acc = flow_conv(
+        mut k,
+        half,
+        x_channels,
+        w,
+        3,
+        inputs,
+        column,
+        k.sub(at, second),
+        frames,
+        2,
+        false,
+        .Some(before),
+    )
+    let out = flow_plus(mut k, acc, flow_weight_row(mut k, k.skip(b, column)))
+    flow_put(mut k, flow_columns(mut k, y, at, y_channels, column), out)
+    k.done()
+}
+
+fn flow_conv1_res(can: Can) -> Program {
+    let k = Kernel.new(can, "conv1_res", FLOW_THREADS)
+    let (y, x, w, b, h) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (inputs, frames, tiles) = (k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let (column, at) = (k.times(flow_team_block(mut k), 16), k.group_y())
+    let second = k.pick(k.ge(at, tiles), tiles, k.i(0))
+    let half = k.skip(x, k.times(k.mul(second, inputs), 32))
+    let acc = flow_conv(mut k, half, inputs, w, 1, inputs, column, k.sub(at, second), frames, 0)
+    let sum = flow_plus(mut k, acc, flow_weight_row(mut k, k.skip(b, column)))
+    let c256 = k.i(256)
+    let rest = flow_get(mut k, flow_columns(mut k, h, at, c256, column))
+    flow_put(mut k, flow_columns(mut k, y, at, c256, column), flow_plus(mut k, rest, sum))
+    k.done()
+}
+
+fn flow_encoder_conv(can: Can, name: str, width: i32, twice: bool) -> Program {
+    let k = Kernel.new(can, name, FLOW_THREADS)
+    let (y, x, w, b) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let r: Option<Ptr> = if width == 3 { .Some(k.table(F32)) } else { .None }
+    let frames = k.arg_i32()
+    let (column, tile, c512) = (k.times(flow_team_block(mut k), 16), k.group_y(), k.i(512))
+    let acc = flow_conv(
+        mut k,
+        x,
+        c512,
+        w,
+        width,
+        c512,
+        column,
+        tile,
+        frames,
+        if width == 4 { 0 } else { width - 1 },
+        twice,
+    )
+    let out = flow_plus(mut k, acc, flow_weight_row(mut k, k.skip(b, column)))
+    if width == 4 { out = [k.pick(k.gt(v, k.f(0.0)), v, k.mul(v, k.f(0.01))) for v in out] }
+    if r is .Some(r) {
+        out = flow_plus(mut k, out, flow_get(mut k, flow_columns(mut k, r, tile, c512, column)))
+    }
+    flow_put(mut k, flow_columns(mut k, y, tile, c512, column), out)
+    k.done()
+}

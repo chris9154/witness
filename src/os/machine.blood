@@ -1,0 +1,150 @@
+namespace witness.os
+
+pub shareable service Machine {
+    fn env(name: str) -> str
+    fn is_set(name: str) -> bool
+    fn uid() -> u32
+    fn pid() -> i32
+    fn program() -> str
+    fn read(path: str, limit: u64) -> Option<std.bytes.Bytes>
+    fn is_folder(path: str) -> bool
+    fn keep_file(path: str, content: [u8]) -> bool
+    fn free_bytes(path: str) -> Option<u64>
+    fn memory() -> Option<SystemMemory>
+    fn lock_open(path: str) -> i32
+    fn lock_try(fd: i32) -> i32
+    fn lock_note(fd: i32, text: str) -> ()
+    fn lock_read(fd: i32) -> str
+    fn close(fd: i32) -> ()
+    fn now_ms() -> u64
+    fn sleep_us(us: u64) -> ()
+    fn hold_signals() -> Held fails { witness.os.Refused }
+    fn let_signals(h: Held) -> ()
+    fn asked_to_stop(h: Held) -> i32
+    fn leave(code: i32, at_once: bool) -> ()
+}
+
+pub const LOCK_IS_FREE: i32 = 0
+pub const LOCK_IS_TAKEN: i32 = 1
+
+priv const NO_DESCRIPTOR: i32 = -1
+priv const MOST_NOTE_BYTES: u64 = 200
+priv const LONGEST_SLEEP_US: u64 = 999999
+
+@derive(Copy)
+priv struct GpuLock { fd: i32, is_held: bool }
+
+priv fn no_lock() -> GpuLock { GpuLock { fd: NO_DESCRIPTOR, is_held: false } }
+
+pub layer Machine.Live: Machine needs {
+    Libc,
+    witness.os.Lib,
+    witness.os.disk.Query,
+    std.os.Libc,
+    std.sys.Clock,
+} {
+    let gpu_lock: std.sync.Shared<std.sync.Mutex<GpuLock>> = std.sync.Shared.new_mutex<GpuLock>(
+        no_lock()
+    )
+
+    fn env(name: str) -> str {
+        provide { std.mem.Arena } { text_at(Libc.getenv(c_text(name))) }
+    }
+
+    fn is_set(name: str) -> bool {
+        provide { std.mem.Arena } { Libc.getenv(c_text(name)) != 0 }
+    }
+
+    fn uid() -> u32 { Libc.getuid() }
+    fn pid() -> i32 { std.os.current_pid().to_i32() }
+
+    fn program() -> str { witness.os.slashes(std.os.self_path() ?? "") }
+
+    fn read(path: str, limit: u64) -> Option<std.bytes.Bytes> { witness.os.files.read(path, limit) }
+
+    fn is_folder(path: str) -> bool { witness.os.files.is_folder(path) }
+
+    fn keep_file(path: str, content: [u8]) -> bool { witness.os.files.replace(path, content) }
+
+    fn free_bytes(path: str) -> Option<u64> { witness.os.disk.free_now(path) }
+
+    fn memory() -> Option<SystemMemory> {
+        if std.os.target() is .Windows { return windows_memory() }
+        let list = witness.os.files.read(MEMORY_LIST, MOST_MEMORY_LIST_BYTES) ?? return .None
+        memory_in(list.into_str_lossy())
+    }
+
+    fn lock_open(path: str) -> i32 {
+        std.sync.Shared.with_mutex<GpuLock, i32>(gpu_lock, |mut lock: GpuLock| {
+            if lock.fd < 0 { lock.fd = witness.os.files.open_lock(path) }
+            lock.fd
+        })
+    }
+
+    fn lock_try(fd: i32) -> i32 {
+        std.sync.Shared.with_mutex<GpuLock, i32>(gpu_lock, |mut lock: GpuLock| {
+            if lock.fd == fd && lock.is_held { return LOCK_IS_FREE }
+            let result = witness.os.files.try_lock(fd)
+            if lock.fd == fd { lock.is_held = result == LOCK_IS_FREE }
+            result
+        })
+    }
+
+    fn lock_note(fd: i32, text: str) -> () { witness.os.files.write_note(fd, text) }
+
+    fn lock_read(fd: i32) -> str { witness.os.files.read_note(fd, MOST_NOTE_BYTES) }
+
+    fn close(fd: i32) -> () {
+        if fd < 0 { return }
+        witness.os.files.close(std.os.from_raw(fd))
+        std.sync.Shared.with_mutex<GpuLock, ()>(gpu_lock, |mut lock: GpuLock| {
+            if lock.fd == fd { lock = no_lock() }
+        })
+    }
+
+    fn now_ms() -> u64 { std.perf.now_ns() / 1000000 }
+
+    fn sleep_us(us: u64) -> () {
+        std.time.sleep(std.time.nanos(std.num.min(us, LONGEST_SLEEP_US) * 1000))
+    }
+
+    fn hold_signals() -> Held fails { witness.os.Refused } { hold()? }
+    fn let_signals(h: Held) -> () { let_go(h) }
+    fn asked_to_stop(h: Held) -> i32 { pending(h) }
+
+    fn leave(code: i32, at_once: bool) -> () {
+        if at_once { Libc.exit_now(code) } else { Libc.exit(code) }
+    }
+}
+
+pub const MEMORY_LIST: str = "/proc/meminfo"
+priv const MOST_MEMORY_LIST_BYTES: u64 = 65536
+
+@derive(Copy)
+pub struct SystemMemory { pub total: u64, pub available: u64 }
+
+pub fn memory_in(list: str) -> Option<SystemMemory> {
+    let available = kilobytes_after("MemAvailable:", list) ?? return .None
+    .Some(SystemMemory { total: kilobytes_after("MemTotal:", list) ?? 0, available: available })
+}
+
+priv fn kilobytes_after(name: str, list: str) -> Option<u64> {
+    for line in list.lines() {
+        if !line.starts_with(name) { continue }
+        let number = line.replace(name, "").replace("kB", "").trim()
+        return .Some((std.num.parse_u64(number) ?? return .None).saturating_mul(1024))
+    }
+    .None
+}
+
+priv const MEMORY_STATUS_BYTES: u64 = 64
+
+priv fn windows_memory() -> Option<SystemMemory> needs { Libc } {
+    if std.os.target() is .Windows {
+        let status = [MEMORY_STATUS_BYTES, 0, 0, 0, 0, 0, 0, 0]
+        if Libc.global_memory_status(mut status) == 0 { return .None }
+        .Some(SystemMemory { total: status[1], available: status[2] })
+    } else {
+        .None
+    }
+}

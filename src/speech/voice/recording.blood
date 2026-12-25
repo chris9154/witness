@@ -1,0 +1,67 @@
+namespace witness.speech.voice
+
+const SHORTEST_VOICE: u64 = 720
+const SHORTEST_SPEECH: u64 = 201
+const LONGEST_FLOW_PROMPT: u64 = 240000
+const FLOW_SAMPLES_PER_TOKEN: u64 = 960
+
+pub struct VoiceError { pub msg: str }
+
+@derive(Copy)
+pub struct Mode {
+    pub prompt: u64 = 96000,
+    pub longer: u64 = 0,
+    pub loudness: bool = false,
+}
+
+pub struct Heard {
+    priv prompt: u64,
+    priv wav24: Vec<f32>,
+    priv wav16: Vec<f32>,
+    priv from: u64,
+    priv to: u64,
+}
+
+pub fn numbers(x: [f32]) -> () fails { VoiceError } {
+    for v in x {
+        if !std.f32.is_finite(v) { fail VoiceError { msg: "it has samples that are not numbers" } }
+    }
+}
+
+fn resampled(x: [f32], from: u64, to: u64) -> Vec<f32> fails { VoiceError } {
+    let out = witness.sound.resample.resample(x, from, to)
+    numbers(out)?
+    out
+}
+
+pub fn hear(wav: witness.sound.recording.Recording, way: Mode = Mode {}) -> Heard
+    fails { VoiceError }
+{
+    if wav.samples.is_empty() { fail VoiceError { msg: "it has no samples" } }
+    numbers(wav.samples)?
+    let wav24 = resampled(wav.samples, wav.rate, 24000)?
+    if way.longer > 0 && wav24.len() <= way.longer {
+        fail VoiceError { msg: "this model needs one longer than ${way.longer / 24000} seconds" }
+    }
+    if way.loudness && witness.speech.turbo.loudness.gain(wav24) is .Some(by) {
+        for x in mut wav24 { x = x * by }
+        numbers(wav24)?
+    }
+    let wav16 = resampled(wav24, 24000, 16000)?
+    if wav16.len() < SHORTEST_VOICE { fail VoiceError { msg: "it is shorter than 45 ms" } }
+    let (from, to) = witness.speech.voice.cpu.trim(wav16)
+    if to - from < SHORTEST_SPEECH { fail VoiceError { msg: "it has too little sound" } }
+    Heard { prompt: way.prompt, wav24: move wav24, wav16: move wav16, from: from, to: to }
+}
+
+pub fn listen(wav: witness.sound.recording.Recording) -> Vec<f32> fails { VoiceError } {
+    if wav.samples.is_empty() { fail VoiceError { msg: "it has no samples" } }
+    numbers(wav.samples)?
+    let x = resampled(wav.samples, wav.rate, 16000)?
+    if x.len() < SHORTEST_SPEECH { fail VoiceError { msg: "it is shorter than 13 ms" } }
+    x
+}
+
+fn Heard.flow_samples(h: Heard) -> u64 { std.num.min(h.wav24.len(), LONGEST_FLOW_PROMPT) }
+
+pub fn Heard.tokens(h: Heard) -> u64 { h.flow_samples() / FLOW_SAMPLES_PER_TOKEN }

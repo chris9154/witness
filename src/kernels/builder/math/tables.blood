@@ -1,0 +1,171 @@
+namespace witness.kernels
+
+priv fn math_bit(mut k: Kernel, t: Ptr, i: V) -> V {
+    k.shr(k.at(t, math_int(mut k, math_right(mut k, i, 5))), math_and(mut k, i, 31))
+}
+
+fn math_pick(mut k: Kernel, t: Ptr, third: u32, key: V) -> V {
+    let n = k.u(third)
+    let a = k.mul(k.xor(key, math_right(mut k, key, 16)), k.u(0x85eb_ca6b))
+    a = k.mul(k.xor(a, math_right(mut k, a, 13)), k.u(0xc2b2_ae35))
+    a = k.xor(a, math_right(mut k, a, 16))
+    let one = math_bit(mut k, t, math_high(mut k, a, n))
+    let two = math_bit(mut k, t, k.add(n, math_high(mut k, k.mul(a, k.u(0x9e37_79b1)), n)))
+    let three = math_bit(
+        mut k,
+        t,
+        k.add(
+            k.u(2 * third),
+            math_high(mut k, k.mul(k.xor(a, math_right(mut k, a, 15)), k.u(0xb529_7a4d)), n),
+        ),
+    )
+    math_and(mut k, k.xor(k.xor(one, two), three), 1)
+}
+
+const AT_EXP: u32 = 0
+
+const AT_RCP: u32 = AT_EXP + 512
+const AT_RSQ: u32 = AT_RCP + 512
+const AT_SQRT: u32 = AT_RSQ + 1024
+const AT_LOG: u32 = AT_SQRT + 512
+const AT_NEAR_1: u32 = AT_LOG + 528
+const AT_SIN: u32 = AT_NEAR_1 + 576
+const AT_COS: u32 = AT_SIN + 256
+const AT_BITS_EXP: u32 = AT_COS + 256
+const AT_BITS_RCP: u32 = AT_BITS_EXP + 4 * 4829
+const AT_BITS_RSQ: u32 = AT_BITS_RCP + 4 * 808
+const AT_BITS_SQRT: u32 = AT_BITS_RSQ + 4 * 816
+const AT_BITS_LOG: u32 = AT_BITS_SQRT + 4 * 839
+const AT_BITS_SIN: u32 = AT_BITS_LOG + 4 * 16307
+const AT_EXCEPTIONS_LOG: u32 = AT_BITS_SIN + 4 * 64458
+const AT_EXCEPTIONS_SIN: u32 = AT_EXCEPTIONS_LOG + 32 * 256
+const CONSTANT_BYTES: u32 = AT_EXCEPTIONS_SIN + 32 * 128
+const ODD_LOG_HASH: u32 = 0xaef2_f1a5
+const ODD_SIN_HASH: u32 = 0x5726_300f
+
+pub fn constants() -> Vec<u32> {
+    let v = Vec.with_capacity<u32>((CONSTANT_BYTES / 4).to_u64())
+    math_rows(mut v, witness.cpu.reference.tables.EXP_ROWS)
+    math_rows(mut v, witness.cpu.reference.tables.RCP_ROWS)
+    math_whole_rows(mut v, witness.cpu.reference.tables.RSQ)
+    math_whole_rows(mut v, witness.cpu.reference.tables.SQRT)
+    math_whole_rows(mut v, witness.cpu.reference.tables.LOG)
+    for x in witness.cpu.reference.tables.NEAR_1 {
+        let b = x.to_u64()
+        v.push((b & 4294967295).to_u32())
+        v.push((b >> 32u32).to_u32())
+    }
+    math_whole_rows(mut v, witness.cpu.reference.tables.SIN)
+    math_whole_rows(mut v, witness.cpu.reference.tables.COS)
+    math_words(mut v, witness.cpu.reference.tables.BITS_EXP)
+    math_words(mut v, witness.cpu.reference.tables.BITS_RCP)
+    math_words(mut v, witness.cpu.reference.tables.BITS_RSQ)
+    math_words(mut v, witness.cpu.reference.tables.BITS_SQRT)
+    math_words(mut v, witness.cpu.reference.tables.BITS_LOG)
+    math_words(mut v, witness.cpu.reference.tables.BITS_SIN)
+    math_exception_rows(mut v, witness.cpu.reference.tables.ODD_LOG, 8, ODD_LOG_HASH)
+    math_exception_rows(mut v, witness.cpu.reference.tables.ODD_SIN, 7, ODD_SIN_HASH)
+    for x in voice_angles() { v.push(x) }
+    for x in mac_tables() { v.push(x) }
+    v
+}
+
+priv fn math_words(mut v: Vec<u32>, t: [u32]) -> () {
+    for x in t { v.push(x) }
+}
+
+@overflow(wrap)
+fn math_exception_row(key: u32, digits: u32, by: u32) -> u32 { (key * by) >> (32 - digits) }
+
+priv fn math_exception_rows(mut v: Vec<u32>, t: [u32], digits: u32, by: u32) -> () {
+    let rows: Vec<u32> = std.Vec.filled((8u32 << digits).to_u64(), 0xffff_ffff)
+    for i in 0..t.len() / 2 {
+        if t[2 * i] == 0xffff_ffff { continue }
+        let at = 8 * math_exception_row(t[2 * i], digits, by).to_u64()
+        let j = 0u64
+        while rows[at + j] != 0xffff_ffff { j = j + 1 }
+        rows[at + j] = t[2 * i]
+        rows[at + j + 4] = t[2 * i + 1]
+    }
+    math_words(mut v, rows)
+}
+
+priv fn math_whole_rows(mut v: Vec<u32>, t: [i64]) -> () {
+    for x in t { v.push(x.to_i32().to_u32()) }
+}
+
+priv fn math_rows(mut v: Vec<u32>, t: [u32]) -> () {
+    for i in 0..t.len() {
+        v.push(
+            if i % 4 == 1 {
+                std.f32.to_u32(std.f32.abs(std.f32.from_bits(t[i])) * 4294967296.0)
+            } else {
+                t[i]
+            },
+        )
+    }
+}
+
+fn math_square(mut k: Kernel, first: V, c2: V, c3: V, sq: V, h: V) -> V {
+    let w = math_right64(mut k, k.add(math_left64(mut k, c2, 24), k.mul(c3, sq)), 12)
+    let q = math_right64(mut k, k.mul(h, h), 9)
+    k.add(math_left64(mut k, first, 20), math_right64(mut k, k.mul(w, q), 17))
+}
+
+fn math_choose(
+    mut k: Kernel,
+    sum: V,
+    tie: V,
+    less: i32,
+    more: i32,
+    bits: u32,
+    third: u32,
+    key: V,
+) -> V {
+    let low = k.to(U32, math_right64(mut k, k.sub(sum, k.whole(I64, less)), 25))
+    let up = k.pick(tie, k.whole(I64, 1048576 + more), k.whole(I64, more))
+    let high = k.to(U32, math_right64(mut k, k.add(sum, up), 25))
+    let y = k.var(low)
+    k.when(k.ne(low, high)) { k =>
+        let table = k.known(U32, bits)
+        let bit = math_pick(mut k, table, third, key)
+        k.set(y, k.add(low, bit))
+    }
+    k.get(y)
+}
+
+fn math_line(mut k: Kernel, at: u32, row: V, r: V, top: i32) -> (V, V, V, V) {
+    let table = k.known(I32, at)
+    let c = k.at_many(table, math_int(mut k, math_left(mut k, row, 2)), 4)
+    let p = k.mul(k.to(I64, k.part(c, 1)), r)
+    let far = k.ge(k.abs(p), math_left64(mut k, k.whole(I64, 1), top + 24))
+    let t = k.add(p, k.pick(far, k.whole(I64, 1i32 << top), k.whole(I64, 1i32 << (top - 1))))
+    let tie = k.eq(k.and(k.to(U32, k.same_bits(U64, t)), k.u(LOW_24_BITS)), k.u(0))
+    let first = k.add(k.to(I64, k.part(c, 0)), math_right64(mut k, k.sub(t, k.whole(I64, 1)), 24))
+    (first, k.to(I64, k.part(c, 2)), k.to(I64, k.part(c, 3)), tie)
+}
+
+fn math_exceptions(mut k: Kernel, from: u32, digits: u32, by: u32, key: V, low: V, v: V) -> V {
+    let table = k.known(U32, from)
+    let at = math_left(mut k, math_right(mut k, k.mul(key, k.u(by)), 32 - digits), 3)
+    let row = k.at_many(table, math_int(mut k, at), 8)
+    let y = v
+    for i in 0u32..4 {
+        y = k.pick(
+            k.eq(k.part(row, i), key),
+            math_float(mut k, k.add(math_bits(mut k, low), k.part(row, 4 + i))),
+            y,
+        )
+    }
+    y
+}
+
+fn math_table_choice(mut k: Kernel, low: V, high: V, bits: u32, third: u32, key: V) -> V {
+    let y = k.var(low)
+    k.when(k.ne(low, high)) { k =>
+        let table = k.known(U32, bits)
+        let bit = math_pick(mut k, table, third, key)
+        k.set(y, k.pick(k.eq(bit, k.u(1)), high, low))
+    }
+    k.get(y)
+}

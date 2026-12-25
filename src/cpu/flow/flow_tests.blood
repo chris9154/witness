@@ -1,0 +1,73 @@
+namespace witness.cpu.flow
+
+test "each key gets the table row of its distance" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            witness.cpu.Memory,
+            witness.cpu.kernels.Kernels,
+            witness.os.Libc,
+            witness.os.Machine.Live,
+        } {
+            let tiles = 3u64
+            let keys = tiles * 32
+            let at = witness.os.map(1048576)
+            assert at != 0
+            defer witness.os.unmap(at, 1048576)
+            let (q_at, table_at, sums, out) = (at, at + 16384, at + 524288, at + 786432)
+            let q = [std.f32.sin((i * i % 977).to_f32()) for i in 0..2048]
+            let table = [
+                if i / 32 % 512 / 64 == 1 {
+                    std.f32.cos((i * 7 % 1009).to_f32())
+                } else {
+                    std.f32.NAN
+                }
+                for i in 0..(tiles + 1) * 16384
+            ]
+            let _ = witness.cpu.Memory.put_f32(
+                q_at, q.view_of(), std.ffi.CSize.from_u64(q.len() * 4)
+            )
+            let _ = witness.cpu.Memory.put_f32(
+                table_at, table.view_of(), std.ffi.CSize.from_u64(table.len() * 4)
+            )
+            add_relative_positions(out, sums, q_at, table_at + 8192, tiles)
+            let got: Vec<f32> = Vec.filled(keys * 32, 0.0)
+            let _ = witness.cpu.Memory.get_f32(
+                mut got.items.slice_mut(0, keys * 32), out, std.ffi.CSize.from_u64(keys * 128)
+            )
+            for key in 0..keys {
+                for r in 0..32 {
+                    let place = r + keys - key
+                    let want = 0.0f32
+                    for i in 0..64 {
+                        want = std.f32.fma(
+                            table[(place / 32 * 512 + 64 + i) * 32 + place % 32],
+                            q[i * 32 + r],
+                            want,
+                        )
+                    }
+                    assert got[key * 32 + r].to_bits() == want.to_bits()
+                }
+            }
+        }
+    }
+}
+
+test "a solver's time table holds the original's times or the ones it is given" {
+    let times = [0.0f32; 11]
+    for i in 0..11 { times[i] = solver_time(i) }
+    let original = [0.0f32; 10240]
+    times_body(mut original, [], [], [], [], [])
+    for (first, count) in [(0u64, 11u64), (1, 10)] {
+        let given = [0.0f32; 10240]
+        times_body(mut given, times, [], [], [], [first, count])
+        for row in 0..320 {
+            for l in 0..count {
+                assert given[row * 32 + l].to_bits() == original[row * 32 + l + first].to_bits()
+            }
+            for l in count..32 {
+                assert given[row * 32 + l] == if row < 160 { 0.0 } else { 1.0 }
+            }
+        }
+    }
+}

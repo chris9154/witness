@@ -1,0 +1,102 @@
+namespace program_tests.stage
+
+priv const T3_KERNELS: [str; 6] = ["t3", "t3f32", "t3-v3", "draft", "turbo", "nano"]
+priv const RIGHT: str = "\n1\n"
+priv const STANDIN_CARD: str = "65537-1-67305985-134678021-202050057-269422093"
+
+priv fn abilities(env: Vec<(str, str)>) -> witness.kernels.Can {
+    let missing = value_of(env, "STANDIN_WITHOUT").split(",")
+    let cards = value_of(env, "STANDIN_CARDS").split(",")
+    let only_software = [c.clone() for c in cards if !c.starts_with("cpu:")].is_empty()
+    let can = witness.kernels.Can.least()
+    can.subgroups_of_32 = !only_software
+        && !missing.contains("subgroupSizeControl")
+        && !missing.contains("computeFullSubgroups")
+    can.float16 = !missing.contains("shaderFloat16")
+    can.fused = !missing.contains("VK_KHR_shader_fma") && !missing.contains("shaderFmaFloat32")
+    can.threads = 1024
+    can
+}
+
+pub fn with_known_answers(env: Vec<(str, str)>) -> Vec<(str, str)>
+    needs { Machine }
+    fails { std.sys.IoError }
+{
+    let can = abilities(env)
+    let kind = "${can.subgroups_of_32}-${can.float16}-${can.fused}"
+    let cache = "${value_of(env, "XDG_CACHE_HOME")}-${kind}"
+    let note = "${cache}/witness/vulkan-${STANDIN_CARD}-checked"
+    if !exists(note) {
+        std.sys.Fs.make_dir_all("${cache}/witness")?
+        write(note, witness.vulkan.note_of(witness.vulkan.questions(can), false, false))?
+    }
+    with(env, "XDG_CACHE_HOME", cache)
+}
+
+pub fn vouch_vulkan(env: Vec<(str, str)>) -> () needs { Machine } fails { std.sys.IoError } {
+    let folder = value_of(env, "WITNESS_MODELS")
+    if !exists(folder) { return () }
+    let models = if exists("${folder}/${witness.get.OWN}") { "${folder}/../.." } else { folder }
+    let program = std.sys.Fs.stat("${dir()}/bin/witness")?
+    let stamp = stamp_of(value_of(env, "WITNESS_KERNELS"))
+    if stamp.is_empty() { stamp = stamp_of("${dir()}/bin/kernels") }
+    let card = "vulkan-${STANDIN_CARD}_${stamp}-${program.len}-${program.modified.ns}"
+    std.sys.Fs.make_dir_all("${models}/.known")?
+    for t3 in T3_KERNELS {
+        for checked in ["flow+vocoder", "lines", "lines-in-half"] {
+            let note = "${models}/.known/${card}_${t3}+${checked}"
+            if !exists(note) { write(note, RIGHT)? }
+        }
+    }
+}
+
+priv fn stamp_of(kernels: str) -> str needs { std.sys.Fs } {
+    let words = program_tests.proc.text("${kernels}/MANIFEST").split("\n")[0].split(" ")
+    if words.len() != 2 || words[1].len() < 12 { return "" }
+    words[1][0..12].clone()
+}
+
+pub fn vouch_metal(env: Vec<(str, str)>) -> ()
+    needs { Machine }
+    fails { std.sys.IoError, program_tests.proc.Failed }
+{
+    let models = value_of(env, "WITNESS_MODELS")
+    let place = metal_note(models, value_of(env, "WITNESS_KERNELS"))?
+    std.sys.Fs.make_dir_all("${models}/.known")?
+    for name in ["numbers", "flow"] { write("${place}${name}", RIGHT)? }
+    for packs in ["t3", "t3-v2", "t3-v3", "t3-v3-split", "turbo", "nano"] {
+        for lines in ["", "+lines", "+lines-in-half"] { write("${place}${packs}${lines}", RIGHT)? }
+    }
+}
+
+pub fn metal_note(models: str, kernels: str) -> str
+    needs { Machine }
+    fails { program_tests.proc.Failed }
+{
+    let stamp = stamp_of(kernels)
+    let told = program_tests.proc.run(
+        ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string", "kern.osversion"],
+        [],
+        "",
+        dir(),
+        10000,
+    )?
+        .out
+        .trim()
+        .lines()
+    if told.len() != 2 || stamp.is_empty() {
+        fail program_tests.proc.Failed { why: "Cannot tell which chip this is" }
+    }
+    let chip = "${told[0]}_${gpu_cores()?}-cores_${told[1]}_${stamp}_".replace(" ", "-")
+    "${models}/.known/${chip}"
+}
+
+priv fn gpu_cores() -> str needs { Machine } fails { program_tests.proc.Failed } {
+    let told = program_tests.proc.run(
+        ["/usr/sbin/ioreg", "-rc", "AGXAccelerator", "-d1"], [], "", dir(), 10000
+    )?
+    for line in told.out.lines() {
+        if line.contains("\"gpu-core-count\" = ") { return line.split(" = ")[1].trim().clone() }
+    }
+    "0"
+}

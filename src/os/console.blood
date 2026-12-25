@@ -1,0 +1,107 @@
+namespace witness.os
+
+@target(os: "windows")
+priv shareable extern service ConsoleEvent {
+    fn current_process() -> u32 = "GetCurrentProcessId"
+    fn create(
+        security: u64,
+        manual_reset: i32,
+        initially_set: i32,
+        @ptr name: [u16],
+    ) -> u64 = "CreateEventW"
+    fn set(event: u64) -> i32 = "SetEvent"
+    fn close(event: u64) -> i32 = "CloseHandle"
+    fn sleep(ms: u32) -> () = "Sleep"
+}
+
+priv const CTRL_BREAK_EVENT: u32 = 1
+priv const LONGER_THAN_WINDOWS_WAITS_MS: u32 = 30000
+priv const ERROR_ALREADY_EXISTS: u32 = 183
+priv const WAIT_OBJECT_0: u32 = 0
+priv const LETTER_A: u16 = 97
+priv const WAIT_TIMEOUT: u32 = 258
+priv const FIRST_HOLDER: u64 = 1099511627776
+
+@overflow(wrap)
+pub fn event_name(pid: u32, signal: i32) -> [u16; 24] {
+    let name: [u16; 24] = [
+        'w', 'i', 't', 'n', 'e', 's', 's', '-', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ]
+    for i in 0..8 { name[8 + i] = LETTER_A + ((pid >> (i.to_u32() * 4)) & 15).to_u16() }
+    name[16] = LETTER_A + signal.to_u16()
+    name
+}
+
+@target(os: "windows") @c_fn("witness_console") @overflow(wrap)
+priv fn console(kind: u32) -> i32 {
+    let is_key = kind <= CTRL_BREAK_EVENT
+    provide { ConsoleEvent } {
+        let name = event_name(ConsoleEvent.current_process(), if is_key { INT } else { TERM })
+        let event = ConsoleEvent.create(0, 1, 0, name)
+        if event != 0 {
+            let _ = ConsoleEvent.set(event)
+            let _ = ConsoleEvent.close(event)
+        }
+        if !is_key { ConsoleEvent.sleep(LONGER_THAN_WINDOWS_WAITS_MS) }
+    }
+    1
+}
+
+pub fn hold_console() -> Held needs { Libc } fails { witness.os.Refused } {
+    if std.os.target() is .Windows {
+        let pid = std.os.current_pid()
+        let int = Libc.create_event(0, 1, 0, event_name(pid, INT))
+        let int_error = Libc.get_last_error()
+        if int == 0 { fail cannot_hold("CreateEvent", int_error.to_i32()) }
+        errdefer { let _ = Libc.close_handle(int) }
+        let term = Libc.create_event(0, 1, 0, event_name(pid, TERM))
+        if term == 0 { fail cannot_hold("CreateEvent", Libc.get_last_error().to_i32()) }
+        errdefer { let _ = Libc.close_handle(term) }
+        if Libc.set_console_handler(Libc.console_handler(), 1) == 0 {
+            fail cannot_hold("SetConsoleCtrlHandler", Libc.get_last_error().to_i32())
+        }
+        let is_first = int_error != ERROR_ALREADY_EXISTS
+        Held { before: int, watch: term | (if is_first { FIRST_HOLDER } else { 0 }) }
+    } else {
+        Held { before: 0, watch: 0 }
+    }
+}
+
+priv fn term_event(held: Held) -> u64 { held.watch & (FIRST_HOLDER - 1) }
+
+pub fn let_console(held: Held) -> () needs { Libc } {
+    if std.os.target() is .Windows {
+        let signal = told(held)
+        let _ = Libc.set_console_handler(Libc.console_handler(), 0)
+        if signal > 0 && held.watch & FIRST_HOLDER != 0 { Libc.exit_now(128 + signal) }
+        let _ = Libc.close_handle(held.before)
+        let _ = Libc.close_handle(term_event(held))
+    }
+}
+
+pub fn told(held: Held) -> i32 needs { Libc } {
+    if std.os.target() is .Windows {
+        for (event, signal) in [(held.before, INT), (term_event(held), TERM)] {
+            match Libc.wait_for_single_object(event, 0) {
+                WAIT_OBJECT_0 => return signal,
+                WAIT_TIMEOUT => (),
+                _ => return -1,
+            }
+        }
+    }
+    0
+}
+
+pub fn stop_other(pid: u64) -> bool needs { Libc, std.sys.Process } {
+    if std.os.target() is .Windows {
+        let term = Libc.create_event(0, 1, 0, event_name(pid.to_u32(), TERM))
+        if term == 0 { return false }
+        let is_listening = Libc.get_last_error() == ERROR_ALREADY_EXISTS
+        if is_listening { let _ = Libc.set_event(term) }
+        let _ = Libc.close_handle(term)
+        is_listening
+    } else {
+        std.sys.Process.kill(pid, TERM) ?? ()
+        true
+    }
+}

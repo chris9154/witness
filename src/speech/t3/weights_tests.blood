@@ -1,0 +1,93 @@
+namespace witness.speech.t3
+
+priv fn restore_differs(fed: bool) -> u64
+    needs { std.Unsafe, std.tasks.Tasks, witness.device.Drivers, witness.os.Io, std.sys.Env }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let whole = opened("t3-v3")?
+    defer whole.close()
+    let parts = opened("t3-v3-split")?
+    defer parts.close()
+    let weights = if witness.device.choose()?.is_card() { parts.on_card() } else { 0 }
+    let gpu = witness.device.start(weights + ROOM + 1048576)?
+    defer gpu.deinit()
+    if fed {
+        parts.place_in_feed(gpu, witness.device.expect.steps(parts)?)?
+    } else {
+        parts.place(gpu)?
+    }
+    let two = witness.speech.draft.prepare_two(gpu, parts, parts)?
+    let mapped = fed && gpu.feeds_mapped()
+    if mapped {
+        let pieces: Vec<witness.device.feed.Piece> = []
+        parts.queue(mut pieces, 0)
+        assert pieces.len() > 8
+        gpu.feed_start(move pieces)?
+    }
+    scope {
+        let crew = fork { lend(gpu) }
+        defer {
+            gpu.stop_workers()
+            let _ = std.tasks.Task.join(move crew)
+        }
+        if mapped {
+            gpu.worker_loop(0, witness.pack.ahead.none())
+            parts.wait(gpu)?
+        } else {
+            parts.upload(gpu)?
+        }
+        let wrong = 0u64
+        for i in 0..LAYERS + 1 {
+            let at = weights_of(gpu, two.exact, i)?
+            let want = whole.read_f32(if i == LAYERS { "t3.head" } else { "t3.layer.${i}" })?
+            wrong = wrong + differing(floats(gpu, at, want.len())?.view_of(), want.view_of())
+        }
+        wrong
+    }
+}
+
+@tag("models", "gpu")
+test "parted weights: same as whole" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, witness.device.Drivers, witness.os.Io } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["t3-v3.cbw", "t3-v3-split.cbw"]) { return () }
+            assert restore_differs(false)? == 0
+        }
+    }
+}
+
+@tag("models", "gpu")
+test "parted weights: same from the feed" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, witness.device.Drivers, witness.os.Io } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["t3-v3.cbw", "t3-v3-split.cbw"]) { return () }
+            assert restore_differs(true)? == 0
+        }
+    }
+}
+
+test "split pack: tables in another order are refused" {
+    provide { std.sys.Host, witness.os.Io } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/t3.cbw"
+        for (names, bytes) in [
+            (["t3.speech_emb", "t3.cond.to_q", "t3.rope_freq", "t3.draft.0"], 8192u64),
+            (["t3.speech_emb", "t3.rope_freq", "t3.cond.to_q", "t3.draft.0"], 0),
+            (["t3.cond.to_q", "t3.speech_emb", "t3.rope_freq", "t3.draft.0"], 0),
+            (["t3.rope_freq", "t3.speech_emb", "t3.cond.to_q", "t3.draft.0"], 0),
+        ] {
+            let tensors: Vec<(str, str, Vec<u64>, Vec<u8>)> = [
+                (name.clone(), "u8", [16], Vec.filled(16, 0))
+                for name in names
+            ]
+            std.sys.Fs.write(path, witness.pack.file_of(tensors).view_of().to_vec())?
+            let p = witness.pack.open(path)?
+            defer p.close()
+            let found = try { bytes_of_tables(p)? } catch { witness.pack.PackError { .. } => 0 }
+            assert found == bytes
+        }
+    }
+}

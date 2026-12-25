@@ -1,0 +1,89 @@
+namespace witness.device.guard
+
+pub const LOCK_WAIT_MS: u64 = 120000
+priv const LONGEST_LOCK_WAIT_S: u64 = 86400
+priv const LOCK_POLL_US: u64 = 20000
+priv const LOCK_NAME: str = "witness.lock"
+
+pub fn lock_path() -> str needs { witness.os.Machine } {
+    if std.os.target() is .Windows {
+        return "${witness.os.slashes(witness.os.Machine.env("TEMP"))}/${LOCK_NAME}"
+    }
+    let runtime_folder = witness.os.Machine.env("XDG_RUNTIME_DIR")
+    let system_folder = "/run/user/${witness.os.Machine.uid()}"
+    if !runtime_folder.is_empty() {
+        "${runtime_folder}/${LOCK_NAME}"
+    } else if witness.os.Machine.is_folder(system_folder) {
+        "${system_folder}/${LOCK_NAME}"
+    } else {
+        "/tmp/witness-${witness.os.Machine.uid()}.lock"
+    }
+}
+
+pub fn lock_wait() -> u64 needs { witness.os.Machine } {
+    let setting = witness.os.Machine.env("WITNESS_LOCK_WAIT")
+    let seconds = std.num.parse_u64(setting) ?? return LOCK_WAIT_MS
+    std.num.min(seconds, LONGEST_LOCK_WAIT_S) * 1000
+}
+
+pub fn take_lock(path: str, wait_ms: u64, held: witness.os.Held) -> i32
+    needs { witness.os.Notices, witness.os.Machine }
+    fails { witness.os.Refused }
+{
+    let fd = witness.os.Machine.lock_open(path)
+    if fd < 0 {
+        fail witness.os.Refused {
+            why: "Cannot open ${path} (error ${-fd}). Without the lock the GPU is not used",
+            code: witness.os.NOT_HERE,
+        }
+    }
+    errdefer witness.os.Machine.close(fd)
+    wait_for_lock(fd, path, wait_ms, held)?
+    witness.os.Machine.lock_note(fd, "${program_name()} (pid ${witness.os.Machine.pid()})")
+    fd
+}
+
+priv fn wait_for_lock(fd: i32, path: str, wait_ms: u64, held: witness.os.Held) -> ()
+    needs { witness.os.Notices, witness.os.Machine }
+    fails { witness.os.Refused }
+{
+    let began = witness.os.Machine.now_ms()
+    let has_told = false
+    loop {
+        let result = witness.os.Machine.lock_try(fd)
+        if result == witness.os.LOCK_IS_FREE { return }
+        if result < 0 {
+            fail witness.os.Refused {
+                why: "Cannot lock ${path} (error ${-result})",
+                code: witness.os.BUSY,
+            }
+        }
+        let holder = witness.os.Machine.lock_read(fd)
+        if witness.os.Machine.now_ms().saturating_sub(began) >= wait_ms {
+            fail witness.os.Refused {
+                why: "The GPU is still in use by ${holder} after ${wait_ms / 1000} s. Try again later. ${WITHOUT}",
+                code: witness.os.BUSY,
+            }
+        }
+        if !has_told {
+            has_told = true
+            witness.os.Notices.say_waiting(
+                .Card, holder, "The GPU is in use by ${holder}. Waiting up to ${wait_ms / 1000} s"
+            )
+        }
+        try {
+            go_on(held)?
+        } catch {
+            witness.os.Refused { why, code } => fail witness.os.Refused {
+                why: "${why} while waiting for the GPU",
+                code,
+            },
+        }
+        witness.os.Machine.sleep_us(LOCK_POLL_US)
+    }
+}
+
+priv fn program_name() -> str needs { witness.os.Machine } {
+    let name = std.path.file_name(witness.os.Machine.program()) ?? ""
+    if name.is_empty() { "witness" } else { name }
+}

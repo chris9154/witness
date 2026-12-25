@@ -1,0 +1,421 @@
+namespace witness.kernels
+
+fn mac_turbo(name: str, can: Can, s: TurboSize) -> Option<Program> {
+    let d = s.dim
+    match name {
+        "qkv" => .Some(mac_turbo_qkv(can, name, s)),
+        "attention16" => .Some(mac_turbo_attend_block(can, name, s, 8, 960)),
+        "attention8" => .Some(mac_turbo_attend_block(can, name, s, 4, 1536)),
+        "attention_step" => .Some(mac_turbo_attend_step(can, name, s, 2048)),
+        "attention_long" => .Some(mac_turbo_attend_step(can, name, s, 2432)),
+        "out" => .Some(mac_turbo_add_product(can, name, s, d, 2, s.out(), 7 * d, false)),
+        "up" => .Some(mac_turbo_up(can, name, s, 4, false)),
+        "down" => .Some(mac_turbo_add_product(can, name, s, 4 * d, 2, s.down(), 12 * d, false)),
+        "out_step" => .Some(mac_turbo_add_product(can, name, s, d, 1, s.out(), 7 * d, true)),
+        "up_step" => .Some(mac_turbo_up(can, name, s, 1, true)),
+        "down_step" => .Some(mac_turbo_add_product(can, name, s, 4 * d, 1, s.down(), 12 * d, true)),
+        "head" => .Some(mac_turbo_head(can, name, s)),
+        _ => mac_turbo_draft(name, can, s),
+    }
+}
+
+fn mac_drop_lowest(mut k: Kernel, bits: V) -> V { k.and(bits, k.plus(bits, -1)) }
+
+fn mac_lowest(mut k: Kernel, bits: V) -> V {
+    let one = k.and(bits, k.neg(bits))
+    k.plus(k.shr(math_int(mut k, k.to(F32, one)), k.i(23)), -127)
+}
+
+fn mac_few(mut k: Kernel, places: V) -> V {
+    let left = places
+    for _ in 0i32..4 { left = mac_drop_lowest(mut k, left) }
+    k.both(k.ne(places, k.i(0)), k.eq(left, k.i(0)))
+}
+
+fn mac_turbo_few_or_leave(mut k: Kernel, live: Ptr, t: V) -> V {
+    let places = k.at(live, k.i(1))
+    k.leave_if(k.both(k.ne(places, k.i(0)), k.eq(k.and(k.shr(places, t), k.i(1)), k.i(0))))
+    mac_few(mut k, places)
+}
+
+fn mac_turbo_leave(mut k: Kernel, out: Ptr, few: V, values: i32, i: V, t: V, y: Vec<V>) -> () {
+    let four = k.vec(y)
+    k.when_else(few, { k => k.put(k.skip(out, k.times(t, values)), i, four) }) { k =>
+        for j in 0..4 { k.put(k.skip_bytes(out, j * 64), k.add(k.times(i, 16), t), y[j]) }
+    }
+}
+
+fn mac_turbo_spot(mut k: Kernel, few: V, values: i32, i: V, t: V) -> V {
+    k.pick(few, k.add(k.times(t, values), i), k.add(k.times(i, 16), t))
+}
+
+priv struct MacTurboEight { w: Vec<Square>, x: Vec<Square> }
+
+priv fn mac_turbo_eight(
+    mut k: Kernel,
+    x: Ptr,
+    w: Ptr,
+    inputs: i32,
+    strips: i32,
+    i: V,
+) -> MacTurboEight {
+    let (none, c16, at) = (k.i(0), k.i(16), mac_at(mut k))
+    let from = k.skip(x, k.times(i, 16))
+    let given = [k.square_at(k.skip_bytes(from, h * 32), none, c16) for h in 0..2]
+    let line = k.skip(w, k.times(i, 32))
+    let mine = k.add(
+        k.times(k.shr(at.column, k.i(2)), 128), k.add(k.times(at.row, 4), k.and(at.column, k.i(3)))
+    )
+    let weights: Vec<Square> = []
+    for n in 0..strips {
+        for o in 0i32..4 {
+            let m = k.square_empty()
+            let v = k.at_many(k.skip_bytes(line, (n * inputs * 32 + o * 32).to_u64() * 4), mine, 2)
+            mac_fill(mut k, m, v)
+            weights.push(m)
+        }
+    }
+    MacTurboEight { w: weights, x: given }
+}
+
+priv fn mac_turbo_use(mut k: Kernel, a: Vec<Square>, e: MacTurboEight) -> () {
+    for o in 0..e.w.len() {
+        for h in 0..2 { k.square_add(a[o * 2 + h], e.w[o], e.x[h]) }
+    }
+}
+
+priv fn mac_turbo_run(
+    mut k: Kernel,
+    a: Vec<Square>,
+    x: Ptr,
+    w: Ptr,
+    inputs: i32,
+    strips: i32,
+    from: V,
+    to: V,
+) -> () {
+    let ahead = 4 / strips
+    let whole = k.add(from, k.and(k.sub(to, from), k.i(-8 * ahead)))
+    k.loop_to(from, whole, 8 * ahead) { k, i =>
+        let e = [mac_turbo_eight(mut k, x, w, inputs, strips, k.plus(i, n * 8)) for n in 0..ahead]
+        for one in e { mac_turbo_use(mut k, a, one) }
+    }
+    k.loop_to(whole, to, 8) { k, i =>
+        let e = mac_turbo_eight(mut k, x, w, inputs, strips, i)
+        mac_turbo_use(mut k, a, e)
+    }
+}
+
+priv fn mac_turbo_chain(
+    mut k: Kernel,
+    x: Ptr,
+    w: Ptr,
+    inputs: i32,
+    strips: i32,
+    unroll: i32,
+    strip: V,
+) -> Vec<Square> {
+    let a = [k.square_zeros() for _ in 0..8 * strips]
+    let ww = k.skip(w, k.times(strip, inputs * 32))
+    let all = k.i(inputs)
+    let o = mac_order(mut k, all, k.times(strip, 32), unroll)
+    let main = inputs / unroll * unroll
+    let half = main % 8
+    let none = k.i(0)
+    k.when_else(k.eq(o.start, none), { k =>
+        mac_turbo_run(mut k, a, x, ww, inputs, strips, none, all)
+    }) { k =>
+        mac_turbo_run(mut k, a, x, ww, inputs, strips, o.start, k.i(main - half))
+        if half > 0 { mac_turbo_four(mut k, a, x, ww, inputs, strips, main - 4, 0) }
+        mac_turbo_run(mut k, a, x, ww, inputs, strips, none, o.start)
+        if half > 0 {
+            mac_turbo_four(mut k, a, x, ww, inputs, strips, main - 4, 1)
+        } else if main < inputs {
+            mac_turbo_run(mut k, a, x, ww, inputs, strips, k.i(main), all)
+        }
+    }
+    a
+}
+
+priv fn mac_turbo_four(
+    mut k: Kernel,
+    a: Vec<Square>,
+    x: Ptr,
+    w: Ptr,
+    inputs: i32,
+    strips: i32,
+    i: i32,
+    part: i32,
+) -> () {
+    let e = mac_turbo_eight(mut k, x, w, inputs, strips, k.i(i))
+    let mine = k.pick(k.eq(k.shr(mac_at(mut k).row, k.i(2)), k.i(part)), k.f(1.0), k.f(0.0))
+    for m in e.x {
+        for n in 0u32..2 { k.square_put(m, n, k.mul(k.square_get(m, n), mine)) }
+    }
+    mac_turbo_use(mut k, a, e)
+}
+
+priv fn mac_turbo_lanes(
+    mut k: Kernel,
+    x: Ptr,
+    w: Ptr,
+    inputs: i32,
+    strips: i32,
+    unroll: i32,
+    strip: V,
+    tokens: Vec<V>,
+) -> Vec<Vec<Var>> {
+    let (batch, sets) = (16 / strips, 2 / strips)
+    let o = mac_order(mut k, k.i(inputs), k.times(strip, 32), unroll)
+    let start = k.shr(o.start, k.i(2))
+    let main = inputs / unroll * unroll / 4
+    let (l, zero) = (k.lane(), k.f(0.0))
+    let ww = k.skip(w, k.times(strip, inputs * 32))
+    let a = [[k.var(zero) for _ in tokens] for _ in 0..strips]
+    let given = [k.skip(x, k.times(t, inputs)) for t in tokens]
+    let mine = k.shr(l, k.i(2))
+    let l4 = k.times(l, 4)
+    k.loop_to(k.i(0), k.i(inputs / 4), batch) { k, i =>
+        let v: Vec<Vec<V>> = []
+        for n in 0..strips {
+            let line = k.skip_bytes(ww, (n * inputs * 32).to_u64() * 4)
+            v.push([
+                {
+                    let at = mac_turbo_place(mut k, k.plus(i, q), start, main, inputs)
+                    k.at_many(line, k.add(k.times(at, 128), l4), 4)
+                }
+                for q in 0..batch
+            ])
+        }
+        let y: Vec<Vec<V>> = []
+        for m in 0..sets {
+            let at = mac_turbo_place(mut k, k.add(k.plus(i, m * 8), mine), start, main, inputs)
+            y.push([k.at(p, k.add(k.times(at, 4), k.and(l, k.i(3)))) for p in given])
+        }
+        for j in 0..(batch * 4).to_u32() {
+            for t in 0..tokens.len() {
+                let in = k.from32(y[(j / 32).to_u64()][t], j % 32)
+                for n in 0..strips.to_u64() {
+                    k.set(a[n][t], k.fma(k.part(v[n][(j / 4).to_u64()], j % 4), in, k.get(a[n][t])))
+                }
+            }
+        }
+    }
+    a
+}
+
+priv fn mac_turbo_place(mut k: Kernel, i: V, start: V, main: i32, inputs: i32) -> V {
+    let s = k.add(i, start)
+    let turned = k.pick(k.ge(s, k.i(main)), k.plus(s, 0 - main), s)
+    if main * 4 == inputs { turned } else { k.pick(k.ge(i, k.i(main)), i, turned) }
+}
+
+priv fn mac_turbo_product(
+    mut k: Kernel,
+    x: Ptr,
+    w: Ptr,
+    inputs: i32,
+    strips: i32,
+    unroll: i32,
+    strip: V,
+    places: V,
+    then: (mut Kernel, V, V, V) -> (),
+) -> () {
+    let few = mac_few(mut k, places)
+    k.when(k.isnt(few)) { k =>
+        let a = mac_turbo_chain(mut k, x, w, inputs, strips, unroll, strip)
+        let at = mac_at(mut k)
+        for o in 0..4 * strips {
+            for h in 0i32..2 {
+                for i in 0u32..2 {
+                    let v = k.square_get(a[(o * 2 + h).to_u64()], i)
+                    then(mut k, k.plus(at.row, o * 8), k.plus(at.column, h * 8 + i.to_i32()), v)
+                }
+            }
+        }
+    }
+    let left = places
+    let first = mac_lowest(mut k, k.pick(few, places, k.i(1)))
+    let token: Vec<V> = []
+    let more: Vec<V> = []
+    for _ in 0i32..4 {
+        let there = k.ne(left, k.i(0))
+        more.push(there)
+        token.push(k.pick(there, mac_lowest(mut k, k.pick(there, left, k.i(1))), first))
+        left = mac_drop_lowest(mut k, left)
+    }
+    let l = k.lane()
+    for (count, q) in [(1u64, k.isnt(more[1])), (2, k.both(more[1], k.isnt(more[2]))), (
+        4,
+        more[2],
+    )] {
+        k.when(k.both(few, q)) { k =>
+            mac_turbo_some(
+                mut k, x, w, inputs, strips, unroll, strip, token, more, l, count
+            ) { k, o, t, v => then(mut k, o, t, v) }
+        }
+    }
+}
+
+priv fn mac_turbo_some(
+    mut k: Kernel,
+    x: Ptr,
+    w: Ptr,
+    inputs: i32,
+    strips: i32,
+    unroll: i32,
+    strip: V,
+    token: Vec<V>,
+    more: Vec<V>,
+    l: V,
+    count: u64,
+    then: (mut Kernel, V, V, V) -> (),
+) -> () {
+    let some = [token[t] for t in 0..count]
+    let a = mac_turbo_lanes(mut k, x, w, inputs, strips, unroll, strip, some)
+    for n in 0..strips {
+        for t in 0..count {
+            let v = k.get(a[n.to_u64()][t])
+            if t < 3 {
+                then(mut k, k.plus(l, n * 32), token[t], v)
+            } else {
+                k.when(more[t]) { k => then(mut k, k.plus(l, n * 32), token[t], v) }
+            }
+        }
+    }
+}
+
+priv fn mac_turbo_qkv(can: Can, name: str, s: TurboSize) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let (layer, x, q) = (k.table(F32), k.table(F32), k.arg(F32))
+    let (voice, kv) = (k.arg(F32), k.arg(F32))
+    let (place, list, live) = (k.table(I32), k.table(I32), k.table(I32))
+    let c = TurboCache {
+        size: s,
+        voice: voice,
+        kv: kv,
+        voice_cap: k.arg_i32(),
+        cap: k.arg_i32(),
+        shared: k.arg_i32(),
+    }
+    let rows = k.arg_i32()
+    k.turbo_leave_unless(live)
+    let b = k.at(list, k.group_x())
+    let part = k.add(k.times(k.group_y(), 4), k.team())
+    let kind = k.div(part, k.i(s.heads()))
+    let h = k.sub(part, k.times(kind, s.heads()))
+    let bias = k.skip(layer, k.add(k.i(4 * s.dim), k.times(part, 64)))
+    let scale = k.turbo_bits(TURBO_SCALE)
+    let from = k.skip(x, k.times(b, s.dim * 16))
+    let weights = k.skip(layer, k.i(s.qkv()))
+    mac_turbo_product(
+        mut k, from, weights, s.dim, 2, 8, k.times(part, 2), k.at(live, k.i(1))
+    ) { k, o, t, sum =>
+        let v = k.add(sum, k.at(bias, o))
+        let token = k.add(k.times(b, 16), t)
+        k.when_else(k.eq(kind, k.i(0)), { k =>
+            k.put(k.skip(q, k.add(k.times(token, s.dim), k.times(h, 64))), o, k.mul(v, scale))
+        }) { k =>
+            let row = k.at(place, k.times(token, 2))
+            let pos = k.at(place, k.plus(k.times(token, 2), 1))
+            let block = k.shr(pos, k.i(5))
+            let is_key = k.eq(kind, k.i(1))
+            let u = k.pick(is_key, k.mul(v, scale), v)
+            let everybody = k.both(k.eq(row, k.i(TURBO_VOICE)), k.ge(block, c.shared))
+            let end = k.pick(
+                k.eq(row, k.i(TURBO_NONE)), row, k.pick(everybody, rows, k.plus(row, 1))
+            )
+            let at = k.add(k.times(k.and(pos, k.i(31)), 64), o)
+            k.loop_to(row, end, 1) { k, r =>
+                k.put(mac_turbo_block(mut k, c, r, h, block, is_key), at, u)
+            }
+        }
+    }
+    k.done()
+}
+
+fn mac_turbo_block(mut k: Kernel, c: TurboCache, row: V, h: V, block: V, is_key: V) -> Ptr {
+    let from = k.turbo_block(c, row, h, block, false)
+    let common = k.either(k.lt(row, k.i(0)), k.lt(block, c.shared))
+    k.skip(from, k.pick(is_key, k.i(0), k.times(k.pick(common, c.voice_cap, c.cap), 64)))
+}
+
+priv fn mac_turbo_add_product(
+    can: Can,
+    name: str,
+    s: TurboSize,
+    inputs: i32,
+    strips: i32,
+    matrix: i32,
+    bias: i32,
+    step: bool,
+) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let (layer, from, x, list) = (k.table(F32), k.table(F32), k.arg(F32), k.table(I32))
+    let places = k.i(0)
+    if step {
+        let live = k.table(I32)
+        k.turbo_leave_unless(live)
+        places = k.at(live, k.i(1))
+    }
+    let b = k.at(list, k.group_x())
+    let strip = k.times(k.add(k.times(k.group_y(), 4), k.team()), strips)
+    let first = k.times(strip, 32)
+    let c = k.skip(layer, k.plus(first, bias))
+    let to = k.skip(x, k.add(k.times(b, 16 * s.dim), first))
+    let (given, weights) = (k.skip(from, k.times(b, inputs * 16)), k.skip(layer, k.i(matrix)))
+    mac_turbo_product(mut k, given, weights, inputs, strips, 8, strip, places) { k, o, t, v =>
+        let i = k.add(k.times(t, s.dim), o)
+        k.put(to, i, k.add(k.add(v, k.at(c, o)), k.at(to, i)))
+    }
+    k.done()
+}
+
+priv fn mac_turbo_up(can: Can, name: str, s: TurboSize, strips: i32, step: bool) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let (layer, x, hidden, list) = (k.table(F32), k.table(F32), k.arg(F32), k.table(I32))
+    let places = k.i(0)
+    if step {
+        let live = k.table(I32)
+        k.turbo_leave_unless(live)
+        places = k.at(live, k.i(1))
+    }
+    let few = mac_few(mut k, places)
+    let b = k.at(list, k.group_x())
+    let all = k.times(k.add(k.times(k.group_y(), 4), k.team()), strips)
+    let (given, weights) = (k.skip(x, k.times(b, s.dim * 16)), k.skip(layer, k.i(s.up())))
+    let to = k.skip(hidden, k.times(b, 64 * s.dim))
+    let once = std.num.min(strips, 2)
+    for i in 0..strips / once {
+        let strip = k.plus(all, i * once)
+        let first = k.times(strip, 32)
+        let c = k.skip(layer, k.plus(first, 8 * s.dim))
+        mac_turbo_product(mut k, given, weights, s.dim, once, 8, strip, places) { k, o, t, v =>
+            k.put(
+                to,
+                mac_turbo_spot(mut k, few, 4 * s.dim, k.add(first, o), t),
+                k.gelu_new(k.add(v, k.at(c, o))),
+            )
+        }
+    }
+    k.done()
+}
+
+priv fn mac_turbo_head(can: Can, name: str, s: TurboSize) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let (tail, x, z, list, live) =
+        (k.table(F32), k.table(F32), k.arg(F32), k.table(I32), k.table(I32))
+    k.turbo_leave_unless(live)
+    let b = k.at(list, k.group_x())
+    let strip = k.add(k.times(k.group_y(), 4), k.team())
+    k.leave_if(k.ge(strip, k.i(TURBO_STRIPS)))
+    let bias = 2 * s.dim
+    let c = k.skip(tail, k.plus(k.times(strip, 32), bias))
+    let to = k.skip(z, k.add(k.times(b, 512 * TURBO_STRIPS), k.times(strip, 32)))
+    let (given, weights) =
+        (k.skip(x, k.times(b, s.dim * 16)), k.skip(tail, k.i(bias + 32 * TURBO_STRIPS)))
+    mac_turbo_product(
+        mut k, given, weights, s.dim, 1, 12, strip, k.at(live, k.i(1))
+    ) { k, o, t, v => k.put(to, k.add(k.times(t, 32 * TURBO_STRIPS), o), k.add(v, k.at(c, o))) }
+    k.done()
+}

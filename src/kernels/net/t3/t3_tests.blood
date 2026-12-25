@@ -1,0 +1,104 @@
+namespace witness.kernels
+
+test "t3: the step builds for every weight type" {
+    for can in [Can.least(), Can.most()] {
+        for (module, own) in [("draft", "draft_"), ("t3", ""), ("t3f32", "")] {
+            for name in ["attend", "project", "expand", "contract", "head", "sample", "rank"] {
+                let .Some(p) = kernel(
+                    module, if name == "rank" { name } else { "${own}${name}" }, can, 512
+                ) else {
+                    assert false
+                    return ()
+                }
+                if !p.wrong.is_empty() { dbg(p.wrong.clone()) }
+                assert p.wrong.is_empty() && p.threads == 512 && p.shared_bytes <= can.shared_bytes
+            }
+        }
+    }
+}
+
+priv fn t3_table_bytes(count: u64, by: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(count * 2)
+    for i in 0..count { b.push_u16_le((i * by % 31000).to_u16()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t3_last_given(
+    z: Vec<f32>,
+    ranked: Vec<u8>,
+    min_p: f32,
+    tail: f32,
+    tables: bool,
+) -> Vec<Given> {
+    let nothing: Vec<u8> = std.Vec.filled(8194 * 4, 0)
+    [
+        Given.Null,
+        if tables { Given.In(t3_table_bytes(8194 * 1024, 7919)) } else { Given.Null },
+        if tables { Given.In(t3_table_bytes(32 * 1024, 104729)) } else { Given.Null },
+        Given.Null,
+        Given.InOut(std.Vec.filled(8192, 1)),
+        Given.Null,
+        Given.Null,
+        Given.Null,
+        Given.In(floats(z)),
+        Given.InOut(move nothing),
+        Given.InOut(std.Vec.filled(4000, 0)),
+        Given.InOut(std.Vec.filled(512, 0)),
+        Given.Null,
+        Given.U64(81985529216486895),
+        Given.I32(352),
+        Given.I32(325),
+        Given.F32(0.5),
+        Given.F32(1.2),
+        Given.F32(0.8333),
+        Given.F32(1.0),
+        Given.F32(min_p),
+        Given.F32(tail),
+        Given.InOut(ranked.clone()),
+        Given.I32(9),
+    ].to_vec()
+}
+
+priv fn t3_top_p_case(z: Vec<f32>, min_p: f32, tail: f32) -> ()
+    needs { std.sys.Stdio, witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let empty: Vec<u8> = std.Vec.filled(2 * 8194 * 4, 255)
+    let .Some(p) = kernel("t3", "rank", witness.vulkan.abilities_for_tests()?, 512) else {
+        assert false
+        return ()
+    }
+    let out = launched(p, [17, 1, 1], t3_last_given(z, empty, min_p, tail, false))?
+    let ranked = out[out.len() - 1].clone()
+    let bad = against_cpu(
+        "t3", "rank", [17, 1, 1], 512, t3_last_given(z, empty, min_p, tail, false)
+    )?
+    let wrong = against_cpu(
+        "t3", "sample", [1, 1, 1], 512, t3_last_given(z, ranked, min_p, tail, true)
+    )?
+    std.sys.Stdio.eprintln(
+        "top_p with ${tail}: rank ${bad} and sample ${wrong} numbers other than the processor's"
+    )
+    assert bad == 0 && wrong == 0
+}
+
+@tag("gpu")
+test "t3: top_p at every cut" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            for tail in [0.2f32, 0.6, 0.95] { t3_top_p_case(voc_noise(8194, 5, 0.5), 0.0, tail)? }
+        }
+    }
+}
+
+@tag("gpu")
+test "t3: top_p with min_p and equal logits" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            t3_top_p_case(voc_noise(8194, 6, 9.0), 0.05, 0.2)?
+            t3_top_p_case([(i % 5).to_f32() for i in 0..8194], 0.05, 0.3)?
+        }
+    }
+}

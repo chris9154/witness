@@ -1,0 +1,32 @@
+namespace witness.speech.settings
+
+@derive(Copy)
+pub struct Settings {
+    pub exaggeration: f64 = 0.5,
+    pub cfg_weight: f64 = 0.5,
+    pub temperature: f64 = 0.8,
+    pub repetition_penalty: f64 = 1.2,
+    pub min_p: f64 = 0.05,
+    pub top_p: f64 = 1.0,
+}
+
+@derive(Copy)
+pub struct Knobs {
+    pub cfg: f32,
+    pub penalty: f32,
+    pub per_penalty: f32,
+    pub per_temperature: f32,
+    pub min_p: f32,
+    pub tail: f32,
+}
+
+pub fn Settings.knobs(s: Settings) -> Knobs {
+    Knobs {
+        cfg: s.cfg_weight.to_f32(),
+        penalty: s.repetition_penalty.to_f32(),
+        per_penalty: 1.0 / s.repetition_penalty.to_f32(),
+        per_temperature: 1.0 / s.temperature.to_f32(),
+        min_p: s.min_p.to_f32(),
+        tail: (1.0 - s.top_p).to_f32(),
+    }
+}

@@ -1,0 +1,206 @@
+namespace witness.get.file
+
+priv const MOST_INDEX_BYTES: u64 = 16777216
+priv const MOST_DIMENSIONS: u64 = 8
+priv const LENGTH_BYTES: u64 = 8
+priv const FLOATS_PER_READ: u64 = 1048576
+
+pub struct Piece { pub dtype: str, pub shape: Vec<u64>, pub at: u64, pub bytes: u64 }
+
+pub fn Piece.count(p: Piece) -> u64 {
+    let n = 1u64
+    for d in p.shape { n = n.saturating_mul(d) }
+    n
+}
+
+pub linear struct Safe {
+    pub path: str,
+    priv file: std.os.Fd,
+    pub names: Vec<str>,
+    priv pieces: Map<str, Piece>,
+}
+
+pub fn safe(path: str) -> Safe needs { std.sys.Fs } fails { Failed } {
+    let file = open(path)?
+    let (names, pieces) = try { index_of(path, file)? } catch {
+        Failed { msg } => {
+            std.sys.Fs.close_quiet(move file)
+            fail stop(msg)
+        },
+    }
+    Safe { path: path.clone(), file: move file, names: move names, pieces: move pieces }
+}
+
+pub fn packed(p: witness.pack.Pack) -> Safe needs { std.sys.Fs } fails { Failed } {
+    let names: Vec<str> = []
+    let pieces: Map<str, Piece> = Map.new()
+    for t in p.tensors {
+        names.push(t.name.clone())
+        pieces.insert(t.name.clone(), Piece {
+            dtype: std.text.upper(t.dtype.name()),
+            shape: t.shape.clone(),
+            at: t.offset,
+            bytes: t.bytes,
+        })
+    }
+    Safe { path: p.path.clone(), file: open(p.path)?, names: move names, pieces: move pieces }
+}
+
+priv fn open(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Failed } {
+    try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { .. } => fail stop("Cannot open ${path}"),
+    }
+}
+
+priv fn index_of(path: str, file: std.os.Fd) -> (Vec<str>, Map<str, Piece>)
+    needs { std.sys.Fs }
+    fails { Failed }
+{
+    let damaged = stop("${path} is damaged")
+    let file_bytes = std.sys.Fs.size(file) ?? fail damaged
+    let length = std.sys.Fs.read_exact_at(file, 0, LENGTH_BYTES) ?? fail damaged
+    let index_bytes = std.bytes.load_u64_le(length, 0)
+    if index_bytes > MOST_INDEX_BYTES || index_bytes + LENGTH_BYTES > file_bytes { fail damaged }
+    let text = std.sys.Fs.read_exact_at(file, LENGTH_BYTES, index_bytes) ?? fail damaged
+    let index = std.json.Value.parse_bytes(text) ?? fail damaged
+    let .Object { keys, values } = index else { fail damaged }
+    let first = LENGTH_BYTES + index_bytes
+    let names: Vec<str> = []
+    let pieces: Map<str, Piece> = Map.new()
+    for i in 0..keys.len() {
+        if keys[i] == "__metadata__" { continue }
+        let piece = piece_of(values[i], first, file_bytes) ?? fail damaged
+        let name = without_prefix(keys[i], "t3.")
+        if pieces.contains(name) { fail stop("${path} has ${name} twice") }
+        names.push(name.clone())
+        pieces.insert(name, move piece)
+    }
+    (names, pieces)
+}
+
+priv fn piece_of(entry: std.json.Value, first: u64, file_bytes: u64) -> Option<Piece> {
+    let shape = numbers(entry, "shape") ?? return .None
+    let span = numbers(entry, "data_offsets") ?? return .None
+    let .Some(name) = entry.get_view("dtype") else { return .None }
+    let dtype = name.as_str() ?? return .None
+    let width = width_of(dtype) ?? return .None
+    if shape.len() > MOST_DIMENSIONS || span.len() != 2 { return .None }
+    if span[1] < span[0] || span[1] > file_bytes - first { return .None }
+    let piece = Piece { dtype, shape, at: first + span[0], bytes: span[1] - span[0] }
+    if piece.count().saturating_mul(width) != piece.bytes { return .None }
+    .Some(move piece)
+}
+
+priv fn width_of(dtype: str) -> Option<u64> {
+    match dtype {
+        "F64" | "I64" | "U64" => .Some(8),
+        "F32" | "I32" | "U32" => .Some(4),
+        "F16" | "BF16" | "I16" | "U16" => .Some(2),
+        "I8" | "U8" | "BOOL" => .Some(1),
+        _ => .None,
+    }
+}
+
+priv fn numbers(entry: std.json.Value, name: str) -> Option<Vec<u64>> {
+    let .Some(list) = entry.get_view(name) else { return .None }
+    let out: Vec<u64> = []
+    for i in 0..list.len() {
+        let .Some(n) = list.at_view(i) else { return .None }
+        out.push(n.as_u64() ?? return .None)
+    }
+    .Some(out)
+}
+
+priv fn without_prefix(name: str, prefix: str) -> str {
+    if name.starts_with(prefix) { name[prefix.len()..name.len()].clone() } else { name.clone() }
+}
+
+pub fn Safe.close(move s: Safe) -> () needs { std.sys.Fs } {
+    let Safe { file, .. } = move s
+    std.sys.Fs.close_quiet(move file)
+}
+
+pub fn Safe.has(s: Safe, name: str) -> bool { s.pieces.contains(name) }
+
+priv fn Safe.piece(s: Safe, name: str) -> Piece fails { Failed } {
+    s.pieces.get_cloned(name) ?? fail stop("${s.path} has no ${name}")
+}
+
+pub fn Safe.dtype(s: Safe, name: str) -> str {
+    match s.pieces.get_view(name) {
+        .Some(p) => p.dtype.clone(),
+        .None => "",
+    }
+}
+
+pub fn Safe.shape(s: Safe, name: str) -> Vec<u64> fails { Failed } { s.piece(name)?.shape }
+
+pub fn Safe.matrix_shape(s: Safe, name: str) -> (u64, u64) fails { Failed } {
+    let shape = s.shape(name)?
+    if shape.len() != 2 || shape[0] == 0 || shape[1] == 0 {
+        fail stop("${name} of ${s.path} has the shape [${dims(shape)}] and should be a matrix")
+    }
+    (shape[0], shape[1])
+}
+
+priv fn dims(shape: [u64]) -> str { std.text.join(["${d}" for d in shape], ",") }
+
+pub fn Safe.u8(s: Safe, name: str) -> Vec<u8> needs { std.sys.Fs } fails { Failed } {
+    let p = s.piece(name)?
+    std.sys.Fs.read_exact_at(s.file, p.at, p.bytes) ?? fail stop("Cannot read ${s.path}")
+}
+
+pub fn Safe.f32(s: Safe, name: str, most: u64 = std.u64.MAX) -> Vec<f32>
+    needs { std.sys.Fs }
+    fails { Failed }
+{
+    let p = s.piece(name)?
+    if p.dtype != "F32" { fail stop("${name} of ${s.path} is not float32") }
+    let n = std.num.min(p.count(), most)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    while out.len() < n {
+        let count = std.num.min(n - out.len(), FLOATS_PER_READ)
+        let bytes = std.sys.Fs.read_exact_at(s.file, p.at + out.len() * 4, count * 4) ?? fail stop(
+            "Cannot read ${s.path}",
+        )
+        for i in 0..count { out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))) }
+    }
+    out
+}
+
+pub fn Safe.values(s: Safe, name: str, count: u64) -> Vec<f32>
+    needs { std.sys.Fs }
+    fails { Failed }
+{
+    let found = s.piece(name)?.count()
+    if found != count {
+        fail stop("${name} of ${s.path} has ${found} numbers and should have ${count}")
+    }
+    s.f32(name)?
+}
+
+pub fn Safe.first_values(s: Safe, name: str, count: u64) -> Vec<f32>
+    needs { std.sys.Fs }
+    fails { Failed }
+{
+    let found = s.piece(name)?.count()
+    if found < count {
+        fail stop("${name} of ${s.path} has ${found} numbers and should have at least ${count}")
+    }
+    s.f32(name, count)?
+}
+
+pub fn Safe.matrix(s: Safe, name: str, rows: u64, columns: u64) -> Vec<f32>
+    needs { std.sys.Fs }
+    fails { Failed }
+{
+    let shape = s.shape(name)?
+    if shape != [rows, columns] {
+        fail stop(
+            "${name} of ${s.path} has the shape [${dims(shape)}] and should have [${rows},${columns}]",
+        )
+    }
+    s.f32(name)?
+}

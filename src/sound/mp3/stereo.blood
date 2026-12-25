@@ -1,0 +1,100 @@
+namespace witness.sound.mp3
+
+const WINDOWS: u64 = 3
+const MPEG1_CENTER: u64 = 3
+const MPEG1_POSITIONS: u64 = 7
+const LOW_RATE_POSITIONS: u64 = 64
+const ALL_LEFT: u64 = 6
+
+fn join_channels(h: FrameHeader, granules: [Granule], mut positions: [u64], mut x: [f64]) {
+    if h.uses_intensity {
+        let has_fine_positions = granules[1].factor_code & 1 == 0
+        spread_intensity(h, granules[0], has_fine_positions, mut positions, mut x)
+    } else if h.uses_mid_side {
+        undo_mid_side(mut x, 0, GRANULE)
+    }
+}
+
+fn undo_mid_side(mut x: [f64], from: u64, to: u64) {
+    for i in from..to {
+        let mid = x[i]
+        let side = x[GRANULE + i]
+        x[i] = mid + side
+        x[GRANULE + i] = mid - side
+    }
+}
+
+fn spread_intensity(
+    h: FrameHeader,
+    g: Granule,
+    has_fine_positions: bool,
+    mut positions: [u64],
+    mut x: [f64],
+) {
+    let highest_used = highest_bands_of_right(h, g, x)
+    fill_last_positions(h, g, highest_used, mut positions)
+    let from = 0u64
+    for band in 0..g.bands() {
+        let to = from + g.band_width(h.rate_row, band)
+        let position = positions[band]
+        let limit = if h.is_mpeg1 { MPEG1_POSITIONS } else { LOW_RATE_POSITIONS }
+        if band.to_i64() > highest_used[band % WINDOWS] && position < limit {
+            let (left, right) = if h.is_mpeg1 {
+                mpeg1_shares(position)
+            } else {
+                low_rate_shares(position, has_fine_positions)
+            }
+            let scale = if h.uses_mid_side { 1.4142135623730951 } else { 1.0 }
+            for i in from..to {
+                x[GRANULE + i] = x[i] * (right * scale)
+                x[i] = x[i] * (left * scale)
+            }
+        } else if h.uses_mid_side {
+            undo_mid_side(mut x, from, to)
+        }
+        from = to
+    }
+}
+
+fn highest_bands_of_right(h: FrameHeader, g: Granule, x: [f64]) -> [i64; 3] {
+    let highest = [-1i64; 3]
+    let from = 0u64
+    for band in 0..g.bands() {
+        let to = from + g.band_width(h.rate_row, band)
+        for i in from..to {
+            if x[GRANULE + i] != 0.0 { highest[band % WINDOWS] = band.to_i64() }
+        }
+        from = to
+    }
+    if g.long_bands == 0 { return highest }
+    [std.num.max(highest[0], std.num.max(highest[1], highest[2])); 3]
+}
+
+fn fill_last_positions(h: FrameHeader, g: Granule, highest_used: [i64; 3], mut positions: [u64]) {
+    let windows = if g.short_bands > 0 { WINDOWS } else { 1 }
+    for window in 0..windows {
+        let last = g.bands() - windows + window
+        let before = last - windows
+        positions[last] = if highest_used[window] < before.to_i64() {
+            positions[before]
+        } else if h.is_mpeg1 {
+            MPEG1_CENTER
+        } else {
+            0
+        }
+    }
+}
+
+fn mpeg1_shares(position: u64) -> (f64, f64) {
+    let sine = std.f64.sin(position.to_f64() * std.f64.PI / 12.0)
+    let cosine = std.f64.cos(position.to_f64() * std.f64.PI / 12.0)
+    let right = if position == ALL_LEFT { 0.0 } else { cosine / (sine + cosine) }
+    (sine / (sine + cosine), right)
+}
+
+fn low_rate_shares(position: u64, has_fine_positions: bool) -> (f64, f64) {
+    let steps = (position + 1) >> 1
+    let quarters = if has_fine_positions { steps } else { 2 * steps }
+    let share = two_to_quarters(-quarters.to_i64())
+    if position & 1 != 0 { (share, 1.0) } else { (1.0, share) }
+}

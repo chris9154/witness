@@ -1,0 +1,231 @@
+namespace program_tests.proc
+
+pub extern service C {
+    fn usleep(us: u32) -> i32 = "usleep"
+    fn getpid() -> i32 = "getpid"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 = "chmod"
+    fn truncate(path: std.ffi.CStr, len: i64) -> i32 = "truncate"
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
+}
+
+pub const HUP: i32 = 1
+pub const INT: i32 = 2
+pub const QUIT: i32 = 3
+pub const KILL: i32 = 9
+pub const TERM: i32 = 15
+pub const PAUSE: i32 = if std.os.macos() { 17 } else { 19 }
+pub const GO_ON: i32 = if std.os.macos() { 19 } else { 18 }
+
+priv const STOPPING_SIGNALS: u64 = 20487
+priv const DEFAULT_FILE_MODE: u16 = 420
+priv const GRACE_MS: u64 = 5000
+priv const PROGRAM_VARIABLES: [str; 3] = ["WITNESS", "STANDIN", "VK_"]
+
+pub fn signal_name(sig: i32) -> str {
+    match sig {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        9 => "SIGKILL",
+        15 => "SIGTERM",
+        _ => "signal ${sig}",
+    }
+}
+
+pub struct Failed { pub why: str }
+
+pub fn now_ms() -> u64 { std.perf.now_ns() / 1000000 }
+
+pub fn sleep_ms(ms: u64) -> () needs { C } {
+    let left = ms
+    while left > 0 {
+        let n = std.num.min(left, 500)
+        let _ = C.usleep((n * 1000).to_u32())
+        left = left - n
+    }
+}
+
+priv fn c_text(text: str) -> std.ffi.CStr needs { std.mem.Arena } {
+    try { std.ffi.CStr.from_str(text)? } catch { std.Malformed { .. } => c"" }
+}
+
+pub fn chmod(path: str, mode: u32) -> () needs { C } {
+    provide { std.mem.Arena } { let _ = C.chmod(c_text(path), mode) }
+}
+
+pub fn truncate(path: str, len: u64) -> () needs { C } {
+    provide { std.mem.Arena } { let _ = C.truncate(c_text(path), len.to_i64()) }
+}
+
+pub fn set_env(name: str, value: str) -> () needs { C } {
+    provide { std.mem.Arena } { let _ = C.setenv(c_text(name), c_text(value), 1) }
+}
+
+pub fn is_alive(pid: i32) -> bool needs { C } { C.kill(pid, 0) == 0 }
+
+pub struct Start {
+    pub argv: Vec<str>,
+    pub env: Vec<(str, str)> = [],
+    pub keeps_program_variables: bool = false,
+    pub dir: str = "",
+    pub out: str,
+    pub err: str,
+    pub own_session: bool = false,
+}
+
+pub struct Child {
+    pub pid: i32,
+    pub out: str,
+    pub err: str,
+    pub began: u64,
+    pub ended: u64 = 0,
+    pub done: bool = false,
+    pub status: i32 = 0,
+}
+
+priv fn is_program_variable(name: str) -> bool {
+    for prefix in PROGRAM_VARIABLES {
+        if name.starts_with(prefix) { return true }
+    }
+    name == "XDG_RUNTIME_DIR"
+}
+
+priv fn environment(s: Start) -> Vec<str> needs { std.sys.Env } {
+    let merged: Vec<(str, str)> = []
+    for (name, value) in std.sys.Env.vars() {
+        if s.keeps_program_variables || !is_program_variable(name) {
+            merged.push((name.clone(), value.clone()))
+        }
+    }
+    for (name, value) in s.env {
+        merged = [(k.clone(), v.clone()) for (k, v) in merged if k != name]
+        merged.push((name.clone(), value.clone()))
+    }
+    ["${name}=${value}" for (name, value) in merged]
+}
+
+priv fn open_streams(mut actions: std.sys.SpawnActions, s: Start) -> i32 needs { std.sys.ProcSys } {
+    let create = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC
+    let rc = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", 0, 0)
+    if rc != 0 { return rc }
+    let rc = std.sys.ProcSys.actions_open(mut actions, 1, s.out, create, DEFAULT_FILE_MODE)
+    if rc != 0 { return rc }
+    std.sys.ProcSys.actions_open(mut actions, 2, s.err, create, DEFAULT_FILE_MODE)
+}
+
+priv fn reset_signals(mut attrs: std.sys.SpawnAttrs, own_session: bool) -> i32
+    needs { std.sys.ProcSys }
+{
+    let none = std.sys.SigSet { words: [0; 16] }
+    let stopping = std.sys.SigSet { words: [0; 16] }
+    stopping.words[0] = STOPPING_SIGNALS
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut none)
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut stopping)
+    let session = if own_session { std.sys.SPAWN_SETSID } else { 0 }
+    std.sys.ProcSys.attrs_flags(
+        mut attrs, std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETSIGDEF | session
+    )
+}
+
+pub fn start(s: Start) -> Child needs { std.sys.Env, std.sys.ProcSys } fails { Failed } {
+    let broken = "Cannot start ${s.argv[0]}"
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    if std.sys.ProcSys.actions_init(mut actions) != 0
+        || std.sys.ProcSys.attrs_init(mut attrs) != 0
+    {
+        fail Failed { why: broken }
+    }
+    defer {
+        let _ = std.sys.ProcSys.actions_destroy(mut actions)
+        let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    }
+    if open_streams(mut actions, s) != 0 { fail Failed { why: broken } }
+    if !s.dir.is_empty() {
+        let _ = try {
+            std.sys.ProcSys.actions_dir(mut actions, s.dir)?
+        } catch {
+            std.os.Errno { code } => fail Failed { why: "${broken} in ${s.dir} (error ${code})" },
+        }
+    }
+    if reset_signals(mut attrs, s.own_session) != 0 { fail Failed { why: broken } }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let began = std.perf.now_ns()
+    let rc = try {
+        std.sys.ProcSys.spawn_attrs(
+            mut pid, s.argv[0], .Some(actions), .Some(attrs), s.argv, environment(s)
+        )?
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if rc != 0 { fail Failed { why: "${broken} (error ${rc})" } }
+    Child { pid: pid.value, out: s.out.clone(), err: s.err.clone(), began: began }
+}
+
+pub fn Child.poll(mut c: Child) -> bool needs { std.sys.ProcSys } {
+    if c.done { return true }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let r = try { std.sys.ProcSys.wait(c.pid, mut status, std.sys.WNOHANG)? } catch {
+        std.os.Errno { code } => if code == std.os.EINTR { 0 } else { 0 - code },
+    }
+    if r == 0 { return false }
+    c.ended = std.perf.now_ns()
+    c.done = true
+    c.status = if r < 0 { 65280 } else { status.value }
+    true
+}
+
+pub fn Child.code(c: Child) -> i32 {
+    let sig = c.status & 127
+    if sig != 0 { 128 + sig } else { c.status >> 8 & 255 }
+}
+
+pub fn Child.ms(c: Child) -> f64 { (c.ended - c.began).to_f64() / 1000000.0 }
+
+pub fn Child.signal(c: Child, sig: i32) -> () needs { C } {
+    if !c.done { let _ = C.kill(c.pid, sig) }
+}
+
+pub fn Child.end(mut c: Child, limit_ms: u64) -> () needs { std.sys.ProcSys, C } fails { Failed } {
+    let began = now_ms()
+    let asked = false
+    while !c.poll() {
+        let _ = C.usleep(1000)
+        let took = now_ms() - began
+        if took > limit_ms && !asked {
+            asked = true
+            c.signal(TERM)
+        }
+        if took > limit_ms + GRACE_MS { c.signal(KILL) }
+    }
+    if asked { fail Failed { why: "it did not end within ${limit_ms / 1000} s" } }
+}
+
+pub fn text(path: str) -> str needs { std.sys.Fs } {
+    let b = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+pub fn remove(path: str) -> () needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
+
+pub struct Done { pub code: i32, pub out: str, pub err: str, pub ms: f64 }
+
+pub fn run(argv: Vec<str>, env: Vec<(str, str)>, cwd: str, output_dir: str, limit_ms: u64) -> Done
+    needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, C }
+    fails { Failed }
+{
+    let name = "${output_dir}/run-${C.getpid()}-${std.perf.now_ns()}"
+    let c = start(Start {
+        argv: argv.clone(),
+        env: env.clone(),
+        dir: cwd.clone(),
+        out: "${name}.out",
+        err: "${name}.err",
+    })?
+    c.end(limit_ms)?
+    let d = Done { code: c.code(), out: text(c.out), err: text(c.err), ms: c.ms() }
+    remove(c.out)
+    remove(c.err)
+    d
+}

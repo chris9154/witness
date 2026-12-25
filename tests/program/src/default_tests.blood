@@ -1,0 +1,357 @@
+namespace program_tests.default
+
+priv fn go(
+    name: str,
+    models: str,
+    args: Vec<str>,
+    env: Vec<(str, str)>,
+) -> program_tests.program.Run
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    let e: Vec<(str, str)> = [(k.clone(), v.clone()) for (k, v) in env]
+    if !models.is_empty() { e.push(("WITNESS_MODELS", models.clone())) }
+    program_tests.program.start(name, program_tests.program.Options {
+        args: args.clone(),
+        env: e,
+        model: program_tests.program.PROGRAM_CHOOSES,
+    })?
+}
+
+priv fn went(
+    name: str,
+    models: str,
+    args: Vec<str>,
+    env: Vec<(str, str)>,
+) -> program_tests.program.Outcome
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    program_tests.program.Run.end(go(name, models, args, env)?)?
+}
+
+priv fn link(dir: str, files: Vec<str>) -> ()
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    std.sys.Fs.make_dir_all(dir)?
+    for f in files {
+        if !program_tests.stage.exists("${dir}/${f}") {
+            std.os.symlink("${program_tests.stage.dir()}/models/${f}", "${dir}/${f}")?
+        }
+    }
+}
+
+priv fn as_text_tokens(letters: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for letter in std.bytes.of_str(letters) { out.push_u32_le(letter.to_u32()) }
+    std.enc.hex_str(out.view_of())
+}
+
+test "default model: V3 in English" {
+    provide { program_tests.stage.Host } {
+        let d = program_tests.draft.models("default", program_tests.packs.FORM)?
+        link(d, ["t3.cbw", "t3-v2.cbw"])?
+        let made: Vec<Vec<u8>> = []
+        let ways = [
+            "",
+            "--language en",
+            "--model v3",
+            "--model multilingual-v3 --language EN",
+            "--model english",
+            "--model v2",
+            "--model multilingual-v2 --language en",
+            "--language de",
+        ]
+        for i in 0..ways.len() {
+            let how = ways[i]
+            let out = program_tests.stage.out("default-${i}")
+            let args: Vec<str> = ["Hello there.", "--seed", "1", "-o", out.clone()]
+            for a in how.split(" ") {
+                if !a.is_empty() { args.push(a.clone()) }
+            }
+            let r = went(
+                "default-${i}",
+                d,
+                args,
+                program_tests.stage.with(
+                    program_tests.program.short_speech(),
+                    "STANDIN_TAPE",
+                    "${program_tests.stage.dir()}/default-${i}.tape",
+                ),
+            )?
+            assert r.code == 0 && r.fault() == ""
+            made.push(std.sys.Fs.read(out)?)
+        }
+        assert made[1] == made[0] && made[2] == made[0] && made[3] == made[0]
+        assert made[4] != made[0] && made[5] != made[0] && made[6] == made[5]
+        assert program_tests.program.launches("default-0", "")
+            == program_tests.program.launches("default-3", "")
+            && !program_tests.program.launches("default-0", "").is_empty()
+        for (run, language) in [(0u64, "en"), (3, "en"), (7, "de")] {
+            let tape = program_tests.proc.text("${program_tests.stage.dir()}/default-${run}.tape")
+            for mark in ["en", "de"] {
+                assert tape.contains(as_text_tokens("[${mark}]")) == (mark == language)
+            }
+        }
+    }
+}
+
+test "default model: --check looks at V3" {
+    provide { program_tests.stage.Host } {
+        let d = program_tests.draft.models("default-check", program_tests.packs.FORM)?
+        link(d, ["t3.cbw", "voice.cbw"])?
+        for (i, how, says) in [
+            (0u64, "", "v3, language en"),
+            (1, "--language ko", "v3, language ko"),
+            (2, "--model english", "english"),
+            (3, "--model v3 --language none", "v3, language none"),
+        ] {
+            let args: Vec<str> = ["--check"]
+            for a in how.split(" ") {
+                if !a.is_empty() { args.push(a.clone()) }
+            }
+            let r = went("default-check-${i}", d, args, [])?
+            assert r.code == 0 && r.started_no_device() && r.err.contains("\nspeaks      ${says}\n")
+        }
+        program_tests.stage.write("${d}/broken", "")?
+        std.sys.Fs.remove("${d}/t3-v3-split.cbw")?
+        program_tests.stage.write("${d}/t3-v3-split.cbw", "no pack")?
+        let r = went("default-check-broken", d, ["--check"], [])?
+        assert r.code == 1
+            && r.last_line().starts_with("${d}/t3-v3-split.cbw: ")
+            && r.last_line().ends_with(" makes it again: witness get v3")
+        assert went("default-check-fine", d, ["--check", "--model", "english"], [])?.code == 0
+    }
+}
+
+test "default model: missing V3 names two ways out" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let (one, three, none) = ("${s}/default-one", "${s}/default-three", "${s}/default-none")
+        let all: Vec<str> = ["flow.cbw", "vocoder.cbw", "watermark.cbw", "voices"]
+        for (dir, more) in [
+            (one.clone(), ["t3.cbw"].to_vec()),
+            (three.clone(), ["t3.cbw", "turbo.cbw", "t3-v2.cbw"].to_vec()),
+            (none.clone(), all.clone()),
+        ] {
+            link(dir, all)?
+            link(dir, more)?
+        }
+        for (name, dir, option, bring, take) in [
+            ("one", one.clone(), "", "v3", "english"),
+            ("three", three.clone(), "", "v3", "english, turbo or v2"),
+            ("cpu", one.clone(), "cpu", "v3 --device cpu", "english"),
+        ] {
+            let said = "v3, which speaks if --model names no other, is not in ${dir}. Load it (witness get ${bring}), or take a model that is there: --model ${take}\n"
+            let out = program_tests.stage.out("default-not-${name}")
+            for first in [["Hello.", "-o", out.clone()].to_vec(), ["--check"].to_vec()] {
+                let args = first.clone()
+                if !option.is_empty() {
+                    args.push("--device")
+                    args.push(option.clone())
+                }
+                let r = went("default-not-${name}-${args.len()}", dir, args, [])?
+                assert r.code == 1 && r.started_no_device() && !program_tests.stage.exists(out)
+                assert if first.len() == 1 { r.err.ends_with("\n${said}") } else { r.err == said }
+            }
+        }
+        let r = went(
+            "default-none",
+            none,
+            ["Hello.", "--seed", "1", "-o", program_tests.stage.out("default-none")],
+            [],
+        )?
+        assert r.code == 1
+            && r.started_no_device()
+            && r.err.ends_with(
+                "The model v3 is not in ${none}. This loads the original's files and makes it: witness get v3\n",
+            )
+    }
+}
+
+test "default model: a model that is named needs no V3" {
+    provide { program_tests.stage.Host } {
+        let one = "${program_tests.stage.dir()}/default-named"
+        link(one, ["flow.cbw", "vocoder.cbw", "watermark.cbw", "voices", "t3.cbw"])?
+        let r = went(
+            "default-named",
+            one,
+            [
+                "Hello.",
+                "--model",
+                "english",
+                "--seed",
+                "1",
+                "-o",
+                program_tests.stage.out("default-named"),
+            ],
+            program_tests.program.short_speech(),
+        )?
+        assert r.code == 0 && r.fault() == ""
+    }
+}
+
+priv fn recorded(name: str) -> str needs { program_tests.stage.Machine } fails { std.sys.IoError } {
+    let path = "${program_tests.stage.dir()}/${name}.wav"
+    std.sys.Fs.write(path, program_tests.stage.recording(24000, 301).view_of().to_vec())?
+    path
+}
+
+test "default model: voice files and conversions need no T3" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let v3 = program_tests.draft.models("default-alone", program_tests.packs.FORM)?
+        link(v3, ["voice.cbw", "positions.cbw"])?
+        let bare = "${s}/default-bare"
+        link(bare, [
+            "flow.cbw", "vocoder.cbw", "watermark.cbw", "voices", "voice.cbw", "positions.cbw",
+        ])?
+        let speech = recorded("default-speech")?
+        for (name, dir) in [("v3", v3.clone()), ("bare", bare), ("all", "")] {
+            let r = went(
+                "default-voice-${name}",
+                dir,
+                ["voice", "SpeakerB", "-o", "${s}/default-${name}.pt"],
+                [],
+            )?
+            assert r.code == 0 && r.err.is_empty() && r.lines.is_empty()
+            let r = went(
+                "default-convert-${name}",
+                dir,
+                [
+                    "convert",
+                    speech.clone(),
+                    "--seed",
+                    "1",
+                    "-o",
+                    program_tests.stage.out("default-convert-${name}"),
+                ],
+                program_tests.program.short_speech(),
+            )?
+            assert r.code == 0 && r.fault() == ""
+            assert std.sys.Fs.read("${s}/default-${name}.pt")?
+                == std.sys.Fs.read("${s}/default-v3.pt")?
+            assert std.sys.Fs.read(program_tests.stage.out("default-convert-${name}"))?
+                == std.sys.Fs.read(program_tests.stage.out("default-convert-v3"))?
+        }
+    }
+}
+
+test "default model: every V2 and V3 model has the same voices" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let usual_file = "${s}/default-of-none.pt"
+        let r = went(
+            "default-voice-of-none", "", ["voice", "SpeakerB", "-o", usual_file.clone()], []
+        )?
+        assert r.code == 0
+        let usual = std.sys.Fs.read(usual_file)?
+        for m in ["v3", "v2", "english", "pt-br"] {
+            assert went(
+                "default-voice-of-${m}",
+                "",
+                ["voice", "SpeakerB", "--model", m.clone(), "-o", "${s}/default-of-${m}.pt"],
+                [],
+            )?.code
+                == 0
+            assert std.sys.Fs.read("${s}/default-of-${m}.pt")? == usual
+        }
+    }
+}
+
+test "default model: a missing small file comes from the model that is there" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let speech = recorded("default-short")?
+        for (name, more, bring) in [
+            ("english", "t3.cbw", "english"),
+            ("two", "t3.cbw t3-v2.cbw", "english"),
+            ("turbo", "turbo.cbw", "turbo"),
+            ("v2", "t3-v2.cbw", "v2"),
+            ("no", "", "v3"),
+        ] {
+            let dir = "${s}/default-short-${name}"
+            link(dir, ["flow.cbw", "vocoder.cbw", "watermark.cbw", "voices", "voice.cbw"])?
+            if !more.is_empty() { link(dir, more.split(" "))? }
+            let r = went(
+                "default-short-${name}",
+                dir,
+                [
+                    "convert",
+                    speech.clone(),
+                    "--seed",
+                    "1",
+                    "-o",
+                    program_tests.stage.out("default-short-${name}"),
+                ],
+                [],
+            )?
+            assert r.code == 1
+                && r.started_no_device()
+                && r.last_line()
+                    == "positions.cbw is not in ${dir}. This loads the original's files and makes it: witness get ${bring}"
+        }
+    }
+}
+
+test "default model: a conversion on the processor needs no T3" {
+    provide { program_tests.stage.Host } {
+        let speech = recorded("default-cpu-speech")?
+        let models = program_tests.draft.models("default-cpu", program_tests.packs.FORM)?
+        link(models, ["positions.cbw", "voice.cbw"])?
+        let r = go(
+            "default-convert-cpu",
+            models,
+            [
+                "convert",
+                speech.clone(),
+                "--device",
+                "cpu",
+                "--seed",
+                "1",
+                "-o",
+                program_tests.stage.out("default-convert-cpu"),
+            ],
+            [],
+        )?
+        assert r.wait_for_message("Converting ${speech}")
+        r.child.signal(program_tests.proc.TERM)
+        assert program_tests.program.Run.end(move r)?.code == 143
+    }
+}
+
+test "default model: a voice file of Chatterbox fits the model it was spoken with" {
+    provide { program_tests.stage.Host } {
+        let d = program_tests.draft.models("default-spoken", program_tests.packs.FORM)?
+        for (name, last) in [("same", 0.0f32), ("other", 1.0)] {
+            let (file, _) = program_tests.voice.fresh(
+                "default-${name}.pt", program_tests.voice_file.spoken(150, 1024, last).view_of()
+            )?
+            let r = went(
+                "default-spoken-${name}",
+                d,
+                [
+                    "Hello.",
+                    "--seed",
+                    "1",
+                    "--voice",
+                    file.clone(),
+                    "-o",
+                    program_tests.stage.out("default-spoken-${name}"),
+                ],
+                program_tests.program.short_speech(),
+            )?
+            if name == "same" {
+                assert r.code == 0 && r.fault() == ""
+            } else {
+                assert r.code == 1
+                    && r.started_no_device()
+                    && r.last_line().starts_with("The voice file ${file} belongs to another model")
+                assert r.last_line().ends_with(
+                    "this makes a file that v3 takes: witness voice ${file} -o NEW.pt"
+                )
+            }
+        }
+    }
+}

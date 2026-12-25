@@ -1,0 +1,133 @@
+namespace witness.sound.mp3
+
+const SQRT_HALF: f64 = 0.70710678118654752440
+const HISTORY: u64 = 480
+
+fn dct_32(t: Tables, mut y: [f64], at: u64) {
+    let v = first_stage_of_32(t, y, at)
+    for i in 0..4 { v[i] = dct_8(v[i]) }
+    for i in 0..8 {
+        let two = if i < 7 { v[1][i] + v[1][i + 1] } else { v[1][7] }
+        let three = if i < 7 { v[3][i] + v[3][i + 1] } else { v[3][7] }
+        y[at + 72 * i] = v[0][i]
+        y[at + 72 * i + 18] = v[2][i] + three
+        y[at + 72 * i + 36] = two
+        y[at + 72 * i + 54] = if i < 7 { v[2][i + 1] + three } else { three }
+    }
+}
+
+fn first_stage_of_32(t: Tables, y: [f64], at: u64) -> [[f64; 8]; 4] {
+    let v = [[0.0f64; 8]; 4]
+    for i in 0..8 {
+        let x0 = y[at + i * LINES]
+        let x1 = y[at + (15 - i) * LINES]
+        let x2 = y[at + (16 + i) * LINES]
+        let x3 = y[at + (31 - i) * LINES]
+        let t0 = x0 + x3
+        let t1 = x1 + x2
+        let t2 = (x1 - x2) * t.half_secants[3 * i]
+        let t3 = (x0 - x3) * t.half_secants[3 * i + 1]
+        v[0][i] = t0 + t1
+        v[1][i] = (t0 - t1) * t.half_secants[3 * i + 2]
+        v[2][i] = t3 + t2
+        v[3][i] = (t3 - t2) * t.half_secants[3 * i + 2]
+    }
+    v
+}
+
+fn dct_8(x: [f64; 8]) -> [f64; 8] {
+    let s = [x[0] + x[7], x[1] + x[6], x[2] + x[5], x[3] + x[4]]
+    let d = [x[0] - x[7], x[1] - x[6], x[2] - x[5], x[3] - x[4]]
+    let a = s[0] + s[3]
+    let b = s[1] + s[2]
+    let x4 = s[0] - s[3]
+    let x3 = (s[1] - s[2] + x4) * SQRT_HALF
+    let x5 = d[3] + d[2]
+    let x6 = (d[2] + d[1]) * SQRT_HALF
+    let x7 = d[1] + d[0]
+    x5 = x5 - x7 * 0.19891236737965800691
+    x7 = x7 + x5 * 0.38268343236508977173
+    x5 = x5 - x7 * 0.19891236737965800691
+    let p = d[0] - x6
+    let q = d[0] + x6
+    [
+        a + b,
+        (q + x7) * 0.50979557910415916894,
+        (x4 + x3) * 0.54119610014619698440,
+        (p - x5) * 0.60134488693504528054,
+        (a - b) * SQRT_HALF,
+        (p + x5) * 0.89997622313641570464,
+        (x4 - x3) * 1.30656296487637652786,
+        (q - x7) * 2.56291544774150617881,
+    ]
+}
+
+fn unpaired_samples(z: [f64], at: u64) -> (f64, f64) {
+    let first = (z[at + 448] - z[at]) * 29.0
+        + (z[at + 32] + z[at + 416]) * 213.0
+        + (z[at + 384] - z[at + 64]) * 459.0
+        + (z[at + 96] + z[at + 352]) * 2037.0
+        + (z[at + 320] - z[at + 128]) * 5153.0
+        + (z[at + 160] + z[at + 288]) * 6574.0
+        + (z[at + 256] - z[at + 192]) * 37489.0
+        + z[at + 224] * 75038.0
+    let middle = z[at + 449] * 104.0
+        + z[at + 385] * 1567.0
+        + z[at + 321] * 9727.0
+        + z[at + 257] * 64019.0
+        - z[at + 193] * 9975.0
+        - z[at + 129] * 45.0
+        + z[at + 65] * 146.0
+        - z[at + 1] * 5.0
+    (first, middle)
+}
+
+fn mirrored_samples(z: [f64], newest: u64, row: u64) -> (f64, f64) {
+    let below = 0.0f64
+    let above = 0.0f64
+    for k in 0..8 {
+        let w0 = SYNTHESIS_WINDOW[row * 16 + 2 * k]
+        let w1 = SYNTHESIS_WINDOW[row * 16 + 2 * k + 1]
+        let recent = z[newest - 32 * k]
+        let old = z[newest - 32 * (15 - k)]
+        above += recent * w1 + old * w0
+        below += if k % 2 == 0 { recent * w0 - old * w1 } else { old * w1 - recent * w0 }
+    }
+    (below, above)
+}
+
+fn subbands_to_samples(t: Tables, mut x: [f64], mut history: [f64], mut out: [f64]) {
+    for moment in 0..LINES { dct_32(t, mut x, moment) }
+    let z = Vec.filled(HISTORY + GRANULE, 0.0f64)
+    for i in 0..HISTORY { z[i] = history[i] }
+    for pair in 0..LINES / 2 {
+        let from = pair * 2 * SUBBANDS
+        synthesize_two_moments(x, 2 * pair, mut z[from..], mut out[from..from + 2 * SUBBANDS])
+    }
+    for i in 0..HISTORY { history[i] = z[GRANULE + i] }
+}
+
+fn synthesize_two_moments(x: [f64], moment: u64, mut z: [f64], mut out: [f64]) {
+    z[HISTORY + 30] = x[moment + 16 * LINES]
+    z[HISTORY + 31] = x[moment]
+    z[HISTORY + 62] = x[moment + 16 * LINES + 1]
+    z[HISTORY + 63] = x[moment + 1]
+    for second in 0..2 {
+        let (first, middle) = unpaired_samples(z, 30 + 32 * second)
+        out[32 * second] = first
+        out[32 * second + 16] = middle
+    }
+    for row in 0..15 {
+        let i = 14 - row
+        let at = HISTORY + 2 * i
+        z[at] = x[moment + LINES * (31 - i)]
+        z[at + 1] = x[moment + LINES * (31 - i) + 1]
+        z[at + 32] = x[moment + LINES * (1 + i) + 1]
+        z[at - 31] = x[moment + LINES * (1 + i)]
+        for second in 0..2 {
+            let (below, above) = mirrored_samples(z, at + second, row)
+            out[32 * second + 15 - i] = below
+            out[32 * second + 17 + i] = above
+        }
+    }
+}

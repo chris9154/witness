@@ -1,0 +1,48 @@
+namespace witness.kernels
+
+pub fn Kernel.philox(mut k: Kernel, seed: V, offset: V, seq: V) -> [V; 4] {
+    let part = math_right64(mut k, offset, 2)
+    let c = [k.to(U32, part), math_upper(mut k, part), seq, k.u(0)]
+    let (low, high) = (k.to(U32, seed), math_upper(mut k, seed))
+    for i in 0u32..10 {
+        let a = math_product(mut k, c[0], k.u(0xd251_1f53))
+        let b = math_product(mut k, c[2], k.u(0xcd9e_8d57))
+        let (la, lb) = (math_round_key(0x9e37_79b9, i), math_round_key(0xbb67_ae85, i))
+        let one = k.xor(k.xor(math_upper(mut k, b), c[1]), k.add(low, k.u(la)))
+        let three = k.xor(k.xor(math_upper(mut k, a), c[3]), k.add(high, k.u(lb)))
+        c = [one, k.to(U32, b), three, k.to(U32, a)]
+    }
+    c
+}
+
+@overflow(wrap)
+priv fn math_round_key(by: u32, i: u32) -> u32 { by * i }
+
+pub fn Kernel.uniform(mut k: Kernel, bits: V) -> V {
+    let s = k.f(TWO_TO_MINUS_32)
+    k.fma(k.to(F32, bits), s, s)
+}
+
+pub fn Kernel.exponential(mut k: Kernel, seed: V, offset: V, i: V) -> V {
+    let r = k.philox(seed, offset, i)
+    let u = k.uniform(r[0])
+    k.pick(
+        k.ge(u, k.f(0.99999994)), k.f(0.000000059604645), k.neg(k.log(k.min(u, k.f(0.99999994))))
+    )
+}
+
+pub fn Kernel.normal(mut k: Kernel, seed: V, offset: V, i: V) -> V {
+    let stride = k.u(51200)
+    let component = k.div(i, stride)
+    let r = k.philox(
+        seed, k.add(offset, k.to(U64, math_and(mut k, component, 0xffff_fffc))), k.rem(i, stride)
+    )
+    let second = k.ne(math_and(mut k, component, 2), k.u(0))
+    let u = k.uniform(k.pick(second, r[2], r[0]))
+    let s = k.f(0.00000000146291807)
+    let angle = k.fma(k.to(F32, k.pick(second, r[3], r[1])), s, s)
+    let wave = k.chip_turn(
+        k.mul(angle, k.f(0.15915494)), k.ne(math_and(mut k, component, 1), k.u(0))
+    )
+    k.mul(k.sqrt(k.mul(k.f(-2.0), k.log(u))), wave)
+}

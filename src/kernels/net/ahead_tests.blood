@@ -1,0 +1,35 @@
+namespace witness.kernels
+
+test "every kernel of a sentence is compiled ahead of its launch" {
+    provide { std.sys.Host } {
+        let lines = std.sys.Fs.read_text("tests/program/work.txt")?.lines()
+        let n = 0u64
+        for i in 0..lines.len() {
+            let head = lines[i].split(" ")
+            if head[0] != "v3-fast" { continue }
+            let module = match head[1] {
+                "tokens" => "draft",
+                "sound" => "flow",
+                _ => "vocoder",
+            }
+            for one in lines[i + 1].trim().split(", ") {
+                let name = one.split(" ")[0].clone()
+                let threads = if beforehand(module, name) is .Soon { threads } {
+                    threads
+                } else {
+                    1
+                }
+                if threads == 1 { dbg("${module} ${name} would be compiled at its launch") }
+                assert threads != 1
+                let .Some(p) = kernel(module, name, Can.least(), threads) else {
+                    dbg("no ${module} ${name}")
+                    assert false
+                    continue
+                }
+                assert p.wrong.is_empty() && (threads == 0 || p.threads == threads)
+                n = n + 1
+            }
+        }
+        assert n > 0
+    }
+}

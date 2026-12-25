@@ -1,0 +1,59 @@
+namespace witness.vulkan
+
+priv const NO_LOCK: i32 = -1
+
+pub fn turn(held: witness.os.Held) -> i32
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let system_library = witness.os.Machine.env("WITNESS_VULKAN_LIB").is_empty()
+    if system_library && !has_reachable_card() { return NO_LOCK }
+    take_card_lock(held)?
+}
+
+fn take_card_lock(held: witness.os.Held) -> i32
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    try {
+        witness.device.guard.take_lock(
+            witness.device.guard.lock_path(), witness.device.guard.lock_wait(), held
+        )?
+    } catch {
+        witness.os.Refused { why, code } => fail refused(why, code),
+    }
+}
+
+priv const O_PATH: i32 = 0x20_0000
+priv const RENDER_NODES: std.Range = 128..192
+
+priv fn has_reachable_card() -> bool needs { witness.os.Libc } {
+    if std.os.target() is .Windows { return true }
+    if !std.os.linux() { return false }
+    for i in RENDER_NODES {
+        if can_open("/dev/dri/renderD${i}") { return true }
+    }
+    can_open("/dev/nvidiactl") || can_open("/dev/dxg")
+}
+
+priv fn can_open(path: str) -> bool needs { witness.os.Libc } {
+    let file = provide { std.mem.Arena } {
+        try {
+            witness.os.Libc.open(std.ffi.CStr.from_str(path)?, O_PATH | std.os.O_CLOEXEC, 0)?
+        } catch {
+            std.os.Errno { .. } => return false,
+            std.Malformed { .. } => return false,
+        }
+    }
+    let _ = witness.os.Libc.close(file)
+    true
+}
+
+pub fn drawn() -> bool needs { witness.os.Machine, witness.os.Libc } {
+    if std.os.target() is .Windows { return true }
+    for i in RENDER_NODES {
+        let device = "/sys/class/drm/renderD${i}/dev"
+        if witness.os.Machine.read(device, 64) is .Some(_) { return true }
+    }
+    has_reachable_card()
+}

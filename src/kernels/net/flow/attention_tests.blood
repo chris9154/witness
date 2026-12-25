@@ -1,0 +1,133 @@
+namespace witness.kernels
+
+priv fn flow_attention_case(
+    rows: u32,
+    pass: u32,
+    most: u32,
+    placed: bool,
+    long: FlowLong,
+    frames: u64,
+    first: u64,
+    many: u32,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let name = "attention${if placed { "_rel" } else { "" }}${rows}"
+    let tiles = (frames + 31) / 32
+    let heads = if many > 0 { 1 } else { 8 }
+    let groups = if many > 0 { many } else { ((frames - first * 32).to_u32() + rows - 1) / rows }
+    let one = tiles * 16384
+    let given: Vec<Given> = [
+        flow_out((tiles - first) * 16384),
+        flow_in(one, 1),
+        flow_in(one, 2),
+        flow_in(one, 3),
+        flow_i32(frames),
+        flow_i32(tiles),
+    ]
+    if placed {
+        given[1] = flow_in(one + 2 * one, 1)
+        given.push(Given.Ref(1, (one + one) * 4))
+        given.push(flow_in(512, 5))
+        given.push(flow_in(512, 6))
+    } else {
+        given.push(flow_i32(first))
+    }
+    let kind: FlowKeys = if placed { .WithPositions } else { .OwnAll }
+    let p = flow_attention(
+        witness.vulkan.abilities_for_tests()?, name, rows, most, pass, kind, long
+    )
+    flow_beside(
+        p,
+        name,
+        [groups, heads, 1],
+        given,
+        512,
+        if many > 0 { std.num.min(frames, (many * rows).to_u64()) } else { frames - first * 32 },
+        heads.to_u64() * 64,
+    )?
+}
+
+@tag("gpu")
+test "flow attention: 16 rows as 8 and 8" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_attention_case(16, 8, 992, false, .Never, 40, 1, 0)?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow attention: 8 rows as 4 and 4" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_attention_case(8, 4, 2016, false, .Never, 15, 0, 0)?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow attention: 4 rows" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_attention_case(4, 2, 2560, false, .Both, 45, 1, 0)?
+            flow_attention_case(4, 2, 2560, false, .Both, 2102, 65, 2)?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow attention: 2 rows" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_attention_case(2, 1, 8064, false, .Always, 2100, 65, 2)?
+            flow_attention_case(2, 1, 8064, false, .Always, 2597, 81, 2)?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow encoder attention: 4 rows" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_attention_case(4, 2, 2560, true, .Both, 45, 0, 2)?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow encoder attention: 16 rows as 8 and 8" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_attention_case(16, 8, 992, true, .Never, 45, 0, 2)?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow encoder attention: 8 rows, and 2 of 2,101 frames" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_attention_case(8, 4, 2016, true, .Never, 45, 0, 2)?
+            flow_attention_case(2, 1, 8064, true, .Always, 2101, 0, 1)?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow encoder attention: 4 rows, long softmax" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_attention_case(4, 2, 2560, true, .Both, 2102, 0, 1)?
+        }
+    }
+}

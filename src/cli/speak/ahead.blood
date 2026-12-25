@@ -1,0 +1,128 @@
+namespace witness.cli
+
+priv const MOST_MANIFEST_BYTES: u64 = 65536
+
+priv fn kernel_files(r: Request, p: Plan) -> Vec<str>
+    needs { witness.device.Drivers, witness.os.Io, std.sys.Fs }
+{
+    let dir = witness.metal.kernels_dir()
+    let names = [speech_kernels(r, p.t3), "flow", "vocoder"]
+    let manifest =
+        witness.os.Machine.read("${dir}/MANIFEST", MOST_MANIFEST_BYTES) ?? std.bytes.Bytes.new()
+    let out: Vec<str> = []
+    for line in manifest.into_str_lossy().split("\n") {
+        let words = line.split("  ")
+        if words.len() != 2 { continue }
+        for name in names {
+            if words[1].starts_with("${name}.") { out.push("${dir}/${words[1]}") }
+        }
+    }
+    out
+}
+
+priv fn read_before_packs(r: Request, p: Plan) -> Vec<str>
+    needs { witness.device.Drivers, witness.os.Io, std.sys.Fs, std.sys.Env }
+{
+    if p.kind() != .Metal { return [] }
+    let out = kernel_files(r, p)
+    let is_new = try { voice_of(r)?.is_new() } catch { Stop { .. } => false }
+    if is_new { out.push(r.models.pack("voice")) }
+    out
+}
+
+priv fn read_ahead(r: Request, p: Plan, lines: u64) -> witness.pack.ahead.Ahead
+    needs { witness.device.Drivers, witness.os.Io, std.sys.Fs, std.sys.Env }
+{
+    let kind = p.kind()
+    let ahead = witness.pack.ahead.plan(spans(r, p), read_before_packs(r, p))
+    if kind == .Cpu
+        && !r.converts()
+        && witness.device.both.pays(
+            kind,
+            witness.cpu.cores(r.threads, 1).0,
+            p.lines_beside_sound(lines),
+            lines,
+            p.way.keeps,
+        )
+    {
+        ahead.first = if is_sixteen_bit_pack(p.exact_t3()) { p.t3.len() } else { 1 }
+    }
+    ahead
+}
+
+priv fn spans(r: Request, p: Plan) -> Vec<witness.pack.ahead.Span> needs { witness.os.Io } {
+    if r.converts() {
+        return [
+            to_read(r.models.pack("voice")),
+            to_read(r.models.pack("flow"), .Some(witness.base.timeline.FLOW_READ)),
+            to_read(r.models.pack("vocoder"), .Some(witness.base.timeline.VOCODER_READ)),
+            to_read(r.models.pack("watermark")),
+            to_read(r.models.pack("positions")),
+        ]
+    }
+    let sound: Vec<witness.pack.ahead.Span> = [
+        to_read(r.models.pack(p.way.pack), .Some(witness.base.timeline.FLOW_READ)),
+        to_read(r.models.pack(r.packs().vocoder), .Some(witness.base.timeline.VOCODER_READ)),
+        to_read(r.models.pack("watermark")),
+    ]
+    let main = to_read(p.t3[0].clone(), .Some(witness.base.timeline.T3_READ))
+    let exact: Option<witness.pack.ahead.Span> = if p.t3.len() == 2 {
+        .Some(to_read(p.t3[1].clone(), .Some(witness.base.timeline.EXACT_READ)))
+    } else {
+        .None
+    }
+    if p.kind() == .Cpu && is_sixteen_bit_pack(p.exact_t3()) {
+        let t3: Vec<witness.pack.ahead.Span> = []
+        if exact is .Some(e) { t3.push(e.clone()) }
+        t3.push(move main)
+        t3.append_move(move sound)
+        return t3
+    }
+    let t3: Vec<witness.pack.ahead.Span> = [move main]
+    let rest: Vec<witness.pack.ahead.Span> = []
+    if p.batches_exact && p.kind().is_card() {
+        if spans_of_joined_layers(p) is .Some(joined) { t3 = joined }
+    } else if exact is .Some(e) {
+        rest.push(e.clone())
+    } else if first_part_of_t3(p) is .Some(end) {
+        t3[0].to = end
+        if p.last_word == .Exact {
+            rest.push(witness.pack.ahead.Span {
+                path: p.t3[0].clone(),
+                from: end,
+                stage: .Some(witness.base.timeline.EXACT_READ),
+            })
+        }
+    }
+    t3.append_move(move sound)
+    t3.append_move(move rest)
+    t3
+}
+
+priv fn to_read(move path: str, stage: Option<u64> = .None) -> witness.pack.ahead.Span {
+    witness.pack.ahead.Span { path: move path, stage: stage }
+}
+
+priv fn spans_of_joined_layers(p: Plan) -> Option<Vec<witness.pack.ahead.Span>>
+    needs { witness.os.Io }
+{
+    try {
+        let t3 = witness.pack.open(p.t3[0])?
+        defer t3.close()
+        if first_unneeded_tensor(p.last_word) is .Some(tensor) { t3.end_before(tensor)? }
+        let spans = witness.speech.t3.joined_spans(t3)?
+        spans[spans.len() - 1].stage = .Some(witness.base.timeline.T3_READ)
+        .Some(spans)
+    } catch { witness.pack.PackError { .. } => .None }
+}
+
+priv fn first_part_of_t3(p: Plan) -> Option<u64> needs { witness.os.Io } {
+    try {
+        let t3 = witness.pack.open(p.t3[0])?
+        defer t3.close()
+        .Some(match first_unneeded_tensor(p.last_word) {
+            .Some(tensor) => t3.tensors[t3.find(tensor)?].offset,
+            .None => witness.device.expect.cut(t3, p.kind())?,
+        })
+    } catch { witness.pack.PackError { .. } => .None }
+}

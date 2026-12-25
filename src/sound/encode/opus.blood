@@ -1,0 +1,502 @@
+namespace witness.sound.encode.opus
+
+const FRAME: u64 = 960
+const OVERLAP: u64 = 120
+const SHORT_BLOCKS: u64 = 8
+const BANDS_UP_TO_12_KHZ: u64 = 19
+const ALL_BANDS: u64 = 21
+const PACKET_BYTES: u64 = 160
+const SILENT_PACKET_BYTES: u64 = 3
+const LOG_OF_SHORT_BLOCKS: u64 = 3
+const ALLOCATION_TRIM: u64 = 7
+const PACKETS_PER_PAGE: u64 = 10
+const FIRST_SOUND_PAGE: u64 = 2
+const USUAL_SPREAD: u64 = 2
+const SILENT_LOUDNESS: f32 = -28.0
+const DOUBLED_PRE_EMPHASIS: f32 = -1.7000122
+const CELT_12_KHZ_20_MS_MONO: u8 = 0xd8
+
+const OGG_SERIAL: u32 = 0x43424c44
+
+pub struct Opus {
+    codec: witness.sound.opus.celt.Celt,
+    long_twiddles: Vec<(f32, f32)>,
+    short_twiddles: Vec<(f32, f32)>,
+    emphasized_48_khz: Vec<f32>,
+    is_first: bool,
+    plain_24_khz: Vec<f32>,
+    last_loudness_of_highs: [f64; 5],
+    packets: Vec<Vec<u8>>,
+    page: u64,
+    frames: u64,
+    samples: u64,
+    pub final_range: u32,
+}
+
+fn twiddles(n: u64) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for k in 0..n / 2 {
+        let a = std.f64.PI * (8 * k + 1).to_f64() / (8 * n).to_f64()
+        out.push((std.f64.cos(a).to_f32(), std.f64.sin(a).to_f32()))
+    }
+    out
+}
+
+pub fn Opus.new() -> Opus {
+    Opus {
+        codec: witness.sound.opus.celt.Celt.new(1, 48000),
+        long_twiddles: twiddles(FRAME),
+        short_twiddles: twiddles(FRAME / 8),
+        emphasized_48_khz: Vec.filled(OVERLAP, 0.0),
+        is_first: true,
+        plain_24_khz: Vec.filled(OVERLAP / 2, 0.0),
+        last_loudness_of_highs: [0.0; 5],
+        packets: [],
+        page: FIRST_SOUND_PAGE,
+        frames: 0,
+        samples: 0,
+        final_range: 0,
+    }
+}
+
+pub fn head(mut out: std.bytes.Bytes) {
+    let version = 1u8
+    let channels = 1u8
+    let output_gain = 0u16
+    let mono_or_stereo = 0u8
+    let b = std.bytes.Bytes.new()
+    b.push_str("OpusHead")
+    b.push_byte(version)
+    b.push_byte(channels)
+    b.push_u16_le(OVERLAP.to_u16())
+    b.push_u32_le(witness.sound.wav.RATE)
+    b.push_u16_le(output_gain)
+    b.push_byte(mono_or_stereo)
+    witness.sound.ogg.write_page(
+        mut out, [std.bytes.Bytes.into_vec(move b)], 0, .First, OGG_SERIAL, 0
+    )
+    let t = std.bytes.Bytes.new()
+    let vendor = "Witness"
+    let comments = 0u32
+    t.push_str("OpusTags")
+    t.push_u32_le(vendor.len().to_u32())
+    t.push_str(vendor)
+    t.push_u32_le(comments)
+    witness.sound.ogg.write_page(
+        mut out, [std.bytes.Bytes.into_vec(move t)], 0, .Middle, OGG_SERIAL, 1
+    )
+}
+
+pub fn Opus.push(mut e: Opus, pcm: [u8], mut out: std.bytes.Bytes) {
+    for i in 0..pcm.len() / 2 {
+        e.samples += 1
+        e.take(witness.sound.encode.sample_at(pcm, i).to_f32())
+        let has_first_packet = e.page == FIRST_SOUND_PAGE && !e.packets.is_empty()
+        if e.packets.len() == PACKETS_PER_PAGE || has_first_packet {
+            witness.sound.ogg.write_page(
+                mut out, e.packets, FRAME * e.frames, .Middle, OGG_SERIAL, e.page
+            )
+            e.page += 1
+            e.packets = []
+        }
+    }
+}
+
+pub fn Opus.finish(mut e: Opus, mut out: std.bytes.Bytes) {
+    let end = 2 * e.samples + OVERLAP
+    while FRAME * e.frames < end { e.take(0.0) }
+    witness.sound.ogg.write_page(mut out, e.packets, end, .Last, OGG_SERIAL, e.page)
+}
+
+fn Opus.take(mut e: Opus, v: f32) {
+    e.plain_24_khz.push(v)
+    e.emphasized_48_khz.push(2.0 * v)
+    e.emphasized_48_khz.push(DOUBLED_PRE_EMPHASIS * v)
+    if e.emphasized_48_khz.len() < FRAME + OVERLAP { return }
+    let p = e.frame()
+    e.packets.push(move p)
+    e.frames += 1
+    e.emphasized_48_khz = e.emphasized_48_khz[FRAME..FRAME + OVERLAP].to_vec()
+    e.plain_24_khz = e.plain_24_khz[FRAME / 2..(FRAME + OVERLAP) / 2].to_vec()
+}
+
+fn Opus.frame(mut e: Opus) -> Vec<u8> {
+    let is_silent = is_all_zero(e.plain_24_khz.view_of())
+    let is_short = e.has_attack()
+    let bytes = if is_silent { SILENT_PACKET_BYTES } else { PACKET_BYTES }
+    let w = witness.sound.encode.range_encoder.RangeEncoder.new(bytes - 1)
+    w.encode_bit(is_silent, 15)
+    if is_silent {
+        for i in 0..2 * ALL_BANDS { e.codec.loudness[i] = SILENT_LOUDNESS }
+    } else {
+        e.write(mut w, is_short)
+    }
+    e.is_first = false
+    e.final_range = w.range
+    let out: Vec<u8> = [CELT_12_KHZ_20_MS_MONO]
+    for v in w.finish() { out.push(v) }
+    out
+}
+
+fn is_all_zero(x: [f32]) -> bool {
+    for v in x {
+        if v != 0.0 { return false }
+    }
+    true
+}
+
+fn Opus.has_attack(mut e: Opus) -> bool {
+    let loud: Vec<f64> = []
+    for v in e.last_loudness_of_highs { loud.push(v) }
+    for b in 0..9 {
+        let sum = 0.0f64
+        for i in std.num.max(1u64, 60 * b)..60 * (b + 1) {
+            let d = (e.plain_24_khz[i] - e.plain_24_khz[i - 1]).to_f64()
+            sum += d * d
+        }
+        loud.push(sum)
+    }
+    let quiet_limit = 60.0 * 900.0
+    let is_sudden = false
+    for b in 6..14 {
+        let most = 0.0f64
+        for k in b - 5..b { most = std.f64.max(most, loud[k]) }
+        if loud[b] > 10.0 * most && loud[b] > quiet_limit { is_sudden = true }
+    }
+    for i in 0..5 { e.last_loudness_of_highs[i] = loud[8 + i] }
+    is_sudden
+}
+
+fn Opus.mdct(mut e: Opus, at: u64, n: u64, mut lines: Vec<f32>, from: u64, step: u64) {
+    let half = n / 2
+    let flat = (n - OVERLAP) / 2
+    let x = Vec.filled(2 * n, 0.0f32)
+    for i in 0..n + OVERLAP {
+        let g = if i < OVERLAP {
+            e.codec.window[i]
+        } else if i >= n {
+            e.codec.window[n + OVERLAP - 1 - i]
+        } else {
+            1.0
+        }
+        x[flat + i] = g * e.emphasized_48_khz[at + i]
+    }
+    let y = Vec.filled(n, 0.0f32)
+    for i in 0..half {
+        y[i] = -x[3 * half - 1 - i] - x[3 * half + i]
+        y[half + i] = x[i] - x[n - 1 - i]
+    }
+    let halvings = (FRAME / n).trailing_zeros()
+    let twiddles = if n == FRAME { e.long_twiddles.view_of() } else { e.short_twiddles.view_of() }
+    let z = Vec.filled(n, 0.0f32)
+    for k in 0..half {
+        let (c, s) = twiddles[k]
+        let p = 2 * e.codec.transform.places[halvings][k]
+        z[p] = y[2 * k] * c + y[n - 1 - 2 * k] * s
+        z[p + 1] = y[n - 1 - 2 * k] * c - y[2 * k] * s
+    }
+    e.codec.transform.fourier(mut z[0..n], halvings)
+    let scale = 2.0 / n.to_f32()
+    for k in 0..half {
+        let (c, s) = twiddles[k]
+        lines[from + step * 2 * k] = scale * (z[2 * k] * c + z[2 * k + 1] * s)
+        lines[from + step * (n - 1 - 2 * k)] = scale * (z[2 * k] * s - z[2 * k + 1] * c)
+    }
+}
+
+fn Opus.write(mut e: Opus, mut w: witness.sound.encode.range_encoder.RangeEncoder, is_short: bool) {
+    let packet_bits = (PACKET_BYTES - 1).to_i64() * 8
+    let has_pitch_filter = false
+    let lines = e.lines_of_frame(is_short)
+    w.encode_bit(has_pitch_filter, 1)
+    w.encode_bit(is_short, 3)
+    w.encode_bit(e.is_first, 3)
+    let missing = e.write_coarse_loudness(mut w, lines.view_of())
+    write_block_switches(mut w, is_short)
+    e.codec.shapes.spread = USUAL_SPREAD
+    w.encode_from(USUAL_SPREAD, [25u8, 23, 2, 0][0..], 5)
+    let has_boost = false
+    for _ in 0..BANDS_UP_TO_12_KHZ { w.encode_bit(has_boost, 6) }
+    w.encode_from(ALLOCATION_TRIM, [126u8, 124, 119, 109, 87, 41, 19, 9, 4, 2, 0][0..], 7)
+    let free_eighths = packet_bits * 8 - w.tell_eighths() - 1
+    let reserved_eighths = if is_short && free_eighths >= 40 { 8 } else { 0 }
+    let allocation = witness.sound.opus.bands.Allocation.new(
+        0,
+        BANDS_UP_TO_12_KHZ,
+        [0; 21],
+        witness.sound.opus.bands.band_caps(LOG_OF_SHORT_BLOCKS, 1),
+        ALLOCATION_TRIM.to_i64(),
+        free_eighths - reserved_eighths,
+        1,
+        LOG_OF_SHORT_BLOCKS,
+    )
+    if allocation.top_band_may_stay() { w.encode_bit(true, 1) }
+    let bits = allocation.finish()
+    e.write_fine_loudness(mut w, bits, mut missing)
+    e.write_shapes(mut w, bits, is_short, packet_bits * 8 - reserved_eighths)
+    let fills_collapsed_blocks = 1u32
+    if reserved_eighths > 0 { w.put_plain(fills_collapsed_blocks, 1) }
+    e.write_last_loudness_bits(mut w, bits, missing, packet_bits)
+    for i in 0..ALL_BANDS {
+        if i >= BANDS_UP_TO_12_KHZ { e.codec.loudness[i] = 0.0 }
+        e.codec.loudness[ALL_BANDS + i] = e.codec.loudness[i]
+    }
+}
+
+fn Opus.lines_of_frame(mut e: Opus, is_short: bool) -> Vec<f32> {
+    let lines = Vec.filled(FRAME, 0.0)
+    if is_short {
+        let n = FRAME / SHORT_BLOCKS
+        for b in 0..SHORT_BLOCKS { e.mdct(n * b, n, mut lines, b, SHORT_BLOCKS) }
+    } else {
+        e.mdct(0, FRAME, mut lines, 0, 1)
+    }
+    lines
+}
+
+fn Opus.write_coarse_loudness(
+    mut e: Opus,
+    mut w: witness.sound.encode.range_encoder.RangeEncoder,
+    lines: [f32],
+) -> [f32; 21] {
+    let missing: [f32; 21] = [0.0; 21]
+    let from_last_frame = if e.is_first { 0.0 } else { 0.5 }
+    let decay = if e.is_first { 0.149993896484375 } else { 0.20001220703125 }
+    let from_lower_bands = 0.0f32
+    for i in 0..BANDS_UP_TO_12_KHZ {
+        let from = witness.sound.opus.bands.band_start(i, LOG_OF_SHORT_BLOCKS)
+        let to = witness.sound.opus.bands.band_start(i + 1, LOG_OF_SHORT_BLOCKS)
+        let power = 1e-27f32
+        for k in from..to { power += lines[k] * lines[k] }
+        let amplitude = std.f32.sqrt(power)
+        for k in from..to { e.codec.shapes.x[k] = lines[k] / amplitude }
+        let loud = std.f32.max(
+            SILENT_LOUDNESS,
+            std.f64.log2(amplitude.to_f64()).to_f32()
+                - witness.sound.opus.tables.MEAN_LOUDNESS[i].to_f32() / 16.0,
+        )
+        let expected = from_last_frame * std.f32.max(-9.0, e.codec.loudness[i]) + from_lower_bands
+        let row = 84 * LOG_OF_SHORT_BLOCKS + (if e.is_first { 42 } else { 0 }) + 2 * i
+        let q = w.encode_laplace(
+            (loud - expected + 0.5).floor().to_i64(),
+            witness.sound.opus.tables.LOUDNESS_MODEL[row].to_u32() << 7,
+            witness.sound.opus.tables.LOUDNESS_MODEL[row + 1].to_u32() << 6,
+        ).to_f32()
+        e.codec.loudness[i] = expected + q
+        missing[i] = loud - expected - q
+        from_lower_bands = from_lower_bands + q - decay * q
+    }
+    missing
+}
+
+fn write_block_switches(mut w: witness.sound.encode.range_encoder.RangeEncoder, is_short: bool) {
+    w.encode_bit(is_short, if is_short { 2 } else { 4 })
+    for _ in 1..BANDS_UP_TO_12_KHZ {
+        w.encode_bit(false, if is_short { 4 } else { 5 })
+    }
+    if is_short { w.encode_bit(false, 1) }
+}
+
+fn Opus.write_fine_loudness(
+    mut e: Opus,
+    mut w: witness.sound.encode.range_encoder.RangeEncoder,
+    bits: witness.sound.opus.bands.BandBits,
+    mut missing: [f32; 21],
+) {
+    for i in 0..BANDS_UP_TO_12_KHZ {
+        if bits.fine[i] <= 0 { continue }
+        let steps = 1i64 << bits.fine[i]
+        let nearest = ((missing[i] + 0.5) * steps.to_f32()).floor().to_i64()
+        let q = std.num.max(0, std.num.min(steps - 1, nearest))
+        w.put_plain(q.to_u32(), bits.fine[i].to_u32())
+        let more = (q.to_f32() + 0.5) / steps.to_f32() - 0.5
+        e.codec.loudness[i] += more
+        missing[i] -= more
+    }
+}
+
+fn Opus.write_shapes(
+    mut e: Opus,
+    mut w: witness.sound.encode.range_encoder.RangeEncoder,
+    bits: witness.sound.opus.bands.BandBits,
+    is_short: bool,
+    total: i64,
+) {
+    let blocks = if is_short { SHORT_BLOCKS } else { 1 }
+    let balance = bits.balance
+    for i in 0..BANDS_UP_TO_12_KHZ {
+        let from = witness.sound.opus.bands.band_start(i, LOG_OF_SHORT_BLOCKS)
+        let n = witness.sound.opus.bands.band_start(i + 1, LOG_OF_SHORT_BLOCKS) - from
+        let used = w.tell_eighths()
+        if i > 0 { balance -= used }
+        e.codec.shapes.band = i
+        e.codec.shapes.bits_left = total - used - 1
+        if i < bits.coded_bands {
+            let budget = bits.budget(i, balance, e.codec.shapes.bits_left)
+            if is_short {
+                e.codec.shapes.sort_by_block(from, n / SHORT_BLOCKS, SHORT_BLOCKS, .Natural)
+            }
+            write_shape(
+                mut e.codec.shapes, mut w, from, n, budget, blocks, LOG_OF_SHORT_BLOCKS.to_i64()
+            )
+        }
+        balance += bits.shape[i] + used
+    }
+}
+
+fn Opus.write_last_loudness_bits(
+    mut e: Opus,
+    mut w: witness.sound.encode.range_encoder.RangeEncoder,
+    bits: witness.sound.opus.bands.BandBits,
+    missing: [f32; 21],
+    packet_bits: i64,
+) {
+    let left = packet_bits - w.tell()
+    for comes_later in [false, true] {
+        for i in 0..BANDS_UP_TO_12_KHZ {
+            if left < 1 || bits.fine[i] >= 8 || bits.has_late_fine_bit[i] != comes_later {
+                continue
+            }
+            let is_lower = missing[i] < 0.0
+            w.put_plain(if is_lower { 0 } else { 1 }, 1)
+            let half_step = if is_lower { -0.5 } else { 0.5 }
+            e.codec.loudness[i] += half_step / (2i64 << bits.fine[i]).to_f32()
+            left -= 1
+        }
+    }
+}
+
+fn angle_between(first: [f32], second: [f32], steps: i64) -> i64 {
+    let one = std.f64.sqrt(witness.sound.opus.bands.energy(first).to_f64())
+    let two = std.f64.sqrt(witness.sound.opus.bands.energy(second).to_f64())
+    let quarter_turns = std.f64.atan2(two, one) / (std.f64.PI / 2.0)
+    (quarter_turns * steps.to_f64() + 0.5).floor().to_i64()
+}
+
+fn encode_likeliest_in_the_middle(
+    mut w: witness.sound.encode.range_encoder.RangeEncoder,
+    v: i64,
+    most: i64,
+) {
+    let middle = most / 2
+    let total = (middle + 1) * (middle + 1)
+    let size = if v <= middle { v + 1 } else { most + 1 - v }
+    let low = if v <= middle { v * (v + 1) / 2 } else { total - size * (size + 1) / 2 }
+    w.encode(low.to_u32(), (low + size).to_u32(), total.to_u32())
+}
+
+fn write_shape(
+    mut s: witness.sound.opus.bands.Shapes,
+    mut w: witness.sound.encode.range_encoder.RangeEncoder,
+    at: u64,
+    n: u64,
+    budget: i64,
+    blocks: u64,
+    log_blocks: i64,
+) {
+    let list = witness.sound.opus.tables.PULSE_COST_STARTS[
+        ((log_blocks + 1) * 21).to_u64() + s.band
+    ].to_u64()
+    let most = witness.sound.opus.tables.PULSE_COSTS[list].to_u64()
+    if log_blocks != -1
+        && budget > witness.sound.opus.tables.PULSE_COSTS[list + most].to_i64() + 12
+        && n > 2
+    {
+        let half = n / 2
+        let parts = (blocks + 1) / 2
+        let steps = s.angle_steps(half, budget, log_blocks - 1, false)
+        let start = w.tell_eighths()
+        let angle = 0i64
+        if steps != 1 {
+            angle = angle_between(s.x[at..at + half], s.x[at + half..at + n], steps)
+            if blocks > 1 {
+                w.encode_uniform(angle.to_u32(), (steps + 1).to_u32())
+            } else {
+                encode_likeliest_in_the_middle(mut w, angle, steps)
+            }
+            angle = angle * 16384 / steps
+        }
+        let y = witness.sound.opus.bands.split_at_angle(
+            half, angle, false, w.tell_eighths() - start, budget, parts, 0
+        )
+        let a = y.bits_of_first_half(half, blocks, log_blocks)
+        let b = y.bits - a
+        s.bits_left -= y.cost
+        let left = s.bits_left
+        if a >= b {
+            write_shape(mut s, mut w, at, half, a, parts, log_blocks - 1)
+            b += y.spare_after_first(a, left - s.bits_left)
+            write_shape(mut s, mut w, at + half, half, b, parts, log_blocks - 1)
+        } else {
+            write_shape(mut s, mut w, at + half, half, b, parts, log_blocks - 1)
+            a += y.spare_after_second(b, left - s.bits_left)
+            write_shape(mut s, mut w, at, half, a, parts, log_blocks - 1)
+        }
+        return
+    }
+    let count = s.pay_for_pulses(list, budget)
+    if count == 0 { return }
+    s.spread_pulses(at, n, blocks, count)
+    place_pulses(mut s, at, n, count)
+    w.encode_uniform(index_of_pulses(s, n), s.codewords(n, count))
+}
+
+fn place_pulses(mut s: witness.sound.opus.bands.Shapes, at: u64, n: u64, count: u64) {
+    let sum = 0.0f32
+    for i in 0..n {
+        s.pulses[i] = 0
+        sum += s.x[at + i].abs()
+    }
+    let left = count
+    let product = 0.0f32
+    let power = 0.0f32
+    if !(sum > 1e-15) {
+        s.pulses[0] = count.to_i32()
+        return
+    }
+    if count > n / 2 {
+        let each = (count.to_f32() + 0.8) / sum
+        for i in 0..n {
+            let v = s.x[at + i].abs()
+            let k = std.num.min(left, (each * v).floor().to_u64())
+            s.pulses[i] = k.to_i32()
+            product += v * k.to_f32()
+            power += k.to_f32() * k.to_f32()
+            left = left - k
+        }
+    }
+    for _ in 0..left {
+        let best = 0u64
+        let best_numerator = -1.0f32
+        let best_denominator = 1.0f32
+        for i in 0..n {
+            let a = product + s.x[at + i].abs()
+            let b = power + 1.0 + 2.0 * s.pulses[i].to_f32()
+            if a * a * best_denominator > best_numerator * b {
+                best_numerator = a * a
+                best_denominator = b
+                best = i
+            }
+        }
+        product += s.x[at + best].abs()
+        power = best_denominator
+        s.pulses[best] = s.pulses[best] + 1
+    }
+    for i in 0..n {
+        if s.x[at + i] < 0.0 { s.pulses[i] = -s.pulses[i] }
+    }
+}
+
+@overflow(wrap)
+fn index_of_pulses(s: witness.sound.opus.bands.Shapes, n: u64) -> u32 {
+    let j = n - 1
+    let v = if s.pulses[j] < 0 { 1 } else { 0 }
+    let k = s.pulses[j].abs().to_u64()
+    while j > 0 {
+        j = j - 1
+        v += s.nonnegative_codewords(n - j, k)
+        k += s.pulses[j].abs().to_u64()
+        if s.pulses[j] < 0 { v += s.nonnegative_codewords(n - j, k + 1) }
+    }
+    v
+}

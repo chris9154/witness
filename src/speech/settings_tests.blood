@@ -1,0 +1,11 @@
+namespace witness.speech.settings
+
+test "the defaults as the kernel gets them" {
+    let k = (Settings {}).knobs()
+    assert k.cfg == 0.5
+        && k.penalty == 1.2
+        && k.per_penalty == 1.0 / 1.2
+        && k.per_temperature == 1.0 / 0.8
+        && k.min_p == 0.05
+        && k.tail == 0.0
+}

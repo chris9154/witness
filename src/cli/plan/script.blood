@@ -1,0 +1,89 @@
+namespace witness.cli
+
+pub const IN_PARTS: str = "it is spoken in "
+
+priv const SHORT_TEXT_BYTES: u64 = 130
+priv const SMALL_MODEL_LETTERS: u64 = 500
+priv const SMALL_MODEL_MOST_LETTERS: u64 = 1000
+priv const LARGE_MODEL_TOKENS: u64 = 300
+
+pub struct Reading {
+    pub script: witness.speech.text.sentences.Script,
+    pub must_end: bool = false,
+}
+
+priv fn reading_of(r: Request) -> Reading
+    needs { witness.os.Io, std.os.Libc, std.sys.Fs, Report }
+    fails { Stop, witness.pack.PackError }
+{
+    let original = r.mode.promises_original()
+    if r.in_one_piece {
+        let (long, most) = length_and_limit(r)?
+        if long <= most { return Reading { script: witness.speech.text.sentences.whole(r.text) } }
+        if original {
+            fail Stop {
+                msg: "This text is too long for one piece: ${long} text tokens, and the most is ${most}, about 40 seconds of speech, after which the original stops in the middle of a word. Cut it into sentences, or leave that to the program: it does so unless it is told to be exact",
+            }
+        }
+        Report.tell(witness.base.Event {
+            event: "parts",
+            message: "In one piece this text could take longer than the 40 seconds that the model has for one, so it is spoken sentence by sentence",
+        })
+    }
+    let script = witness.speech.text.sentences.script(r.text, r.language)
+    if r.in_one_piece || !original || r.text.trim().is_empty() || r.always_in_parts {
+        return Reading { script: move script }
+    }
+    let has_parts = script.lines.len() > 1
+    if has_parts && !may_end_in_one_piece(r)? {
+        say_in_parts(r, script, "This text is longer than one piece can be")
+        return Reading { script: move script }
+    }
+    Reading { script: witness.speech.text.sentences.whole(r.text), must_end: has_parts }
+}
+
+priv fn reading_in_parts(r: Request) -> Reading needs { Report } {
+    let script = witness.speech.text.sentences.script(r.text, r.language)
+    say_in_parts(r, script, "Chatterbox stops after 40 seconds")
+    Reading { script: move script }
+}
+
+priv fn say_in_parts(r: Request, script: witness.speech.text.sentences.Script, why: str) -> ()
+    needs { Report }
+{
+    let how = if r.promises_original_bytes() {
+        "exactly as Chatterbox would"
+    } else {
+        "in one piece"
+    }
+    Report.tell(witness.base.Event {
+        event: "parts",
+        message: "${why}, so ${IN_PARTS}${script.lines.len()} parts, each ${how}",
+    })
+}
+
+priv fn may_end_in_one_piece(r: Request) -> bool
+    needs { witness.os.Io, std.os.Libc, std.sys.Fs }
+    fails { witness.pack.PackError }
+{
+    if r.is_small() {
+        return witness.speech.lang.unicode.points(r.text).len() <= SMALL_MODEL_MOST_LETTERS
+    }
+    length_and_limit(r)?.0 <= witness.speech.t3.max_text(4)
+}
+
+priv fn length_and_limit(r: Request) -> (u64, u64)
+    needs { witness.os.Io, std.os.Libc, std.sys.Fs }
+    fails { witness.pack.PackError }
+{
+    let original = r.mode.promises_original()
+    if r.text.len() < SHORT_TEXT_BYTES || r.is_small() && original { return (0, 0) }
+    if r.is_small() {
+        return (witness.speech.lang.unicode.points(r.text).len(), SMALL_MODEL_LETTERS)
+    }
+    let .Some(path) = r.models.t3_of(r.model) else { return (0, 0) }
+    let t3 = witness.pack.open(path)?
+    defer t3.close()
+    let ids = witness.device.expect.tokens(t3, [r.text.clone()], r.language, r.models.folder)?
+    (ids[0].len(), if original { witness.speech.t3.max_text(4) } else { LARGE_MODEL_TOKENS })
+}

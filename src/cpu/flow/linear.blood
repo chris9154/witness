@@ -1,0 +1,394 @@
+namespace witness.cpu.flow
+
+fn linear(
+    j: witness.cpu.kernels.Job,
+    a: witness.cpu.raw.Words,
+    unit: u64,
+    room: u64,
+    k: u64,
+    pitch: u64,
+    act: u64,
+    r: u64,
+    rows: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let output = a.ptr(0)
+    let input = a.ptr(2)
+    let weights = a.ptr(4)
+    let biases = a.ptr(6)
+    let tile = unit % j.y
+    let from = unit / j.y * PANELS_IN_A_UNIT
+    let panels = std.num.min(j.x - from, PANELS_IN_A_UNIT)
+    let column = from * 16
+    witness.cpu.product.product(
+        room,
+        input + tile * k * 128,
+        weights + column * k * 4,
+        16,
+        16 * k,
+        panels,
+        witness.cpu.product.order(k, column, 12),
+    )
+    let n = panels * 512
+    let bias = if biases == 0 { none() } else { span(biases + column * 4, panels * 16) }
+    let res = if r == 0 { none() } else { span(r + (tile * j.x * 16 + column) * 128, n) }
+    if rows == 0 {
+        activate(output + (tile * pitch + column) * 128, room, n, bias, res, act)
+    } else {
+        assert act != GELU
+        activate(room + FAR_LIST_AT, room, n, bias, res, act)
+        for row in tile * 32..std.num.min(tile * 32 + 32, rows) {
+            write(output + (row * pitch + column) * 4, panels * 16)
+                .read(room + FAR_LIST_AT, n)
+                .run(witness.cpu.raw.Raw.entry(lane_body, b"\0", NOTHING), [row % 32])
+        }
+    }
+}
+
+fn activate(
+    y: u64,
+    sums: u64,
+    n: u64,
+    bias: witness.cpu.raw.Span,
+    r: witness.cpu.raw.Span,
+    act: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    if act == GELU {
+        if witness.cpu.native.is_arm() {
+            witness.cpu.native.gelu(y, sums, n, bias.at)
+        } else {
+            gelu(y, sums, n, bias)
+        }
+        return
+    }
+    write(y, n)
+        .read(sums, n)
+        .read_span(bias)
+        .read_span(r)
+        .run(witness.cpu.raw.Raw.entry(finish_body, b"\0", NOTHING), [act])
+}
+
+priv const FAR_LIST_AT: u64 = 65536
+
+fn gelu(y: u64, sums: u64, n: u64, bias: witness.cpu.raw.Span) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let e = sums + FAR_LIST_AT
+    let all = n + n / 8 + 1
+    write(e, all)
+        .read(sums, n)
+        .read_span(bias)
+        .run(witness.cpu.raw.Raw.entry(far_body, b"\0", NOTHING), [])
+    let count: [u32; 1] = [0]
+    let _ = witness.cpu.raw.Raw.words(mut count, e + (all - 1) * 4, std.ffi.CSize.from_u64(4))
+    witness.cpu.native.exps(e, (count[0].to_u64() + 3) / 4 * 32)
+    write(y, n)
+        .read(sums, n)
+        .read_span(bias)
+        .read(e, all)
+        .run(witness.cpu.raw.Raw.entry(gelu_body, b"\0", NOTHING), [])
+}
+
+@inline(always)
+fn plus(s: [f32], bias: [f32], i: u64) -> simd<f32, 8> {
+    if bias.len() > 0 { at(s, i) + c(bias[i / 32]) } else { at(s, i) }
+}
+
+@inline(always)
+fn bias_of(bias: [f32], row: u64) -> simd<f32, 8> {
+    c(if bias.len() > 0 { bias[row] } else { -0.0 })
+}
+
+@overflow(wrap)
+fn far_body(mut e: [f32], s: [f32], bias: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let n = s.len()
+    let count = 0u64
+    for r in 0..n / 32 {
+        let b = bias_of(bias, r)
+        let row = s[r * 32..r * 32 + 32]
+        for l in 0..4 {
+            e[n + count] = std.f32.from_bits((r * 4 + l).to_u32())
+            count = count
+                + if (
+                    witness.cpu.math.magnitude((at(row, l * 8) + b) * c(0.70710677)) < c(1.0)
+                ).all() {
+                    0
+                } else {
+                    1
+                }
+        }
+    }
+    for j in 0..count {
+        let a = witness.cpu.math.magnitude(
+            plus(s, bias, e[n + j].to_bits().to_u64() * 8) * c(0.70710677)
+        )
+        witness.cpu.math.erf_far_exponent(a).store_slice(mut e, j * 8)
+    }
+    for i in count * 8..std.num.min((count + 3) / 4 * 32, n) { e[i] = 0.0 }
+    e[e.len() - 1] = std.f32.from_bits(count.to_u32())
+}
+
+@overflow(wrap)
+fn gelu_body(mut out: [f32], s: [f32], bias: [f32], e: [f32], d: [f32], p: [u64]) -> () {
+    let n = s.len()
+    for r in 0..n / 32 {
+        near_row(mut out[r * 32..r * 32 + 32], s[r * 32..r * 32 + 32], bias_of(bias, r))
+    }
+    for j in 0..e[e.len() - 1].to_bits().to_u64() {
+        let i = e[n + j].to_bits().to_u64() * 8
+        let x = plus(s, bias, i)
+        let z = x * c(0.70710677)
+        let far = x * c(0.5) * (witness.cpu.math.with_sign_of(c(1.0) - at(e, j * 8), z) + c(1.0))
+        witness.cpu.math.pick(witness.cpu.math.magnitude(z) < c(1.0), at(out, i), far).store_slice(
+            mut out, i
+        )
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn near_row(mut out: [f32], s: [f32], b: simd<f32, 8>) -> ()
+    requires out.len() == 32 && s.len() == 32
+{
+    for l in [0u64, 8, 16, 24] {
+        let x = at(s, l) + b
+        let z = x * c(0.70710677)
+        let erf = witness.cpu.math.erf_near(z)
+        (x * c(0.5) * (erf + c(1.0))).store_slice(mut out, l)
+    }
+}
+
+fn mish(y: u64, n: u64, add: witness.cpu.raw.Span, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let l = room + FAR_LIST_AT
+    let e = l + n * 4
+    witness.cpu.raw.copy(room, y, n)
+    witness.cpu.native.exps(room, n)
+    write(l, 2 * n).read(room, n).run(witness.cpu.raw.Raw.entry(logs_body, b"\0", NOTHING), [])
+    witness.cpu.native.exps(e, n)
+    write(y, n)
+        .read(l, n)
+        .read(e, n)
+        .read_span(add)
+        .run(witness.cpu.raw.Raw.entry(mish_body, b"\0", NOTHING), [])
+}
+
+@overflow(wrap)
+fn logs_body(mut out: [f32], x: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let n = x.len()
+    for i in 0..n / 32 {
+        witness.cpu.math.log1ps(mut out[i * 32..i * 32 + 32], x[i * 32..i * 32 + 32])
+        let l: [f32; 32] = [0.0; 32]
+        for j in [0u64, 8, 16, 24] { (at(out, i * 32 + j) * c(2.0)).store_slice(mut l, j) }
+        for j in [0u64, 8, 16, 24] { at(l, j).store_slice(mut out, n + i * 32 + j) }
+    }
+}
+
+@overflow(wrap)
+fn mish_body(mut y: [f32], l: [f32], e: [f32], add: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..y.len() / 32 {
+        let (from, to) = (i * 32, i * 32 + 32)
+        witness.cpu.math.mish_row(
+            mut y[from..to],
+            l[from..to],
+            e[from..to],
+            c(if add.len() > 0 { add[i] } else { 0.0 }),
+            add.len() > 0,
+        )
+    }
+}
+
+@inline(always)
+fn plain_row(mut out: [f32], s: [f32], b: simd<f32, 8>, by: simd<f32, 8>) -> ()
+    requires out.len() == 32 && s.len() == 32
+{
+    for l in [0u64, 8, 16, 24] { ((at(s, l) + b) * by).store_slice(mut out, l) }
+}
+
+@inline(always)
+fn leaky_row(mut out: [f32], s: [f32], b: simd<f32, 8>) -> ()
+    requires out.len() == 32 && s.len() == 32
+{
+    for l in [0u64, 8, 16, 24] {
+        let v = at(s, l) + b
+        witness.cpu.math.pick(v > c(0.0), v, v * c(0.01)).store_slice(mut out, l)
+    }
+}
+
+@inline(always)
+fn gelu_row(mut out: [f32], s: [f32], b: simd<f32, 8>) -> ()
+    requires out.len() == 32 && s.len() == 32
+{
+    for l in [0u64, 8, 16, 24] {
+        witness.cpu.math.approximate.gelu(at(s, l) + b).store_slice(mut out, l)
+    }
+}
+
+@inline(always)
+fn mish_quick_row(mut out: [f32], s: [f32], b: simd<f32, 8>) -> ()
+    requires out.len() == 32 && s.len() == 32
+{
+    for l in [0u64, 8, 16, 24] {
+        witness.cpu.math.approximate.mish(at(s, l) + b).store_slice(mut out, l)
+    }
+}
+
+@inline(always)
+fn silu_row(mut out: [f32], s: [f32], b: simd<f32, 8>) -> ()
+    requires out.len() == 32 && s.len() == 32
+{
+    for l in [0u64, 8, 16, 24] {
+        witness.cpu.math.approximate.silu(at(s, l) + b).store_slice(mut out, l)
+    }
+}
+
+@inline(always)
+fn sum_row(mut out: [f32], s: [f32], b: simd<f32, 8>, r: [f32]) -> ()
+    requires out.len() == 32 && s.len() == 32 && r.len() == 32
+{
+    for l in [0u64, 8, 16, 24] { ((at(s, l) + b) + at(r, l)).store_slice(mut out, l) }
+}
+
+@overflow(wrap)
+fn finish_body(mut out: [f32], s: [f32], bias: [f32], r: [f32], d: [f32], p: [u64]) -> () {
+    let act = p[0]
+    let rows = out.len() / 32
+    match act {
+        PLAIN | MISH => {
+            for i in 0..rows {
+                let (from, to) = (i * 32, i * 32 + 32)
+                plain_row(mut out[from..to], s[from..to], bias_of(bias, i), c(1.0))
+            }
+            if act == MISH { witness.cpu.math.mishes(mut out) }
+        },
+        SCALE => {
+            for i in 0..rows {
+                let (from, to) = (i * 32, i * 32 + 32)
+                plain_row(mut out[from..to], s[from..to], bias_of(bias, i), c(0.35355339059327373))
+            }
+        },
+        SILU => witness.cpu.math.silus(mut out, s, bias),
+        k if k == GELU + APPROXIMATE => {
+            for i in 0..rows {
+                let (from, to) = (i * 32, i * 32 + 32)
+                gelu_row(mut out[from..to], s[from..to], bias_of(bias, i))
+            }
+        },
+        k if k == MISH + APPROXIMATE => {
+            for i in 0..rows {
+                let (from, to) = (i * 32, i * 32 + 32)
+                mish_quick_row(mut out[from..to], s[from..to], bias_of(bias, i))
+            }
+        },
+        k if k == SILU + APPROXIMATE => {
+            for i in 0..rows {
+                let (from, to) = (i * 32, i * 32 + 32)
+                silu_row(mut out[from..to], s[from..to], bias_of(bias, i))
+            }
+        },
+        LEAKY => {
+            for i in 0..rows {
+                let (from, to) = (i * 32, i * 32 + 32)
+                leaky_row(mut out[from..to], s[from..to], bias_of(bias, i))
+            }
+        },
+        _ => {
+            for i in 0..rows {
+                let (from, to) = (i * 32, i * 32 + 32)
+                sum_row(mut out[from..to], s[from..to], bias_of(bias, i), r[from..to])
+            }
+        },
+    }
+}
+
+fn lane_body(mut out: [f32], s: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let lane = p[0]
+    for i in 0..out.len() { out[i] = s[i * 32 + lane] }
+}
+
+fn qkv(
+    a: witness.cpu.raw.Words,
+    unit: u64,
+    room: u64,
+    j: witness.cpu.kernels.Job,
+    k: u64,
+    bias: u64,
+    tiles: u64,
+    first: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let queries = a.ptr(0)
+    let keys = a.ptr(2)
+    let values = a.ptr(4)
+    let input = a.ptr(6)
+    let weights = a.ptr(8)
+    let row = unit % j.y
+    let block = unit / j.y
+    let which = block / 4
+    let column = block % 4 * 128
+    witness.cpu.product.product(
+        room,
+        input + row * k * 128,
+        weights + block * 128 * k * 4,
+        16,
+        16 * k,
+        PANELS_IN_A_UNIT,
+        witness.cpu.product.order(k, column, 12),
+    )
+    for h in 0..2 {
+        let head = row / tiles * 8 + column / 64 + h
+        let place = (head * tiles + first + row % tiles) * 8192
+        let sums = room + h * 8192
+        let b = if bias == 0 { none() } else { span(bias + (block * 128 + h * 64) * 4, 64) }
+        if which < 2 {
+            activate(
+                (if which == 1 { keys } else { queries }) + place,
+                sums,
+                2048,
+                b,
+                none(),
+                if bias == 0 { SCALE } else { PLAIN },
+            )
+        } else {
+            write(values + place, 2048)
+                .read(sums, 2048)
+                .read_span(b)
+                .run(witness.cpu.raw.Raw.entry(turned_body, b"\0", NOTHING), [])
+        }
+    }
+}
+
+@overflow(wrap)
+fn turned_body(mut out: [f32], s: [f32], bias: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let zero = [0.0f32; 64]
+    for l in 0..8 {
+        four_frames(
+            mut out[l * 256..l * 256 + 256],
+            s[l * 4..l * 4 + 2020],
+            if bias.len() > 0 { bias[0..64] } else { zero[0..64] },
+            bias.len() > 0,
+        )
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn four_frames(mut out: [f32], s: [f32], b: [f32], biased: bool) -> ()
+    requires out.len() == 256 && s.len() == 2020 && b.len() == 64
+{
+    for i in 0..16 {
+        let v: [[f32; 4]; 4] = [[0.0; 4]; 4]
+        for k in 0..4 {
+            let a = std.simd.f32x4.load_slice(s, (i * 4 + k) * 32)
+            v[k] = (if biased { a + std.simd.f32x4.splat(b[i * 4 + k]) } else { a }).to_array()
+        }
+        for t in 0..4 {
+            std.simd.f32x4.from_array([v[0][t], v[1][t], v[2][t], v[3][t]]).store_slice(
+                mut out, t * 64 + i * 4
+            )
+        }
+    }
+}

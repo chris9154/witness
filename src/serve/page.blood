@@ -1,0 +1,2702 @@
+namespace witness.serve.page
+
+pub const TEXT: str = "<!doctype html>
+<html lang=\"en\">
+<head>
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<meta name=\"color-scheme\" content=\"light dark\">
+<title>Witness</title>
+<link rel=\"icon\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath fill='%23EE3349' d='M38 1.5C41 10 56 18 56 33.5 56 47 45 55 32 55S8 47 8 33.5C8 20 26 13 34 1.5c1.5-2 3.2-2 4 0z'/%3E%3Cpath fill='%232B1724' d='M23 24h2a3 3 0 0 1 3 3v2a3 3 0 0 1-3 3h-2a3 3 0 0 1-3-3v-2a3 3 0 0 1 3-3zM39 24h2a3 3 0 0 1 3 3v2a3 3 0 0 1-3 3h-2a3 3 0 0 1-3-3v-2a3 3 0 0 1 3-3zM24 38h16v1a7 7 0 0 1-7 7h-2a7 7 0 0 1-7-7z'/%3E%3Cpath fill='%23FFF4EA' d='M24 36h16v4H24z'/%3E%3Cpath stroke='%23F3B04B' stroke-width='5' stroke-linecap='round' d='M6 49 2.5 42M58 49 61.5 42'/%3E%3Cpath fill='%23F3B04B' d='M4 48h56v12a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4z'/%3E%3C/svg%3E\">
+<style>
+:root {
+  --background: #eceef2;
+  --paper: #fbfbfd;
+  --text: #211a26;
+  --muted-text: #5f5968;
+  --border: #cfd1da;
+  --field: #ffffff;
+  --made: #44638f;
+  --accent: #b3122e;
+  --on-accent: #ffffff;
+  --playing-background: #f6e4e7;
+  --waveform-made: #8fabd8;
+  --waveform-heard: #ff6377;
+  --player-background: var(--text);
+  --player-text: var(--background);
+  --player-focus: var(--background);
+  --reading-font:
+    Charter,
+    \"Bitstream Charter\",
+    \"Iowan Old Style\",
+    \"Noto Serif\",
+    \"Palatino Linotype\",
+    Palatino,
+    Georgia,
+    serif;
+  --interface-font:
+    Seravek,
+    \"Gill Sans Nova\",
+    Ubuntu,
+    Calibri,
+    \"Noto Sans\",
+    \"DejaVu Sans\",
+    system-ui,
+    sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #1b141e;
+    --paper: #241b28;
+    --text: #eee8f0;
+    --muted-text: #aa9fb0;
+    --border: #43374a;
+    --field: #2c2231;
+    --made: #8fabd8;
+    --accent: #ff6377;
+    --on-accent: #25070c;
+    --playing-background: #45202c;
+    --player-background: #0f0a11;
+    --player-text: var(--text);
+    --player-focus: var(--made);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  background: var(--background);
+}
+
+body {
+  margin: 0;
+  color: var(--text);
+  font: 1rem/1.45 var(--interface-font);
+  -webkit-text-size-adjust: 100%;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 3px solid var(--made);
+  outline-offset: 2px;
+}
+
+.top-bar {
+  display: flex;
+  align-items: baseline;
+  gap: 2rem;
+  max-width: 76rem;
+  margin: 0 auto;
+  padding: 1.4rem 1.5rem 1rem;
+}
+
+.top-bar h1 {
+  margin: 0;
+  font: 700 1.35rem/1.2 var(--reading-font);
+}
+
+.tabs {
+  display: flex;
+  gap: 1.25rem;
+}
+
+.tabs button {
+  background: none;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  padding: .3rem 0;
+  color: var(--muted-text);
+  cursor: pointer;
+}
+
+.tabs button[aria-selected=true] {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.tabs button:hover {
+  color: var(--text);
+}
+
+.layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 19rem;
+  grid-template-rows: auto 1fr;
+  gap: 0 2.5rem;
+  max-width: 76rem;
+  margin: 0 auto;
+  padding: 0 1.5rem 2rem;
+  align-items: start;
+}
+
+.paper {
+  background: var(--paper);
+  border-radius: 3px;
+}
+
+.paper textarea,
+.spoken-text {
+  display: block;
+  width: 100%;
+  min-height: 19rem;
+  margin: 0;
+  padding: 2rem 2.25rem;
+  font: 1.45rem/1.6 var(--reading-font);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  max-height: 70vh;
+  overflow-y: auto;
+}
+
+.paper textarea {
+  border: 0;
+  background: none;
+  resize: vertical;
+  border-radius: 3px;
+  field-sizing: content;
+}
+
+.spoken-text {
+  position: relative;
+}
+
+.paper textarea:focus-visible {
+  outline-offset: -3px;
+}
+
+.paper textarea::placeholder {
+  color: var(--muted-text);
+  opacity: 1;
+}
+
+.spoken-text span {
+  border-radius: 3px;
+  cursor: pointer;
+  color: var(--muted-text);
+  transition: color .2s, background-color .2s;
+}
+
+.spoken-text span.made {
+  color: var(--text);
+  text-decoration-line: underline;
+  text-decoration-color: var(--made);
+  text-decoration-thickness: 2px;
+  text-underline-offset: .3em;
+}
+
+.spoken-text span.heard {
+  text-decoration-color: transparent;
+}
+
+.spoken-text span.playing {
+  color: var(--accent);
+  background: var(--playing-background);
+  text-decoration-color: transparent;
+}
+
+.sounds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem;
+  padding: 0 2.25rem 1.25rem;
+}
+
+.sounds button {
+  border: 1px solid var(--border);
+  background: none;
+  border-radius: 1rem;
+  padding: .15rem .75rem;
+  cursor: pointer;
+}
+
+.sounds button:hover {
+  border-color: var(--text);
+}
+
+.action-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .75rem 1.25rem;
+  margin: 1rem 0 0;
+  min-height: 3rem;
+}
+
+.primary {
+  background: var(--accent);
+  color: var(--on-accent);
+  border: 0;
+  border-radius: 3px;
+  padding: .65rem 1.6rem;
+  font-size: 1.1rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.primary:hover {
+  filter: brightness(1.1);
+}
+
+.primary:disabled {
+  filter: grayscale(1);
+  opacity: .55;
+  cursor: default;
+}
+
+.secondary {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: .4rem .9rem;
+  cursor: pointer;
+  color: var(--text);
+  text-decoration: none;
+  display: inline-block;
+}
+
+.secondary:hover {
+  border-color: var(--text);
+}
+
+.text-button {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--text);
+  text-decoration-line: underline;
+  text-decoration-color: var(--border);
+  text-decoration-thickness: 2px;
+  text-underline-offset: .25em;
+  cursor: pointer;
+}
+
+.text-button:hover {
+  text-decoration-color: var(--text);
+}
+
+.note {
+  color: var(--muted-text);
+  flex: 1 1 14rem;
+}
+
+.error {
+  color: var(--text);
+  border-left: 4px solid var(--accent);
+  padding: .1rem 0 .1rem .8rem;
+  margin: 1rem 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.settings {
+  display: grid;
+  gap: 1.4rem;
+  grid-column: 2;
+  grid-row: 1 / span 2;
+}
+
+.settings label,
+.settings .label {
+  display: block;
+  font-weight: 600;
+  margin-bottom: .3rem;
+}
+
+.settings p {
+  margin: .35rem 0 0;
+  color: var(--muted-text);
+  font-size: .93rem;
+}
+
+select,
+.settings input[type=text] {
+  width: 100%;
+  background: var(--field);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: .5rem .6rem;
+}
+
+.button-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem 1.1rem;
+  margin-top: .6rem;
+}
+
+.dial {
+  display: grid;
+  grid-template-columns: 1fr 4.2rem;
+  gap: 0 .75rem;
+  align-items: center;
+  margin-bottom: .9rem;
+}
+
+.dial label {
+  margin: 0;
+}
+
+.dial p {
+  grid-column: 1 / -1;
+}
+
+.dial input[type=range] {
+  grid-column: 1 / -1;
+  width: 100%;
+  accent-color: var(--made);
+  margin: .3rem 0 0;
+}
+
+.settings .dial input[type=text] {
+  padding: .2rem .5rem;
+  text-align: right;
+}
+
+.choice {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0 .6rem;
+  align-items: baseline;
+}
+
+.choice + .choice {
+  margin-top: .6rem;
+}
+
+.choice input {
+  accent-color: var(--made);
+  margin: 0;
+}
+
+.settings .choice label {
+  font-weight: 400;
+  margin: 0;
+}
+
+.settings .choice p {
+  grid-column: 2;
+  margin: .1rem 0 0;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.check {
+  display: flex;
+  gap: .6rem;
+  align-items: baseline;
+  margin-bottom: .6rem;
+}
+
+.settings .check label {
+  font-weight: 400;
+  margin: 0;
+}
+
+summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+details[open] > summary {
+  margin-bottom: .9rem;
+}
+
+.drop-zone {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 1rem;
+  min-height: 19rem;
+  padding: 2rem;
+  text-align: center;
+  border: 2px dashed var(--border);
+  border-radius: 3px;
+  background: var(--paper);
+  font: 1.3rem/1.5 var(--reading-font);
+}
+
+.drop-zone.filled {
+  border-style: solid;
+}
+
+.drop-zone > * {
+  font-family: var(--interface-font);
+  font-size: 1rem;
+}
+
+.drop-zone > .name {
+  font: 1.45rem/1.5 var(--reading-font);
+  overflow-wrap: anywhere;
+}
+
+.dragging .drop-zone,
+.dragging .paper {
+  outline: 3px solid var(--made);
+  outline-offset: 3px;
+}
+
+.player {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  background: var(--player-background);
+  color: var(--player-text);
+}
+
+.player > div {
+  max-width: 76rem;
+  margin: 0 auto;
+  padding: .8rem 1.5rem;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: .2rem 1.1rem;
+  align-items: center;
+}
+
+.play-button {
+  width: 3rem;
+  height: 3rem;
+  border-radius: 50%;
+  border: 0;
+  background: var(--player-text);
+  color: var(--player-background);
+  cursor: pointer;
+  display: grid;
+  place-content: center;
+}
+
+.play-button svg {
+  width: 1.3rem;
+  height: 1.3rem;
+  fill: currentColor;
+}
+
+.waveform {
+  width: 100%;
+  height: 3.6rem;
+  display: block;
+  cursor: pointer;
+  touch-action: none;
+  border-radius: 3px;
+}
+
+.time {
+  font-variant-numeric: tabular-nums;
+  min-width: 6.4rem;
+  text-align: right;
+}
+
+.player-notes {
+  grid-column: 2 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: .2rem 1.2rem;
+  font-size: .93rem;
+}
+
+.player-notes .note {
+  color: inherit;
+  opacity: .8;
+}
+
+.player .text-button {
+  color: inherit;
+  text-decoration-color: currentColor;
+}
+
+.player :focus-visible {
+  outline-color: var(--player-focus);
+}
+
+.earlier {
+  padding: 2.5rem 0 1rem;
+}
+
+.earlier h2 {
+  font: 700 1.2rem/1.3 var(--reading-font);
+  margin: 0 0 .5rem;
+}
+
+.earlier ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.earlier li {
+  display: grid;
+  grid-template-columns: 2.4rem minmax(0, 1fr) auto;
+  gap: 0 .9rem;
+  align-items: center;
+  padding: .55rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.earlier .play-button {
+  width: 2.4rem;
+  height: 2.4rem;
+  background: none;
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.earlier .play-button svg {
+  width: .95rem;
+  height: .95rem;
+}
+
+.earlier .play-button:hover {
+  border-color: var(--text);
+}
+
+.earlier .play-button:disabled {
+  visibility: hidden;
+}
+
+.earlier .title {
+  font: 1.08rem/1.4 var(--reading-font);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.earlier .details {
+  color: var(--muted-text);
+  font-size: .93rem;
+}
+
+.earlier .actions {
+  display: flex;
+  gap: 1.1rem;
+}
+
+.footnote {
+  color: var(--muted-text);
+  font-size: .93rem;
+  max-width: 46rem;
+  margin: 1.5rem 0 0;
+  overflow-wrap: anywhere;
+}
+
+.ended {
+  background: var(--accent);
+  color: var(--on-accent);
+  padding: .7rem 1.5rem;
+  text-align: center;
+}
+
+code {
+  font: .95em ui-monospace, \"SF Mono\", Menlo, \"DejaVu Sans Mono\", monospace;
+  background: var(--field);
+  border: 1px solid var(--border);
+  padding: .05rem .35rem;
+  border-radius: 3px;
+  user-select: all;
+  overflow-wrap: anywhere;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+@media (max-width: 52rem) {
+  .top-bar {
+    padding: 1rem 1rem .8rem;
+    gap: 1.25rem;
+    flex-wrap: wrap;
+  }
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.75rem;
+    padding: 0 1rem 1.5rem;
+  }
+  .settings {
+    grid-column: 1;
+    grid-row: auto;
+  }
+  #speak-hint {
+    display: none;
+  }
+  .paper textarea,
+  .spoken-text {
+    padding: 1.1rem 1.15rem;
+    font-size: 1.25rem;
+    min-height: 13rem;
+  }
+  .sounds {
+    padding: 0 1.15rem 1rem;
+  }
+  .drop-zone {
+    min-height: 13rem;
+  }
+  .player > div {
+    padding: .6rem 1rem .7rem;
+    gap: .2rem .8rem;
+  }
+  .time {
+    min-width: 0;
+  }
+  .earlier {
+    padding: .5rem 0 1rem;
+  }
+  .earlier li {
+    grid-template-columns: 2.4rem minmax(0, 1fr);
+  }
+  .earlier .actions {
+    grid-column: 2;
+    margin-top: .2rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
+}
+</style>
+</head>
+<body>
+<div class=\"ended\" id=\"ended\" role=\"alert\" hidden>
+  The program has ended, so nothing can be made here now. This starts it again: witness serve
+</div>
+<header class=\"top-bar\">
+  <h1>Witness</h1>
+  <div class=\"tabs\" role=\"tablist\" aria-label=\"What to do\">
+    <button role=\"tab\" id=\"tab-speak\" aria-controls=\"speak\" aria-selected=\"true\">
+      Speak a text
+    </button>
+    <button role=\"tab\" id=\"tab-convert\" aria-controls=\"convert\" aria-selected=\"false\" tabindex=\"-1\">
+      Change a voice
+    </button>
+  </div>
+</header>
+
+<main class=\"layout\">
+  <div>
+    <section id=\"speak\" role=\"tabpanel\" aria-labelledby=\"tab-speak\">
+      <div class=\"paper\">
+        <textarea id=\"text-input\" dir=\"auto\" spellcheck=\"true\" aria-label=\"Text to speak\"
+          placeholder=\"Type or paste what should be spoken.\"></textarea>
+        <div class=\"spoken-text\" id=\"spoken-text\" dir=\"auto\" tabindex=\"0\" role=\"group\"
+          aria-label=\"The text as it is spoken. Up and down go from sentence to sentence, space plays and pauses.\"
+          hidden></div>
+        <div class=\"sounds\" id=\"sounds\" role=\"group\" aria-label=\"Sounds that this model can make\"
+          hidden></div>
+      </div>
+      <div class=\"action-row\">
+        <button class=\"primary\" id=\"speak-button\">Speak</button>
+        <button class=\"secondary\" id=\"edit-button\" hidden>Edit the text</button>
+        <span class=\"note\" id=\"speak-hint\"></span>
+      </div>
+    </section>
+    <section id=\"convert\" role=\"tabpanel\" aria-labelledby=\"tab-convert\" hidden>
+      <div class=\"drop-zone\" id=\"drop-zone\">
+        <span class=\"name\" id=\"recording-name\">
+          Drop a recording here. Its words stay, the voice changes.
+        </span>
+        <div class=\"button-row\">
+          <button class=\"secondary\" id=\"choose-recording\">Choose a recording</button>
+          <button class=\"secondary\" id=\"record-recording\">Record</button>
+        </div>
+      </div>
+      <div class=\"action-row\">
+        <button class=\"primary\" id=\"convert-button\" disabled>Change the voice</button>
+        <span class=\"note\" id=\"convert-hint\"></span>
+      </div>
+    </section>
+    <p class=\"error\" id=\"error\" role=\"alert\" hidden></p>
+  </div>
+
+  <form class=\"settings\" id=\"settings\" autocomplete=\"off\">
+    <div>
+      <label for=\"voice\" id=\"voice-label\">Voice</label>
+      <select id=\"voice\"></select>
+      <div class=\"button-row\">
+        <button type=\"button\" class=\"text-button\" id=\"add-voice\">Add a recording</button>
+        <button type=\"button\" class=\"text-button\" id=\"record-voice\">Record one</button>
+        <button type=\"button\" class=\"text-button\" id=\"remove-voice\"
+          hidden>Remove this voice</button>
+      </div>
+      <p id=\"voice-note\" role=\"status\"></p>
+    </div>
+    <div id=\"model-group\">
+      <label for=\"model\">Model</label>
+      <select id=\"model\"></select>
+      <p id=\"model-note\"></p>
+    </div>
+    <div id=\"way-group\" role=\"radiogroup\" aria-labelledby=\"way-label\">
+      <span class=\"label\" id=\"way-label\">Exact or fast</span>
+      <div id=\"ways\">
+        <div class=\"choice\">
+          <input type=\"radio\" name=\"way\" id=\"exact\" value=\"exact\" aria-describedby=\"exact-note\">
+          <label for=\"exact\">Exact</label>
+          <p id=\"exact-note\"></p>
+        </div>
+        <div class=\"choice\">
+          <input type=\"radio\" name=\"way\" id=\"fast\" value=\"fast\" aria-describedby=\"fast-note\">
+          <label for=\"fast\">Fast</label>
+          <p id=\"fast-note\">
+            The same words in the same voice, ready sooner; only English is spoken this way.
+          </p>
+        </div>
+      </div>
+      <p id=\"only-way\" hidden>This model has one way to speak, and it is the exact one.</p>
+    </div>
+    <div id=\"language-group\">
+      <label for=\"language\">Language</label>
+      <select id=\"language\"></select>
+    </div>
+    <div id=\"device-group\" hidden>
+      <label for=\"device\">Calculated by</label>
+      <select id=\"device\"></select>
+    </div>
+    <div id=\"main-dials\"></div>
+    <details id=\"more-settings\">
+      <summary>More settings</summary>
+      <div id=\"more-dials\"></div>
+      <div>
+        <label for=\"seed\">Seed</label>
+        <input type=\"text\" id=\"seed\" inputmode=\"numeric\" placeholder=\"A new one each time\">
+        <p>The same seed with the same text, voice and settings gives the same sound again.</p>
+      </div>
+    </details>
+    <button type=\"button\" class=\"text-button\" id=\"reset\" hidden>Back to the usual settings</button>
+  </form>
+
+  <section class=\"earlier\" aria-labelledby=\"earlier-heading\">
+    <h2 id=\"earlier-heading\">Made here</h2>
+    <ol id=\"take-list\"></ol>
+    <button class=\"text-button\" id=\"show-all\" hidden>Show all</button>
+    <p class=\"footnote\" id=\"footnote\"></p>
+  </section>
+</main>
+
+<div class=\"player\" id=\"player\" role=\"region\" aria-label=\"Player\" hidden>
+  <div>
+    <button class=\"play-button\" id=\"play-button\" aria-label=\"Play\"></button>
+    <canvas class=\"waveform\" id=\"waveform\" role=\"slider\" tabindex=\"0\"
+      aria-label=\"Place in the speech\" aria-valuemin=\"0\"></canvas>
+    <span class=\"time\" id=\"time\"></span>
+    <div class=\"player-notes\">
+      <span class=\"note\" id=\"player-note\"></span>
+      <span class=\"visually-hidden\" id=\"player-status\" role=\"status\"></span>
+      <button class=\"text-button\" id=\"stop-button\" hidden>Stop making it</button>
+      <button class=\"text-button\" id=\"keep-seed\" hidden>Keep this seed</button>
+      <a class=\"text-button\" id=\"download\" hidden>Download</a>
+    </div>
+  </div>
+</div>
+<input type=\"file\" id=\"file-input\" hidden>
+
+<script>
+\"use strict\";
+
+const byId = (id) => document.getElementById(id);
+
+function element(tag, properties = {}, ...children) {
+  const made = Object.assign(document.createElement(tag), properties);
+  made.append(...children);
+  return made;
+}
+
+function setText(target, text) {
+  if (target.textContent !== text) {
+    target.textContent = text;
+  }
+}
+
+const SVG = \"http://www.w3.org/2000/svg\";
+const PLAY_ICON = \"M5 2.5v15L17.5 10z\";
+const PAUSE_ICON = \"M4 2.5h4.2v15H4zM11.8 2.5H16v15h-4.2z\";
+
+function icon(shape) {
+  const svg = document.createElementNS(SVG, \"svg\");
+  const path = document.createElementNS(SVG, \"path\");
+  svg.setAttribute(\"viewBox\", \"0 0 20 20\");
+  svg.setAttribute(\"aria-hidden\", \"true\");
+  path.setAttribute(\"d\", shape);
+  svg.append(path);
+  return svg;
+}
+
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+const twoDigits = (n) => String(n).padStart(2, \"0\");
+
+function clock(seconds) {
+  const whole = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(whole / 3600);
+  const minutes = Math.floor(whole / 60) % 60;
+  const rest = twoDigits(whole % 60);
+  return hours ? `$${hours}:$${twoDigits(minutes)}:$${rest}` : `$${minutes}:$${rest}`;
+}
+
+let catalog = null;
+let takes = [];
+let tab = \"speak\";
+let recording = null;
+let showsAllTakes = false;
+let chosenWay = \"\";
+
+const takeOf = (id) => takes.find((take) => take.id === id);
+const isActive = (take) => take.state === \"waiting\" || take.state === \"running\";
+
+class LostConnection extends Error {}
+
+async function call(method, path, body) {
+  const isJson = body && !(body instanceof Blob);
+  const headers = isJson ? { \"Content-Type\": \"application/json\" } : {};
+  let response;
+  let answer;
+  try {
+    response = await fetch(path, { method, body, headers });
+    answer = await response.text();
+  } catch {
+    byId(\"ended\").hidden = false;
+    throw new LostConnection(\"\");
+  }
+  byId(\"ended\").hidden = true;
+  if (!response.ok) {
+    throw new Error(answer);
+  }
+  return JSON.parse(answer);
+}
+
+function showError(text) {
+  byId(\"error\").hidden = !text;
+  setText(byId(\"error\"), text);
+}
+
+function showingErrors(action) {
+  return async (...values) => {
+    try {
+      showError(\"\");
+      await action(...values);
+    } catch (error) {
+      showError(error.message);
+    }
+  };
+}
+
+const CONFIRMATION_MS = 4000;
+
+function isConfirmed(button, subject, question) {
+  button.dataset.label ||= button.textContent;
+  const reset = () => {
+    button.dataset.subject = \"\";
+    setText(button, button.dataset.label);
+  };
+  if (button.dataset.subject === subject) {
+    reset();
+    return true;
+  }
+  button.dataset.subject = subject;
+  setText(button, question);
+  setTimeout(reset, CONFIRMATION_MS);
+  return false;
+}
+
+function remembered(name) {
+  try {
+    return localStorage.getItem(`witness.$${name}`) || \"\";
+  } catch {
+    return \"\";
+  }
+}
+
+function remember(name, value) {
+  try {
+    localStorage.setItem(`witness.$${name}`, value);
+  } catch {
+    return;
+  }
+}
+
+const TEMPERATURE = {
+  name: \"temperature\",
+  title: \"Temperature\",
+  low: 0.05,
+  high: 5,
+  step: 0.05,
+  about: \"How much varies from seed to seed.\",
+};
+const REPETITION_PENALTY = {
+  name: \"repetition-penalty\",
+  title: \"Repetition penalty\",
+  low: 1,
+  high: 2,
+  step: 0.1,
+  isRare: true,
+};
+const TOP_P = { name: \"top-p\", title: \"Top p\", low: 0, high: 1, step: 0.01, isRare: true };
+const DIALS = {
+  how: [
+    {
+      name: \"exaggeration\",
+      title: \"Exaggeration\",
+      low: 0.25,
+      high: 2,
+      step: 0.05,
+      about: \"0.5 is neutral. More is more dramatic, and faster.\",
+    },
+    {
+      name: \"cfg-weight\",
+      title: \"Guidance\",
+      low: 0,
+      high: 1,
+      step: 0.05,
+      about:
+        \"How closely to follow the text. 0 keeps the accent of the voice out of another language.\",
+    },
+    TEMPERATURE,
+    REPETITION_PENALTY,
+    {
+      name: \"min-p\",
+      title: \"Min p\",
+      low: 0,
+      high: 1,
+      step: 0.01,
+      about: \"Leaves out sounds less likely than this share of the likeliest. 0 is off.\",
+      isRare: true,
+    },
+    { ...TOP_P, about: \"1 is off.\" },
+  ],
+  small: [
+    { ...TEMPERATURE, high: 2 },
+    TOP_P,
+    { name: \"top-k\", title: \"Top k\", low: 0, high: 1000, step: 10, isRare: true },
+    { ...REPETITION_PENALTY, step: 0.05 },
+  ],
+};
+const changedSettings = { how: {}, small: {} };
+
+function paceDial() {
+  const { slowest, fastest, fast } = catalog.pace;
+  return {
+    name: \"pace\",
+    title: \"Pace\",
+    low: slowest,
+    high: fastest,
+    step: 0.05,
+    about:
+      \"1 is Chatterbox's own pace, lower is slower. Chatterbox speaks fast, \" +
+      `so the normal pace here is $${fast}. Far from 1 it sounds less natural.`,
+  };
+}
+
+const model = () => catalog.models.find((m) => m.id === byId(\"model\").value);
+const settingsKind = () => (model().small ? \"small\" : \"how\");
+const hasLanguageChoice = () => model().languages.length > 1;
+const language = () => (hasLanguageChoice() ? byId(\"language\").value : model().languages[0]);
+
+function usualWay() {
+  const spoken = catalog.languages.find((l) => l.code === language());
+  return catalog.way || (spoken?.fast ? \"fast\" : \"exact\");
+}
+
+function usualSetting(kind, name) {
+  if (name === \"pace\") {
+    const way = (model().both && chosenWay) || \"neither\";
+    return String(catalog.pace[way]);
+  }
+  return String(catalog[kind][name.replace(/-/g, \"_\")]);
+}
+
+const currentPace = () =>
+  changedSettings[settingsKind()].pace ?? usualSetting(settingsKind(), \"pace\");
+
+function dialElement(kind, dial) {
+  const changed = changedSettings[kind];
+  const value = changed[dial.name] ?? usualSetting(kind, dial.name);
+  const id = `dial-$${dial.name}`;
+  const number = element(\"input\", { type: \"text\", inputMode: \"decimal\", id, value });
+  const range = element(\"input\", {
+    type: \"range\",
+    min: dial.low,
+    max: dial.high,
+    step: dial.step,
+    value,
+  });
+  range.setAttribute(\"aria-label\", dial.title);
+  const apply = (typed) => {
+    const text = typed.trim();
+    const isUsual = dial.name !== \"pace\" && text === usualSetting(kind, dial.name);
+    if (text === \"\" || isUsual) {
+      delete changed[dial.name];
+    } else {
+      changed[dial.name] = text;
+    }
+    describeSettings();
+  };
+  range.addEventListener(\"input\", () => {
+    number.value = range.value;
+    apply(range.value);
+  });
+  number.addEventListener(\"input\", () => {
+    range.value = number.value;
+    apply(number.value);
+  });
+  number.addEventListener(\"change\", () => {
+    if (!number.value.trim()) {
+      number.value = usualSetting(kind, dial.name);
+      range.value = number.value;
+    }
+  });
+  const label = element(\"label\", { htmlFor: id, textContent: dial.title });
+  const box = element(\"div\", { className: \"dial\" }, label, number, range);
+  if (dial.about) {
+    box.append(element(\"p\", { textContent: dial.about }));
+  }
+  return box;
+}
+
+function checkElement(kind, name, title) {
+  const changed = changedSettings[kind];
+  const id = `check-$${name}`;
+  const box = element(\"input\", { type: \"checkbox\", id, checked: Boolean(changed[name]) });
+  box.addEventListener(\"change\", () => {
+    if (box.checked) {
+      changed[name] = \"on\";
+    } else {
+      delete changed[name];
+    }
+    describeSettings();
+  });
+  const label = element(\"label\", { htmlFor: id, textContent: title });
+  return element(\"div\", { className: \"check\" }, box, label);
+}
+
+function showSettings() {
+  const kind = settingsKind();
+  const dials = [paceDial(), ...DIALS[kind]];
+  const rows = (some) => some.map((dial) => dialElement(kind, dial));
+  const checks = [
+    checkElement(kind, \"whole\", \"Speak the text in one piece, not sentence by sentence\"),
+  ];
+  if (kind === \"small\") {
+    const title = \"Leave the loudness of a new voice as it is\";
+    checks.unshift(checkElement(kind, \"no-norm-loudness\", title));
+  }
+  byId(\"main-dials\").replaceChildren(...rows(dials.filter((dial) => !dial.isRare)));
+  byId(\"more-dials\").replaceChildren(...rows(dials.filter((dial) => dial.isRare)), ...checks);
+  describeSettings();
+}
+
+function describeSettings() {
+  const way = chosenWay || usualWay();
+  const changed = changedSettings[settingsKind()];
+  const usualPaceOfExact = catalog.pace[chosenWay || way === \"fast\" ? \"exact\" : \"neither\"];
+  const pace = changed.pace ?? String(usualPaceOfExact);
+  byId(way).checked = true;
+  setText(
+    byId(\"exact-note\"),
+    Number(pace) === 1
+      ? \"With the built-in voice, the text as Chatterbox itself speaks it, byte for byte. \" +
+          \"It is made in one piece, so it is heard later. More than 40 seconds, \" +
+          \"where Chatterbox stops, comes in parts.\"
+      : `Chatterbox's own way, but at the pace $${pace}. Set the pace to 1, and with the ` +
+          \"built-in voice the text is as Chatterbox itself speaks it, byte for byte.\",
+  );
+  byId(\"reset\").hidden = !Object.keys(changed).length && !byId(\"seed\").value;
+}
+
+function fillSelect(select, choices, value) {
+  select.replaceChildren(
+    ...choices.map(({ id, name, isMissing = false }) =>
+      element(\"option\", { value: id, textContent: name, disabled: isMissing }),
+    ),
+  );
+  if (choices.some((choice) => choice.id === value && !choice.isMissing)) {
+    select.value = value;
+  }
+}
+
+function showVoices(value = byId(\"voice\").value) {
+  fillSelect(byId(\"voice\"), [{ id: \"\", name: \"Built-in\" }, ...catalog.voices], value);
+  byId(\"remove-voice\").hidden = !byId(\"voice\").value.startsWith(\"own/\");
+}
+
+function showModels(value) {
+  const choices = catalog.models
+    .filter((m) => m.there || m.get)
+    .map((m) => ({ id: m.id, name: m.there ? m.name : `$${m.name} (not on this computer yet)` }));
+  const first = catalog.models.find((m) => m.there) || catalog.models[0];
+  fillSelect(byId(\"model\"), choices, value || first.id);
+  showModel();
+}
+
+function showModel() {
+  const m = model();
+  const about = m.there
+    ? [m.about]
+    : [\"This loads it: \", element(\"code\", { textContent: m.get })];
+  const lastLanguage = byId(\"language\").value || remembered(\"language\") || \"en\";
+  const languages = catalog.languages
+    .filter((l) => m.languages.includes(l.code))
+    .map((l) => ({ id: l.code, name: l.name, isMissing: m.lacks.includes(l.code) }));
+  byId(\"model-note\").replaceChildren(...about);
+  fillSelect(byId(\"language\"), languages, lastLanguage);
+  byId(\"language-group\").hidden = tab !== \"speak\" || !hasLanguageChoice();
+  byId(\"sounds\").hidden = !m.small || !byId(\"spoken-text\").hidden;
+  byId(\"ways\").hidden = !m.both;
+  byId(\"only-way\").hidden = m.both;
+  byId(\"speak-button\").disabled = !m.there;
+  showSettings();
+}
+
+const BLOCK_SECONDS = 10;
+const BLOCKS_KEPT_ON_EACH_SIDE = 2;
+const SECONDS_AHEAD = 3;
+const PIECE_SECONDS = 0.25;
+const START_DELAY_SECONDS = 0.03;
+const MOST_TRIES = 5;
+const RETRY_MS = 300;
+
+const waitAfterFailure = (failures) => wait(RETRY_MS * 2 ** (failures - 1));
+
+const player = {
+  context: null,
+  id: null,
+  samples: 0,
+  isComplete: false,
+  position: 0,
+  isPlaying: false,
+  wantsToPlay: false,
+  blocks: new Map(),
+  sources: [],
+  scheduledTo: 0,
+  startedAt: 0,
+  startedFrom: 0,
+  peaks: new Uint16Array(8192),
+  loading: null,
+  peaksReader: null,
+
+  allowSound() {
+    this.context ||= new AudioContext({ sampleRate: catalog.sample_rate });
+    if (this.context.state !== \"running\") {
+      this.context.resume();
+    }
+  },
+
+  open(id, plays) {
+    this.close();
+    this.id = id;
+    this.samples = 0;
+    this.isComplete = false;
+    this.position = 0;
+    this.wantsToPlay = plays;
+    this.peaks = new Uint16Array(8192);
+    this.loading = new AbortController();
+    this.loadPeaks();
+  },
+
+  close() {
+    this.pause();
+    this.loading?.abort();
+    this.blocks.clear();
+    this.id = null;
+  },
+
+  async readNumbers(path, signal, take) {
+    const response = await fetch(`/api/takes/$${path}`, { signal });
+    if (!response.ok) {
+      throw new Error(await response.text());
+    }
+    const reader = response.body.getReader();
+    let left = new Uint8Array(0);
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        return;
+      }
+      const bytes = new Uint8Array(left.length + value.length);
+      bytes.set(left);
+      bytes.set(value, left.length);
+      const even = bytes.length - (bytes.length % 2);
+      left = bytes.slice(even);
+      take(bytes.slice(0, even).buffer);
+    }
+  },
+
+  async loadPeaks() {
+    const { id, loading } = this;
+    if (this.isComplete || !loading || this.peaksReader === loading) {
+      return;
+    }
+    this.peaksReader = loading;
+    const { signal } = loading;
+    let failures = 0;
+    const add = (buffer) => {
+      failures = 0;
+      this.addPeaks(new Uint16Array(buffer));
+    };
+    while (!signal.aborted && !this.isComplete && failures < MOST_TRIES) {
+      const from = this.samples / catalog.samples_per_peak;
+      await this.readNumbers(`$${id}/shape?from=$${from}`, signal, add).catch(() => {});
+      if (!signal.aborted && !this.isComplete) {
+        failures += 1;
+        await waitAfterFailure(failures);
+      }
+    }
+    if (signal.aborted) {
+      return;
+    }
+    this.peaksReader = null;
+    if (!this.isComplete) {
+      this.giveUp();
+    }
+    requestPaint();
+  },
+
+  giveUp() {
+    this.pause();
+    showError(\"The sound could not be loaded. Press Play to try again.\");
+  },
+
+  addPeaks(values) {
+    const samplesPerPeak = catalog.samples_per_peak;
+    let count = this.samples / samplesPerPeak;
+    if (count + values.length > this.peaks.length) {
+      const larger = new Uint16Array(Math.max(2 * this.peaks.length, count + values.length));
+      larger.set(this.peaks);
+      this.peaks = larger;
+    }
+    for (const value of values) {
+      if (value >= catalog.last_peak_length) {
+        const samplesInLast = value - catalog.last_peak_length;
+        this.samples = count * samplesPerPeak;
+        if (samplesInLast) {
+          this.samples -= samplesPerPeak - samplesInLast;
+        }
+        this.isComplete = true;
+        break;
+      }
+      this.peaks[count] = value;
+      count += 1;
+      this.samples = count * samplesPerPeak;
+    }
+    const isOver = this.isComplete && this.position >= this.samples;
+    if (isOver && !this.isPlaying) {
+      this.pause();
+    } else if (this.wantsToPlay) {
+      this.play();
+    }
+    requestPaint();
+  },
+
+  blockSamples: () => BLOCK_SECONDS * catalog.sample_rate,
+
+  blockWith(position) {
+    const size = this.blockSamples();
+    const index = Math.floor(position / size);
+    const available = Math.min(size, this.samples - index * size);
+    let block = this.blocks.get(index);
+    if (!block) {
+      block = { values: new Int16Array(size), length: 0, isLoading: false, failures: 0 };
+      this.blocks.set(index, block);
+    }
+    if (block.length < available && !block.isLoading && block.failures < MOST_TRIES) {
+      this.loadBlock(index, block, available);
+    }
+    return position < index * size + block.length ? block : null;
+  },
+
+  async loadBlock(index, block, available) {
+    const { id } = this;
+    const { signal } = this.loading;
+    const from = index * this.blockSamples() + block.length;
+    const before = block.length;
+    const add = (buffer) => {
+      const values = new Int16Array(buffer);
+      block.values.set(values, block.length);
+      block.length += values.length;
+    };
+    block.isLoading = true;
+    const path = `$${id}/sound?from=$${from}&n=$${available - before}`;
+    await this.readNumbers(path, signal, add).catch(() => {});
+    if (block.length > before) {
+      block.failures = 0;
+    } else if (!signal.aborted) {
+      block.failures += 1;
+      await waitAfterFailure(block.failures);
+    }
+    block.isLoading = false;
+    if (signal.aborted || !this.wantsToPlay || this.isPlaying) {
+      return;
+    }
+    if (block.failures < MOST_TRIES) {
+      this.play();
+    } else {
+      this.giveUp();
+    }
+  },
+
+  now() {
+    if (!this.isPlaying) {
+      return this.position;
+    }
+    const seconds = this.context.currentTime - this.startedAt;
+    const heard = this.startedFrom + Math.round(seconds * catalog.sample_rate);
+    return Math.min(this.scheduledTo, Math.max(this.startedFrom, heard));
+  },
+
+  play() {
+    if (this.isPlaying) {
+      return;
+    }
+    this.allowSound();
+    this.wantsToPlay = true;
+    this.loadPeaks();
+    if (this.isComplete && this.position >= this.samples) {
+      this.position = 0;
+    }
+    if (this.position < this.samples && this.blockWith(this.position)) {
+      const rate = catalog.sample_rate;
+      const soon = this.context.currentTime + START_DELAY_SECONDS;
+      this.isPlaying = true;
+      this.scheduledTo = this.position;
+      this.startedFrom = this.position;
+      this.startedAt = Math.ceil(soon * rate) / rate;
+      this.scheduleAhead();
+    }
+    requestPaint();
+  },
+
+  scheduleAhead() {
+    if (!this.isPlaying) {
+      return;
+    }
+    const now = this.now();
+    if (this.scheduledTo > this.startedFrom && now >= this.scheduledTo) {
+      this.continueAfterGap();
+      return;
+    }
+    const goal = Math.min(this.samples, now + SECONDS_AHEAD * catalog.sample_rate);
+    while (this.scheduledTo < goal) {
+      const block = this.blockWith(this.scheduledTo);
+      if (!block) {
+        break;
+      }
+      this.schedulePiece(block);
+    }
+    const size = this.blockSamples();
+    if (now + size < this.samples) {
+      this.blockWith(now + size);
+    }
+    this.forgetFarBlocks(Math.floor(now / size));
+  },
+
+  continueAfterGap() {
+    const hasMore = !this.isComplete || this.scheduledTo < this.samples;
+    const position = this.scheduledTo;
+    this.pause();
+    this.position = position;
+    if (hasMore) {
+      this.play();
+    }
+  },
+
+  schedulePiece(block) {
+    const rate = catalog.sample_rate;
+    const offset = this.scheduledTo % this.blockSamples();
+    const length = Math.min(PIECE_SECONDS * rate, block.length - offset);
+    const buffer = this.context.createBuffer(1, length, rate);
+    const channel = buffer.getChannelData(0);
+    for (let i = 0; i < length; i += 1) {
+      channel[i] = block.values[offset + i] / 32768;
+    }
+    const source = this.context.createBufferSource();
+    source.buffer = buffer;
+    source.connect(this.context.destination);
+    source.start(this.startedAt + (this.scheduledTo - this.startedFrom) / rate);
+    source.onended = () => {
+      this.sources = this.sources.filter((other) => other !== source);
+    };
+    this.sources.push(source);
+    this.scheduledTo += length;
+  },
+
+  forgetFarBlocks(here) {
+    for (const index of this.blocks.keys()) {
+      if (Math.abs(index - here) > BLOCKS_KEPT_ON_EACH_SIDE) {
+        this.blocks.delete(index);
+      }
+    }
+  },
+
+  pause() {
+    this.position = this.now();
+    this.isPlaying = false;
+    this.wantsToPlay = false;
+    for (const source of this.sources) {
+      source.onended = null;
+      source.stop();
+    }
+    this.sources = [];
+    for (const block of this.blocks.values()) {
+      block.failures = 0;
+    }
+    requestPaint();
+  },
+
+  seek(position) {
+    const plays = this.isPlaying || this.wantsToPlay;
+    this.pause();
+    this.position = Math.max(0, Math.min(this.samples, Math.round(position)));
+    if (plays) {
+      this.play();
+    }
+  },
+
+  toggle() {
+    if (this.isPlaying || this.wantsToPlay) {
+      this.pause();
+    } else {
+      showError(\"\");
+      this.play();
+    }
+  },
+};
+
+const playedTake = () => takeOf(player.id);
+
+function sentenceStarts() {
+  const starts = playedTake()?.starts ?? [];
+  const ready = starts.filter((start) => start < player.samples);
+  return ready.length ? ready : [0];
+}
+
+function sentenceAt(position) {
+  const next = sentenceStarts().findIndex((start) => start > position);
+  return next < 0 ? sentenceStarts().length - 1 : Math.max(0, next - 1);
+}
+
+let shownTakeId = null;
+let shownSentenceCount = 0;
+let sentenceSpans = [];
+let lastColors = \"\";
+let lastPlayedSentence = 0;
+
+const isSpace = (character) => /\\s/.test(character);
+const isAddedFullStop = (character) => \".。\".includes(character);
+
+function placesInText(text, sentences) {
+  const places = [];
+  let at = 0;
+  const skipSpace = () => {
+    while (at < text.length && isSpace(text[at])) {
+      at += 1;
+    }
+  };
+  for (const sentence of sentences) {
+    let start = -1;
+    for (const character of sentence) {
+      if (isSpace(character)) {
+        continue;
+      }
+      skipSpace();
+      if (!text.startsWith(character, at)) {
+        if (isAddedFullStop(character)) {
+          continue;
+        }
+        return null;
+      }
+      if (start < 0) {
+        start = at;
+      }
+      at += character.length;
+    }
+    if (start < 0) {
+      return null;
+    }
+    places.push([start, at]);
+  }
+  skipSpace();
+  return at < text.length ? null : places;
+}
+
+function sentenceSpan(text, index) {
+  const span = element(\"span\", { textContent: text });
+  span.addEventListener(\"click\", () => {
+    const starts = sentenceStarts();
+    if (index < starts.length && player.samples) {
+      player.seek(starts[index]);
+      player.play();
+    }
+  });
+  return span;
+}
+
+function showSpokenText(take) {
+  if (take.wish.kind !== \"speak\") {
+    showTextInput();
+    return;
+  }
+  if (shownTakeId === take.id && shownSentenceCount === take.lines.length) {
+    return;
+  }
+  const { text } = take.wish;
+  const places = placesInText(text, take.lines);
+  const content = document.createDocumentFragment();
+  let end = 0;
+  sentenceSpans = take.lines.map((line, index) => {
+    const [from, to] = places ? places[index] : [0, 0];
+    const span = sentenceSpan(places ? text.slice(from, to) : line, index);
+    const space = index ? \" \" : \"\";
+    content.append(places ? text.slice(end, from) : space, span);
+    end = to;
+    return span;
+  });
+  byId(\"spoken-text\").replaceChildren(content);
+  shownTakeId = take.id;
+  shownSentenceCount = take.lines.length;
+  lastColors = \"\";
+  lastPlayedSentence = -1;
+  byId(\"spoken-text\").scrollTop = 0;
+  byId(\"spoken-text\").hidden = false;
+  byId(\"text-input\").hidden = true;
+  byId(\"edit-button\").hidden = false;
+  byId(\"sounds\").hidden = true;
+  colorSentences();
+}
+
+function showTextInput() {
+  shownTakeId = null;
+  sentenceSpans = [];
+  byId(\"spoken-text\").hidden = true;
+  byId(\"text-input\").hidden = false;
+  byId(\"edit-button\").hidden = true;
+  byId(\"sounds\").hidden = !model().small;
+}
+
+function colorSentences() {
+  const position = player.now();
+  const playing = sentenceAt(position);
+  const isAllMade = playedTake()?.state === \"done\" && player.isComplete;
+  const startedCount = player.samples ? sentenceStarts().length : 0;
+  const madeCount = isAllMade ? sentenceSpans.length : startedCount;
+  const isInside = position > 0 && position < player.samples;
+  const isHeard = player.samples > 0 && (player.isPlaying || isInside);
+  const isOver = player.isComplete && position >= player.samples;
+  const colors = [shownTakeId, playing, madeCount, isHeard, isOver].join();
+  if (colors === lastColors) {
+    return;
+  }
+  lastColors = colors;
+  sentenceSpans.forEach((span, index) => {
+    const isPlaying = isHeard && index === playing;
+    span.classList.toggle(\"made\", index < madeCount);
+    span.classList.toggle(\"playing\", isPlaying);
+    span.classList.toggle(\"heard\", !isPlaying && (index < playing || isOver));
+  });
+  if (isHeard && playing !== lastPlayedSentence) {
+    scrollAlong(sentenceSpans[lastPlayedSentence], sentenceSpans[playing]);
+  }
+  lastPlayedSentence = playing;
+}
+
+function scrollAlong(previous, current) {
+  const box = byId(\"spoken-text\");
+  const top = box.scrollTop;
+  const bottom = top + box.clientHeight;
+  const bottomOf = (span) => span.offsetTop + span.offsetHeight;
+  const readerIsElsewhere =
+    previous && (bottomOf(previous) < top || previous.offsetTop > bottom);
+  const isVisible = current && current.offsetTop >= top && bottomOf(current) <= bottom;
+  if (!current || readerIsElsewhere || isVisible) {
+    return;
+  }
+  const isCalm = matchMedia(\"(prefers-reduced-motion: reduce)\").matches;
+  box.scrollTo({
+    top: current.offsetTop - box.clientHeight / 4,
+    behavior: isCalm ? \"auto\" : \"smooth\",
+  });
+}
+
+const PHASES = {
+  starting: \"Starting\",
+  checking: \"Checking the graphics card, once\",
+  voice: \"Getting to know the voice\",
+  speaking: \"Speaking\",
+  card: \"Waiting for the graphics card\",
+  memory: \"Waiting for memory on the graphics card\",
+};
+const SENTENCES_PREPARED_AT_ONCE = 48;
+
+const lettersIn = (lines) => lines.reduce((sum, line) => sum + line.length, 0);
+
+function shareSpoken(take) {
+  if (take.state !== \"running\" || !take.line || !take.lines.length) {
+    return 0;
+  }
+  const before = take.lines.slice(0, Math.min(take.line, take.lines.length) - 1);
+  return lettersIn(before) / Math.max(1, lettersIn(take.lines));
+}
+
+function timeLeft(take) {
+  const share = shareSpoken(take);
+  const isTooEarly = take.line <= SENTENCES_PREPARED_AT_ONCE && share < 0.5;
+  if (take.phase !== \"speaking\" || isTooEarly) {
+    return \"\";
+  }
+  const seconds = ((take.since / 1000) * (1 - share)) / share;
+  if (seconds < 20) {
+    return \"\";
+  }
+  if (seconds < 50) {
+    return \", less than a minute left\";
+  }
+  if (seconds < 90) {
+    return \", about a minute left\";
+  }
+  if (seconds < 5400) {
+    return `, about $${Math.round(seconds / 60)} minutes left`;
+  }
+  return `, about $${Math.round(seconds / 3600)} hours left`;
+}
+
+function speakingText(take, seconds) {
+  if (take.wish.kind === \"convert\") {
+    return \"Changing the voice\";
+  }
+  const count = take.lines.length;
+  if (count < 2 || !take.line) {
+    return PHASES.speaking;
+  }
+  const isPreparingMany = take.line === 1 && count > 8 && seconds >= 5;
+  const reason = isPreparingMany
+    ? \". Many are prepared at once, so the first one takes a moment\"
+    : \"\";
+  return `Speaking sentence $${Math.min(take.line, count)} of $${count}$${timeLeft(take)}$${reason}`;
+}
+
+function runningText(take) {
+  const seconds = Math.round(take.since / 1000);
+  switch (take.phase) {
+    case \"card\":
+      return `Waiting for the graphics card for $${seconds} s. $${take.note} is using it`;
+    case \"memory\":
+      return (
+        `Waiting for memory on the graphics card for $${seconds} s. ` +
+        \"Another program is using it\"
+      );
+    case \"speaking\":
+      return speakingText(take, seconds);
+    default:
+      return PHASES[take.phase] || PHASES.starting;
+  }
+}
+
+function stateText(take) {
+  switch (take.state) {
+    case \"waiting\":
+      return take.ahead === 1
+        ? \"Comes after the one in the making\"
+        : `$${take.ahead} others come first`;
+    case \"running\":
+      return runningText(take);
+    case \"failed\":
+      return \"It did not work\";
+    case \"stopped\":
+      return \"Stopped\";
+    default:
+      return \"\";
+  }
+}
+
+function voiceName(id) {
+  return id ? id.replace(/^[^/]*\\//, \"\").replace(/\\.[^.]*$$/, \"\") : \"the built-in voice\";
+}
+
+function facts(take) {
+  const { wish } = take;
+  const m = catalog.models.find((other) => other.id === wish.model);
+  const parts = [
+    wish.kind === \"convert\"
+      ? `In the voice of $${voiceName(wish.voice)}`
+      : `$${m ? m.name : wish.model} with $${voiceName(wish.voice)}`,
+  ];
+  if (wish.language && wish.language !== \"en\") {
+    const spoken = catalog.languages.find((l) => l.code === wish.language);
+    parts.push(`in $${spoken ? spoken.name : wish.language}`);
+  }
+  if ((take.way || wish.way) && m?.both) {
+    parts.push(take.way || wish.way);
+  }
+  if (take.speech) {
+    parts.push(`$${clock(take.speech)} long`);
+  }
+  return parts.join(\", \");
+}
+
+function resultText(take) {
+  const isShort = take.speech < 100;
+  const length = isShort ? `$${take.speech} s` : clock(take.speech);
+  const time = isShort ? `$${take.took} s` : clock(take.took);
+  const speed = take.took ? `$${length} of speech in $${time}` : \"\";
+  const seed = take.seed ? `seed $${take.seed}` : \"\";
+  return [[speed, seed].filter(Boolean).join(\", \"), take.hint].filter(Boolean).join(\". \");
+}
+
+const withNote = (text, take) => [text, take.note].filter(Boolean).join(\". \");
+
+function playerNote(take) {
+  if (isActive(take)) {
+    const afterwards = take.temporary
+      ? \"goes once it has been sent to the program that asked for it\"
+      : \"is here next time\";
+    return (
+      `$${stateText(take)}. You can close this page. ` +
+      `The speech is finished all the same, and $${afterwards}.`
+    );
+  }
+  return take.state === \"done\" ? withNote(resultText(take), take) : stateText(take);
+}
+
+function playerStatus(take) {
+  switch (take.state) {
+    case \"waiting\":
+      return \"Waiting\";
+    case \"running\":
+      return PHASES[take.phase] || PHASES.starting;
+    case \"done\":
+      return withNote(\"The speech is ready\", take);
+    default:
+      return \"\";
+  }
+}
+
+function expectedSamples(take) {
+  if (!take || player.isComplete || take.lines.length < 2 || !player.samples) {
+    return player.samples;
+  }
+  const made = lettersIn(take.lines.slice(0, sentenceStarts().length));
+  const all = lettersIn(take.lines);
+  return Math.max(player.samples, (player.samples * all) / Math.max(1, made));
+}
+
+const BAR_SPACING = 4;
+const BAR_WIDTH = 2.5;
+const bars = { key: \"\", heights: [] };
+
+function loudestBetween(from, to) {
+  const size = catalog.samples_per_peak;
+  let loudest = 0;
+  for (let peak = Math.floor(from / size); peak <= (to - 1) / size; peak += 1) {
+    loudest = Math.max(loudest, player.peaks[peak]);
+  }
+  return loudest;
+}
+
+function barHeights(count, length) {
+  const key = [player.id, player.samples, count, length].join();
+  if (key !== bars.key) {
+    bars.key = key;
+    bars.heights = Array.from({ length: count }, (_, i) => {
+      const from = (i / count) * length;
+      const to = Math.min(((i + 1) / count) * length, player.samples);
+      return from < player.samples ? loudestBetween(from, to) / 32768 : 0;
+    });
+  }
+  return bars.heights;
+}
+
+function paintWaveform(length, position) {
+  const canvas = byId(\"waveform\");
+  const ratio = devicePixelRatio || 1;
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  const pixels = [Math.round(width * ratio), Math.round(height * ratio)];
+  if (canvas.width !== pixels[0] || canvas.height !== pixels[1]) {
+    [canvas.width, canvas.height] = pixels;
+  }
+  const style = getComputedStyle(canvas);
+  const heard = style.getPropertyValue(\"--waveform-heard\");
+  const made = style.getPropertyValue(\"--waveform-made\");
+  const count = Math.floor(width / BAR_SPACING);
+  const drawing = canvas.getContext(\"2d\");
+  drawing.setTransform(ratio, 0, 0, ratio, 0, 0);
+  drawing.clearRect(0, 0, width, height);
+  barHeights(count, length).forEach((loudness, i) => {
+    const start = (i / count) * length;
+    const size = Math.max(2, loudness ** 0.7 * height);
+    const isMade = start < player.samples;
+    const color = start < position ? heard : made;
+    drawing.fillStyle = isMade ? color : style.color;
+    drawing.globalAlpha = isMade ? 1 : 0.3;
+    drawing.fillRect(i * BAR_SPACING, (height - size) / 2, BAR_WIDTH, size);
+  });
+}
+
+let paintRequest = null;
+
+function requestPaint() {
+  paintRequest ||= requestAnimationFrame(() => {
+    paintRequest = null;
+    paint();
+  });
+}
+
+function paintPlayButton() {
+  const button = byId(\"play-button\");
+  const label = player.isPlaying || player.wantsToPlay ? \"Pause\" : \"Play\";
+  if (button.dataset.label !== label) {
+    button.dataset.label = label;
+    button.replaceChildren(icon(label === \"Pause\" ? PAUSE_ICON : PLAY_ICON));
+    button.setAttribute(\"aria-label\", label);
+  }
+}
+
+function paintTime(position) {
+  const rate = catalog.sample_rate;
+  const place = `$${clock(position / rate)} of $${clock(player.samples / rate)}`;
+  const isGrowing = player.isComplete ? \"\" : \" so far\";
+  const slider = byId(\"waveform\");
+  setText(byId(\"time\"), player.samples ? `$${place}$${isGrowing}` : \"\");
+  slider.setAttribute(\"aria-valuemax\", Math.round(player.samples / rate));
+  slider.setAttribute(\"aria-valuenow\", Math.round(position / rate));
+  slider.setAttribute(\"aria-valuetext\", place);
+}
+
+function paintNotes(take) {
+  const isDone = take.state === \"done\";
+  const isNewest = take.id === takes[takes.length - 1]?.id;
+  const canKeepSeed = isDone && isNewest && take.seed && byId(\"seed\").value !== take.seed;
+  setText(byId(\"player-note\"), playerNote(take));
+  setText(byId(\"player-status\"), playerStatus(take));
+  byId(\"stop-button\").hidden = !isActive(take);
+  byId(\"download\").hidden = !isDone;
+  byId(\"download\").href = `/api/takes/$${take.id}.wav`;
+  byId(\"keep-seed\").hidden = !canKeepSeed;
+}
+
+function paint() {
+  byId(\"player\").hidden = !player.id;
+  if (player.id) {
+    player.scheduleAhead();
+    const take = playedTake();
+    const position = player.now();
+    paintWaveform(expectedSamples(take), position);
+    paintPlayButton();
+    paintTime(position);
+    if (take) {
+      paintNotes(take);
+    }
+  }
+  colorSentences();
+  if (player.isPlaying) {
+    requestPaint();
+  }
+}
+
+const TAKES_SHOWN_AT_FIRST = 8;
+const MOST_TITLE_LETTERS = 300;
+let listedTakes = \"\";
+
+function textButton(label, action) {
+  const button = element(\"button\", { className: \"text-button\", textContent: label });
+  button.addEventListener(\"click\", action);
+  return button;
+}
+
+async function removeTake(take) {
+  await call(\"DELETE\", `/api/takes/$${take.id}`);
+  await refresh();
+}
+
+function takeActions(take) {
+  if (isActive(take)) {
+    return [textButton(\"Stop\", showingErrors((event) => stopTake(take, event.target)))];
+  }
+  const actions = [];
+  if (take.wish.kind === \"speak\") {
+    actions.push(textButton(\"Use again\", () => useAgain(take)));
+  }
+  if (take.state === \"done\") {
+    const href = `/api/takes/$${take.id}.wav`;
+    actions.push(element(\"a\", { className: \"text-button\", textContent: \"Download\", href }));
+  }
+  actions.push(textButton(\"Remove\", showingErrors(() => removeTake(take))));
+  return actions;
+}
+
+function takeDetails(take) {
+  const text = take.state === \"done\" ? facts(take) : stateText(take);
+  const separator = take.state === \"failed\" ? \": \" : \". \";
+  return take.note && !isActive(take) ? `$${text}$${separator}$${take.note}` : text;
+}
+
+function takeRow(take) {
+  const { kind, source, text } = take.wish;
+  const title = kind === \"convert\" ? source : text.trim().replace(/\\s+/g, \" \");
+  const play = element(
+    \"button\",
+    { className: \"play-button\", disabled: take.state !== \"done\", title: \"Play\" },
+    icon(PLAY_ICON),
+  );
+  play.setAttribute(\"aria-label\", `Play: $${title.slice(0, 60)}`);
+  play.addEventListener(\"click\", () => {
+    player.allowSound();
+    selectTake(take, true);
+  });
+  const shortTitle = title.slice(0, MOST_TITLE_LETTERS);
+  const words = element(
+    \"div\",
+    {},
+    element(\"div\", { className: \"title\", textContent: shortTitle, dir: \"auto\" }),
+    element(\"div\", { className: \"details\", textContent: takeDetails(take) }),
+  );
+  const actions = element(\"div\", { className: \"actions\" }, ...takeActions(take));
+  return element(\"li\", {}, play, words, actions);
+}
+
+function listTakes() {
+  const others = takes.filter((take) => !isActive(take) || take.id !== player.id).reverse();
+  const shown = showsAllTakes ? others : others.slice(0, TAKES_SHOWN_AT_FIRST);
+  const listed = JSON.stringify([
+    others.length,
+    shown.map((take) => [take.id, take.state, takeDetails(take)]),
+  ]);
+  if (listed === listedTakes) {
+    return;
+  }
+  listedTakes = listed;
+  byId(\"earlier-heading\").hidden = !others.length;
+  byId(\"show-all\").hidden = others.length === shown.length;
+  byId(\"take-list\").replaceChildren(...shown.map(takeRow));
+}
+
+function selectTake(take, plays) {
+  if (player.id !== take.id) {
+    player.open(take.id, plays);
+  } else if (plays) {
+    player.play();
+  }
+  if (take.wish.kind === \"speak\") {
+    showTab(\"speak\");
+    showSpokenText(take);
+  }
+  requestPaint();
+}
+
+function restoreSettings(wish) {
+  const kind = settingsKind();
+  const said = {};
+  for (const { name, value } of wish.settings) {
+    said[name] = value;
+  }
+  changedSettings[kind] = {};
+  for (const [name, value] of Object.entries(said)) {
+    if (value !== usualSetting(kind, name)) {
+      changedSettings[kind][name] = value;
+    }
+  }
+}
+
+function useAgain(take) {
+  const { wish } = take;
+  const missing = [];
+  showTextInput();
+  showTab(\"speak\");
+  byId(\"text-input\").value = wish.text;
+  byId(\"seed\").value = take.seed;
+  if (catalog.models.some((m) => m.id === wish.model && m.there)) {
+    showModels(wish.model);
+  } else {
+    missing.push(`the model $${wish.model}`);
+  }
+  const languages = [...byId(\"language\").options].filter((option) => !option.disabled);
+  if (languages.some((option) => option.value === wish.language)) {
+    byId(\"language\").value = wish.language;
+  } else if (wish.language) {
+    missing.push(`the language $${wish.language}`);
+  }
+  chosenWay = wish.way;
+  if (!wish.device || catalog.devices.some((device) => device.id === wish.device)) {
+    byId(\"device\").value = wish.device;
+  } else {
+    byId(\"device\").value = \"\";
+    missing.push(\"the device it was calculated by\");
+  }
+  if (wish.voice && !catalog.voices.some((voice) => voice.id === wish.voice)) {
+    missing.push(`the voice $${voiceName(wish.voice)}`);
+    showVoices(\"\");
+  } else {
+    showVoices(wish.voice);
+  }
+  restoreSettings(wish);
+  showSettings();
+  if (missing.length) {
+    showError(`Not here any more: $${missing.join(\", \")}. The usual is chosen instead.`);
+  }
+  byId(\"text-input\").focus();
+  scrollTo({ top: 0 });
+}
+
+function showTab(name) {
+  tab = name;
+  const speaks = name === \"speak\";
+  for (const other of [\"speak\", \"convert\"]) {
+    const isShown = other === name;
+    byId(other).hidden = !isShown;
+    byId(`tab-$${other}`).setAttribute(\"aria-selected\", isShown);
+    byId(`tab-$${other}`).tabIndex = isShown ? 0 : -1;
+  }
+  for (const id of [\"model-group\", \"way-group\", \"main-dials\", \"more-dials\"]) {
+    byId(id).hidden = !speaks;
+  }
+  byId(\"language-group\").hidden = !speaks || !hasLanguageChoice();
+  setText(byId(\"voice-label\"), speaks ? \"Voice\" : \"New voice\");
+  showError(\"\");
+}
+
+const REFRESH_MS = 200;
+const REFRESH_AFTER_FAILURE_MS = 2000;
+const MS_WITHOUT_QUESTION = 60000;
+let refreshTimer = null;
+let isListStale = false;
+let requestedTakeId = null;
+let lastRead = 0;
+
+async function readLatest(path) {
+  lastRead += 1;
+  const read = lastRead;
+  const answer = await call(\"GET\", path);
+  return read === lastRead ? answer : null;
+}
+
+function refreshLater(ms) {
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(async () => {
+    try {
+      await refreshProgress();
+    } catch {
+      refreshLater(REFRESH_AFTER_FAILURE_MS);
+    }
+  }, ms);
+}
+
+async function refreshProgress() {
+  if (isListStale) {
+    await refresh();
+    return;
+  }
+  const now = await readLatest(\"/api/now\");
+  if (!now) {
+    return;
+  }
+  const known = takes.filter(isActive);
+  const isSame =
+    now.length === known.length &&
+    now.every(({ id, sentences }, i) => {
+      return id === known[i].id && sentences === known[i].lines.length;
+    });
+  if (!isSame) {
+    await refresh();
+    return;
+  }
+  now.forEach((news, i) => Object.assign(known[i], news));
+  player.loadPeaks();
+  showTakes();
+}
+
+async function refresh() {
+  const isPlayedKnown = Boolean(playedTake());
+  isListStale = true;
+  let latest;
+  try {
+    latest = await readLatest(\"/api/takes\");
+  } catch (error) {
+    refreshLater(REFRESH_AFTER_FAILURE_MS);
+    throw error;
+  }
+  if (!latest) {
+    return;
+  }
+  takes = latest;
+  isListStale = false;
+  if (isPlayedKnown && !playedTake()) {
+    leaveTake();
+  }
+  const requested = takeOf(requestedTakeId);
+  if (requested) {
+    requestedTakeId = null;
+    selectTake(requested, true);
+  }
+  player.loadPeaks();
+  showTakes();
+}
+
+function leaveTake() {
+  player.close();
+  showTextInput();
+}
+
+function showTakes() {
+  clearTimeout(refreshTimer);
+  const take = playedTake();
+  if (take && [\"failed\", \"stopped\"].includes(take.state)) {
+    if (shownTakeId === take.id) {
+      byId(\"text-input\").value = take.wish.text;
+    }
+    leaveTake();
+    if (take.state === \"failed\") {
+      showError(take.note);
+    }
+  } else if (take && shownTakeId === take.id) {
+    showSpokenText(take);
+  }
+  listTakes();
+  requestPaint();
+  const running = takes.find((other) => other.state === \"running\");
+  const percent = running ? `$${Math.floor(100 * shareSpoken(running))} % \\u2013 ` : \"\";
+  document.title = `$${percent}Witness`;
+  if (takes.some(isActive)) {
+    refreshLater(REFRESH_MS);
+  }
+}
+
+async function stopTake(take, button) {
+  const isLong = take.state === \"running\" && take.since > MS_WITHOUT_QUESTION;
+  if (isLong && !isConfirmed(button, take.id, \"Really stop? What is ready is lost\")) {
+    return;
+  }
+  await call(\"POST\", `/api/takes/$${take.id}/stop`);
+  await refresh();
+}
+
+async function requestTake(path, body) {
+  try {
+    requestedTakeId = await call(\"POST\", path, body);
+    await refresh();
+  } catch (error) {
+    if (!(error instanceof LostConnection)) {
+      throw error;
+    }
+    lastRead += 1;
+    isListStale = true;
+    refreshLater(REFRESH_AFTER_FAILURE_MS);
+    throw new LostConnection(
+      \"The connection was lost. If the request has arrived, it appears here by itself.\",
+    );
+  }
+}
+
+function requestedSpeech(text) {
+  const kind = settingsKind();
+  const settings = { pace: currentPace(), ...changedSettings[kind] };
+  return {
+    kind: \"speak\",
+    text,
+    model: model().id,
+    language: hasLanguageChoice() ? byId(\"language\").value : \"\",
+    voice: byId(\"voice\").value,
+    seed: byId(\"seed\").value.trim(),
+    source: \"\",
+    way: model().both ? chosenWay : \"\",
+    device: byId(\"device\").value,
+    settings: Object.entries(settings).map(([name, value]) => ({ name, value })),
+  };
+}
+
+async function speak() {
+  const text = takeOf(shownTakeId)?.wish.text ?? byId(\"text-input\").value;
+  if (!text.trim()) {
+    byId(\"text-input\").focus();
+    throw new Error(\"Type something first.\");
+  }
+  player.allowSound();
+  for (const name of [\"model\", \"voice\", \"language\"]) {
+    remember(name, byId(name).value);
+  }
+  await requestTake(\"/api/takes\", JSON.stringify(requestedSpeech(text)));
+}
+
+async function convert() {
+  player.allowSound();
+  const query = new URLSearchParams({
+    name: recording.name,
+    voice: byId(\"voice\").value,
+    seed: byId(\"seed\").value.trim(),
+    device: byId(\"device\").value,
+  });
+  const path = `/api/conversions?$${query.toString().replace(/\\+/g, \"%20\")}`;
+  await requestTake(path, recording);
+}
+
+function editText() {
+  const take = takeOf(shownTakeId);
+  showTextInput();
+  if (take) {
+    byId(\"text-input\").value = take.wish.text;
+  }
+  byId(\"text-input\").focus();
+}
+
+function checkSize(file) {
+  if (file.size > catalog.most_upload_bytes) {
+    const mebibytes = catalog.most_upload_bytes / 1048576;
+    throw new Error(`This recording is too large. Up to $${mebibytes} MiB are fine.`);
+  }
+}
+
+async function addVoice(file) {
+  checkSize(file);
+  setText(byId(\"voice-note\"), `Looking at $${file.name}`);
+  try {
+    const name = encodeURIComponent(file.name);
+    const id = encodeURIComponent(model().id);
+    const voice = await call(\"POST\", `/api/voices?name=$${name}&model=$${id}`, file);
+    catalog.voices = (await call(\"GET\", \"/api/state\")).voices;
+    showVoices(voice.id);
+    setText(
+      byId(\"voice-note\"),
+      `$${voice.name} is added. The first speech with it takes a moment longer.`,
+    );
+  } catch (error) {
+    setText(byId(\"voice-note\"), \"\");
+    throw error;
+  }
+}
+
+async function removeVoice() {
+  const button = byId(\"remove-voice\");
+  const voice = catalog.voices.find((other) => other.id === byId(\"voice\").value);
+  if (!isConfirmed(button, voice.id, `Really remove $${voice.name}?`)) {
+    return;
+  }
+  await call(\"DELETE\", `/api/voices?id=$${encodeURIComponent(voice.id)}`);
+  catalog.voices = catalog.voices.filter((other) => other !== voice);
+  showVoices(\"\");
+  setText(byId(\"voice-note\"), `$${voice.name} is removed.`);
+}
+
+function useRecording(file) {
+  checkSize(file);
+  recording = file;
+  setText(byId(\"recording-name\"), file.name);
+  byId(\"drop-zone\").classList.add(\"filled\");
+  byId(\"convert-button\").disabled = !catalog.converts;
+}
+
+const takeDroppedFile = showingErrors((file) =>
+  tab === \"convert\" ? useRecording(file) : addVoice(file),
+);
+
+let useChosenFile = null;
+
+function chooseFileFor(action) {
+  useChosenFile = showingErrors(action);
+  byId(\"file-input\").value = \"\";
+  byId(\"file-input\").click();
+}
+
+function acceptDroppedFiles() {
+  let depth = 0;
+  const hasFiles = (event) => [...(event.dataTransfer?.types || [])].includes(\"Files\");
+  const setDepth = (value) => {
+    depth = Math.max(0, value);
+    document.body.classList.toggle(\"dragging\", depth > 0);
+  };
+  const onFiles = (type, action) => {
+    addEventListener(type, (event) => {
+      if (hasFiles(event)) {
+        action(event);
+      }
+    });
+  };
+  onFiles(\"dragenter\", () => setDepth(depth + 1));
+  onFiles(\"dragleave\", () => setDepth(depth - 1));
+  onFiles(\"dragover\", (event) => event.preventDefault());
+  onFiles(\"drop\", (event) => {
+    event.preventDefault();
+    setDepth(0);
+    const [file] = event.dataTransfer.files;
+    if (file) {
+      takeDroppedFile(file);
+    }
+  });
+}
+
+const WAV_HEADER_BYTES = 44;
+
+function wavOf(samples, rate) {
+  const dataBytes = 2 * samples.length;
+  const wav = new DataView(new ArrayBuffer(WAV_HEADER_BYTES + dataBytes));
+  let at = 0;
+  const putText = (text) => {
+    for (const letter of text) {
+      wav.setUint8(at, letter.charCodeAt(0));
+      at += 1;
+    }
+  };
+  const put16 = (value) => {
+    wav.setUint16(at, value, true);
+    at += 2;
+  };
+  const put32 = (value) => {
+    wav.setUint32(at, value, true);
+    at += 4;
+  };
+  const formatBytes = 16;
+  const pcm = 1;
+  const channels = 1;
+  const bytesPerSample = 2;
+  putText(\"RIFF\");
+  put32(WAV_HEADER_BYTES - 8 + dataBytes);
+  putText(\"WAVEfmt \");
+  put32(formatBytes);
+  put16(pcm);
+  put16(channels);
+  put32(rate);
+  put32(bytesPerSample * rate);
+  put16(bytesPerSample);
+  put16(8 * bytesPerSample);
+  putText(\"data\");
+  put32(dataBytes);
+  for (const sample of samples) {
+    const value = Math.max(-32768, Math.min(32767, Math.round(sample * 32768)));
+    wav.setInt16(at, value, true);
+    at += bytesPerSample;
+  }
+  return wav;
+}
+
+function recordingName(date) {
+  const day = [date.getFullYear(), twoDigits(date.getMonth() + 1), twoDigits(date.getDate())];
+  const time = [twoDigits(date.getHours()), twoDigits(date.getMinutes())];
+  return `Recording $${day.join(\"-\")} $${time.join(\".\")}.wav`;
+}
+
+async function decodeRecording(parts) {
+  const context = new AudioContext();
+  try {
+    return await context.decodeAudioData(await new Blob(parts).arrayBuffer());
+  } finally {
+    await context.close();
+  }
+}
+
+async function openMicrophone() {
+  const asItIs = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+  try {
+    return await navigator.mediaDevices.getUserMedia({ audio: asItIs });
+  } catch {
+    throw new Error(
+      \"The browser gives no microphone to this page. It asks for it once, \" +
+        \"and its settings can change the answer.\",
+    );
+  }
+}
+
+const microphone = { isTaken: false, finish: null };
+
+function recordUntilFinished(stream, button) {
+  return new Promise((resolve, reject) => {
+    const recorder = new MediaRecorder(stream);
+    const parts = [];
+    const startedAt = Date.now();
+    const showSeconds = () => {
+      const seconds = Math.round((Date.now() - startedAt) / 1000);
+      setText(button, `Finish the recording, $${seconds} s`);
+    };
+    let timer = null;
+    recorder.ondataavailable = (event) => parts.push(event.data);
+    recorder.onerror = () => {
+      clearInterval(timer);
+      reject(new Error(\"The browser has stopped the recording.\"));
+    };
+    recorder.onstop = () => {
+      clearInterval(timer);
+      resolve(parts);
+    };
+    recorder.start();
+    microphone.finish = () => recorder.stop();
+    timer = setInterval(showSeconds, 250);
+    showSeconds();
+  });
+}
+
+async function record(button, useFile) {
+  if (microphone.isTaken) {
+    microphone.finish?.();
+    return;
+  }
+  const label = button.textContent;
+  let stream = null;
+  let parts;
+  microphone.isTaken = true;
+  try {
+    stream = await openMicrophone();
+    parts = await recordUntilFinished(stream, button);
+  } finally {
+    stream?.getTracks().forEach((track) => track.stop());
+    microphone.isTaken = false;
+    microphone.finish = null;
+    setText(button, label);
+  }
+  const sound = await decodeRecording(parts);
+  const wav = wavOf(sound.getChannelData(0), sound.sampleRate);
+  await useFile(new File([wav], recordingName(new Date())));
+}
+
+function seekToPointer(event) {
+  const box = byId(\"waveform\").getBoundingClientRect();
+  const share = (event.clientX - box.left) / box.width;
+  player.seek(share * expectedSamples(playedTake()));
+}
+
+const isPlayKey = (event) => event.key === \" \" || event.key === \"Enter\";
+
+function onWaveformKey(event) {
+  const step = 2 * catalog.sample_rate;
+  const targets = {
+    ArrowLeft: player.now() - step,
+    ArrowRight: player.now() + step,
+    Home: 0,
+    End: player.samples,
+  };
+  if (event.key in targets) {
+    event.preventDefault();
+    player.seek(targets[event.key]);
+  } else if (isPlayKey(event)) {
+    event.preventDefault();
+    player.toggle();
+  }
+}
+
+function onSpokenTextKey(event) {
+  const starts = sentenceStarts();
+  const position = player.now();
+  const current = sentenceAt(position);
+  const isPastItsBeginning = position - starts[current] > catalog.sample_rate;
+  if (event.key === \"ArrowDown\") {
+    event.preventDefault();
+    if (current + 1 < starts.length) {
+      player.seek(starts[current + 1]);
+    }
+  } else if (event.key === \"ArrowUp\") {
+    event.preventDefault();
+    player.seek(starts[Math.max(0, isPastItsBeginning ? current : current - 1)]);
+  } else if (isPlayKey(event)) {
+    event.preventDefault();
+    player.toggle();
+  }
+}
+
+function keepSeed() {
+  byId(\"seed\").value = playedTake().seed;
+  byId(\"more-settings\").open = true;
+  describeSettings();
+  requestPaint();
+}
+
+function chooseWay(way) {
+  if (chosenWay !== way) {
+    chosenWay = way;
+    remember(\"way\", way);
+    showSettings();
+  }
+}
+
+function resetSettings() {
+  changedSettings[settingsKind()] = {};
+  byId(\"seed\").value = \"\";
+  showSettings();
+}
+
+const SOUNDS = [
+  \"clear throat\",
+  \"sigh\",
+  \"shush\",
+  \"cough\",
+  \"groan\",
+  \"sniff\",
+  \"gasp\",
+  \"chuckle\",
+  \"laugh\",
+];
+
+function soundButton(sound) {
+  const button = element(\"button\", { type: \"button\", textContent: sound });
+  button.addEventListener(\"click\", () => {
+    const input = byId(\"text-input\");
+    input.focus();
+    input.setRangeText(`[$${sound}]`, input.selectionStart, input.selectionEnd, \"end\");
+  });
+  return button;
+}
+
+function listenToTabs() {
+  for (const [name, other] of [
+    [\"speak\", \"convert\"],
+    [\"convert\", \"speak\"],
+  ]) {
+    byId(`tab-$${name}`).addEventListener(\"click\", () => showTab(name));
+    byId(`tab-$${name}`).addEventListener(\"keydown\", (event) => {
+      if (event.key === \"ArrowLeft\" || event.key === \"ArrowRight\") {
+        showTab(other);
+        byId(`tab-$${other}`).focus();
+      }
+    });
+  }
+}
+
+function listenToSettings() {
+  byId(\"voice\").addEventListener(\"change\", () => {
+    showVoices();
+    setText(byId(\"voice-note\"), \"\");
+  });
+  byId(\"model\").addEventListener(\"change\", showModel);
+  byId(\"device\").addEventListener(\"change\", () => remember(\"device\", byId(\"device\").value));
+  byId(\"language\").addEventListener(\"change\", showSettings);
+  for (const way of [\"exact\", \"fast\"]) {
+    byId(way).addEventListener(\"click\", () => chooseWay(way));
+    byId(way).addEventListener(\"change\", () => chooseWay(way));
+  }
+  byId(\"seed\").addEventListener(\"input\", describeSettings);
+  byId(\"settings\").addEventListener(\"submit\", (event) => event.preventDefault());
+  byId(\"reset\").addEventListener(\"click\", resetSettings);
+}
+
+function listenToPlayer() {
+  const waveform = byId(\"waveform\");
+  byId(\"play-button\").addEventListener(\"click\", () => player.toggle());
+  waveform.addEventListener(\"pointerdown\", (event) => {
+    waveform.setPointerCapture(event.pointerId);
+    seekToPointer(event);
+  });
+  waveform.addEventListener(\"pointermove\", (event) => {
+    if (event.buttons) {
+      seekToPointer(event);
+    }
+  });
+  waveform.addEventListener(\"keydown\", onWaveformKey);
+  byId(\"spoken-text\").addEventListener(\"keydown\", onSpokenTextKey);
+  byId(\"keep-seed\").addEventListener(\"click\", keepSeed);
+  byId(\"stop-button\").addEventListener(
+    \"click\",
+    showingErrors(() => stopTake(playedTake(), byId(\"stop-button\"))),
+  );
+}
+
+function listenToRecordings() {
+  byId(\"add-voice\").addEventListener(\"click\", () => chooseFileFor(addVoice));
+  byId(\"choose-recording\").addEventListener(\"click\", () => chooseFileFor(useRecording));
+  byId(\"remove-voice\").addEventListener(\"click\", showingErrors(removeVoice));
+  byId(\"file-input\").addEventListener(\"change\", () => {
+    const [file] = byId(\"file-input\").files;
+    if (file) {
+      useChosenFile(file);
+    }
+  });
+  for (const [id, useFile] of [
+    [\"record-voice\", addVoice],
+    [\"record-recording\", useRecording],
+  ]) {
+    byId(id).addEventListener(
+      \"click\",
+      showingErrors(() => record(byId(id), useFile)),
+    );
+  }
+  acceptDroppedFiles();
+}
+
+function listenToTextAndList() {
+  byId(\"speak-button\").addEventListener(\"click\", showingErrors(speak));
+  byId(\"convert-button\").addEventListener(\"click\", showingErrors(convert));
+  byId(\"edit-button\").addEventListener(\"click\", editText);
+  byId(\"text-input\").addEventListener(\"keydown\", (event) => {
+    if (event.key === \"Enter\" && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      byId(\"speak-button\").click();
+    }
+  });
+  byId(\"sounds\").append(...SOUNDS.map(soundButton));
+  byId(\"show-all\").addEventListener(\"click\", () => {
+    showsAllTakes = true;
+    listTakes();
+  });
+}
+
+const SCHEDULE_IN_BACKGROUND_MS = 500;
+
+function listenToWindow() {
+  addEventListener(\"resize\", requestPaint);
+  addEventListener(\"focus\", () => {
+    isListStale = true;
+    refreshLater(0);
+  });
+  setInterval(() => player.scheduleAhead(), SCHEDULE_IN_BACKGROUND_MS);
+}
+
+function showDevices() {
+  const automatic = { id: \"\", name: `The program chooses: $${catalog.takes_itself}` };
+  fillSelect(byId(\"device\"), [automatic, ...catalog.devices], remembered(\"device\"));
+  byId(\"device-group\").hidden = catalog.devices.length < 2;
+}
+
+function showHints() {
+  const key = /Mac/.test(navigator.platform) ? \"Command\" : \"Ctrl\";
+  setText(byId(\"speak-hint\"), `Or press $${key} + Enter.`);
+  if (!catalog.converts) {
+    setText(
+      byId(\"convert-hint\"),
+      \"The files for this are not on this computer yet. witness get v3 loads them.\",
+    );
+  }
+  byId(\"footnote\").replaceChildren(
+    \"Everything stays on this computer, in \",
+    element(\"code\", { textContent: catalog.folder }),
+    \". If the speech there grows to more than 1 GB, the oldest goes. All of it carries the \" +
+      \"inaudible watermark of Resemble AI that marks sound as made by a machine.\",
+  );
+}
+
+async function start() {
+  catalog = await call(\"GET\", \"/api/state\");
+  const way = remembered(\"way\");
+  chosenWay = [\"exact\", \"fast\"].includes(way) ? way : \"\";
+  const lastModel = catalog.models.find((m) => m.id === remembered(\"model\") && m.there);
+  showDevices();
+  showVoices(remembered(\"voice\"));
+  showModels(lastModel?.id);
+  showHints();
+  listenToTabs();
+  listenToSettings();
+  listenToPlayer();
+  listenToRecordings();
+  listenToTextAndList();
+  listenToWindow();
+  await refresh();
+  const active = takes.find(isActive);
+  if (active) {
+    selectTake(active, false);
+  } else {
+    byId(\"text-input\").focus();
+  }
+}
+
+showingErrors(start)();
+</script>
+</body>
+</html>
+"

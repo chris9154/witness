@@ -1,0 +1,44 @@
+namespace witness.device.guard
+
+priv const LONGEST_SILENCE_MS: u64 = 10000
+priv const LONGEST_GAP_BETWEEN_LOOKS_MS: u64 = 5000
+
+pub struct Silence {
+    priv since: std.sync.Atomic<u64>,
+    priv last: std.sync.Atomic<u64>,
+}
+
+pub fn silence() -> Silence {
+    Silence { since: std.sync.Atomic.new(0), last: std.sync.Atomic.new(0) }
+}
+
+pub fn Silence.heard(s: Silence) -> () needs { witness.os.Machine } {
+    let now = witness.os.Machine.now_ms() + 1
+    s.since.store(now, .SeqCst)
+    s.last.store(now, .SeqCst)
+}
+
+pub fn Silence.look(s: Silence) -> () needs { witness.os.Notices, witness.os.Machine } {
+    let since = s.since.load(.SeqCst)
+    if since == 0 { return s.heard() }
+    let now = witness.os.Machine.now_ms() + 1
+    if now.saturating_sub(s.last.load(.SeqCst)) < LONGEST_SILENCE_MS { return }
+    s.last.store(now, .SeqCst)
+    witness.os.Notices.say("Still at work after ${now.saturating_sub(since) / 1000} s")
+}
+
+pub struct Patience {
+    priv last_look: std.sync.Atomic<u64>,
+    priv resumed: std.sync.Atomic<u64>,
+}
+
+pub fn patience() -> Patience {
+    Patience { last_look: std.sync.Atomic.new(0), resumed: std.sync.Atomic.new(0) }
+}
+
+pub fn Patience.waited(p: Patience, since: u64) -> u64 needs { witness.os.Machine } {
+    let now = witness.os.Machine.now_ms()
+    let gap = now.saturating_sub(p.last_look.swap(now, .SeqCst))
+    if gap > LONGEST_GAP_BETWEEN_LOOKS_MS { p.resumed.store(now, .SeqCst) }
+    now.saturating_sub(std.num.max(since, p.resumed.load(.SeqCst)))
+}

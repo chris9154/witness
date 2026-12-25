@@ -1,0 +1,153 @@
+namespace witness.kernels
+
+priv const REDUCE: u32 = 0
+priv const EXCLUSIVE_SCAN: u32 = 2
+priv const BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41
+
+pub fn Kernel.lend(mut k: Kernel, p: Ptr) -> () {
+    if !p.shared || p.t != U32 { k.bad("lend of something else than shared U32") }
+    k.lent = p.id
+    k.lent_from = p.from
+    k.lent_type = p.own
+}
+
+priv fn Kernel.subgroup_lane(mut k: Kernel) -> V {
+    k.need_capability(CAP_GROUP_NON_UNIFORM)
+    let i = k.builtin(BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID, U32)
+    scalar(k.emit(U32, OP_LOAD, [i]), U32)
+}
+
+priv fn Kernel.lane_of(mut k: Kernel, v: V, lane: V) -> V {
+    k.need_capability(CAP_GROUP_NON_UNIFORM)
+    k.need_capability(CAP_GROUP_NON_UNIFORM_SHUFFLE)
+    let near = k.u(SCOPE_SUBGROUP).ids[0]
+    scalar(k.emit(v.t, OP_GROUP_NON_UNIFORM_SHUFFLE, [near, v.ids[0], lane.ids[0]]), v.t)
+}
+
+priv fn Kernel.through_shared_memory(mut k: Kernel, v: V, read: (mut Kernel, Ptr) -> V) -> V {
+    if v.t.n != 1 || v.t.bytes() != 4 {
+        k.bad("32 neighbours with ${v.t.name()}")
+        return v
+    }
+    if k.lent == 0 {
+        let p = k.shared(U32, k.threads)
+        k.lent = p.id
+    }
+    let p = Ptr { shared: true, id: k.lent, from: k.lent_from, t: U32, own: k.lent_type }
+    k.put(p, k.me(), k.same_bits(U32, v))
+    k.wait()
+    let first = k.and(k.me(), k.i(-32))
+    let r = read(mut k, k.skip(p, first))
+    k.wait()
+    r
+}
+
+pub fn Kernel.other32(mut k: Kernel, v: V, bit: u32) -> V {
+    if !(bit is 1 | 2 | 4 | 8 | 16) {
+        k.bad("other32 with ${bit}")
+        return v
+    }
+    if k.can.subgroups_of_32 {
+        let l = k.xor(k.subgroup_lane(), k.u(bit))
+        return k.lane_of(v, l)
+    }
+    k.through_shared_memory(v) { k, p =>
+        let l = k.xor(k.lane(), k.i(bit.to_i32()))
+        k.same_bits(v.t, k.at(p, l))
+    }
+}
+
+pub fn Kernel.of8(mut k: Kernel, v: V, n: u32) -> V {
+    if n > 7 {
+        k.bad("of8 with ${n}")
+        return v
+    }
+    k.masked_lane(v, 24, n)
+}
+
+pub fn Kernel.from32(mut k: Kernel, v: V, n: u32) -> V {
+    if k.can.subgroups_of_32 {
+        let l = k.u(n)
+        return k.lane_of(v, l)
+    }
+    k.through_shared_memory(v) { k, p => k.same_bits(v.t, k.at(p, k.i(n.to_i32()))) }
+}
+
+pub fn Kernel.of16(mut k: Kernel, v: V, n: u32) -> V {
+    if n > 15 {
+        k.bad("of16 with ${n}")
+        return v
+    }
+    k.masked_lane(v, 16, n)
+}
+
+priv fn Kernel.masked_lane(mut k: Kernel, v: V, keep: u32, n: u32) -> V {
+    if k.can.subgroups_of_32 {
+        let l = k.or(k.and(k.subgroup_lane(), k.u(keep)), k.u(n))
+        return k.lane_of(v, l)
+    }
+    k.through_shared_memory(v) { k, p =>
+        let l = k.or(k.and(k.lane(), k.i(keep.to_i32())), k.i(n.to_i32()))
+        k.same_bits(v.t, k.at(p, l))
+    }
+}
+
+pub fn Kernel.first32(mut k: Kernel, v: V) -> V {
+    if k.can.subgroups_of_32 {
+        let l = k.u(0)
+        return k.lane_of(v, l)
+    }
+    k.through_shared_memory(v) { k, p => k.same_bits(v.t, k.at(p, k.i(0))) }
+}
+
+priv fn Kernel.reduce32(mut k: Kernel, v: V, join: (mut Kernel, V, V) -> V) -> V {
+    if k.can.subgroups_of_32 {
+        let sum = v
+        for bit in [16u32, 8, 4, 2, 1] {
+            let o = k.other32(sum, bit)
+            sum = join(mut k, sum, o)
+        }
+        return sum
+    }
+    k.through_shared_memory(v) { k, p =>
+        let all = [k.same_bits(v.t, k.at(p, k.i(i))) for i in 0i32..32]
+        for half in [16u64, 8, 4, 2, 1] {
+            all = [join(mut k, all[i], all[i + half]) for i in 0..half]
+        }
+        all[0]
+    }
+}
+
+priv fn Kernel.at_ease(mut k: Kernel, v: V, op: u32, group_operation: u32) -> V {
+    if !k.can.is_metal {
+        k.bad("a sum over neighbours in any order, which only a Mac's kernels ask for")
+    }
+    if v.t.n > CHUNK_WIDTH {
+        k.bad("neighbours with ${v.t.name()}")
+        return v
+    }
+    let near = k.u(SCOPE_SUBGROUP).ids[0]
+    scalar(k.emit(v.t, op, [near, group_operation, v.ids[0]]), v.t)
+}
+
+pub fn Kernel.sum_at_ease(mut k: Kernel, v: V) -> V {
+    k.at_ease(
+        v,
+        if v.t.is_float() { OP_GROUP_NON_UNIFORM_F_ADD } else { OP_GROUP_NON_UNIFORM_I_ADD },
+        REDUCE,
+    )
+}
+
+pub fn Kernel.max_at_ease(mut k: Kernel, v: V) -> V {
+    k.expect_type("max_at_ease", v, v.t.is_float())
+    k.at_ease(v, OP_GROUP_NON_UNIFORM_F_MAX, REDUCE)
+}
+
+pub fn Kernel.sum_before(mut k: Kernel, v: V) -> V {
+    k.expect_type("sum_before", v, v.t.is_int())
+    k.at_ease(v, OP_GROUP_NON_UNIFORM_I_ADD, EXCLUSIVE_SCAN)
+}
+
+pub fn Kernel.sum32(mut k: Kernel, v: V) -> V { k.reduce32(v) { k, a, b => k.add(a, b) } }
+
+pub fn Kernel.max32(mut k: Kernel, v: V) -> V { k.reduce32(v) { k, a, b => k.max(a, b) } }

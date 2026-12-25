@@ -1,0 +1,340 @@
+namespace witness.device.guard
+
+priv const NOBODY: witness.os.Held = witness.os.Held { before: 0, watch: 0 }
+
+priv fn card() -> Vram needs { witness.os.Machine } {
+    let path = witness.device.fake.FREE_MEMORY
+    let content = witness.os.Machine.read(path, 64) ?? std.bytes.Bytes.new()
+    let free = std.num.parse_u64(content.into_str_lossy().trim()) ?? 0
+    Vram { total: 8573157376, free }
+}
+
+priv fn room(bytes: u64, wait_ms: u64, held: witness.os.Held) -> ()
+    needs { witness.os.Notices, witness.os.Machine }
+    fails { witness.os.Refused }
+{
+    room_when(bytes, wait_ms, held) { => card() }?
+}
+
+priv fn between(least: u64, most: u64, held: witness.os.Held) -> u64
+    needs { witness.os.Machine }
+    fails { witness.os.Refused }
+{
+    between_when(least, most, held) { => card() }?
+}
+
+test "a free lock is taken at once and says who has it" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        witness.device.fake.Desk.put_env("XDG_RUNTIME_DIR", "/run/user/7")
+        assert take_lock(lock_path(), 1000, NOBODY)? == 5
+        assert witness.device.fake.Desk.now() == 0
+        assert witness.device.fake.Desk.note() == "witness (pid 77)"
+        assert witness.device.fake.Desk.said().is_empty()
+        assert witness.device.fake.Desk.desk_log() == ["open /run/user/7/witness.lock", "lock"]
+    }
+}
+
+test "the lock without XDG_RUNTIME_DIR" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        assert lock_path() == "/run/user/1000/witness.lock"
+    }
+}
+
+test "a busy lock is waited for, with one message" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        witness.device.fake.Desk.busy_until(3000000)
+        assert take_lock("/l", 5000, NOBODY)? == 5
+        assert witness.device.fake.Desk.now() >= 3000000 && witness.device.fake.Desk.now() < 3050000
+        assert witness.device.fake.Desk.said()
+            == ["The GPU is in use by another program (pid 42). Waiting up to 5 s"]
+    }
+}
+
+test "waiting for the lock ends at the time limit" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        witness.device.fake.Desk.busy_until(9000000)
+        let e = try {
+            let _ = take_lock("/l", 5000, NOBODY)?
+            ""
+        } catch { witness.os.Refused { why, code } => "${code} ${why}" }
+        assert e
+            == "-10 The GPU is still in use by another program (pid 42) after 5 s. Try again later. ${WITHOUT}"
+        assert witness.device.fake.Desk.now() >= 5000000 && witness.device.fake.Desk.now() < 5050000
+        assert witness.device.fake.Desk.desk_log() == ["open /l", "close 5"]
+    }
+}
+
+test "a signal ends the wait for the lock" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        witness.device.fake.Desk.busy_until(9000000)
+        witness.device.fake.Desk.stop_with(15, 1000000)
+        let e = try {
+            let _ = take_lock("/l", 5000, NOBODY)?
+            ""
+        } catch { witness.os.Refused { why, code } => "${code} ${why}" }
+        assert e == "-115 stopped by SIGTERM while waiting for the GPU"
+        assert witness.device.fake.Desk.now() < 1050000
+        assert witness.device.fake.Desk.desk_log() == ["open /l", "close 5"]
+    }
+}
+
+test "without a lock file there is no GPU" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        witness.device.fake.Desk.lock_error(2)
+        let e = try {
+            let _ = take_lock("/l", 5000, NOBODY)?
+            ""
+        } catch { witness.os.Refused { why, .. } => why }
+        assert e == "Cannot open /l (error 2). Without the lock the GPU is not used"
+    }
+}
+
+test "the lock waits for its holder" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            witness.os.Machine.Live,
+            witness.os.Notices.Live,
+            witness.os.Libc,
+        } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let path = "${dir.path()}/witness.lock"
+            let file = std.sys.Fs.open(path, .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move file)
+            std.sys.Fs.lock(file, .Exclusive)?
+            std.sys.Fs.write_all(file, std.bytes.of_str("another program (pid 42)"))?
+            let t = witness.os.Machine.now_ms()
+            let e = try {
+                let _ = take_lock(path, 100, NOBODY)?
+                ""
+            } catch { witness.os.Refused { why, .. } => why }
+            assert e.contains("still in use by another program (pid 42)")
+            assert witness.os.Machine.now_ms() - t >= 100 && witness.os.Machine.now_ms() - t < 2000
+            std.sys.Fs.lock(file, .Unlock)?
+            let fd = take_lock(path, 0, NOBODY)?
+            assert witness.os.Machine.lock_read(fd).ends_with("(pid ${witness.os.Machine.pid()})")
+            assert take_lock(path, 0, NOBODY)? == fd
+            witness.os.Machine.close(fd)
+        }
+    }
+}
+
+test "held signals are noticed, ignored ones are not" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            witness.os.Machine.Live,
+            witness.os.Notices.Live,
+            witness.os.Libc,
+            witness.device.fake.Poke,
+        } {
+            let _ = witness.device.fake.Poke.signal(1, 1)
+            let h = witness.os.Machine.hold_signals()?
+            assert witness.os.Machine.asked_to_stop(h) == 0
+            let _ = witness.device.fake.Poke.kill(witness.os.Machine.pid(), 1)
+            assert witness.os.Machine.asked_to_stop(h) == 0
+            let _ = witness.device.fake.Poke.kill(witness.os.Machine.pid(), 15)
+            assert witness.os.Machine.asked_to_stop(h) == 15
+            assert (try {
+                go_on(h)?
+                ""
+            } catch { witness.os.Refused { why, .. } => why }) == "stopped by SIGTERM"
+            let _ = witness.device.fake.Poke.signal(15, 1)
+            witness.os.Machine.let_signals(h)
+        }
+    }
+}
+
+test "work stops if signals cannot be read" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        witness.device.fake.Desk.stop_with(witness.device.fake.NO_SIGNALS, 0)
+        assert (try {
+            go_on(NOBODY)?
+            ""
+        } catch { witness.os.Refused { why, code } => "${code} ${why}" }).starts_with(
+            "-16 Cannot tell whether a signal has come"
+        )
+    }
+}
+
+test "room on the card: enough" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        room(8573157376 - 1073741824 - HEADROOM, 5000, NOBODY)?
+        assert witness.device.fake.Desk.now() == 0 && witness.device.fake.Desk.said().is_empty()
+    }
+}
+
+test "a card with a byte too little is refused" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        let e = try {
+            room(8573157376 - 1073741824 - HEADROOM + 1, 5000, NOBODY)?
+            ""
+        } catch { witness.os.Refused { why, code } => "${code} ${why}" }
+        assert e
+            == "-11 7152 MiB of free video memory are needed, 7152 of 8176 are free. Close a program that uses the GPU and try again. ${WITHOUT}"
+        assert witness.device.fake.Desk.now() == 5000000
+        assert witness.device.fake.Desk.said().len() == 1
+    }
+}
+
+test "a long text leaves the desktop its memory" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        let free = 8573157376 - 1073741824 - HEADROOM
+        assert between(1000, 2000, NOBODY)? == 2000
+        assert between(1000, 2 * free, NOBODY)? == free
+        witness.device.fake.Desk.put_text(witness.device.fake.FREE_MEMORY, "0\n")
+        assert between(1000, 2000, NOBODY)? == 1000
+    }
+}
+
+test "a long text waits for memory that is coming free" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        let free = witness.device.fake.FREE_MEMORY
+        witness.device.fake.Desk.put_text(free, "2573157376\n")
+        witness.device.fake.Desk.put_later(58000, free, "8073157376\n")
+        assert between(1000, 4294967296, NOBODY)? == 4294967296
+        assert witness.device.fake.Desk.now() == 60000
+    }
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        witness.device.fake.Desk.put_text(witness.device.fake.FREE_MEMORY, "2573157376\n")
+        assert between(1000, 4294967296, NOBODY)? == 8573157376 - 6000000000 - HEADROOM
+        assert witness.device.fake.Desk.now() == 100000
+            && witness.device.fake.Desk.said().is_empty()
+    }
+}
+
+test "room on the card: it waits for a program that is ending" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        witness.device.fake.Desk.put_text(witness.device.fake.FREE_MEMORY, "1573157376\n")
+        witness.device.fake.Desk.put_later(700000, witness.device.fake.FREE_MEMORY, "8073157376\n")
+        room(2415919104, 5000, NOBODY)?
+        assert witness.device.fake.Desk.now() == 700000
+            && witness.device.fake.Desk.said().len() == 1
+    }
+}
+
+test "a short wait for memory is not reported" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        witness.device.fake.Desk.put_text(witness.device.fake.FREE_MEMORY, "1573157376\n")
+        witness.device.fake.Desk.put_later(58000, witness.device.fake.FREE_MEMORY, "8073157376\n")
+        room(2415919104, 5000, NOBODY)?
+        assert witness.device.fake.Desk.now() == 60000 && witness.device.fake.Desk.said().is_empty()
+    }
+}
+
+test "room on the card: a signal ends the wait" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        witness.device.fake.Desk.put_text(witness.device.fake.FREE_MEMORY, "0\n")
+        witness.device.fake.Desk.stop_with(2, 300000)
+        assert (try {
+            room(1, 5000, NOBODY)?
+            ""
+        } catch { witness.os.Refused { why, .. } => why }) == "stopped by SIGINT"
+        assert (try { "${between(1, 2, NOBODY)?}" } catch { witness.os.Refused { why, .. } => why })
+            == "stopped by SIGINT"
+    }
+}
+
+priv fn why_not(name: str) -> str needs { witness.os.Machine } {
+    try {
+        kernel_file(kernels_in(kernels_dir())?, "${name}.metallib")?.into_str_lossy()
+    } catch {
+        witness.os.Refused { why, code } => "${code} ${why}",
+    }
+}
+
+test "the folder of the kernels" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        assert why_not("t3") == "t3"
+        witness.device.fake.Desk.put_env("WITNESS_KERNELS", "/else")
+        witness.device.fake.Desk.put_text("build/kernels/MANIFEST", witness.device.fake.manifest())
+        assert why_not("t3")
+            == "-18 No finished kernels in /else. Build them with tools/build.sh, or name their folder in WITNESS_KERNELS"
+        witness.device.fake.Desk.put_text("/else/MANIFEST", witness.device.fake.manifest())
+        witness.device.fake.Desk.put_text("/else/t3.metallib", "t3")
+        assert why_not("t3") == "t3"
+    }
+}
+
+test "links to the program are followed" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.os.Libc } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let d = dir.path()
+            for f in ["build", "bin", "home"] { std.sys.Fs.make_dir_all("${d}/${f}")? }
+            std.sys.Fs.write("${d}/build/program", [1])?
+            for (to, from) in [
+                ("../build/program", "bin/near"),
+                ("${d}/bin/near", "home/far"),
+                ("b", "home/a"),
+                ("a", "home/b"),
+            ] {
+                std.sys.Fs.symlink(to, "${d}/${from}")?
+            }
+            assert behind_links("${d}/build/program") == "${d}/build/program"
+            assert behind_links("${d}/bin/near") == "${d}/bin/../build/program"
+            assert behind_links("${d}/home/far") == "${d}/bin/../build/program"
+            assert behind_links("${d}/home/a").starts_with("${d}/home/")
+        }
+    }
+}
+
+test "the lock without a runtime folder" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        witness.device.fake.Desk.drop_folder("/run/user/1000")
+        assert lock_path() == "/tmp/witness-1000.lock"
+    }
+}
+
+test "kernels are not taken from the current folder" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        for dir in ["./kernels", "kernels", "/kernels"] {
+            witness.device.fake.Desk.put_text("${dir}/MANIFEST", witness.device.fake.manifest())
+            witness.device.fake.Desk.put_text("${dir}/t3.metallib", "t3")
+        }
+        for program in ["", "witness", "./witness"] {
+            witness.device.fake.Desk.put_env("program", program)
+            assert why_not("t3").starts_with("-12 Cannot tell where this program is")
+        }
+    }
+}
+
+test "foreign and changed kernels are refused" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        witness.device.fake.Desk.put_text("/opt/witness/kernels/t3.metallib", "t4")
+        assert why_not("t3")
+            == "-12 /opt/witness/kernels/t3.metallib is not the file that was built. Run tools/build.sh"
+        witness.device.fake.Desk.put_text("/opt/witness/kernels/old.metallib", "t3")
+        assert why_not("old")
+            == "-12 /opt/witness/kernels/old.metallib is not the file that was built. Run tools/build.sh"
+        assert why_not("none")
+            == "-12 Cannot read /opt/witness/kernels/none.metallib. Run tools/build.sh"
+        witness.device.fake.Desk.put_text(
+            "/opt/witness/kernels/MANIFEST",
+            witness.device.fake.manifest().replace("witness-kernels ", "witness-kernels 0"),
+        )
+        assert why_not("flow")
+            == "-12 The kernels in /opt/witness/kernels are not the ones this program was built with. Run tools/build.sh"
+        witness.device.fake.Desk.put_text("/opt/witness/kernels/MANIFEST", "")
+        assert why_not("flow").contains("not the ones this program was built with")
+    }
+}
+
+test "progress is reported after ten silent seconds" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        let s = silence()
+        for i in 0..26 {
+            s.look()
+            if i == 22 { s.heard() }
+            witness.os.Machine.sleep_us(1000000)
+        }
+        assert witness.device.fake.Desk.said()
+            == ["Still at work after 10 s", "Still at work after 20 s"]
+        witness.os.Machine.sleep_us(6000000)
+        s.look()
+        assert witness.device.fake.Desk.said().len() == 3
+            && witness.device.fake.Desk.said()[2] == "Still at work after 10 s"
+    }
+}

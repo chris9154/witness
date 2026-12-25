@@ -1,0 +1,257 @@
+namespace program_tests.packs
+
+pub struct Tensor { name: str, dtype: str, shape: Vec<u64>, data: std.bytes.Bytes }
+
+pub fn hole(name: str, dtype: str, shape: [u64]) -> Tensor {
+    Tensor {
+        name: name.clone(),
+        dtype: dtype.clone(),
+        shape: shape.to_vec(),
+        data: std.bytes.Bytes.new(),
+    }
+}
+
+pub const FIRST_TENSOR: u64 = 16384
+
+priv fn page(n: u64) -> u64 { (n + 4095) / 4096 * 4096 }
+
+pub fn Tensor.bytes(t: Tensor) -> u64 {
+    let n: u64 = match t.dtype {
+        "f16" => 2,
+        "u8" => 1,
+        _ => 4,
+    }
+    for d in t.shape { n = n * d }
+    n
+}
+
+pub fn write_pack(path: str, tensors: Vec<Tensor>) -> ()
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let first: u64 = if tensors.len() < 100 { FIRST_TENSOR } else { 131072 }
+    let at = first
+    let index: Vec<str> = []
+    let places: Vec<u64> = []
+    for t in tensors {
+        index.push(
+            "{\"name\": \"${t.name}\", \"dtype\": \"${t.dtype}\", \"shape\": [${std.text.join(["${d}" for d in t.shape], ", ")}], \"offset\": ${at}, \"bytes\": ${t.bytes()}}",
+        )
+        places.push(at)
+        at = page(at + t.bytes())
+    }
+    let text = "{\"tensors\": [${std.text.join(index, ", ")}]}"
+    let head = std.bytes.Bytes.new()
+    head.push_str("CBPACK01")
+    head.push_u64_le(text.len())
+    head.push_u64_le(first)
+    head.push_u64_le(at)
+    head.push_str(text)
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, 0, head.view_of())?
+    for i in 0..tensors.len() {
+        if !tensors[i].data.is_empty() {
+            let _ = std.sys.Fs.write_at(fd, places[i], tensors[i].data.view_of())?
+        }
+    }
+    std.sys.Fs.truncate(fd, at)?
+}
+
+priv fn dimensions(list: std.json.Value) -> Vec<u64> fails { std.json.Bad } {
+    std.json.decode<Vec<u64>>(list.encode())?
+}
+
+pub fn voice_model(repo: str) -> Vec<Tensor>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let rows = std.json.decode<Vec<Vec<std.json.Value>>>(std.sys.Fs.read_text(
+        "${repo}/tests/data/voice.json",
+    )?)?
+    [
+        hole(row[0].as_str() ?? "", row[1].as_str() ?? "", dimensions(row[2])?.view_of())
+        for row in rows
+    ]
+}
+
+pub fn t3_pack() -> Vec<Tensor> { t3_like("f16", 704) }
+
+pub fn t3_like(dtype: str, rows: u64) -> Vec<Tensor> {
+    let out: Vec<Tensor> = [
+        hole("t3.speech_emb", dtype, [8194, 1024]),
+        hole("t3.speech_pos", dtype, [1024, 1024]),
+        hole("t3.text_emb", dtype, [rows, 1024]),
+        hole("t3.text_pos", dtype, [1024, 1024]),
+        hole("t3.cond.speaker", dtype, [1024, 256]),
+        hole("t3.cond.speaker_bias", dtype, [1024]),
+        hole("t3.cond.emotion", dtype, [1024]),
+        hole("t3.cond.query", dtype, [32, 1024]),
+        hole("t3.cond.norm", dtype, [2, 1024]),
+    ]
+    for n in ["to_q", "to_k", "to_v", "proj_out"] {
+        out.push(hole("t3.cond.${n}", dtype, [1, 4, 1024, 256]))
+        out.push(hole("t3.cond.${n}_bias", dtype, [1024]))
+    }
+    out.push(hole("t3.rope_freq", "f32", [32]))
+    for i in 0..30 { out.push(hole("t3.layer.${i}", dtype, [16779264])) }
+    out.push(hole("t3.head", dtype, [8392704]))
+    let vocab: Vec<str> = ["\"[UNK]\": 1", "\"[SPACE]\": 2"]
+    for c in 33u32..127 {
+        let s = ""
+        std.text.push_scalar(mut s, c)
+        vocab.push("${std.json.encode(s)}: ${c}")
+    }
+    let json = std.bytes.of_str(
+        "{\"added_tokens\": [], \"model\": {\"vocab\": {${std.text.join(vocab, ", ")}}, \"merges\": []}}",
+    )
+    out.push(Tensor {
+        name: "tokenizer.json",
+        dtype: "u8",
+        shape: [json.len()],
+        data: std.bytes.Bytes.from_vec(move json),
+    })
+    out
+}
+
+priv fn label(name: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(name)
+    while b.len() < 8 { b.push_byte(0) }
+    b
+}
+
+pub const FORM: str = "split 12+4+16"
+pub const FORM_METAL: str = "rows 12+4+16"
+
+pub fn split_pack(form: str) -> Vec<Tensor> {
+    let bytes = std.bytes.of_str(form)
+    let out: Vec<Tensor> = [Tensor {
+        name: "t3.format",
+        dtype: "u8",
+        shape: [bytes.len()],
+        data: std.bytes.Bytes.from_vec(move bytes),
+    }]
+    for t in t3_like("f32", 704) {
+        if !t.name.starts_with("t3.layer.") && t.name != "t3.head" { out.push(t.clone()) }
+    }
+    let (plain, plain_head) = if form == FORM_METAL {
+        (16384u64, 16384u64)
+    } else {
+        (8192u64, 12288u64)
+    }
+    for (part, layer, head) in [
+        ("draft", plain + 25690112, plain_head + 12845056),
+        ("more", 8388608, 4194304),
+        ("rest", 30000000, 15000000),
+    ] {
+        for i in 0..31 {
+            out.push(Tensor {
+                name: "t3.${part}.${i}",
+                dtype: "u8",
+                shape: [if i < 30 { layer } else { head }],
+                data: label("${part}.${i}"),
+            })
+        }
+    }
+    out
+}
+
+priv fn ints(name: str, xs: Vec<u32>) -> Tensor {
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 4)
+    for x in xs { b.push_u32_le(x) }
+    Tensor { name: name.clone(), dtype: "i32", shape: [xs.len()], data: b }
+}
+
+pub fn small_model(dim: u64, layers: u64) -> Vec<Tensor> {
+    let out: Vec<Tensor> = [
+        hole("t3.speech_emb", "f32", [6563, dim]),
+        hole("t3.positions", "f32", [2432, dim]),
+        hole("t3.speaker", "f32", [dim / 32, 64, 32, 4]),
+        hole("t3.speaker_bias", "f32", [dim]),
+    ]
+    for i in 0..layers { out.push(hole("t3.layer.${i}", "f32", [16 * dim + 12 * dim * dim])) }
+    out.push(hole("t3.tail", "f32", [2 * dim + 6592 + 6592 * dim]))
+    out
+}
+
+pub fn small_model_words(dim: u64) -> Vec<Tensor> {
+    let tags = std.bytes.of_str("{\"[laugh]\": 50275}")
+    [
+        ints("bpe.bytes", [i for i in 0u32..256]),
+        ints("bpe.start", std.Vec.filled(257, 0)),
+        hole("bpe.second", "i32", [0]),
+        hole("bpe.id", "i32", [0]),
+        Tensor {
+            name: "bpe.tags",
+            dtype: "u8",
+            shape: [tags.len()],
+            data: std.bytes.Bytes.from_vec(move tags),
+        },
+        hole("t3.text_emb", "f32", [50276, dim]),
+    ]
+}
+
+priv fn noise(n: u64, seed: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(n * 4)
+    let s = seed
+    for _ in 0..n {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push_u32_le((((s >> 44).to_f32() / 1048576.0 - 0.5) * 0.02).to_bits())
+    }
+    out
+}
+
+priv fn row(token: u32, n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(n * 4)
+    for i in 0..n {
+        b.push_u32_le(if i == 0 { token } else { 0 })
+    }
+    b
+}
+
+pub fn voice_pack(token: u32) -> Vec<Tensor> {
+    [
+        hole("t3.speaker_emb", "f32", [1, 256]),
+        Tensor {
+            name: "t3.cond_prompt_speech_tokens",
+            dtype: "i32",
+            shape: [1, 150],
+            data: row(token, 150),
+        },
+        hole("t3.emotion_adv", "f32", [1, 1, 1]),
+        Tensor { name: "gen.prompt_token", dtype: "i32", shape: [1, 250], data: row(token, 250) },
+        hole("gen.prompt_feat", "f32", [1, 500, 80]),
+        hole("gen.embedding", "f32", [1, 192]),
+    ]
+}
+
+pub fn write_detector(path: str, says: f32) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_pack(path, [hole("detector", "f32", [6985734])])?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let one = std.bytes.Bytes.new()
+    one.push_u32_le(says.to_bits())
+    for branch in 1..4 {
+        let _ = std.sys.Fs.write_at(fd, 16384 + branch * 9314312 - 4, one.view_of())?
+    }
+}
+
+pub fn write_flow(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_pack(path, [hole("flow", "f32", [115170944])])?
+}
+
+pub fn watermark() -> Vec<Tensor> {
+    [Tensor { name: "perth", dtype: "f32", shape: [2375298], data: noise(2375298, 1) }]
+}
+
+pub fn small_voice_pack() -> Vec<Tensor> {
+    [
+        hole("t3.speaker_emb", "f32", [1, 256]),
+        hole("t3.cond_prompt_speech_tokens", "i32", [1, 375]),
+        hole("t3.emotion_adv", "f32", [1, 1, 1]),
+        hole("gen.prompt_token", "i32", [1, 250]),
+        hole("gen.prompt_feat", "f32", [1, 500, 80]),
+        hole("gen.embedding", "f32", [1, 192]),
+    ]
+}

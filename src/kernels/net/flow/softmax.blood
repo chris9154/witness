@@ -1,0 +1,86 @@
+namespace witness.kernels
+
+priv fn flow_exp(mut k: Kernel, x: V) -> V {
+    if !k.can.own_exp2 { return k.exp(x) }
+    let p = k.mul(x, k.f(1.442695))
+    let n = k.round(p)
+    let a = k.sub(k.sub(p, n), k.fma(x, k.f(-0.000000019259629), k.fma(x, k.f(-1.442695), p)))
+    k.pick(k.lt(x, k.f(-103.27893)), k.f(0.0), k.ldexp(k.own_exp2(a), k.to(I32, n)))
+}
+
+fn flow_softmax(mut k: Kernel, l: FlowLook) -> () {
+    let rows = std.num.max(l.pass / 4, 1).to_u64()
+    let most = [k.var(k.f(FLOW_SCORE_OF_NO_FRAME)) for _ in 0..rows]
+    let sums = [k.var(k.f(0.0)) for _ in 0..rows]
+    let least = k.var(k.u(0xffffffff))
+    flow_each_score(mut k, l, rows, false) { k, x, r =>
+        k.set(most[r], k.max(k.get(most[r]), x))
+        x
+    }
+    let top = [k.max32(k.get(m)) for m in most]
+    flow_each_score(mut k, l, rows, true) { k, x, r =>
+        let y = flow_exp(mut k, k.sub(x, top[r]))
+        k.set(sums[r], k.add(k.get(sums[r]), y))
+        k.set(least, k.min(k.get(least), k.sub(k.same_bits(U32, y), k.u(1))))
+        y
+    }
+    let sum = [k.sum32(k.get(s)) for s in sums]
+    let small = k.gt(k.max32(k.not(k.get(least))), k.not(k.u(FLOW_TWO_TO_MINUS_90 - 1)))
+    k.when_else(small, { k =>
+        flow_each_score(mut k, l, rows, true) { k, x, r => k.div(x, sum[r]) }
+    }) { k =>
+        let by = [k.inverse(s) for s in sum]
+        flow_each_score(mut k, l, rows, true) { k, x, r => k.div_by(x, sum[r], by[r]) }
+    }
+}
+
+fn flow_softmax_long(mut k: Kernel, l: FlowLook, row: V) -> () {
+    if l.pass > 4 { k.bad("a long softmax of ${l.pass} rows") }
+    let (lane, team, none) = (k.lane(), k.team(), k.f(0.0))
+    let mine = k.lt(team, k.i(l.pass.to_i32()))
+    let e = k.skip(l.s, k.times(k.pick(mine, team, k.i(0)), l.stride))
+    let end = k.times(l.tiles, 32)
+    let most = k.var(k.f(FLOW_SCORE_OF_NO_FRAME))
+    k.when(mine) { k =>
+        k.loop_to(lane, end, 32) { k, t => k.set(most, k.max(k.get(most), k.at(e, t))) }
+    }
+    let top = k.max32(k.get(most))
+    k.when(mine) { k =>
+        k.loop_to(lane, end, 32) { k, t => k.put(e, t, k.exp_native(k.sub(k.at(e, t), top))) }
+    }
+    k.wait()
+    let sums = [k.var(none) for _ in 0u32..16]
+    let head = k.add(k.times(k.group_z(), 8), k.group_y())
+    let shift = k.and(k.mul(k.add(k.add(k.mul(head, l.frames), row), team), l.frames), k.i(3))
+    let shifted = k.ne(shift, k.i(0))
+    let first = k.pick(shifted, k.sub(k.i(512), shift), k.i(0))
+    let main = k.add(first, k.times(k.div(k.sub(l.frames, first), k.i(2048)), 2048))
+    k.when(mine) { k =>
+        for i in 0..16 {
+            let t = k.plus(lane, (i * 32).to_i32())
+            let a = sums[i]
+            k.when_else(k.eq(k.and(l.frames, k.i(3)), k.i(0)), { k =>
+                flow_fours(mut k, e, a, k.times(t, 4), l.frames)
+            }) { k =>
+                k.when(k.both(shifted, k.ge(t, shift))) { k =>
+                    k.set(a, k.add(k.get(a), k.at(e, k.sub(t, shift))))
+                }
+                flow_fours(mut k, e, a, k.add(first, k.times(t, 4)), main)
+                k.loop_to(k.add(main, t), l.frames, 512) { k, j =>
+                    k.set(a, k.add(k.get(a), k.at(e, j)))
+                }
+            }
+        }
+    }
+    let w = [k.sum32(k.get(a)) for a in sums]
+    for half in [8u64, 4, 2, 1] { w = [k.add(w[i], w[i + half]) for i in 0..half] }
+    let by = k.div(k.f(1.0), k.pick(mine, w[0], k.f(1.0)))
+    k.wait()
+    k.when(mine) { k => k.loop_to(lane, end, 32) { k, t => k.put(e, t, k.mul(k.at(e, t), by)) } }
+}
+
+priv fn flow_fours(mut k: Kernel, e: Ptr, a: Var, from: V, to: V) -> () {
+    k.loop_to(from, to, 2048) { k, j =>
+        for i in 0i32..4 { k.set(a, k.add(k.get(a), k.at(e, k.plus(j, i)))) }
+    }
+}

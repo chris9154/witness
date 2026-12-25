@@ -1,0 +1,294 @@
+namespace witness.speech.t3
+
+priv const VOICE: i32 = -3
+priv const NOTHING: i32 = -2
+priv const FIRST: i32 = -1
+priv const NOBODY: i32 = -1
+
+struct Reading {
+    index: u64,
+    seed: u64,
+    ids: Vec<i32>,
+    step: u64 = 0,
+    pair: u64 = 0,
+    blocks: u64 = 0,
+    own: Vec<i32> = [],
+}
+
+fn Reading.prompt(l: Reading) -> u64 { COND + l.ids.len() + 2 }
+
+fn Reading.here(l: Reading) -> bool { l.step > 0 }
+
+priv fn nobody() -> Reading { Reading { index: 0, seed: 0, ids: [] } }
+
+struct Fresh { slots: Vec<u64>, copies: Vec<(u64, u64)>, tokens: u64 }
+
+priv fn token(mut to: Vec<i32>, row: u64, pos: u64, what: i32) -> () {
+    to.push(row.to_i32())
+    to.push(pos.to_i32())
+    to.push(what)
+}
+
+priv fn packed(tokens: u64) -> Blocks {
+    Blocks { first: 0, stride: 1, count: witness.device.round_up(tokens, 16) / 16 }
+}
+
+fn Many.pack(b: Many, gpu: witness.device.Device, move tokens: Vec<i32>) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    while tokens.len() % 48 != 0 {
+        token(mut tokens, 0, 0, NOTHING)
+        let n = tokens.len()
+        tokens[n - 3] = NOBODY
+    }
+    gpu.upload_i32(b.at.packed, tokens.view_of())?
+}
+
+fn Many.prefill(b: Many, gpu: witness.device.Device, t: T3, tokens: u64, lines: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    b.pre_embed(gpu, t, tokens)?
+    for i in 0..LAYERS { b.pre_layer(gpu, t, tokens, i, true)? }
+    let h = b.context(t, b.at.fresh, LAYERS)
+    h.ptr(b.at.prefill_x)
+    h.ptr(b.at.ends)
+    gpu.launch_grid(b.k.pre_head, 17, lines, 128, h)?
+}
+
+fn Many.pre_embed(b: Many, gpu: witness.device.Device, t: T3, tokens: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(192)
+    for p in [
+        b.at.prefill_x, b.at.packed, b.at.cond, t.text_emb, t.text_pos, t.speech_emb, t.speech_pos
+    ] {
+        a.ptr(p)
+    }
+    gpu.launch_grid(b.k.pre_embed, 16 * packed(tokens).count, 1, 256, a)?
+}
+
+fn Many.pre_layer(b: Many, gpu: witness.device.Device, t: T3, tokens: u64, i: u64, out: bool) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let blocks = packed(tokens)
+    let w = t.layers.at[i]
+    product(gpu, t.pre_norm, b.at.prefill_normed, b.at.prefill_x, w, blocks, 2, 1, 256)?
+    let q = b.context(t, b.at.slots, i)
+    for p in [b.at.packed, b.at.prefill_normed, b.at.prefill_q] { q.ptr(p) }
+    q.int(i)
+    gpu.launch_grid(b.k.pre_qkv, blocks.count, 4, 128, q)?
+    if !out { return () }
+    let s = b.context(t, b.at.slots, i)
+    for p in [b.at.packed, b.at.prefill_a, b.at.prefill_q] { s.ptr(p) }
+    s.int(i)
+    gpu.launch_grid(b.k.pre_attention, blocks.count, 16, 256, s)?
+    product(gpu, t.pre_out, w, b.at.prefill_a, b.at.prefill_x, blocks, 1, 4, 128)?
+    product(
+        gpu,
+        t.pre_norm,
+        b.at.prefill_normed,
+        b.at.prefill_x,
+        w.add(1024 * t.unit),
+        blocks,
+        2,
+        1,
+        256,
+    )?
+    product(gpu, t.pre_gate_up, w, b.at.prefill_normed, b.at.prefill_h, blocks, 1, 8, 128)?
+    product(gpu, t.pre_down, w, b.at.prefill_h, b.at.prefill_x, blocks, 1, 4, 128)?
+}
+
+fn Many.promised(b: Many) -> u64 {
+    let n: u64 = 0
+    for l in b.slots {
+        if l.here() {
+            n = n
+                + own_pages(l.ids.len(), std.num.max(expected(l.ids.len()), l.step + CHUNK))
+                    .saturating_sub(l.own.len())
+        }
+    }
+    n
+}
+
+fn Many.admit(mut b: Many, gpu: witness.device.Device) -> Fresh
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let here = b.speaking()
+    let tokens: Vec<i32> = []
+    let tails: Vec<i32> = []
+    let ends: Vec<i32> = []
+    let fresh = b.slot_table(false)
+    let copies: Vec<(u64, u64)> = []
+    let fresh_slots: Vec<u64> = []
+    let voice_row = rows_of(b.room.lines, b.room.shape)
+    for slot in 0..b.slots.len() {
+        if b.slots[slot].here() || b.waiting.is_empty() { continue }
+        let n = b.waiting[b.waiting.len() - 1].ids.len()
+        if tokens.len() / 3 + tails.len() / 3 + n + 4 > b.room.packed { break }
+        if here > 0 && b.promised() + own_pages(n, expected(n)) > b.free.len() { break }
+        let l = b.waiting.pop() ?? nobody()
+        l.step = 1
+        l.pair = b.free_pair() ?? fail many_error("no free rows for a line")
+        l.blocks = blocks_for(l.prompt() + CHUNK)
+        let text = COND + n
+        for (row, shared) in [(2 * l.pair, COND), (2 * l.pair + 1, text)] {
+            for block in 0..l.blocks {
+                let theirs = b.table[voice_row * PAGES + block]
+                if (block + 1) * PAGE <= shared {
+                    b.table[row * PAGES + block] = theirs
+                    continue
+                }
+                let p = b.new_page()?
+                b.table[row * PAGES + block] = p
+                l.own.push(p)
+                if block * PAGE < shared { copies.push((p.to_u64(), theirs.to_u64())) }
+            }
+        }
+        for i in 0..n { token(mut tokens, 2 * l.pair, COND + i, l.ids[i]) }
+        for p in [text, text + 1] {
+            token(mut tokens, 2 * l.pair, p, FIRST)
+            token(mut tails, 2 * l.pair + 1, p, FIRST)
+        }
+        ends.push((tokens.len() / 3 - 1).to_i32())
+        ends.push((2 * l.pair).to_i32())
+        ends.push((tails.len() / 3 - 1).to_i32())
+        ends.push((2 * l.pair + 1).to_i32())
+        put_slot(mut fresh, slot, l.seed, 0, (2 * l.pair).to_i32())
+        b.slots[slot] = move l
+        fresh_slots.push(slot)
+        here = here + 1
+    }
+    if fresh_slots.is_empty() { return Fresh { slots: [], copies: [], tokens: 0 } }
+    for i in 0..fresh_slots.len() {
+        ends[4 * i + 2] = ends[4 * i + 2] + (tokens.len() / 3).to_i32()
+    }
+    std.Vec.append_move(mut tokens, move tails)
+    gpu.upload_i32(b.at.ends, ends.view_of())?
+    gpu.upload(b.at.fresh, fresh.view_of())?
+    let n = tokens.len() / 3
+    b.pack(gpu, move tokens)?
+    Fresh { slots: move fresh_slots, copies: move copies, tokens: n }
+}
+
+fn Many.begin(b: Many, gpu: witness.device.Device, t: T3, new: Fresh) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if new.slots.is_empty() { return () }
+    for (to, from) in new.copies {
+        let a = witness.device.Args.new()
+        a.ptr(b.at.pool.add(to * b.room.shape.page))
+        a.ptr(b.at.pool.add(from * b.room.shape.page))
+        gpu.launch_grid(b.k.copy, 16 * LAYERS, 1, 256, a)?
+    }
+    for slot in new.slots {
+        let a = witness.device.Args.new()
+        a.ptr(b.at.seen.add(slot * VOCAB * 4))
+        a.ptr(b.at.state.add(slot * 512))
+        gpu.launch_grid(b.k.begin, witness.device.round_up(VOCAB, 256) / 256, 1, 256, a)?
+    }
+    b.prefill(gpu, t, new.tokens, new.slots.len())?
+    let a = b.context(t, b.at.fresh, 0)
+    a.int(0)
+    if b.limit > 0.0 { a.f32(b.limit) }
+    gpu.launch_grid(b.k.sample, b.slots.len(), 1, 512, a)?
+    gpu.checkpoint()?
+}
+
+fn Many.free_pair(b: Many) -> Option<u64> {
+    for pair in 0..b.slots.len() {
+        let taken = false
+        for l in b.slots { taken = taken || l.here() && l.pair == pair }
+        if !taken { return .Some(pair) }
+    }
+    .None
+}
+
+priv fn put_slot(mut to: std.bytes.Bytes, slot: u64, seed: u64, step: u64, row: i32) -> () {
+    to.put_u64_le(slot * 16, seed)
+    to.put_u32_le(slot * 16 + 8, step.to_u32())
+    to.put_u32_le(slot * 16 + 12, row.to_u32())
+}
+
+fn Many.slot_table(b: Many, full: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.zeroed(16 * b.slots.len())
+    for i in 0..b.slots.len() {
+        put_slot(mut out, i, 0, 0, NOBODY)
+        let l = b.slots[i]
+        if full && l.here() { put_slot(mut out, i, l.seed, l.step, (2 * l.pair).to_i32()) }
+    }
+    out
+}
+
+fn Many.leave(mut b: Many, slot: u64) -> Reading {
+    b.slots.push(nobody())
+    let gone = b.slots.swap_remove(slot) ?? nobody()
+    b.free.append_copy(gone.own)
+    gone
+}
+
+fn Many.new_page(mut b: Many) -> i32 fails { witness.device.Error } {
+    b.free.pop() ?? fail many_error("no free page for a line")
+}
+
+fn Many.grow(mut b: Many) -> () fails { witness.device.Error } {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..b.slots.len() {
+        if b.slots[i].here() { order.push((b.slots[i].index, i)) }
+    }
+    order.sort()
+    let at: u64 = 0
+    while at < order.len() {
+        let (_, slot) = order[at]
+        let missing = 2
+            * blocks_for(b.slots[slot].prompt() + b.slots[slot].step - 1 + CHUNK).saturating_sub(
+                b.slots[slot].blocks
+            )
+        while missing > b.free.len() {
+            let (_, youngest) = order[order.len() - 1]
+            if order.len() == 1 { fail many_error("no pages left for a single line") }
+            order.truncate(order.len() - 1)
+            let gone = b.leave(youngest)
+            b.waiting.push(Reading { index: gone.index, seed: gone.seed, ids: gone.ids.clone() })
+            if order.len() == at { return () }
+        }
+        for _ in 0..missing / 2 {
+            let block = b.slots[slot].blocks
+            for row in 2 * b.slots[slot].pair..2 * b.slots[slot].pair + 2 {
+                let p = b.new_page()?
+                b.table[row * PAGES + block] = p
+                b.slots[slot].own.push(p)
+            }
+            b.slots[slot].blocks = block + 1
+        }
+        at = at + 1
+    }
+}
+
+fn Many.close_up(mut b: Many) -> bool {
+    let here = b.speaking()
+    let moved = false
+    for i in 0..b.slots.len() {
+        let from = b.slots[i].pair
+        let .Some(to) = b.free_pair() else { continue }
+        if !b.slots[i].here()
+            || witness.device.round_up(2 * from + 2, 8) <= witness.device.round_up(2 * here, 8)
+            || to > from
+        {
+            continue
+        }
+        for block in 0..b.slots[i].blocks {
+            for r in 0..2 {
+                b.table[(2 * to + r) * PAGES + block] = b.table[(2 * from + r) * PAGES + block]
+            }
+        }
+        b.slots[i].pair = to
+        moved = true
+    }
+    moved
+}

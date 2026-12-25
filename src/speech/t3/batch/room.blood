@@ -1,0 +1,206 @@
+namespace witness.speech.t3
+
+priv const PAGE: u64 = 32
+
+priv const PAGES: u64 = 48
+priv const PAGE_32: u64 = LAYERS * 16 * PAGE * 512
+
+@derive(Copy)
+enum Batch { Float16, Float32, Fast }
+
+fn Batch.name(b: Batch) -> str {
+    match b {
+        .Float16 => "t3_batch",
+        .Float32 => "t3_batchf32",
+        .Fast => "many",
+    }
+}
+
+@derive(Copy)
+pub struct Shape {
+    priv kernels: Batch,
+    priv kind: witness.device.Kind,
+    priv unit: u64,
+    priv rows: u64,
+    priv lines: u64,
+    priv page: u64,
+    priv norms: bool = true,
+}
+
+pub fn shape(kind: witness.device.Kind, unit: u64, rounded: bool = false) -> Shape {
+    let fast = rounded && unit == 2 && kind.is_card()
+    let kernels: Batch = if unit == 4 {
+        .Float32
+    } else if fast {
+        .Fast
+    } else {
+        .Float16
+    }
+    if kind == .Metal {
+        Shape { kernels: kernels, kind: kind, unit: unit, rows: 32, lines: 16, page: PAGE_32 }
+    } else {
+        Shape {
+            kernels: kernels,
+            kind: kind,
+            unit: unit,
+            rows: 8,
+            lines: 16,
+            page: if fast { PAGE_32 / 2 } else { PAGE_32 },
+            norms: !fast,
+        }
+    }
+}
+
+pub fn Shape.at_most(s: Shape, lines: u64) -> Shape {
+    let few = s
+    few.lines = std.num.clamp(lines, 1, s.lines)
+    few
+}
+
+pub fn Shape.file(s: Shape) -> str { s.kernels.name() }
+
+struct Width { name: str, rows: u64, parts: u64, adds: u64 }
+
+priv fn widths_of(s: Shape) -> Vec<Width> {
+    if s.kind == .Metal {
+        [
+            Width { name: "8", rows: 8, parts: 4, adds: 4 },
+            Width { name: "16", rows: 16, parts: 4, adds: 4 },
+            Width { name: "", rows: 32, parts: 8, adds: 8 },
+        ]
+    } else {
+        [Width { name: "", rows: 8, parts: 1, adds: 2 }]
+    }
+}
+
+priv fn narrowest(widths: Vec<Width>, rows: u64) -> u64 {
+    for i in 0..widths.len() {
+        if widths[i].rows >= rows { return i }
+    }
+    widths.len() - 1
+}
+
+@derive(Copy)
+pub struct Room {
+    pub lines: u64,
+    pub pages: u64,
+    priv packed: u64,
+    pub bytes: u64,
+    priv shape: Shape,
+}
+
+@derive(Copy)
+struct Places {
+    pool: witness.device.DevPtr,
+    pages: witness.device.DevPtr,
+    rows: witness.device.DevPtr,
+    slots: witness.device.DevPtr,
+    x: witness.device.DevPtr,
+    input: witness.device.DevPtr,
+    q: witness.device.DevPtr,
+    att: witness.device.DevPtr,
+    hidden: witness.device.DevPtr,
+    rope: witness.device.DevPtr,
+    logits: witness.device.DevPtr,
+    z: witness.device.DevPtr,
+    seen: witness.device.DevPtr,
+    tokens: witness.device.DevPtr,
+    state: witness.device.DevPtr,
+    fresh: witness.device.DevPtr,
+    packed: witness.device.DevPtr,
+    ends: witness.device.DevPtr,
+    speaker: witness.device.DevPtr,
+    ids: witness.device.DevPtr,
+    cond: witness.device.DevPtr,
+    prefill_x: witness.device.DevPtr,
+    prefill_normed: witness.device.DevPtr,
+    prefill_q: witness.device.DevPtr,
+    prefill_a: witness.device.DevPtr,
+    prefill_h: witness.device.DevPtr,
+    bytes: u64,
+}
+
+priv fn rows_of(lines: u64, shape: Shape) -> u64 { witness.device.round_up(2 * lines, shape.rows) }
+
+priv fn blocks_for(positions: u64) -> u64 { witness.device.round_up(positions, PAGE) / PAGE }
+
+pub fn expected(ids: u64) -> u64 { std.num.min(20 + 2 * ids, MAX_TOKENS) }
+
+priv fn own_pages(ids: u64, tokens: u64) -> u64 {
+    let blocks = blocks_for(COND + ids + 2 + tokens)
+    2 * blocks - COND / PAGE - (COND + ids) / PAGE
+}
+
+priv fn laid_out(
+    base: witness.device.DevPtr,
+    lines: u64,
+    pages: u64,
+    packed: u64,
+    shape: Shape,
+) -> Places {
+    let rows = rows_of(lines, shape)
+    let s = witness.device.Space.at(base)
+    Places {
+        pool: s.take(pages * shape.page),
+        pages: s.take((rows + 1) * PAGES * 4),
+        rows: s.take(rows * 8),
+        slots: s.take(lines * 16),
+        x: s.take(rows * 4096),
+        input: s.take(rows * 4096),
+        q: s.take(rows * 4096),
+        att: s.take(rows * 4096),
+        hidden: s.take(rows * 16384),
+        rope: s.take(POSITIONS * 256),
+        logits: s.take(rows * VOCAB * 4),
+        z: s.take(lines * VOCAB * 4),
+        seen: s.take(lines * VOCAB * 4),
+        tokens: s.take(lines * MAX_TOKENS * 4),
+        state: s.take(lines * 512),
+        fresh: s.take(lines * 16),
+        packed: s.take(packed * 12),
+        ends: s.take(lines * 16),
+        speaker: s.take(1024),
+        ids: s.take(MAX_PROMPT * 4),
+        cond: s.take(COND * 4096),
+        prefill_x: s.take(packed * 4096),
+        prefill_normed: s.take(packed * 4096),
+        prefill_q: s.take(packed * 4096),
+        prefill_a: s.take(packed * 4096),
+        prefill_h: s.take(packed * 16384),
+        bytes: s.used,
+    }
+}
+
+pub fn room_for(lines: Vec<Vec<i32>>, most: u64, shape: Shape) -> Option<Room> {
+    let longest: u64 = 0
+    let alone: u64 = 0
+    for l in lines {
+        longest = std.num.max(longest, l.len())
+        alone = std.num.max(alone, own_pages(l.len(), MAX_TOKENS + CHUNK))
+    }
+    let packed = std.num.max(512, witness.device.round_up(COND + longest, 16))
+    let voice = blocks_for(COND + longest)
+    let least = voice + alone
+    let at_once = std.num.min(lines.len(), shape.lines)
+    let sizes = [l.len() for l in lines]
+    sizes.sort()
+    sizes.reverse()
+    let want: u64 = 0
+    for n in sizes.slice(0, at_once) { want = want + own_pages(n, expected(n)) }
+    while at_once > 0 {
+        let pages = std.num.max(least, voice + want)
+        let fixed = laid_out(witness.device.DevPtr.null(), at_once, 0, packed, shape).bytes
+        if fixed + pages * shape.page <= most {
+            return .Some(Room {
+                lines: at_once,
+                pages: pages,
+                packed: packed,
+                bytes: fixed + pages * shape.page,
+                shape: shape,
+            })
+        }
+        at_once = at_once - 1
+        want = want - own_pages(sizes[at_once], expected(sizes[at_once]))
+    }
+    .None
+}

@@ -1,0 +1,59 @@
+namespace witness.cli
+
+priv const HEARD_AS_WATERMARK: f32 = 0.5
+
+priv fn run_watermark(r: Request) -> ()
+    needs { witness.os.Io, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { Stop, witness.pack.PackError }
+{
+    let path = r.recording
+    let samples = samples_to_search(path)?
+    let marks = witness.pack.open(r.models.pack("watermark"))?
+    defer marks.close()
+    witness.device.expect.watermark(marks)?
+    let detector = witness.pack.open(r.models.pack("detector"))?
+    defer detector.close()
+    witness.device.expect.detector(detector)?
+    let found = witness.speech.watermark.find(
+        samples, marks.read_f32("perth")?, detector.read_f32("detector")?
+    )
+    let (number, meaning) = if found != found {
+        ("nan", "${path} is silent, so there is nothing to find")
+    } else if found > HEARD_AS_WATERMARK {
+        ("1.0", "${path} has Perth's watermark (${found} before rounding)")
+    } else {
+        ("0.0", "${path} does not have Perth's watermark (${found} before rounding)")
+    }
+    std.sys.Stdio.eprintln(meaning)
+    let _ = say_result(number)
+}
+
+priv fn samples_to_search(path: str) -> Vec<f32>
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { Stop }
+{
+    let file = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Stop { msg: "Cannot read ${path}" },
+    }
+    let wav = try {
+        witness.sound.recording.read(path, file)?
+    } catch {
+        witness.sound.recording.Refused { msg } => fail Stop {
+            msg: "The recording ${path} is ${msg}",
+        },
+    }
+    let _ = try {
+        witness.speech.voice.numbers(wav.samples)?
+    } catch {
+        witness.speech.voice.VoiceError { msg } => fail Stop {
+            msg: "Cannot look for the watermark in ${path}: ${msg}",
+        },
+    }
+    let samples = witness.speech.watermark.to_32k(wav.samples, wav.rate)
+    if samples.len() < witness.speech.watermark.LEAST {
+        fail Stop { msg: "Cannot look for the watermark in ${path}: it is shorter than 33 ms" }
+    }
+    samples
+}

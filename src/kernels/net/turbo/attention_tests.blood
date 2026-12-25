@@ -1,0 +1,389 @@
+namespace witness.kernels
+
+@derive(Copy)
+priv struct TurboRoom { voice_cap: u64, cap: u64, shared: u64 }
+
+priv fn TurboRoom.at(r: TurboRoom, row: i32, h: u64, pos: u64, d: u64, value: bool) -> (bool, u64) {
+    let common = row < 0 || pos / 32 < r.shared
+    let cap = if common { r.voice_cap } else { r.cap }
+    let p = if common { pos } else { pos - r.shared * 32 }
+    let base = (if common { h } else { row.to_u64() * TB_HEADS + h }) * cap * 128
+    (
+        common,
+        base
+            + if value {
+                cap * 64 + p / 4 * 256 + d * 4 + p % 4
+            } else {
+                p / 32 * 2048 + d / 4 * 128 + p % 32 * 4 + d % 4
+            },
+    )
+}
+
+@tag("gpu")
+test "turbo: qkv" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let r = TurboRoom { voice_cap: 64, cap: 32, shared: 1 }
+            let rows = 3u64
+            let (w, c, x) = (
+                turbo_noise(3 * TB_SQUARE, 22),
+                turbo_noise(3 * TB_DIM, 23),
+                turbo_noise(16 * TB_DIM, 24),
+            )
+            let place: Vec<i32> = []
+            for t in 0i32..16 {
+                if t < 8 {
+                    place.push(-1)
+                    place.push(32 + t)
+                } else if t < 15 {
+                    place.push(2)
+                    place.push(32 + t)
+                } else {
+                    place.push(TB_NO_ONE)
+                    place.push(0)
+                }
+            }
+            let (nv, nk) = (TB_HEADS * r.voice_cap * 128, rows * TB_HEADS * r.cap * 128)
+            let args: Vec<Given> = [
+                Given.In(turbo_layer_of(16 * TB_DIM, w, 4 * TB_DIM, c)),
+                Given.In(floats(turbo_in_fours(x.view_of(), TB_DIM))),
+                Given.Out(16 * TB_DIM * 4),
+                Given.InOut(floats(Vec.filled(nv, 9.0))),
+                Given.InOut(floats(Vec.filled(nk, 9.0))),
+                Given.In(ints(place)),
+                Given.In(ints([0])),
+                Given.In(ints([1, 0])),
+                Given.I32(64),
+                Given.I32(32),
+                Given.I32(1),
+                Given.I32(3),
+            ]
+            let got = launched(turbo_nano("qkv")?, [1, 9, 1], args)?
+            let (q, voice, kv) =
+                (Vec.filled(16 * TB_DIM, 0.0f32), Vec.filled(nv, 9.0f32), Vec.filled(nk, 9.0f32))
+            let scale = std.f32.from_bits(TURBO_SCALE)
+            for t in 0..16 {
+                for o in 0..3 * TB_DIM {
+                    let v = turbo_chain_of(
+                        w.view_of(), x[t * TB_DIM..(t + 1) * TB_DIM], TB_DIM, o, 8
+                    )
+                        + c[o]
+                    let (kind, h, d) = (o / TB_DIM, o % TB_DIM / 64, o % 64)
+                    if kind == 0 {
+                        q[t * TB_DIM + o] = v * scale
+                        continue
+                    }
+                    let row = place[2 * t]
+                    if row == TB_NO_ONE { continue }
+                    let v = if kind == 1 { v * scale } else { v }
+                    let whose = if row < 0 { [-1i32, 0, 1, 2].to_vec() } else { [row].to_vec() }
+                    for who in whose {
+                        let (common, at) = r.at(who, h, place[2 * t + 1].to_u64(), d, kind == 2)
+                        if common { voice[at] = v } else { kv[at] = v }
+                    }
+                }
+            }
+            assert turbo_equal("queries", as_floats(got[0]).view_of(), q.view_of())
+            assert turbo_equal("the voice's", as_floats(got[1]).view_of(), voice.view_of())
+            assert turbo_equal("the lines'", as_floats(got[2]).view_of(), kv.view_of())
+        }
+    }
+}
+
+priv fn turbo_attention_right(
+    name: str,
+    groups: u32,
+    place: Vec<i32>,
+    r: TurboRoom,
+    rows: u64,
+    step: bool,
+) -> bool
+    needs { std.sys.Host, witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let q = [v * 3.0 for v in turbo_noise(16 * TB_DIM, 25)]
+    let (voice, kv) = (
+        turbo_noise(TB_HEADS * r.voice_cap * 128, 26),
+        turbo_noise(rows * TB_HEADS * r.cap * 128, 27),
+    )
+    let args: Vec<Given> = [
+        Given.InOut(floats(Vec.filled(16 * TB_DIM, 0.0))),
+        Given.In(floats(q)),
+        Given.In(floats(voice)),
+        Given.In(floats(kv)),
+        Given.In(ints(place)),
+        Given.In(ints(if step { [1, 0] } else { [0, 0] })),
+        Given.I32(r.voice_cap.to_i32()),
+        Given.I32(r.cap.to_i32()),
+        Given.I32(r.shared.to_i32()),
+    ]
+    let got = launched(turbo_nano(name)?, [groups, 2, 1], args)?
+    let want = Vec.filled(16 * TB_DIM, 0.0f32)
+    for t in 0..16 {
+        for h in 0..2 {
+            let row = place[2 * t]
+            if row == TB_NO_ONE { continue }
+            let last = place[2 * t + 1].to_u64()
+            let n = (last / 32 + 1) * 32
+            let e = Vec.filled(n, 0.0f32)
+            let v = Vec.filled((last + 1) * 64, 0.0f32)
+            for p in 0..last + 1 {
+                let s = 0.0f32
+                for d in 0..64 {
+                    let (common, at) = r.at(row, h, p, d, false)
+                    s = std.f32.fma(
+                        if common { voice[at] } else { kv[at] }, q[t * TB_DIM + h * 64 + d], s
+                    )
+                    let (common, at) = r.at(row, h, p, d, true)
+                    v[p * 64 + d] = if common { voice[at] } else { kv[at] }
+                }
+                e[p] = s
+            }
+            if last >= 2048 {
+                for _ in n..2560 { e.push(0.0) }
+                witness.cpu.turbo.long_body(mut e.items.slice_mut(0, e.len()), [], [], [], [], [
+                    last,
+                    h * (last + 1) % 4,
+                ])
+            } else {
+                witness.cpu.turbo.shares_body(mut e.items.slice_mut(0, n), [], [], [], [], [last])
+            }
+            let a = Vec.filled(64, 0.0f32)
+            witness.cpu.turbo.read_body(
+                mut a.items.slice_mut(0, 64), e[0..last + 1], v.view_of(), [], [], [0]
+            )
+            for d in 0..64 { want[((h * 16 + d / 4) * 16 + t) * 4 + d % 4] = a[d] }
+        }
+    }
+    let y = as_floats(got[0])
+    for t in 0..16 {
+        if place[2 * t] == TB_NO_ONE {
+            for k in 0..TB_DIM { y[(k / 4 * 16 + t) * 4 + k % 4] = 0.0 }
+        }
+    }
+    turbo_equal("${name} up to ${place[1]}", y.view_of(), want.view_of())
+}
+
+priv fn turbo_in_a_row(row: i32, first: i32, count: i32) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for t in 0i32..16 {
+        out.push(if t < count { row } else { TB_NO_ONE })
+        out.push(if t < count { first + t } else { 0 })
+    }
+    out
+}
+
+priv fn turbo_lines_at(last: [i32]) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for t in 0..16 {
+        let p = if t < last.len() { last[t] } else { 0 }
+        out.push(if p > 0 { t.to_i32() } else { TB_NO_ONE })
+        out.push(p)
+    }
+    out
+}
+
+@tag("gpu")
+test "turbo: attention16, voice only" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_attention_right(
+                "attention16",
+                1,
+                turbo_in_a_row(-1, 32, 9),
+                TurboRoom { voice_cap: 64, cap: 32, shared: 1 },
+                1,
+                false,
+            )?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: attention16, voice and text" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_attention_right(
+                "attention16",
+                1,
+                turbo_in_a_row(1, 52, 16),
+                TurboRoom { voice_cap: 64, cap: 64, shared: 1 },
+                2,
+                false,
+            )?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: attention16, two passes" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_attention_right(
+                "attention16",
+                1,
+                turbo_in_a_row(0, 470, 14),
+                TurboRoom { voice_cap: 384, cap: 128, shared: 11 },
+                1,
+                false,
+            )?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: attention8, one pass" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_attention_right(
+                "attention8",
+                2,
+                turbo_in_a_row(0, 100, 11),
+                TurboRoom { voice_cap: 64, cap: 96, shared: 1 },
+                1,
+                false,
+            )?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: attention8, two passes" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_attention_right(
+                "attention8",
+                2,
+                turbo_in_a_row(0, 951, 16),
+                TurboRoom { voice_cap: 384, cap: 640, shared: 11 },
+                1,
+                false,
+            )?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: attention_step, unequal lines" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_attention_right(
+                "attention_step",
+                4,
+                turbo_lines_at([40, 0, 95, 96, 0, 0, 33]),
+                TurboRoom { voice_cap: 64, cap: 96, shared: 1 },
+                7,
+                true,
+            )?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: attention_step, two passes" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_attention_right(
+                "attention_step",
+                1,
+                turbo_lines_at([1960, 40, 2047, 1000]),
+                TurboRoom { voice_cap: 64, cap: 2048, shared: 1 },
+                4,
+                true,
+            )?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: attention_step, 16 tokens" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_attention_right(
+                "attention_step",
+                4,
+                turbo_in_a_row(1, 52, 16),
+                TurboRoom { voice_cap: 64, cap: 64, shared: 1 },
+                2,
+                true,
+            )?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: attention_step, 16 tokens of a long line" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_attention_right(
+                "attention_step",
+                4,
+                turbo_in_a_row(0, 1945, 16),
+                TurboRoom { voice_cap: 64, cap: 2048, shared: 1 },
+                1,
+                true,
+            )?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: attention_long, 16 tokens" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_attention_right(
+                "attention_long",
+                4,
+                turbo_in_a_row(0, 2040, 16),
+                TurboRoom { voice_cap: 64, cap: 2048, shared: 1 },
+                1,
+                true,
+            )?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: attention_long, around its limit" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_attention_right(
+                "attention_long",
+                1,
+                turbo_lines_at([2048, 2047, 2049, 2050]),
+                TurboRoom { voice_cap: 64, cap: 2048, shared: 1 },
+                4,
+                true,
+            )?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: attention_long, far above it" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_attention_right(
+                "attention_long",
+                1,
+                turbo_lines_at([2051, 0, 0, 2400]),
+                TurboRoom { voice_cap: 64, cap: 2400, shared: 1 },
+                4,
+                true,
+            )?
+        }
+    }
+}

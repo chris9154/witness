@@ -1,0 +1,238 @@
+namespace witness.speech.draft
+
+priv const SOON_TOKENS: u64 = 32
+priv const HEAD: u64 = witness.speech.t3.LAYERS
+
+pub struct Draft {
+    priv m: Memory,
+    priv has_exact: bool = true,
+    priv prompt: u64,
+    priv emotion: f32,
+    priv tokens: Vec<i32> = [],
+    priv launched: u64 = 0,
+    priv ended: bool = false,
+    priv passes_done: [u64; 31] = [0; 31],
+    priv checked: u64 = 0,
+    priv confirmed: u64 = 0,
+    priv close_steps: Vec<u64> = [],
+    priv reviewed: u64 = 0,
+    priv second_is_near: bool = false,
+    pub changed: Vec<u64> = [],
+    pub looks: u64 = 0,
+    pub looked: u64 = 0,
+    pub corrected: Vec<u64> = [],
+}
+
+pub fn begin_draft(
+    gpu: witness.device.Device,
+    t: DraftAndExact,
+    draft: witness.pack.Pack,
+    exact: witness.pack.Pack,
+    at: witness.device.DevPtr,
+    voice: witness.speech.t3.Voice,
+    ids: Vec<i32>,
+    seed: u64,
+    how: witness.speech.settings.Settings,
+) -> Draft
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    begin_beside(
+        gpu, t, draft, exact, at, witness.device.DevPtr.null(), true, voice, ids, seed, how
+    )?
+}
+
+pub fn begin_beside(
+    gpu: witness.device.Device,
+    t: DraftAndExact,
+    draft: witness.pack.Pack,
+    exact: witness.pack.Pack,
+    at: witness.device.DevPtr,
+    shared: witness.device.DevPtr,
+    mine: bool,
+    voice: witness.speech.t3.Voice,
+    ids: Vec<i32>,
+    seed: u64,
+    how: witness.speech.settings.Settings,
+) -> Draft
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    witness.speech.t3.fits(t.draft, voice, ids)?
+    let m = memory(at, shared, ids.len(), voice.prompt.len(), seed, how.knobs(), t.one_cache)
+    let ready =
+        t.same_pack || t.one_cache && exact.near(gpu, witness.speech.t3.last_of(t.exact, HEAD))?
+    if !ready {
+        tell(gpu, m.near, voice, ids)?
+        m.exact.share_text(m.near)
+    }
+    if ready {
+        witness.speech.t3.first_pass(gpu, t.exact, exact, m.draft, voice, ids, how)?
+    } else {
+        witness.speech.t3.first_pass(gpu, t.draft, draft, m.draft, voice, ids, how)?
+    }
+    if t.draft.step is .Small { small } {
+        let a = witness.speech.t3.small_context(t.draft, small, m.draft)
+        a.int(witness.speech.t3.COND + m.draft.row)
+        a.int(0)
+        a.ptr(small.room)
+        gpu.launch_grid(small.keep, witness.speech.t3.LAYERS, 1, 1, a)?
+    }
+    let l = Draft {
+        m: m,
+        has_exact: mine,
+        prompt: voice.prompt.len(),
+        emotion: how.exaggeration.to_f32(),
+    }
+    if ready {
+        l.passes_done = [1; 31]
+        l.checked = 1
+        l.confirmed = 1
+    }
+    more(gpu, t, mut l)?
+    l
+}
+
+priv fn tell(
+    gpu: witness.device.Device,
+    j: witness.speech.t3.Job,
+    voice: witness.speech.t3.Voice,
+    ids: Vec<i32>,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    gpu.upload_f32(j.speaker, voice.speaker.view_of())?
+    gpu.upload_i32(j.ids, voice.prompt.view_of())?
+    gpu.upload_i32(j.text, ids.view_of())?
+}
+
+priv fn more(gpu: witness.device.Device, t: DraftAndExact, mut l: Draft) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let to = if t.draft.step is .Small { .. } {
+        l.launched + 1
+    } else {
+        std.num.min(l.launched + witness.speech.t3.CHUNK, witness.speech.t3.MAX_TOKENS)
+    }
+    witness.speech.t3.generate(gpu, t.draft, l.m.draft, l.launched, to)?
+    l.launched = to
+}
+
+priv fn hear(gpu: witness.device.Device, t: DraftAndExact, mut l: Draft) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let state = state_of(gpu, l.m.draft)?
+    let p = witness.speech.t3.whole_progress(state, l.launched)?
+    if p.end is .NoOdds && (t.same_pack || p.drawn <= l.confirmed) {
+        fail witness.speech.t3.no_speech(state[witness.speech.t3.DRAWN])
+    }
+    if p.drawn <= l.tokens.len() {
+        fail witness.speech.t3.wrong("the GPU reports ${p.drawn} tokens after ${l.tokens.len()}")
+    }
+    for step in witness.speech.t3.close_steps(state, p)? {
+        if step >= l.tokens.len() && !(t.same_pack && step < l.checked) { l.close_steps.push(step) }
+    }
+    l.tokens.append_move(drawn_steps(gpu, l.m.draft, l.tokens.len(), p.drawn)?)
+    l.ended = !(p.end is .Open) || p.drawn == witness.speech.t3.MAX_TOKENS
+    if p.end is .NoOdds { l.tokens[p.drawn - 1] = witness.speech.t3.STOP }
+}
+
+fn drawn_steps(gpu: witness.device.Device, j: witness.speech.t3.Job, from: u64, to: u64) -> Vec<i32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    witness.speech.t3.drawn_tokens(gpu, j.tokens.add(from * 4), to.saturating_sub(from))?
+}
+
+priv fn state_of(gpu: witness.device.Device, j: witness.speech.t3.Job) -> [i32; 128]
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let state: [i32; 128] = [0; 128]
+    gpu.download_i32(mut state, j.state)?
+    state
+}
+
+priv fn go_on(
+    gpu: witness.device.Device,
+    t: DraftAndExact,
+    exact: witness.pack.Pack,
+    mut l: Draft,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let n = l.tokens.len()
+    l.launched = n
+    l.ended = l.tokens[n - 1] == witness.speech.t3.STOP || n == witness.speech.t3.MAX_TOKENS
+    set(gpu, t, exact, l.m.draft, l.tokens)?
+}
+
+priv fn set(
+    gpu: witness.device.Device,
+    t: DraftAndExact,
+    exact: witness.pack.Pack,
+    j: witness.speech.t3.Job,
+    tokens: Vec<i32>,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    exact.wait_through(gpu, "t3.speech_pos")?
+    let n = tokens.len()
+    let seen: Vec<i32> = Vec.filled(witness.speech.t3.VOCAB, 0)
+    seen[witness.speech.t3.START.to_u64()] = 1
+    for x in tokens { seen[x.to_u64()] = 1 }
+    gpu.upload_i32(j.seen, seen.view_of())?
+    gpu.upload_i32(j.tokens.add((n - 1) * 4), [tokens[n - 1]])?
+    let a = witness.speech.t3.context(t.exact, j)
+    a.int(n)
+    gpu.launch_grid(t.resume, 1, if gpu.kind == .Cpu { t.exact.unit } else { 1 }, 256, a)?
+}
+
+pub fn speak(
+    gpu: witness.device.Device,
+    t: DraftAndExact,
+    exact: witness.pack.Pack,
+    mut l: Draft,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    loop {
+        if t.one_cache
+            && is_due(t, l)
+            && (l.ended || exact.landed(gpu, witness.speech.t3.last_of(t.exact, HEAD))?)
+        {
+            let at = witness.os.Machine.now_ms()
+            check(gpu, t, exact, mut l)?
+            let _ = compare(gpu, t, exact, mut l)?
+            if t.same_pack {
+                l.looks = l.looks + 1
+                l.looked = l.looked + (witness.os.Machine.now_ms() - at)
+            }
+        }
+        if l.tokens.len() == l.launched && !l.ended { more(gpu, t, mut l)? }
+        follow(gpu, t, exact, mut l)?
+        if !l.ended { hear(gpu, t, mut l)? }
+        if l.tokens.len() <= SOON_TOKENS && t.near is .Some(near) {
+            l.second_is_near = exact.landed(gpu, witness.speech.t3.last_of(near, HEAD))?
+        }
+        let same = compare(gpu, t, exact, mut l)?
+        if same { same = !look(gpu, t, exact, mut l)? }
+        if same && l.ended && t.same_pack && !is_due(t, l) { l.confirmed = l.tokens.len() }
+        if same
+            && l.ended
+            && (l.is_right() || !l.has_exact || !(t.one_cache || has_landed(gpu, t, exact)?))
+        {
+            return ()
+        }
+    }
+}
+
+pub fn Draft.is_right(l: Draft) -> bool { l.ended && l.confirmed == l.tokens.len() }
+
+pub fn Draft.speech(l: Draft) -> witness.speech.t3.Speech { witness.speech.t3.speech_of(l.tokens) }

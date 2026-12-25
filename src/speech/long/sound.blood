@@ -1,0 +1,263 @@
+namespace witness.speech.long
+
+struct Sound {
+    lane: witness.device.Lane,
+    busy: bool = false,
+    line: u64 = 0,
+    wave: witness.speech.sound.Wave,
+    began: u64 = 0,
+    steps: Option<Steps> = .None,
+    mels: Vec<Mel> = [],
+    mels_end: u64 = 0,
+}
+
+struct Mel { line: witness.speech.t3.Finished, mel: witness.speech.flow.Mel }
+
+struct Steps {
+    run: witness.speech.flow.Run,
+    line: witness.speech.t3.Finished,
+    next: u64,
+    mark: u64,
+    ticks: [u64; 2] = [0; 2],
+}
+
+fn Schedule.advance(
+    mut s: Schedule,
+    gpu: witness.device.Device,
+    models: SoundModels,
+    who: witness.speech.voice.Conditioning,
+    begins: bool,
+    sounds: std.sync.Channel<Vec<f32>>,
+    announce: (u64) -> (),
+    tl: witness.base.timeline.Timeline,
+) -> bool
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, Closed }
+{
+    let moved = s.go_on(gpu, models.flow, models.vocoder, tl)?
+    if s.sound.busy && s.sound.steps is .None && gpu.ended(s.sound.lane)? {
+        s.done.push((s.sound.line, witness.speech.sound.fetch(gpu, s.sound.wave)?))
+        tl.add(witness.base.timeline.VOCODER, s.sound.began)
+        s.sound.busy = false
+        moved = true
+    }
+    if s.voice is .None
+        && !s.ready.is_empty()
+        && (begins || models.flow_pack.is_there(gpu) && models.vocoder_pack.is_there(gpu))
+    {
+        s.load_voice(gpu, models, who, tl)?
+        if sounds.send([]) is .Err(_) { fail Closed {} }
+        moved = true
+    }
+    if s.voice is .Some(_) && s.finish_silent() {
+        s.announce_next(announce)
+        moved = true
+    }
+    if begins && !s.sound.busy && s.begin_sound(gpu, models.flow, models.vocoder, announce, tl)? {
+        moved = true
+    }
+    s.deliver(sounds)?
+    moved
+}
+
+priv fn Schedule.load_voice(
+    mut s: Schedule,
+    gpu: witness.device.Device,
+    models: SoundModels,
+    who: witness.speech.voice.Conditioning,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error }
+{
+    let at = tl.now()
+    models.flow_pack.wait(gpu)?
+    models.vocoder_pack.wait(gpu)?
+    tl.add(witness.base.timeline.REST, at)
+    gpu.within(s.base, s.room + sound_workspace(models.flow.way.pace))
+    s.voice = .Some(witness.speech.flow.keep(
+        gpu,
+        models.flow,
+        witness.speech.flow.load_voice(
+            gpu,
+            models.flow,
+            who.prompt_tokens.view_of(),
+            who.mel.view_of(),
+            who.embedding.view_of(),
+        )?,
+    )?)
+    if gpu.mark() > s.workspace() {
+        fail witness.device.Error {
+            op: "voice",
+            code: 1,
+            msg: "Internal error: it takes ${gpu.mark() - s.base} bytes and has ${s.room}. Please report this",
+        }
+    }
+}
+
+priv fn Schedule.begin_sound(
+    mut s: Schedule,
+    gpu: witness.device.Device,
+    flow: witness.speech.flow.Flow,
+    vocoder: witness.speech.vocoder.Vocoder,
+    announce: (u64) -> (),
+    tl: witness.base.timeline.Timeline,
+) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let voice = s.voice ?? return false
+    s.sound.began = tl.now()
+    gpu.within(s.workspace(), sound_workspace(flow.way.pace))
+    if s.sound.mels.is_empty() {
+        let batch = s.batch(flow, voice)
+        for line in batch { s.begun[line.index] = true }
+        s.announce_next(announce)
+        if batch.len() > 1 {
+            s.make_mels(gpu, flow, voice, move batch, tl)?
+        } else {
+            let line = batch.pop() ?? return false
+            if s.helper is .Some(_) {
+                s.begin_steps(gpu, flow, vocoder, voice, move line, tl)?
+                return true
+            }
+            s.sound.line = line.index
+            s.sound.wave = witness.speech.sound.start(
+                gpu,
+                flow,
+                vocoder,
+                voice,
+                line.speech,
+                s.seed.wrapping_add(line.index),
+                s.trims_end,
+                tl,
+            )?
+        }
+    }
+    if !s.sound.mels.is_empty() {
+        let m = s.sound.mels.pop() ?? return false
+        s.sound.line = m.line.index
+        let used = s.sound.mels_end - s.workspace()
+        gpu.within(s.sound.mels_end, sound_workspace(flow.way.pace) - used)
+        s.sound.wave = s.voiced(gpu, flow, vocoder, voice, m.line, m.mel)?
+    }
+    gpu.flag(s.sound.lane)?
+    s.sound.busy = true
+    true
+}
+
+priv fn Schedule.make_mels(
+    mut s: Schedule,
+    gpu: witness.device.Device,
+    flow: witness.speech.flow.Flow,
+    voice: witness.speech.flow.Voice,
+    move batch: Vec<witness.speech.t3.Finished>,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let mels = witness.speech.flow.run_together(gpu, flow, voice, [
+        witness.speech.flow.Line {
+            tokens: line.speech.tokens.clone(),
+            seed: s.seed.wrapping_add(line.index),
+            offset: line.speech.offset,
+        }
+        for line in batch
+    ])?
+    tl.sounded(batch.len())
+    for line in batch { tl.spoken(line.speech.tokens.view_of()) }
+    tl.add(witness.base.timeline.FLOW, s.sound.began)
+    s.sound.mels_end = gpu.mark()
+    while !batch.is_empty() {
+        let line = batch.pop() ?? break
+        s.sound.mels.push(Mel { line: move line, mel: mels[batch.len()] })
+    }
+}
+
+priv fn Schedule.begin_steps(
+    mut s: Schedule,
+    gpu: witness.device.Device,
+    flow: witness.speech.flow.Flow,
+    vocoder: witness.speech.vocoder.Vocoder,
+    voice: witness.speech.flow.Voice,
+    move line: witness.speech.t3.Finished,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let run = witness.speech.flow.begin(
+        gpu,
+        flow,
+        voice,
+        line.speech.tokens.view_of(),
+        s.seed.wrapping_add(line.index),
+        line.speech.offset,
+    )?
+    s.take_steps(move run, move line, 0, gpu.mark())
+    let _ = s.go_on(gpu, flow, vocoder, tl)?
+}
+
+fn Schedule.take_steps(
+    mut s: Schedule,
+    move run: witness.speech.flow.Run,
+    move line: witness.speech.t3.Finished,
+    next: u64,
+    mark: u64,
+) -> () {
+    s.sound.line = line.index
+    s.sound.busy = true
+    s.sound.steps = .Some(Steps { run: move run, line: move line, next: next, mark: mark })
+}
+
+priv fn Schedule.go_on(
+    mut s: Schedule,
+    gpu: witness.device.Device,
+    flow: witness.speech.flow.Flow,
+    vocoder: witness.speech.vocoder.Vocoder,
+    tl: witness.base.timeline.Timeline,
+) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let voice = s.voice ?? return false
+    let steps = std.mem.take(mut s.sound.steps) ?? return false
+    let left = s.workspace() + sound_workspace(flow.way.pace) - steps.mark
+    let moved = false
+    while steps.next < steps.run.steps() {
+        let i = steps.next
+        if gpu.ticks_done() < steps.ticks[i % 2] {
+            s.sound.steps = .Some(move steps)
+            return moved
+        }
+        gpu.within(steps.mark, left)
+        witness.speech.flow.step(gpu, flow, steps.run, i)?
+        steps.ticks[i % 2] = gpu.tick()
+        steps.next = i + 1
+        moved = true
+    }
+    gpu.within(steps.mark, left)
+    let mel = witness.speech.flow.end(gpu, flow, steps.run)?
+    s.sound.wave = s.voiced(gpu, flow, vocoder, voice, steps.line, mel)?
+    tl.add(witness.base.timeline.FLOW, s.sound.began)
+    gpu.flag(s.sound.lane)?
+    true
+}
+
+fn Schedule.voiced(
+    s: Schedule,
+    gpu: witness.device.Device,
+    flow: witness.speech.flow.Flow,
+    vocoder: witness.speech.vocoder.Vocoder,
+    voice: witness.speech.flow.Voice,
+    line: witness.speech.t3.Finished,
+    mel: witness.speech.flow.Mel,
+) -> witness.speech.sound.Wave
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    witness.speech.sound.voiced(
+        gpu, flow, vocoder, voice, line.speech, mel, s.seed.wrapping_add(line.index), s.trims_end
+    )?
+}

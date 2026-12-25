@@ -1,0 +1,313 @@
+namespace witness.speech.voice
+
+const WIDTH: u64 = 1280
+const HEADS: u64 = 20
+const HEAD_WIDTH: u64 = WIDTH / HEADS
+const MLP_WIDTH: u64 = 5120
+const TOKENIZER_BLOCKS: u64 = 6
+const TOKENIZER_MELS: u64 = 128
+const TOKENIZER_FFT: u64 = 400
+const TOKENIZER_BINS: u64 = TOKENIZER_FFT / 2 + 1
+const TOKENIZER_HOP: u64 = 160
+const FOURTH_ROOT_OF_HEAD_WIDTH_INVERSE: f32 = 0.3535533905932738
+
+fn Voice.layer_norm(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    name: str,
+    t: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let out = v.floats(gpu, t * WIDTH)?
+    let a = args([out, x, v.w("${name}.weight")?, v.w("${name}.bias")?], [WIDTH])
+    a.f32(1e-5)
+    v.run(gpu, v.kernels.layer_norm, [t, 1, 1], 256, a)?
+    out
+}
+
+fn Voice.turn(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    t: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    v.run(gpu, v.kernels.rotary, [t, HEADS, 1], 32, args([x, v.w("rotary")?], []))?
+    let out = v.floats(gpu, t * WIDTH)?
+    let a = args([out, x], [t * WIDTH])
+    a.f32(FOURTH_ROOT_OF_HEAD_WIDTH_INVERSE)
+    v.run(gpu, v.kernels.scale, [ceil_div(t * WIDTH, 256), 1, 1], 256, a)?
+    out
+}
+
+fn Voice.attention(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    name: str,
+    t: u64,
+    valid: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let none = witness.device.DevPtr.null()
+    let q = v.turn(gpu, v.linear(gpu, x, "${name}.query", t, WIDTH, WIDTH, WIDTH)?, t)?
+    let k = v.turn(gpu, v.linear(gpu, x, "${name}.key", t, WIDTH, WIDTH, WIDTH)?, t)?
+    let u = v.linear(gpu, x, "${name}.value", t, WIDTH, WIDTH, WIDTH)?
+    let memory = v.floats(gpu, t * WIDTH)?
+    v.run(
+        gpu,
+        v.kernels.fsmn,
+        [WIDTH / 32, t, 1],
+        32,
+        args([memory, u, v.w("${name}.fsmn_block.weight")?], [valid, WIDTH]),
+    )?
+    let s = v.product(gpu, HEADS * t * t, q, k, none, Dot {
+        rows: t,
+        columns: t,
+        terms: HEAD_WIDTH,
+        left_row: WIDTH,
+        left_term: 1,
+        right_term: 1,
+        right_column: WIDTH,
+        out_row: t,
+        out_column: 1,
+        left_batch: HEAD_WIDTH,
+        right_batch: HEAD_WIDTH,
+        out_batch: t * t,
+        unroll: 8,
+        batch: HEADS,
+    })?
+    v.run(gpu, v.kernels.softmax, [t * HEADS, 1, 1], 32, args([s], [t, valid]))?
+    let y = v.product(gpu, t * WIDTH, s, u, none, Dot {
+        rows: t,
+        columns: HEAD_WIDTH,
+        terms: t,
+        left_row: t,
+        left_term: 1,
+        right_term: WIDTH,
+        right_column: 1,
+        out_row: WIDTH,
+        out_column: 1,
+        left_batch: t * t,
+        right_batch: HEAD_WIDTH,
+        out_batch: HEAD_WIDTH,
+        unroll: 8,
+        batch: HEADS,
+    })?
+    let out = v.linear(gpu, y, "${name}.out", t, WIDTH, WIDTH, WIDTH)?
+    v.add(gpu, out, out, memory, t * WIDTH, false)?
+    out
+}
+
+const WINDOW_FRAMES: u64 = 3000
+const WINDOW_STEP: u64 = 2600
+const CODES_DROPPED_AT_SEAM: u64 = 50
+
+fn Voice.log_mel(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    n: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let none = witness.device.DevPtr.null()
+    let frames = 1 + n / TOKENIZER_HOP
+    let f = v.floats(gpu, frames * TOKENIZER_FFT)?
+    v.run(
+        gpu,
+        v.kernels.frames,
+        [frames, 1, 1],
+        128,
+        args([f, x, v.w("window.400")?], [n, TOKENIZER_FFT, TOKENIZER_HOP, TOKENIZER_FFT / 2]),
+    )?
+    let z = v.floats(gpu, frames * TOKENIZER_BINS * 2)?
+    v.run(gpu, v.kernels.fft400, [frames, 1, 1], 32, args([z, f, v.w400], []))?
+    let w = frames - 1
+    let l = v.map(
+        gpu,
+        v.filter(
+            gpu,
+            "s3._mel_filters",
+            v.spectrum(gpu, z, w * TOKENIZER_BINS, 1)?,
+            TOKENIZER_MELS,
+            TOKENIZER_BINS,
+            w,
+            12,
+        )?,
+        TOKENIZER_MELS * w,
+        LOG10,
+        1e-10,
+        none,
+    )?
+    let top = v.floats(gpu, 1)?
+    v.run(gpu, v.kernels.maximum, [1, 1, 1], 256, args([top, l], [TOKENIZER_MELS * w]))?
+    v.map(gpu, l, TOKENIZER_MELS * w, WHISPER, 0.0, top)?
+}
+
+fn Voice.subsampled(
+    v: Voice,
+    gpu: witness.device.Device,
+    mel: witness.device.DevPtr,
+    frames: u64,
+    valid: u64,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let none = witness.device.DevPtr.null()
+    let half = ceil_div(frames, 2)
+    let quarter = ceil_div(half, 2)
+    let first = v.convolved(gpu, mel, "s3.conv1", Conv {
+        channels: TOKENIZER_MELS,
+        width: frames,
+        kernel_width: 3,
+        stride_width: 2,
+        padding_width: 1,
+        out_channels: WIDTH,
+        out_width: half,
+        valid_width: valid,
+    })?
+    let second = v.convolved(
+        gpu,
+        v.map(gpu, first, WIDTH * half, GELU, 0.0, none)?,
+        "s3.conv2",
+        Conv {
+            channels: WIDTH,
+            width: half,
+            kernel_width: 3,
+            stride_width: 2,
+            padding_width: 1,
+            out_channels: WIDTH,
+            out_width: quarter,
+            valid_width: ceil_div(valid, 2),
+        },
+        .ChannelsLast,
+    )?
+    v.map(gpu, second, quarter * WIDTH, GELU, 0.0, none)?
+}
+
+fn Voice.transformer_block(
+    v: Voice,
+    gpu: witness.device.Device,
+    h: witness.device.DevPtr,
+    name: str,
+    t: u64,
+    valid: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let mark = gpu.mark()
+    let normed = v.layer_norm(gpu, h, "${name}.attn_ln", t)?
+    let heard = v.attention(gpu, normed, "${name}.attn", t, valid)?
+    v.add(gpu, h, h, heard, t * WIDTH, false)?
+    let normed = v.layer_norm(gpu, h, "${name}.mlp_ln", t)?
+    let wide = v.linear(gpu, normed, "${name}.mlp.0", t, WIDTH, MLP_WIDTH, WIDTH)?
+    let none = witness.device.DevPtr.null()
+    let bent = v.map(gpu, wide, t * MLP_WIDTH, GELU, 0.0, none)?
+    let narrow = v.linear(gpu, bent, "${name}.mlp.2", t, MLP_WIDTH, WIDTH, MLP_WIDTH)?
+    v.add(gpu, h, h, narrow, t * WIDTH, false)?
+    gpu.checkpoint()?
+    gpu.reset(mark)
+}
+
+fn Voice.codes(
+    v: Voice,
+    gpu: witness.device.Device,
+    mel: witness.device.DevPtr,
+    frames: u64,
+    valid: u64,
+) -> Vec<i32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let t = codes_of(frames)
+    let heard = codes_of(valid)
+    let h = v.subsampled(gpu, mel, frames, valid)?
+    for i in 0..TOKENIZER_BLOCKS { v.transformer_block(gpu, h, "s3.blocks.${i}", t, heard)? }
+    let code = v.floats(gpu, t)?
+    let projected = v.linear(gpu, h, "s3.project_down", t, WIDTH, 8, WIDTH)?
+    v.run(gpu, v.kernels.quantize, [ceil_div(t, 256), 1, 1], 256, args([code, projected], [t]))?
+    let out = Vec.filled(heard, 0)
+    gpu.download_i32(mut out.items.slice_mut(0, heard), code)?
+    out
+}
+
+fn codes_of(frames: u64) -> u64 { ceil_div(ceil_div(frames, 2), 2) }
+
+@derive(Copy)
+struct Window { start: u64, valid: u64, first_code: u64, end_code: u64 }
+
+fn windows(frames: u64) -> Vec<Window> {
+    if frames <= WINDOW_FRAMES {
+        return [Window { start: 0, valid: frames, first_code: 0, end_code: codes_of(frames) }]
+    }
+    let out: Vec<Window> = []
+    let start = 0u64
+    while start < frames {
+        let valid = std.num.min(WINDOW_FRAMES, frames - start)
+        let first = if start == 0 { 0 } else { CODES_DROPPED_AT_SEAM }
+        let is_last = start + WINDOW_STEP >= frames
+        let end = codes_of(valid).saturating_sub(if is_last { 0 } else { CODES_DROPPED_AT_SEAM })
+        out.push(Window {
+            start: start,
+            valid: valid,
+            first_code: first,
+            end_code: std.num.max(first, end),
+        })
+        start = start + WINDOW_STEP
+    }
+    out
+}
+
+pub fn count(samples: u64) -> u64 {
+    let codes = 0u64
+    for w in windows(samples / TOKENIZER_HOP) { codes = codes + w.end_code - w.first_code }
+    codes
+}
+
+const SPECTRUM_BYTES_PER_FRAME: u64 = 6500
+const ONE_WINDOW_BYTES: u64 = 152000000
+
+pub fn room(samples: u64) -> u64 {
+    SPECTRUM_BYTES_PER_FRAME * (samples / TOKENIZER_HOP + 1) + ONE_WINDOW_BYTES
+}
+
+pub fn Voice.tokens(
+    v: Voice,
+    gpu: witness.device.Device,
+    x: witness.device.DevPtr,
+    n: u64,
+) -> Vec<i32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let w = n / TOKENIZER_HOP
+    let m = v.log_mel(gpu, x, n)?
+    if w <= WINDOW_FRAMES { return v.codes(gpu, m, w, w)? }
+    let mel = v.download(gpu, m, TOKENIZER_MELS * w)?
+    let out: Vec<i32> = []
+    for part in windows(w) {
+        if part.first_code == part.end_code { continue }
+        let mark = gpu.mark()
+        let padded = Vec.filled(TOKENIZER_MELS * WINDOW_FRAMES, 0.0f32)
+        for row in 0..TOKENIZER_MELS {
+            for i in 0..part.valid {
+                padded[row * WINDOW_FRAMES + i] = mel[row * w + part.start + i]
+            }
+        }
+        let codes = v.codes(gpu, v.upload(gpu, padded)?, WINDOW_FRAMES, part.valid)?
+        gpu.reset(mark)
+        for code in codes.view_of()[part.first_code..part.end_code] { out.push(code) }
+    }
+    out
+}

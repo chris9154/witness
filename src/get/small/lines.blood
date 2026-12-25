@@ -1,0 +1,61 @@
+namespace witness.get.small
+
+const VOICE: u8 = 118
+const LINE: u8 = 108
+
+pub struct Voice { pub speaker: Vec<f32>, pub prompt: Vec<u64> }
+pub struct Said { pub voice: u64, pub text: Vec<u64>, pub tokens: Vec<u64> }
+pub struct Lines { pub voices: Vec<Voice>, pub said: Vec<Said> }
+
+fn digit(b: u8) -> u64 {
+    let x = b.to_u64()
+    if x > 92 {
+        x - 36
+    } else if x > 36 {
+        x - 35
+    } else if x > 34 {
+        x - 34
+    } else {
+        0
+    }
+}
+
+fn numbers(b: [u8], wide: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(b.len() / wide)
+    for i in 0..b.len() / wide {
+        let n = 0u64
+        for k in 0..wide { n = n * 91 + digit(b[i * wide + k]) }
+        out.push(n)
+    }
+    out
+}
+
+pub fn lines(pieces: [str]) -> Lines {
+    let r = Lines { voices: [], said: [] }
+    for word in std.text.join(pieces.to_vec(), "").split(" ") {
+        let b = std.bytes.of_str(word)
+        if b.is_empty() { continue }
+        if b[0] == VOICE && r.said.is_empty() && b.len() >= 1281 {
+            r.voices.push(Voice {
+                speaker: [std.f32.from_bits(n.to_u32()) for n in numbers(b.view_of()[1..1281], 5)],
+                prompt: numbers(b.view_of()[1281..], 2),
+            })
+        } else if b[0] == LINE
+            && (r.said.is_empty() || !r.said[r.said.len() - 1].tokens.is_empty())
+        {
+            r.said.push(Said { voice: digit(b[1]), text: numbers(b.view_of()[2..], 3), tokens: [] })
+        } else {
+            let n = r.said.len() - 1
+            r.said[n].tokens = numbers(b.view_of(), 2)
+        }
+    }
+    r
+}
+
+fn Lines.text_rows(l: Lines) -> u64 {
+    let most = 0u64
+    for one in l.said {
+        for token in one.text { most = std.num.max(most, token) }
+    }
+    most + 1
+}

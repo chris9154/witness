@@ -1,0 +1,153 @@
+namespace witness.speech.t3
+
+priv fn left_behind(gpu: witness.device.Device, j: Job) -> Vec<f32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let length = COND + j.row
+    let tiles = witness.device.round_up(length, 32) / 32
+    let all: Vec<f32> = Vec.with_capacity(LAYERS * 32 * length * 128 + 2048)
+    let k: Vec<f32> = Vec.filled(tiles * 2048, 0.0)
+    let v: Vec<f32> = Vec.filled(length * 64, 0.0)
+    for i in 0..LAYERS * 32 {
+        let at = j.kv.add(i / 32 * layer_bytes(j.capacity) + i % 32 * j.capacity * 512)
+        gpu.download_f32(mut k.items.slice_mut(0, k.len()), at)?
+        gpu.download_f32(mut v.items.slice_mut(0, v.len()), at.add(j.capacity * 256))?
+        for p in 0..length {
+            for n in 0..64 { all.push(k[p / 32 * 2048 + n * 32 + p % 32]) }
+            for n in 0..64 { all.push(v[p * 64 + n]) }
+        }
+    }
+    let x: Vec<f32> = Vec.filled(1024, 0.0)
+    for token in [COND + j.row - 1, COND + 2 * j.row - 1] {
+        gpu.download_f32(mut x.items.slice_mut(0, 1024), j.x.add(token * 4096))?
+        for f in x { all.push(f) }
+    }
+    all
+}
+
+priv fn forget(gpu: witness.device.Device, j: Job) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let length = COND + j.row
+    let nines: Vec<f32> = Vec.filled(witness.device.round_up(length, 32) * 64, 9.0)
+    for i in 0..LAYERS * 32 {
+        let at = j.kv.add(i / 32 * layer_bytes(j.capacity) + i % 32 * j.capacity * 512)
+        gpu.upload_f32(at, nines.view_of())?
+        gpu.upload_f32(at.add(j.capacity * 256), nines.view_of()[0..length * 64])?
+    }
+}
+
+priv struct FirstPass {
+    t: T3,
+    layers: T3,
+    pack: witness.pack.Pack,
+    v: Voice,
+    room: witness.device.DevPtr,
+}
+
+priv fn known_positions_differ(
+    gpu: witness.device.Device,
+    f: FirstPass,
+    past: witness.device.DevPtr,
+    space: u64,
+    text: u64,
+) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let how = witness.speech.settings.Settings {}
+    let j = job_for(f.room, text, f.v)
+    first_pass(gpu, f.layers, f.pack, j, f.v, sample_text(text), how)?
+    let want = left_behind(gpu, j)?
+    let .Some(whole) = f.t.at_once else { return 1 }
+    let all = save_voice_cache(gpu, whole, j, past, space)?
+    let wrong = 0u64
+    for known in [0u64, COND, COND + text / 2, all.known] {
+        forget(gpu, j)?
+        prefill_embed(gpu, f.t, j, 2)?
+        layers_at_once(gpu, f.t, whole, j, VoiceCache { at: past, room: space, known: known })?
+        wrong = wrong + differing(left_behind(gpu, j)?.view_of(), want.view_of())
+    }
+    wrong
+}
+
+priv fn kept_cache_differs(
+    gpu: witness.device.Device,
+    f: FirstPass,
+    text: u64,
+    emotion: f64,
+    had: u64,
+) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let how = witness.speech.settings.Settings { exaggeration: emotion }
+    let ids = sample_text(text)
+    let j = place(f.room, text, f.v.prompt.len(), 7, how.knobs())
+    first_pass(gpu, f.layers, f.pack, j, f.v, ids, how)?
+    let want = left_behind(gpu, j)?
+    forget(gpu, j)?
+    assert voice_cache_of(gpu, f.t, f.v, emotion.to_f32())?.known == had
+    first_pass(gpu, f.t, f.pack, j, f.v, ids, how)?
+    differing(left_behind(gpu, j)?.view_of(), want.view_of())
+}
+
+priv fn first_differs(texts: Vec<u64>) -> u64
+    needs { std.Unsafe, std.tasks.Tasks, witness.device.Drivers, witness.os.Io, std.sys.Env }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let pack = opened("t3-v3")?
+    let most = 1u64
+    for n in texts { most = std.num.max(most, n) }
+    let space = witness.device.round_up(COND + most, 32)
+    let gpu = witness.device.open_processor(
+        witness.device.hold()?,
+        workspace(most) + voice_cache_bytes(space) + VOICE_CACHE_BYTES + 1048576,
+    )?
+    defer gpu.deinit()
+    scope {
+        let crew = fork { lend(gpu) }
+        defer {
+            gpu.stop_workers()
+            let _ = std.tasks.Task.join(move crew)
+        }
+        pack.place(gpu)?
+        pack.upload(gpu)?
+        let layers = prepare(gpu, pack)?
+        layers.at_once = .None
+        let f = FirstPass {
+            t: prepare(gpu, pack)?,
+            layers: layers,
+            pack: pack,
+            v: default_voice()?,
+            room: gpu.alloc(workspace(most))?,
+        }
+        defer f.pack.close()
+        let past = gpu.alloc(voice_cache_bytes(space))?
+        let wrong = 0u64
+        for n in texts { wrong = wrong + known_positions_differ(gpu, f, past, space, n)? }
+        f.t.keeps(gpu, gpu.alloc(VOICE_CACHE_BYTES)?)?
+        for (n, emotion, had) in [
+            (13u64, 0.5f64, 0u64),
+            (most, 0.5, COND + 13),
+            (2, 0.5, COND + most),
+            (13, 0.7, 0),
+            (most, 0.5, 0),
+        ] {
+            wrong = wrong + kept_cache_differs(gpu, f, n, emotion, had)?
+        }
+        wrong
+    }
+}
+
+@tag("models") @timeout(secs: 3600)
+test "prefill: one launch like its layers" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, witness.device.Drivers, witness.os.Io } {
+            if !witness.device.has_weights(["t3-v3.cbw", "voices/default.cbv"]) { return () }
+            assert first_differs([2, 13, 63])? == 0
+        }
+    }
+}

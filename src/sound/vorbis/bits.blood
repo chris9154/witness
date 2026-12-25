@@ -1,0 +1,34 @@
+namespace witness.sound.vorbis
+
+fn unsupported(msg: str) -> witness.sound.Refused {
+    witness.sound.unsupported("an Ogg Vorbis file ${msg}")
+}
+
+fn damaged() -> witness.sound.Refused { witness.sound.damaged("a damaged Ogg Vorbis file") }
+
+@derive(Copy)
+struct Bits { at: u64, end: u64 }
+
+fn Bits.left(r: Bits) -> u64 { r.end.saturating_sub(r.at) }
+
+fn Bits.look(r: Bits, b: [u8], n: u64) -> i64 {
+    if r.at + n > r.end { return -1 }
+    let first = r.at / 8
+    let v = 0u64
+    for i in 0..(r.at % 8 + n + 7) / 8 { v = v | (b[first + i].to_u64() << (8 * i)) }
+    ((v >> (r.at % 8)) & ((1u64 << n) - 1)).to_i64()
+}
+
+fn Bits.read(mut r: Bits, b: [u8], n: u64) -> i64 {
+    let v = r.look(b, n)
+    r.at = if v < 0 { r.end + 1 } else { r.at + n }
+    v
+}
+
+fn Bits.need(mut r: Bits, b: [u8], n: u64) -> u64 fails { witness.sound.Refused } {
+    let v = r.read(b, n)
+    if v < 0 { fail damaged() }
+    v.to_u64()
+}
+
+fn bits_in(v: u64) -> u64 { 64 - v.leading_zeros() }

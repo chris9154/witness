@@ -1,0 +1,213 @@
+namespace witness.speech.voice.make
+
+pub struct Failed { pub msg: str }
+
+pub fn hear(
+    path: str,
+    file: [u8],
+    way: witness.speech.voice.Mode = witness.speech.voice.Mode {},
+    limit: witness.sound.Limit = witness.sound.FOR_FILES,
+) -> witness.speech.voice.Heard
+    needs { std.sys.Stdio }
+    fails { Failed }
+{
+    try {
+        witness.speech.voice.hear(witness.sound.recording.read(path, file, limit)?, way)?
+    } catch {
+        witness.sound.recording.Refused { msg } => fail Failed {
+            msg: "The recording ${path} is ${msg}",
+        },
+        witness.speech.voice.VoiceError { msg } => fail Failed {
+            msg: "The recording ${path} cannot be a voice: ${msg}",
+        },
+    }
+}
+
+pub fn make(
+    move heard: witness.speech.voice.Heard,
+    models: str,
+    kind: witness.device.Kind,
+    move window: Vec<f32>,
+    held: witness.os.Held,
+    card: str = "",
+    threads: u64 = 0,
+) -> witness.speech.voice.Conditioning
+    needs { witness.device.Drivers, witness.os.Io, std.tasks.Tasks }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let r = Recording {
+        heard: move heard,
+        weights: witness.speech.voice.weights(models)?,
+        window: move window,
+    }
+    defer {
+        let Recording { weights, .. } = move r
+        weights.close()
+    }
+    let bytes = if kind == .Cpu { witness.speech.voice.ROOM } else { witness.speech.voice.ARENA }
+    let device = witness.device.open(kind, held, bytes, card, threads)?
+    let made: Result<witness.speech.voice.Conditioning, Broken> = try {
+        .Ok(made_on(device, held, mut r)?)
+    } catch {
+        witness.device.Error { op, code, msg, kind } => .Err(.Device {
+            e: witness.device.Error { op, code, msg, kind },
+        }),
+        witness.pack.PackError { path, msg } => .Err(.Pack {
+            e: witness.pack.PackError { path, msg },
+        }),
+    }
+    let end = device.end()
+    if end is .Lost { first } && !lost_its_card(made) {
+        witness.os.Notices.say("${first.format()}\n${end.advice()}")
+        witness.os.Machine.leave(1, true)
+    }
+    match move made {
+        .Ok(voice) => {
+            if end is .Kept { first } { fail first }
+            voice
+        },
+        .Err(.Device { e }) => fail e,
+        .Err(.Pack { e }) => fail e,
+    }
+}
+
+priv enum Broken {
+    Device { e: witness.device.Error },
+    Pack { e: witness.pack.PackError },
+}
+
+priv fn lost_its_card(made: Result<witness.speech.voice.Conditioning, Broken>) -> bool {
+    made is .Err(.Device { e }) && e.kind is .DeviceLost
+}
+
+fn made_on(
+    device: witness.device.Device,
+    held: witness.os.Held,
+    mut r: Recording,
+) -> witness.speech.voice.Conditioning
+    needs { witness.device.Drivers, witness.os.Io, std.tasks.Tasks }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    if device.kind == .Cpu {
+        let both = halves()
+        defer std.sync.Channel.release(move both)
+        make_halves(both, device, r)
+        let t3 = for_t3(both, held)?
+        return t3.with(for_flow(both, held)?)
+    }
+    let v = witness.speech.voice.load(device, mut r.weights)?
+    if !r.window.is_empty() { v.window(device, r.window.view_of())? }
+    v.create(device, r.heard)?
+}
+
+pub struct Recording {
+    pub heard: witness.speech.voice.Heard,
+    pub weights: witness.pack.Pack,
+    pub window: Vec<f32>,
+}
+
+pub enum Half {
+    T3 { it: witness.speech.voice.ForT3 },
+    Flow { it: witness.speech.voice.ForFlow },
+    Broken { e: witness.device.Error },
+    Missing { e: witness.pack.PackError },
+}
+
+pub fn halves() -> std.sync.Channel<Half> { std.sync.Channel.new(2) }
+
+priv fn hand(to: std.sync.Channel<Half>, move half: Half) -> () { let _ = to.send(move half) }
+
+pub fn for_t3(from: std.sync.Channel<Half>, held: witness.os.Held) -> witness.speech.voice.ForT3
+    needs { witness.os.Machine }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    match next(from, held)? {
+        .T3 { it } => it,
+        .Flow { .. } => fail no_maker(),
+        .Broken { e } => fail e,
+        .Missing { e } => fail e,
+    }
+}
+
+pub fn for_flow(from: std.sync.Channel<Half>, held: witness.os.Held) -> witness.speech.voice.ForFlow
+    needs { witness.os.Machine }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    match next(from, held)? {
+        .Flow { it } => it,
+        .T3 { .. } => fail no_maker(),
+        .Broken { e } => fail e,
+        .Missing { e } => fail e,
+    }
+}
+
+priv fn next(from: std.sync.Channel<Half>, held: witness.os.Held) -> Half
+    needs { witness.os.Machine }
+    fails { witness.device.Error }
+{
+    while from.len() == 0 {
+        witness.device.go_on(held)?
+        witness.os.Machine.sleep_us(POLL_US)
+    }
+    try { from.recv()? } catch { std.sync.ChannelClosed { .. } => fail no_maker() }
+}
+
+priv fn no_maker() -> witness.device.Error { witness.device.refused("The voice was not made", -1) }
+
+pub fn make_halves(to: std.sync.Channel<Half>, cpu: witness.device.Device, r: Recording) -> ()
+    needs { witness.device.Drivers, witness.os.Io, std.tasks.Tasks }
+{
+    try { on_processor(to, cpu, r)? } catch {
+        witness.device.Error { op, code, msg, kind } => hand(to, .Broken {
+            e: witness.device.Error { op, code, msg, kind },
+        }),
+        witness.pack.PackError { path, msg } => hand(to, .Missing {
+            e: witness.pack.PackError { path, msg },
+        }),
+    }
+}
+
+priv const THREADS_OF_SPEECH: u64 = 5
+priv const POLL_US: u64 = 50
+priv const READABLE_BY_ALL: u32 = 420
+
+priv fn on_processor(to: std.sync.Channel<Half>, cpu: witness.device.Device, r: Recording) -> ()
+    needs { witness.device.Drivers, witness.os.Io, std.tasks.Tasks }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    r.weights.place(cpu)?
+    let ahead = witness.pack.ahead.none()
+    let n = std.num.min(cpu.helpers(), std.tasks.Tasks.width().saturating_sub(THREADS_OF_SPEECH))
+    scope {
+        let helpers = fork { std.tasks.parallel_for(n, { i => cpu.worker_loop(i, ahead) }) }
+        defer {
+            cpu.stop_workers()
+            std.tasks.Task.join_ok(move helpers)
+        }
+        let v = witness.speech.voice.prepare(cpu, r.weights)?
+        if !r.window.is_empty() { v.window(cpu, r.window.view_of())? }
+        hand(to, .T3 { it: v.for_t3(cpu, r.heard)? })
+        hand(to, .Flow { it: v.for_flow(cpu, r.heard)? })
+    }
+}
+
+pub fn keep(c: witness.speech.voice.Conditioning, models: str, out: str) -> ()
+    needs { std.sys.Fs }
+    fails { Failed }
+{
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(out) ?? "${models}/voices")?
+        replace_durably(out, c.pack())?
+    } catch { std.sys.IoError { .. } => fail Failed { msg: "Cannot write the voice pack ${out}" } }
+}
+
+fn replace_durably(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, READABLE_BY_ALL)?
+    try { file.write_all(bytes)? } catch {
+        std.sys.IoError { path: failed, kind } => {
+            file.abort()
+            fail std.sys.IoError { path: failed, kind: kind }
+        },
+    }
+    file.commit_durable(.Stable)?
+}

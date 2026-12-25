@@ -1,0 +1,178 @@
+namespace witness.kernels
+
+@derive(Copy, Eq)
+priv enum VoiceKind { Mean, Norm, Std }
+
+@derive(Copy)
+priv struct VoicePart { v: V, m2: V, n: V }
+
+@derive(Copy)
+priv struct VoiceSum { v: Var, m2: Var, n: Var }
+
+fn voice_sum(mut k: Kernel) -> VoiceSum {
+    let o = k.f(0.0)
+    VoiceSum { v: k.var(o), m2: k.var(o), n: k.var(o) }
+}
+
+priv fn voice_get(mut k: Kernel, s: VoiceSum) -> VoicePart {
+    VoicePart { v: k.get(s.v), m2: k.get(s.m2), n: k.get(s.n) }
+}
+
+priv fn voice_take(mut k: Kernel, kind: VoiceKind, s: VoiceSum, x: V) -> () {
+    let a = voice_get(mut k, s)
+    match kind {
+        .Mean => k.set(s.v, k.add(a.v, x)),
+        .Norm => k.set(s.v, k.fma(x, x, a.v)),
+        .Std => {
+            let n = k.add(a.n, k.f(1.0))
+            let delta = k.sub(x, a.v)
+            let mean = k.add(a.v, k.div(delta, n))
+            k.set(s.v, mean)
+            k.set(s.m2, k.fma(delta, k.sub(x, mean), a.m2))
+            k.set(s.n, n)
+        },
+    }
+}
+
+priv fn voice_join(mut k: Kernel, kind: VoiceKind, a: VoicePart, b: VoicePart) -> VoicePart {
+    if kind != .Std { return VoicePart { v: k.add(a.v, b.v), ..a } }
+    let (o, one) = (k.f(0.0), k.f(1.0))
+    let (no_a, no_b) = (k.eq(a.n, o), k.eq(b.n, o))
+    let delta = k.sub(b.v, a.v)
+    let n = k.add(a.n, b.n)
+    let r = k.div(b.n, k.max(n, one))
+    let v = k.fma(r, delta, a.v)
+    let m2 = k.fma(r, k.mul(a.n, k.mul(delta, delta)), k.add(a.m2, b.m2))
+    VoicePart {
+        v: k.pick(no_a, b.v, k.pick(no_b, a.v, v)),
+        m2: k.pick(no_a, b.m2, k.pick(no_b, a.m2, m2)),
+        n: n,
+    }
+}
+
+priv fn voice_keep(mut k: Kernel, kind: VoiceKind, room: [Ptr; 3], i: V, p: VoicePart) -> () {
+    k.put(room[0], i, p.v)
+    if kind == .Std {
+        k.put(room[1], i, p.m2)
+        k.put(room[2], i, p.n)
+    }
+}
+
+priv fn voice_kept(mut k: Kernel, kind: VoiceKind, room: [Ptr; 3], i: V) -> VoicePart {
+    let v = k.at(room[0], i)
+    if kind == .Std {
+        VoicePart { v: v, m2: k.at(room[1], i), n: k.at(room[2], i) }
+    } else {
+        VoicePart { v: v, m2: v, n: v }
+    }
+}
+
+fn voice_rows(can: Can, name: str, threads: u32, kind: VoiceKind) -> Program {
+    let k = Kernel.new(can, name, threads)
+    let (out, all) = (k.arg(F32), k.table(F32))
+    let (count, stride) = (k.arg_i32(), k.arg_i32())
+    let first = k.shared(F32, threads)
+    let room = if kind == .Std {
+        [first, k.shared(F32, threads), k.shared(F32, threads)]
+    } else {
+        [first, first, first]
+    }
+    let w = threads.to_i32()
+    let each = if kind == .Std { 2 } else { 4 }
+    let me = k.me()
+    let start = k.mul(k.group_x(), stride)
+    let list = [voice_sum(mut k) for _ in 0i32..each]
+    k.when_else(k.ge(count, k.i(128)), { k =>
+        let shift = k.and(start, k.i(each - 1))
+        let shifted = k.gt(shift, k.i(0))
+        let aligned = k.skip(all, k.sub(start, shift))
+        k.when(k.both(shifted, k.both(k.ge(me, shift), k.lt(me, k.i(each))))) { k =>
+            voice_take(mut k, kind, list[0], k.at(aligned, me))
+        }
+        let more = k.pick(shifted, k.i(each), k.i(0))
+        let x = k.skip(aligned, more)
+        let end = k.sub(k.add(count, shift), more)
+        k.loop_to(me, k.div(end, k.i(each)), w) { k, i =>
+            for v in 0..each {
+                voice_take(mut k, kind, list[v.to_u64()], k.at(x, k.plus(k.times(i, each), v)))
+            }
+        }
+        let i = k.add(k.and(end, k.i(0 - each)), me)
+        k.when(k.lt(i, end)) { k => voice_take(mut k, kind, list[0], k.at(x, i)) }
+    }) { k =>
+        let x = k.skip(all, start)
+        let next = k.var(me)
+        k.loop_to(me, k.plus(count, 0 - (each - 1) * w), each * w) { k, i =>
+            for v in 0..each {
+                voice_take(mut k, kind, list[v.to_u64()], k.at(x, k.plus(i, v * w)))
+            }
+            k.set(next, k.plus(i, each * w))
+        }
+        let i = k.get(next)
+        for v in 0..each {
+            k.when(k.lt(k.plus(i, v * w), count)) { k =>
+                voice_take(mut k, kind, list[v.to_u64()], k.at(x, k.plus(i, v * w)))
+            }
+        }
+    }
+    let s = voice_get(mut k, list[0])
+    for v in 1..each {
+        let b = voice_get(mut k, list[v.to_u64()])
+        s = voice_join(mut k, kind, s, b)
+    }
+    voice_keep(mut k, kind, room, me, s)
+    let o = w / 2
+    while o >= 32 {
+        k.wait()
+        k.when(k.lt(me, k.i(o))) { k => voice_fold(mut k, kind, room, o) }
+        o = o / 2
+    }
+    o = 1
+    while o < std.num.min(w, 32) {
+        k.wait()
+        k.when(k.both(k.lt(me, k.i(32)), k.eq(k.and(me, k.i(2 * o - 1)), k.i(0)))) { k =>
+            voice_fold(mut k, kind, room, o)
+        }
+        o = o * 2
+    }
+    k.wait()
+    k.leave_if(k.ne(me, k.i(0)))
+    let r = voice_kept(mut k, kind, room, k.i(0))
+    let one = k.f(1.0)
+    let y = match kind {
+        .Mean => k.mul(r.v, k.div(one, k.to(F32, count))),
+        .Norm => k.sqrt(r.v),
+        .Std => k.sqrt(k.div(r.m2, k.pick(k.gt(r.n, one), k.sub(r.n, one), k.f(0.0)))),
+    }
+    k.put(out, k.group_x(), y)
+    k.done()
+}
+
+priv fn voice_fold(mut k: Kernel, kind: VoiceKind, room: [Ptr; 3], o: i32) -> () {
+    let me = k.me()
+    let (a, b) = (voice_kept(mut k, kind, room, me), voice_kept(mut k, kind, room, k.plus(me, o)))
+    let s = voice_join(mut k, kind, a, b)
+    voice_keep(mut k, kind, room, me, s)
+}
+
+fn voice_center(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 80)
+    let x = k.arg(F32)
+    let (steps, columns) = (k.arg_i32(), k.arg_i32())
+    let c = k.me()
+    k.leave_if(k.ge(c, columns))
+    let sum = k.var(k.f(0.0))
+    k.when_else(k.ge(steps, k.i(128)), { k =>
+        let s = voice_column(mut k, x, steps, columns, 8)
+        k.set(sum, s)
+    }) { k =>
+        let s = voice_column(mut k, x, steps, columns, 1)
+        k.set(sum, s)
+    }
+    let m = k.mul(k.get(sum), k.div(k.f(1.0), k.to(F32, steps)))
+    k.loop_to(k.i(0), steps, 1) { k, t =>
+        let p = k.skip(x, k.mul(t, columns))
+        k.put(p, c, k.sub(k.at(p, c), m))
+    }
+    k.done()
+}

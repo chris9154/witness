@@ -1,0 +1,214 @@
+namespace program_tests.page
+
+priv fn among(p: Page, silent: u64) -> (u64, u64)
+    needs { std.sys.Net, std.os.Libc }
+    fails { std.sys.IoError }
+{
+    if silent == 0 { return (get(p, "/")?.status, 0) }
+    let fd = connect(LOCALHOST, p.port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let (status, told) = among(p, silent - 1)?
+    (status, told + std.sys.Net.readable(fd)?)
+}
+
+test "page: works with one processor beside silent connections" {
+    provide { program_tests.stage.Host } {
+        let p = open("small", [("BLOOD_THREADS", "1")])?
+        let a = begin(p, wish(MANY))?
+        let live = get(p, "/api/takes/${a}/sound")?
+        assert field(until(p, a, over())?, "state") == "done"
+        let file = wav(p, a)?
+        assert file == typed(p, "small-many", ["--seed", "7", "--", MANY])?
+        assert live.whole && live.body == file.slice(program_tests.wav.HEADER, file.len())
+        assert among(p, 4)? == (200, 0)
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+test "page: names the program that has the card" {
+    provide { program_tests.stage.Host } {
+        let p = open("card", [])?
+        let other = program_tests.program.start("page-other", program_tests.program.Options {
+            args: ["--load-only"],
+            env: [("STANDIN_DEVICE_MS", "1500")],
+            runtime_dir: "page-card",
+        })?
+        assert other.wait_for_call("CreateDevice", 1)
+        let a = begin(p, wish("Hello."))?
+        let (note, since) = ("", "0")
+        while note.is_empty() {
+            let t = take(p, a)?
+            if over().contains(field(t, "state")) { break }
+            if field(t, "phase") == "card" {
+                note = field(t, "note")
+                since = field(t, "since")
+            }
+            program_tests.proc.sleep_ms(2)
+        }
+        program_tests.proc.sleep_ms(300)
+        let t = take(p, a)?
+        assert field(t, "phase") != "card"
+            || std.num.parse_u64(field(t, "since"))? >= std.num.parse_u64(since)? + 250
+        assert note.ends_with("(pid ${other.child.pid})")
+        assert ended(until(p, a, over())?) == "done"
+            && program_tests.program.Run.end(move other)?.code == 0
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+priv fn is_loopback(a: std.sys.Ipv4Addr) -> bool {
+    a >= std.sys.Ipv4Addr.from_bits(0x7f000000) && a < std.sys.Ipv4Addr.from_bits(0x80000000)
+}
+
+test "page: strangers and broken requests are refused" {
+    provide { program_tests.stage.Host } {
+        let p = open("refuse", [])?
+        let own = "Host: 127.0.0.1:${p.port}"
+        let r = raw(p, "GET / HTTP/1.1\r\n${own}\r\n\r\n", [])?
+        let policy = std.text.join(
+            [l.clone() for l in r.head.split("\r\n") if l.starts_with("Content-Security-Policy: ")],
+            "",
+        )
+        assert r.status == 200
+            && text(r).contains("<html")
+            && policy.contains("frame-ancestors 'none'")
+            && !policy.contains("unsafe")
+        for (head, status) in [
+            ("GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n", 403u64),
+            ("GET /api/state HTTP/1.1\r\n${own}\r\nOrigin: https://evil.example\r\n\r\n", 403),
+            (
+                "POST /api/takes HTTP/1.1\r\n${own}\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}",
+                403,
+            ),
+            ("POST /api/takes HTTP/1.1\r\n${own}\r\nContent-Length: 2\r\n\r\n{}", 403),
+            (
+                "POST /api/takes HTTP/1.1\r\n${own}\r\nOrigin: http://127.0.0.1:${p.port}\r\n\r\n",
+                411,
+            ),
+            (
+                "GET /api/takes/1766500000000.wav HTTP/1.1\r\n${own}\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+                403,
+            ),
+            (
+                "POST /api/voices?name=a.wav HTTP/1.1\r\n${own}\r\nOrigin: http://127.0.0.1:${p.port}\r\nContent-Length: 67108865\r\n\r\n",
+                413,
+            ),
+            ("GET / HTTP/1.1\r\nX: ${std.text.join(["a" for _ in 0..20000], "")}\r\n\r\n", 431),
+        ] {
+            assert raw(p, head, [])?.status == status
+        }
+        let r = close(move p, program_tests.proc.TERM)?
+        assert r.code == 0 && r.started_no_device()
+    }
+}
+
+test "page: no other file can be read or written" {
+    provide { program_tests.stage.Host } {
+        let p = open("paths", [])?
+        for path in [
+            "/api/takes/../../../etc/passwd",
+            "/api/takes/%2e%2e%2fx.wav",
+            "/etc/passwd",
+            "/api/takes/1766500000000.wav",
+            "/api/takes/1766500000000/sound",
+        ] {
+            assert get(p, path)?.status == 404
+        }
+        let w = wish("Hello.")
+        w.settings = [Setting { name: "output", value: "/tmp/x.wav" }]
+        assert begin(p, w)?.is_empty()
+        let w = wish("Hello.")
+        w.seed = "18446744073709551616"
+        assert begin(p, w)?.is_empty() && in_takes(p).is_empty()
+        let r = close(move p, program_tests.proc.TERM)?
+        assert r.code == 0 && r.started_no_device()
+    }
+}
+
+priv fn is_reached(a: std.sys.Ipv4Addr, port: u16) -> bool needs { std.sys.Net } {
+    try {
+        let fd = connect(a, port)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+test "page: it answers this computer alone, and at once" {
+    provide { program_tests.stage.Host } {
+        let p = open("reach", [])?
+        for a in std.sys.Net.local_addrs() ?? [] { assert is_loopback(a) || !is_reached(a, p.port) }
+        assert among(p, 4)? == (200, 0)
+        let r = close(move p, program_tests.proc.TERM)?
+        assert r.code == 0 && r.started_no_device()
+    }
+}
+
+test "page: a taken port gives way to the next one" {
+    provide { program_tests.stage.Host } {
+        let p = open("port", [])?
+        let second = program_tests.program.start("page-second", program_tests.program.Options {
+            args: ["serve", "--no-open", "--port=${p.port}"],
+            env: program_tests.stage.with(p.env, "WITNESS_PAGE", "${p.folder}-second"),
+            model: program_tests.program.PROGRAM_CHOOSES,
+        })?
+        assert second.wait_for_message("Ctrl-C ends it")
+        second.child.signal(program_tests.proc.TERM)
+        let r = program_tests.program.Run.end(move second)?
+        assert r.code == 0
+            && r.err.contains("Port ${p.port} is taken, so this is another one\n")
+            && r.out.starts_with("http://127.0.0.1:")
+            && !r.out.contains(":${p.port}/")
+        let r = close(move p, program_tests.proc.TERM)?
+        assert r.code == 0 && r.started_no_device()
+    }
+}
+
+test "page: wrong options of serve are refused" {
+    provide { program_tests.stage.Host } {
+        for (args, said) in [
+            (
+                ["serve", "--port", "99999"].to_vec(),
+                "witness: --port is a number up to 65535, not 99999",
+            ),
+            (
+                ["serve", "--device", "x"].to_vec(),
+                "witness: --device is vulkan, metal or cpu, not x",
+            ),
+            (
+                ["serve", "--voice", "x"].to_vec(),
+                "witness: serve takes --port, --device, --card and --no-open, not --voice",
+            ),
+        ] {
+            let r = program_tests.program.Run.end(
+                program_tests.program.start("page-wrong", program_tests.program.Options {
+                    args: args.clone(),
+                    model: program_tests.program.PROGRAM_CHOOSES,
+                })?,
+            )?
+            assert r.code == 2 && r.err.starts_with(said) && r.out.is_empty()
+        }
+    }
+}
+
+priv fn leaves(p: Page, path: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = connect(LOCALHOST, p.port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(
+        fd, std.bytes.of_str("GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${p.port}\r\n\r\n").view_of()
+    )?
+}
+
+test "page: a listener that leaves blocks nobody" {
+    provide { program_tests.stage.Host } {
+        let p = open("leave", [("STANDIN_LAUNCH_US", "400")])?
+        let a = begin(p, wish("${MANY} ${MANY} ${MANY} ${MANY}"))?
+        let b = begin(p, wish("Hello."))?
+        assert field(until(p, a, ["running"])?, "state") == "running"
+        for _ in 0..20 { leaves(p, "/api/takes/${b}/sound")? }
+        for _ in 0..20 { leaves(p, "/api/takes/${a}/sound?from=100000000")? }
+        for _ in 0..20 { leaves(p, "/api/takes/${a}/shape?from=1000000")? }
+        assert get(p, "/")?.status == 200 && field(take(p, a)?, "state") == "running"
+        assert ask(p, "POST", "/api/takes/${a}/stop", [])?.status == 200
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}

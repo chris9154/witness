@@ -1,0 +1,53 @@
+namespace witness.sound.recording
+
+pub struct Recording { pub rate: u64, pub samples: Vec<f32>, pub is_half_bandwidth: bool = false }
+
+pub struct Refused { pub msg: str }
+
+const HIGHEST_RATE: u64 = 1536000
+
+pub fn read(
+    path: str,
+    file: [u8],
+    limit: witness.sound.Limit = witness.sound.FOR_FILES,
+) -> Recording
+    needs { std.sys.Stdio }
+    fails { Refused }
+{
+    if file.is_empty() { fail Refused { msg: "empty" } }
+    let w = try {
+        let w = witness.sound.read(file, limit)?
+        limit.check_length(w.samples.len(), w.rate)?
+        move w
+    } catch {
+        witness.sound.Refused { msg, reason } => fail Refused { msg: with_advice(msg, reason) },
+    }
+    if unusable(w) is .Some(why) { fail Refused { msg: why } }
+    if w.is_half_bandwidth {
+        std.sys.Stdio.eprintln(
+            "${path} is an HE-AAC file. Only the lower half of its frequencies is read, up to ${w.rate / 2} Hz: the voice may sound a little duller",
+        )
+    }
+    w
+}
+
+fn unusable(w: Recording) -> Option<str> {
+    if w.rate < witness.sound.LOWEST_RATE || w.rate > HIGHEST_RATE {
+        return .Some("one with ${w.rate} samples a second, which no recording has")
+    }
+    for v in w.samples {
+        if !v.is_finite() {
+            return .Some("a damaged recording: it has samples that are not numbers")
+        }
+    }
+    .None
+}
+
+fn with_advice(what: str, reason: witness.sound.Reason) -> str {
+    let advice = "Save it as WAV, FLAC or MP3 first"
+    match reason {
+        .Damaged | .TooLong => what.clone(),
+        .Unsupported => "${what}, which this program does not read. ${advice}",
+        .Unknown => "${what}. ${advice}",
+    }
+}

@@ -1,0 +1,33 @@
+namespace witness.device.guard
+
+pub const WITHOUT: str = "Or speak without it: --device cpu"
+
+pub const UNFIT: str = "cannot run the kernels"
+
+pub fn go_on(held: witness.os.Held) -> ()
+    needs { witness.os.Machine }
+    fails { witness.os.Refused }
+{
+    let signal = witness.os.Machine.asked_to_stop(held)
+    if signal < 0 {
+        fail witness.os.Refused {
+            why: "Cannot tell whether a signal has come (sigpending failed), so the work stops here",
+            code: witness.os.NO_SIGNALS,
+        }
+    }
+    if signal != 0 {
+        fail witness.os.Refused {
+            why: "stopped by ${witness.os.signal_name(signal)}",
+            code: witness.os.STOPPED - signal,
+        }
+    }
+}
+
+pub fn sha256_hex(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(data)) }
+
+pub fn keep_file(path: str, first: [u8], second: [u8]) -> bool needs { witness.os.Machine } {
+    let content = std.bytes.Bytes.with_capacity(first.len() + second.len())
+    content.push_bytes(first)
+    content.push_bytes(second)
+    witness.os.Machine.keep_file(path, content.view_of())
+}

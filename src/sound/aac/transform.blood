@@ -1,0 +1,111 @@
+namespace witness.sound.aac.transform
+
+pub fn sine(n: u64) -> Vec<f64> {
+    [std.f64.sin((i.to_f64() + 0.5) * std.f64.PI / (2 * n).to_f64()) for i in 0..n]
+}
+
+fn bessel(x: f64) -> f64 {
+    let sum = 1.0f64
+    let term = 1.0f64
+    for k in 1..60 {
+        let y = x / 2.0 / k.to_f64()
+        term = term * y * y
+        sum += term
+    }
+    sum
+}
+
+pub fn kaiser_bessel_derived(n: u64, alpha: f64) -> Vec<f64> {
+    let running_sums: Vec<f64> = []
+    let sum = 0.0f64
+    for i in 0..n + 1 {
+        let x = 2.0 * i.to_f64() / n.to_f64() - 1.0
+        sum += bessel(std.f64.PI * alpha * std.f64.sqrt(1.0 - x * x))
+        running_sums.push(sum)
+    }
+    [std.f64.sqrt(running_sums[i] / sum) for i in 0..n]
+}
+
+pub struct Rotations {
+    n: u64,
+    cos: Vec<f64>,
+    sin: Vec<f64>,
+    fourier_cos: Vec<f64>,
+    fourier_sin: Vec<f64>,
+    mirrored_bits: Vec<u64>,
+}
+
+pub fn rotations(n: u64) -> Rotations {
+    let half = n / 2
+    let mirrored_bits: Vec<u64> = []
+    for i in 0..half {
+        let v = 0u64
+        let k = 1u64
+        while k < half {
+            v = v << 1 | (if i & k != 0 { 1 } else { 0 })
+            k = k << 1
+        }
+        mirrored_bits.push(v)
+    }
+    Rotations {
+        n: n,
+        mirrored_bits: move mirrored_bits,
+        cos: [std.f64.cos(std.f64.PI * (8 * i + 1).to_f64() / (8 * n).to_f64()) for i in 0..half],
+        sin: [std.f64.sin(std.f64.PI * (8 * i + 1).to_f64() / (8 * n).to_f64()) for i in 0..half],
+        fourier_cos: [
+            std.f64.cos(2.0 * std.f64.PI * i.to_f64() / half.to_f64())
+            for i in 0..half / 2
+        ],
+        fourier_sin: [
+            std.f64.sin(2.0 * std.f64.PI * i.to_f64() / half.to_f64())
+            for i in 0..half / 2
+        ],
+    }
+}
+
+pub fn dct_4(t: Rotations, mut x: [f64], mut re: [f64], mut im: [f64]) {
+    let half = t.n / 2
+    for i in 0..half {
+        let a = x[2 * i]
+        let b = x[t.n - 1 - 2 * i]
+        let k = t.mirrored_bits[i]
+        re[k] = a * t.cos[i] + b * t.sin[i]
+        im[k] = b * t.cos[i] - a * t.sin[i]
+    }
+    let size = 1u64
+    while size < half {
+        let step = half / (2 * size)
+        let at = 0u64
+        while at < half {
+            for k in 0..size {
+                let c = t.fourier_cos[k * step]
+                let s = t.fourier_sin[k * step]
+                let p = at + k
+                let q = p + size
+                let u = re[q] * c + im[q] * s
+                let v = im[q] * c - re[q] * s
+                re[q] = re[p] - u
+                im[q] = im[p] - v
+                re[p] = re[p] + u
+                im[p] = im[p] + v
+            }
+            at += 2 * size
+        }
+        size = 2 * size
+    }
+    for k in 0..half {
+        x[2 * k] = re[k] * t.cos[k] + im[k] * t.sin[k]
+        x[t.n - 1 - 2 * k] = re[k] * t.sin[k] - im[k] * t.cos[k]
+    }
+}
+
+@inline
+pub fn unfolded(y: [f64], n: u64, i: u64) -> f64 {
+    if i < n / 2 {
+        y[n / 2 + i]
+    } else if i < n + n / 2 {
+        -y[n + n / 2 - 1 - i]
+    } else {
+        -y[i - n - n / 2]
+    }
+}

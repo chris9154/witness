@@ -1,0 +1,80 @@
+namespace witness.vulkan
+
+pub fn Gpu.feed_start(mut g: Gpu, move pieces: Vec<witness.device.feed.Piece>) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.weight_buffers = g.block(
+        witness.device.feed.SLOTS * witness.device.feed.SLOT,
+        [HOST_VISIBLE | HOST_COHERENT],
+        "weights on their way",
+    )?
+    g.piece_submissions = std.Vec.zeroed_atomic_u64(witness.device.feed.SLOTS)
+    g.feed = witness.device.feed.Feed.over(move pieces, g.weight_buffers.mapped)
+}
+
+fn Gpu.release_buffers(g: Gpu) -> () {
+    let before = g.feed.landed_so_far()
+    let landed = before
+    while landed < get(g.pieces_copied) && g.piece_has_landed(landed) { landed = landed + 1 }
+    if landed != before { g.feed.land(landed) }
+}
+
+priv fn Gpu.piece_has_landed(g: Gpu, piece: u64) -> bool {
+    get(g.piece_submissions[piece % witness.device.feed.SLOTS]) <= get(g.completed)
+}
+
+fn Gpu.feed_step(g: Gpu) -> bool needs { witness.device.Drivers } fails { witness.device.Error } {
+    if !g.feed.is_open() { return false }
+    if g.feed.landed_so_far() < get(g.pieces_copied) { let _ = g.reached(get(g.completed) + 1)? }
+    if !g.can_record_without_waiting()? { return false }
+    let i = get(g.pieces_copied)
+    let .Some(p) = g.feed.piece(i)? else { return false }
+    g.usable()?
+    let slot = i % witness.device.feed.SLOTS
+    let from = slot * witness.device.feed.SLOT
+    let (to, to_at) = g.locate(witness.device.DevPtr { raw: p.to }, p.bytes)?
+    let _ = g.record_copy(g.weight_buffers.buffer, from, to, to_at, p.bytes)?
+    put(g.last_command, COPY)
+    put(g.piece_submissions[slot], get(g.submitted) + 1)
+    put(g.pieces_copied, i + 1)
+    if i + 1 == g.feed.count() { g.feed.abandon() }
+    g.submit()?
+    true
+}
+
+priv fn Gpu.can_record_without_waiting(g: Gpu) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if get(g.recording) != 0 { return true }
+    get(g.submitted) < get(g.completed) + MAX_SUBMISSIONS
+        || g.reached(get(g.submitted) + 1 - MAX_SUBMISSIONS)?
+}
+
+pub fn Gpu.feed_until(g: Gpu, count: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let since = witness.os.Machine.now_ms()
+    while get(g.pieces_copied) < count {
+        g.usable()?
+        if !g.feed.is_open() {
+            fail refused("Waiting for weights that nobody loads", WEIGHTS_STALLED)
+        }
+        witness.device.go_on(g.held)?
+        if g.feed_step()? {
+            since = witness.os.Machine.now_ms()
+            continue
+        }
+        if g.patience.waited(since) > witness.device.feed.STALL_MS {
+            fail refused(
+                "Reading the weights made no progress for ${witness.device.feed.STALL_MS / 1000} s",
+                WEIGHTS_STALLED,
+            )
+        }
+        witness.os.Machine.sleep_us(witness.device.feed.POLL_US)
+    }
+}
+
+pub fn Gpu.feed_landed(g: Gpu, count: u64) -> bool { get(g.pieces_copied) >= count }

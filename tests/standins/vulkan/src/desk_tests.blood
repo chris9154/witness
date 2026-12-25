@@ -1,0 +1,127 @@
+namespace vulkan_standin
+
+priv shareable extern service Own {
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, over: i32) -> i32 = "setenv"
+}
+
+bundle Test = { Host, Own, std.sys.Fs, std.mem.Arena }
+
+fn told(name: str, value: str) -> () needs { Test } fails { std.Malformed } {
+    assert Own.setenv(std.ffi.CStr.from_str(name)?, std.ffi.CStr.from_str(value)?, 1) == 0
+}
+
+fn start(dir: std.r#test.TempDir, name: str) -> str needs { Test } fails { std.Malformed } {
+    let log = "${dir.path()}/${name}.log"
+    told("STANDIN_LOG", log)?
+    ready()
+    log
+}
+
+fn lines(log: str, what: str) -> Vec<u64> needs { Test } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<u64> = []
+    for l in std.sys.Fs.read_text(log)?.lines() {
+        let f = l.split(" ")
+        if f.len() == 4 && f[2] == what { out.push(number(f[3]).to_u64()) }
+    }
+    out
+}
+
+fn info(bytes: u64, at: Vec<(u64, u64)>) -> u64 needs { Host } {
+    let i = made(bytes)
+    for (place, v) in at { w64(i + place, v) }
+    i
+}
+
+fn block(bytes: u64, kind: u64) -> u64 needs { Host } {
+    let out = made(16)
+    assert buffer(info(56, [(24, bytes)]), out) == 0
+    let b = r64(out)
+    assert allocate(info(32, [(16, bytes), (24, kind)]), out) == 0
+    assert bind_buffer(b, r64(out), 0) == 0
+    b
+}
+
+fn place(b: u64) -> u64 needs { Host } { address(info(24, [(16, b)])) }
+
+fn module(name: str) -> u64 needs { Host } {
+    let (out, text) = (module_of(256), made(128))
+    put_text(text, name, 128)
+    assert pipelines(1, info(96, [(48, r64(out)), (56, text)]), out) == 0
+    r64(out)
+}
+
+fn module_of(threads: u64) -> u64 needs { Host } {
+    let code = made(64)
+    for (i, w) in [
+        (0u64, SPIRV_MAGIC),
+        (1, 67072),
+        (5, 6u32 << 16 | 16),
+        (6, 1),
+        (7, 17),
+        (8, threads.to_u32()),
+        (9, 1),
+        (10, 1),
+    ] {
+        w32(code + 4 * i, w)
+    }
+    let out = made(16)
+    assert shader(info(40, [(24, 44), (32, code)]), out) == 0
+    out
+}
+
+@derive(Copy)
+struct Desk { list: u64, pool: u64, counter: u64, card: u64, both: u64, args: u64 }
+
+fn desk() -> Desk needs { Host } {
+    let out = made(16)
+    assert device(info(72, [(8, info(208, [(0, VULKAN_1_2_FEATURES.to_u64()), (168, 1)]))]), out)
+        == 0
+    assert new("vkCreateCommandPool", out, 16) == 0
+    let pool = r64(out)
+    assert lists(info(32, [(16, pool), (24, 1u64 << 32)]), out) == 0
+    let list = r64(out)
+    assert counter(info(24, [(8, info(32, [(0, SEMAPHORE_TYPE.to_u64()), (16, 1)]))]), out) == 0
+    Desk {
+        list: list,
+        pool: pool,
+        counter: r64(out),
+        card: block(65536, 0),
+        both: block(65536, 1),
+        args: block(4096, 1),
+    }
+}
+
+fn launch(d: Desk, kernel: u64, n: u64) -> () needs { Host } {
+    take(d.list, kernel)
+    push(d.list, 0, 24, info(24, [(0, place(d.args)), (16, n)]))
+    barrier(d.list, 1)
+    dispatch(d.list, 2, 1, 1)
+}
+
+fn copy(d: Desk, from: u64, to: u64, n: u64) -> () needs { Host } {
+    barrier(d.list, 1)
+    copy_command(d.list, from, to, 1, info(24, [(16, n)]))
+}
+
+fn hand_over(d: Desk, value: u64) -> i32 needs { Host } {
+    let _ = close_list(d.list)
+    let value_at = info(8, [(0, value)])
+    let more = info(48, [(0, TIMELINE_SUBMIT.to_u64()), (32, 1), (40, value_at)])
+    submit(
+        1,
+        info(72, [
+            (8, more),
+            (40, 1),
+            (48, info(8, [(0, d.list)])),
+            (56, 1),
+            (64, info(8, [(0, d.counter)])),
+        ]),
+    )
+}
+
+fn wait(d: Desk, value: u64, ms: u64) -> i32 needs { Host } {
+    waited(
+        info(40, [(16, 1u64 << 32), (24, info(8, [(0, d.counter)])), (32, info(8, [(0, value)]))]),
+        ms * 1000000,
+    )
+}

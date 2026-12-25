@@ -1,0 +1,130 @@
+namespace witness.serve
+
+const MOST_KEPT_BYTES: u64 = 1073741824
+
+fn Config.sound_file(s: Config, id: str) -> str { "${s.folder}/takes/${id}.wav" }
+
+fn Config.growing_sound_file(s: Config, id: str, pid: u64) -> str {
+    "${s.sound_file(id)}.${pid}.part"
+}
+
+fn Config.remove_unpublished(s: Config, id: str, pid: u64) -> () needs { std.sys.Fs } {
+    remove_if_there(s.growing_sound_file(id, pid))
+    remove_if_there("${s.sound_file(id)}.waiting.${pid}.part")
+}
+
+fn Config.record_file(s: Config, id: str) -> str { "${s.folder}/takes/${id}.json" }
+
+fn Config.input_file(s: Config, id: str) -> str { "${s.folder}/takes/${id}.input" }
+
+fn Config.kept_takes(s: Config) -> Vec<Take> needs { std.sys.Fs } {
+    let ids: Vec<str> = []
+    for e in std.sys.Fs.list("${s.folder}/takes") ?? [] {
+        if id_of(e.name) is .Some(id) { ids.push(id) }
+    }
+    ids.sort()
+    let kept: Vec<Take> = []
+    for id in ids {
+        if s.recorded_take(id) is .Some(t) {
+            if t.id == id { kept.push(t.clone()) }
+        }
+    }
+    kept
+}
+
+fn Config.recorded_take(s: Config, id: str) -> Option<Take> needs { std.sys.Fs } {
+    try { .Some(std.json.decode(std.sys.Fs.read_text(s.record_file(id))?)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn Config.record(s: Config, t: Take) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(s.record_file(t.id), std.json.encode(t))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn Config.is_sound_removed(s: Config, id: str) -> bool needs { std.sys.Fs } {
+    if !is_removed(s.sound_file(id)) { return false }
+    remove_if_there(s.record_file(id))
+    true
+}
+
+fn Server.discard(server: Server, id: str) -> Answer needs { std.sys.Fs } {
+    match server.takes.with({ mut l => l.detach(id) }) {
+        .NotThere => json("true"),
+        .IsRunning => plain_text(409, "This speech is in the making. Stop it first"),
+        .Take { take } => {
+            if take.state == .Waiting {
+                remove_if_there(server.config.input_file(id))
+                return json("true")
+            }
+            if take.state != .Done || server.config.is_sound_removed(id) { return json("true") }
+            server.takes.with { mut l => l.insert(take.clone()) }
+            plain_text(500, "Cannot remove this speech from ${server.config.folder}")
+        },
+    }
+}
+
+fn Server.discard_oldest(server: Server) -> () needs { std.sys.Fs } {
+    let ids = server.takes.with { mut l =>
+        [t.id.clone() for t in l.takes if t.state == .Done && !t.temporary]
+    }
+    let sizes = [size_of(server.config.sound_file(id)) for id in ids]
+    for i in 0..witness.serve.oldest_beyond(sizes, MOST_KEPT_BYTES) {
+        let _ = server.discard(ids[i])
+    }
+}
+
+fn Server.stop(server: Server, id: str) -> Answer needs { std.sys.Fs } {
+    match server.takes.with({ mut l => l.stop(id) }) {
+        .NotThere => plain_text(404, "This speech is not there any more"),
+        .WasWaiting => {
+            remove_if_there(server.config.input_file(id))
+            json("true")
+        },
+        .Requested => json("true"),
+    }
+}
+
+enum Entered { Id { id: str }, Full, NotWritten }
+
+fn Server.enter(server: Server, r: TakeRequest, input: [u8], temporary: bool) -> Entered
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    if server.takes.with({ mut l => l.is_full() }) { return .Full }
+    let .Some(id) = server.write_input(input) else { return .NotWritten }
+    let take = Take {
+        id: id.clone(),
+        wish: r.clone(),
+        state: .Waiting,
+        lines: server.config.expected_sentences(r),
+        seed: r.seed.clone(),
+        temporary: temporary,
+    }
+    let is_entered = server.takes.with { mut l =>
+        if l.is_full() {
+            false
+        } else {
+            l.insert(take.clone())
+            server.waiting_ids.send(id.clone()) is .Ok(_)
+        }
+    }
+    if is_entered { return .Id { id: id } }
+    remove_if_there(server.config.input_file(id))
+    .Full
+}
+
+fn Server.write_input(server: Server, input: [u8]) -> Option<str>
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let now = now_ms()
+    let id = server.takes.with { mut l => l.next_id(now) }
+    try {
+        write_new(server.config.input_file(id), input)?
+        .Some(id)
+    } catch { std.sys.IoError { .. } => .None }
+}

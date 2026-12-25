@@ -1,0 +1,367 @@
+namespace witness.kernels
+
+fn t3_k_at(mut k: Kernel, pos: V, d: V) -> V {
+    k.add(
+        k.add(k.times(k.shr(pos, k.i(5)), 2048), k.times(k.shr(d, k.i(2)), 128)),
+        k.add(k.times(k.and(pos, k.i(31)), 4), k.and(d, k.i(3))),
+    )
+}
+
+fn t3_v_at(mut k: Kernel, pos: V, d: V) -> V {
+    k.add(k.add(k.times(k.shr(pos, k.i(2)), 256), k.times(d, 4)), k.and(pos, k.i(3)))
+}
+
+priv const T3_CHAINS: i32 = 2048
+priv const T3_WEIGHTS: i32 = 2048
+priv const T3_SPOTS: i32 = 5120
+priv const T3_SPOTS_FOR_SUMS: i32 = 32
+
+@derive(Copy)
+priv struct T3Attention {
+    c: T3,
+    pool: Ptr,
+    kv: Ptr,
+    row_size: V,
+    pos: V,
+    last: V,
+    units: V,
+    lane: V,
+    team: V,
+    head: V,
+    me: V,
+}
+
+fn t3_attend(can: Can, name: str, w: Weights) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let c = t3_job(mut k, w)
+    let number = k.arg_i32()
+    let layer = t3_layer(mut k, c, w, number)
+    let pool = k.shared(F32, T3_POOL)
+    let (me, lane, team, head) = (k.me(), k.lane(), k.team(), k.group_x())
+    let pos = k.plus(k.add(c.prompt, c.step), -1)
+    let row_size = k.times(k.to(I64, c.cap), 128)
+    let kv = k.skip(
+        k.seen_by_all(c.kv),
+        k.mul(row_size, k.to(I64, k.add(k.times(number, 2 * T3_HEADS), k.times(head, 2)))),
+    )
+    let last = k.shr(pos, k.i(5))
+    let units = k.times(k.plus(last, 1), 2)
+    let t = T3Attention {
+        c: c,
+        pool: pool,
+        kv: kv,
+        row_size: row_size,
+        pos: pos,
+        last: last,
+        units: units,
+        lane: lane,
+        team: team,
+        head: head,
+        me: me,
+    }
+    let keys = [k.var(k.fill(F32.by(4), k.f(0.0))) for _ in 0..16]
+    t3_multiply_qkv(mut k, t, w, layer, keys.view_of())
+    k.wait_all()
+    t3_store_qkv(mut k, t)
+    k.wait_all()
+    let highest = t3_attention_scores(mut k, t, keys.view_of())
+    k.wait()
+    let few = k.lt(team, k.i(4))
+    let row = k.and(k.shr(team, k.i(1)), k.i(1))
+    let values = k.skip(k.skip(kv, k.mul(k.to(I64, row), row_size)), k.times(k.to(I64, c.cap), 64))
+    let blocks = [[k.var(k.fill(F32.by(4), k.f(0.0))) for _ in 0..8] for _ in 0..2]
+    k.when(few) { k =>
+        for i in 0..2 {
+            t3_values(mut k, values, k.i(i.to_i32()), last, team, lane, blocks[i].view_of())
+        }
+    }
+    t3_attention_softmax(mut k, t, highest.view_of())
+    k.wait()
+    k.when(few) { k => t3_weigh_values(mut k, t, row, values, blocks) }
+    k.done()
+}
+
+priv fn t3_multiply_qkv(mut k: Kernel, t: T3Attention, w: Weights, layer: Ptr, keys: [Var]) -> () {
+    let words = w is .Words
+    let can = k.can
+    let first = if words {
+        k.skip(
+            k.skip_bytes(k.seen_as(layer, U32), T3_PLAIN + 2 * T3_SCALES),
+            k.times(t.head, 256 * 3 * 96),
+        )
+    } else {
+        k.skip(layer, k.plus(k.times(t.head, 1024 * 192), T3_NORMS))
+    }
+    let kept = w.kept(can)
+    let ahead: Vec<Var> = []
+    let none = if words {
+        k.fill(U32.by(3), k.u(0))
+    } else {
+        k.fill(kept.by(2), k.constant(kept, 0.0))
+    }
+    for _ in 0..T3_RUNS_AHEAD * if words { 3 } else { 12 } { ahead.push(k.var(none)) }
+    t3_norm(mut k, t.c, t.pool, 2048, layer) { k =>
+        for i in 0..T3_RUNS_AHEAD {
+            t3_qkv_load(
+                mut k, words, kept, first, t.team, t.lane, k.i(i.to_i32()), ahead.view_of(), i
+            )
+        }
+    }
+    let (a, b) = (t3_zeros(mut k, 6), t3_zeros(mut k, 6))
+    let scales: Vec<V> = []
+    if words {
+        let s = k.skip_bytes(k.seen_as(layer, F16), T3_PLAIN)
+        let mine = k.skip(s, k.add(k.times(t.head, 3072), k.times(t.team, 192)))
+        for j in 0i32..3 {
+            let v = k.at_many(mine, k.plus(k.times(t.lane, 6), j * 2), 2)
+            for x in t3_scales(mut k, v) { scales.push(x) }
+        }
+    }
+    k.loop_to(k.i(0), k.i(16), T3_RUNS_AHEAD.to_i32()) { k, j =>
+        for i in 0..T3_RUNS_AHEAD {
+            let size = ahead.len() / T3_RUNS_AHEAD
+            let now = [k.get(ahead[i * size + n]) for n in 0..size]
+            k.when(k.lt(k.plus(j, T3_RUNS_AHEAD.to_i32()), k.i(16))) { k =>
+                t3_qkv_load(
+                    mut k,
+                    words,
+                    kept,
+                    first,
+                    t.team,
+                    t.lane,
+                    k.plus(j, (T3_RUNS_AHEAD + i).to_i32()),
+                    ahead.view_of(),
+                    i,
+                )
+            }
+            let from = t3_input(mut k, t.team, k.plus(j, i.to_i32()))
+            for u in 0u32..4 {
+                let s = k.at_many(t.pool, k.times(k.plus(from, u.to_i32()), 2), 2)
+                for o in 0u32..6 {
+                    let x = if words {
+                        t3_number(mut k, now[(o >> 1).to_u64()], u * 2 + (o & 1))
+                    } else {
+                        k.to(F32, k.part(now[(u * 3 + (o >> 1)).to_u64()], o & 1))
+                    }
+                    let at = o.to_u64()
+                    k.set(a[at], k.fma(x, k.part(s, 0), k.get(a[at])))
+                    k.set(b[at], k.fma(x, k.part(s, 1), k.get(b[at])))
+                }
+            }
+        }
+    }
+    k.when(k.lt(t.team, t.units)) { k => t3_keys(mut k, t.kv, t.row_size, t.lane, t.team, keys) }
+    for (rows, r) in [(a.view_of(), 0i32), (b.view_of(), 1)] {
+        for o in 0..6 {
+            let v = if words { k.mul(k.get(rows[o]), scales[o]) } else { k.get(rows[o]) }
+            k.put(t.pool, k.plus(k.times(t.me, 12), T3_CHAINS + r * 6 + o.to_i32()), v)
+        }
+    }
+}
+
+priv fn t3_store_qkv(mut k: Kernel, t: T3Attention) -> () {
+    let (rope_x, rope_y) = (
+        k.at(t.c.rope, k.times(k.add(k.times(t.pos, 32), t.lane), 2)),
+        k.at(t.c.rope, k.plus(k.times(k.add(k.times(t.pos, 32), t.lane), 2), 1)),
+    )
+    k.when(k.lt(t.team, k.i(6))) { k =>
+        let (kind, row) = (k.shr(t.team, k.i(1)), k.and(t.team, k.i(1)))
+        let p = k.skip(
+            t.pool,
+            k.plus(k.add(k.times(t.lane, 12), k.times(k.add(k.times(row, 3), kind), 2)), T3_CHAINS),
+        )
+        let (x, y) = (t3_sum16(mut k, p, 384), t3_sum16(mut k, k.skip(p, k.i(1)), 384))
+        let scale = k.f(T3_SCALE)
+        let turned_x = k.mul(k.sub(k.mul(x, rope_x), k.mul(y, rope_y)), scale)
+        let turned_y = k.mul(k.add(k.mul(y, rope_x), k.mul(x, rope_y)), scale)
+        let is_value = k.eq(kind, k.i(2))
+        let (x, y) = (k.pick(is_value, x, turned_x), k.pick(is_value, y, turned_y))
+        let to = k.add(k.times(t.team, 64), t.lane)
+        k.put(t.pool, to, x)
+        k.put(t.pool, k.plus(to, 32), y)
+        let mine = k.skip(t.kv, k.mul(k.to(I64, row), t.row_size))
+        k.when(k.eq(kind, k.i(1))) { k =>
+            k.put(mine, t3_k_at(mut k, t.pos, t.lane), x)
+            k.put(mine, t3_k_at(mut k, t.pos, k.plus(t.lane, 32)), y)
+        }
+        k.when(is_value) { k =>
+            let values = k.skip(mine, k.times(k.to(I64, t.c.cap), 64))
+            k.put(values, t3_v_at(mut k, t.pos, t.lane), x)
+            k.put(values, t3_v_at(mut k, t.pos, k.plus(t.lane, 32)), y)
+        }
+    }
+}
+
+priv fn t3_attention_scores(mut k: Kernel, t: T3Attention, keys: [Var]) -> Vec<V> {
+    let at_pos = k.skip(t.pool, k.i(T3_WEIGHTS))
+    k.lend(k.seen_as(k.skip(t.pool, k.i(T3_SPOTS + 512)), U32))
+    let least = t3_least(mut k)
+    let tops = [k.var(least), k.var(least)]
+    k.loop_to(t.team, t.units, 16) { k, u =>
+        let (r, p) = (k.and(u, k.i(1)), k.add(k.times(k.shr(u, k.i(1)), 32), t.lane))
+        let score = k.f(0.0)
+        for d in 0..16 {
+            let q = k.at_many(t.pool, k.plus(k.times(r, 64), d.to_i32() * 4), 4)
+            let key = k.get(keys[d])
+            for j in 0u32..4 { score = k.fma(k.part(key, j), k.part(q, j), score) }
+        }
+        let found = k.var(score)
+        k.when(k.eq(k.shr(u, k.i(1)), k.shr(t.pos, k.i(5)))) { k =>
+            let s = k.var(k.f(0.0))
+            k.loop_to(k.i(0), k.i(64), 16) { k, d =>
+                let from = k.add(k.times(r, 64), d)
+                for i in 0i32..4 {
+                    let (q, own) = (
+                        k.at_many(t.pool, k.plus(from, i * 4), 4),
+                        k.at_many(t.pool, k.plus(from, 128 + i * 4), 4),
+                    )
+                    for j in 0u32..4 { k.set(s, k.fma(k.part(own, j), k.part(q, j), k.get(s))) }
+                }
+            }
+            k.set(found, k.pick(k.eq(p, t.pos), k.get(s), score))
+        }
+        k.when(k.lt(k.plus(u, 16), t.units)) { k =>
+            t3_keys(mut k, t.kv, t.row_size, t.lane, k.plus(u, 16), keys)
+        }
+        let s = k.pick(k.gt(p, t.pos), least, k.get(found))
+        k.put(at_pos, k.add(k.times(r, T3_MAXPOS), p), s)
+        for i in 0i32..2 {
+            let top = tops[i.to_u64()]
+            k.set(top, k.pick(k.eq(r, k.i(i)), k.max(k.get(top), s), k.get(top)))
+        }
+    }
+    [k.get(top) for top in tops]
+}
+
+priv fn t3_attention_softmax(mut k: Kernel, t: T3Attention, highest_of_lane: [V]) -> () {
+    let at_pos = k.skip(t.pool, k.i(T3_WEIGHTS))
+    let spots = k.skip(t.pool, k.i(T3_SPOTS))
+    let highest = [k.max32(highest_of_lane[i]) for i in 0..2]
+    k.when(k.eq(t.lane, k.i(0))) { k => k.put(spots, k.times(t.team, 2), k.vec(highest)) }
+    k.wait()
+    let m = [k.at(spots, k.i(0)), k.at(spots, k.i(1))]
+    for i in 1i32..16 {
+        m = [k.max(m[0], k.at(spots, k.i(i * 2))), k.max(m[1], k.at(spots, k.i(i * 2 + 1)))]
+    }
+    k.loop_to(t.team, t.units, 16) { k, u =>
+        let r = k.and(u, k.i(1))
+        let at = k.add(k.add(k.times(r, T3_MAXPOS), k.times(k.shr(u, k.i(1)), 32)), t.lane)
+        let e = k.exp(k.sub(k.at(at_pos, at), k.pick(k.eq(r, k.i(0)), m[0], m[1])))
+        k.put(at_pos, at, e)
+    }
+    k.wait()
+    let part = k.var(k.f(0.0))
+    k.when(k.lt(t.team, k.i(2))) { k =>
+        k.loop_to(k.i(0), k.plus(t.last, 1), 1) { k, b =>
+            k.set(
+                part,
+                k.add(
+                    k.get(part),
+                    k.at(at_pos, k.add(k.add(k.times(t.team, T3_MAXPOS), k.times(b, 32)), t.lane)),
+                ),
+            )
+        }
+    }
+    let sum = k.sum32(k.get(part))
+    k.when(k.both(k.eq(t.lane, k.i(0)), k.lt(t.team, k.i(2)))) { k =>
+        k.put(spots, k.plus(t.team, T3_SPOTS_FOR_SUMS), sum)
+    }
+    k.wait()
+    let whole = [k.at(spots, k.i(T3_SPOTS_FOR_SUMS)), k.at(spots, k.i(T3_SPOTS_FOR_SUMS + 1))]
+    k.loop_to(t.team, t.units, 16) { k, u =>
+        let r = k.and(u, k.i(1))
+        let at = k.add(k.add(k.times(r, T3_MAXPOS), k.times(k.shr(u, k.i(1)), 32)), t.lane)
+        let e = k.div(k.at(at_pos, at), k.pick(k.eq(r, k.i(0)), whole[0], whole[1]))
+        k.put(at_pos, at, e)
+    }
+}
+
+priv fn t3_weigh_values(
+    mut k: Kernel,
+    t: T3Attention,
+    r: V,
+    values: Ptr,
+    blocks: Vec<Vec<Var>>,
+) -> () {
+    let at_pos = k.skip(t.pool, k.i(T3_WEIGHTS))
+    let d = k.and(t.me, k.i(63))
+    let a = k.var(k.f(0.0))
+    let own = k.at(t.pool, k.add(k.times(k.plus(r, 4), 64), d))
+    k.loop_to(k.i(0), k.plus(t.last, 1), 2) { k, b2 =>
+        for i in 0..2 {
+            let b = k.plus(b2, i.to_i32())
+            let use = k.skip(at_pos, k.add(k.times(r, T3_MAXPOS), k.times(b, 32)))
+            let now = [k.get(x) for x in blocks[i]]
+            k.when_else(k.lt(b, t.last), { k =>
+                for u in 0..8 {
+                    let e = k.at_many(use, k.i(u.to_i32() * 4), 4)
+                    for j in 0u32..4 { k.set(a, k.fma(k.part(e, j), k.part(now[u], j), k.get(a))) }
+                }
+            }) { k =>
+                k.when(k.eq(b, t.last)) { k =>
+                    for u in 0..8 {
+                        for j in 0u32..4 {
+                            let n = u.to_i32() * 4 + j.to_i32()
+                            let p = k.plus(k.times(b, 32), n)
+                            let v = k.pick(k.eq(p, t.pos), own, k.part(now[u], j))
+                            let more = k.fma(k.at(use, k.i(n)), v, k.get(a))
+                            k.set(a, k.pick(k.le(p, t.pos), more, k.get(a)))
+                        }
+                    }
+                }
+            }
+            t3_values(mut k, values, k.plus(b, 2), t.last, t.team, t.lane, blocks[i].view_of())
+        }
+    }
+    k.put(t.c.att, k.add(k.times(k.add(k.times(t.head, 64), d), 2), r), k.get(a))
+}
+
+priv const T3_RUNS_AHEAD: u64 = 2
+
+priv fn t3_qkv_load(
+    mut k: Kernel,
+    words: bool,
+    kept: Type,
+    first: Ptr,
+    team: V,
+    lane: V,
+    run: V,
+    to: [Var],
+    slot: u64,
+) -> () {
+    if words {
+        let p = t3_on(mut k, first, k.times(k.add(k.times(run, 16), team), 3 * 384))
+        for n in 0..3 {
+            k.set(to[slot * 3 + n], k.at_many(p, k.plus(k.times(lane, 3), n.to_i32() * 96), 3))
+        }
+        return ()
+    }
+    let input = t3_input(mut k, team, run)
+    let p = t3_on(mut k, first, k.times(input, 192 * first.t.bytes().to_i32()))
+    for u in 0..4 {
+        for n in 0..3 {
+            k.set(
+                to[slot * 12 + u * 3 + n],
+                k.to(
+                    kept.by(2),
+                    k.at_many(p, k.plus(k.times(lane, 6), u.to_i32() * 192 + n.to_i32() * 2), 2),
+                ),
+            )
+        }
+    }
+}
+
+priv fn t3_keys(mut k: Kernel, kv: Ptr, row_size: V, lane: V, unit: V, to: [Var]) -> () {
+    let p = k.skip(
+        k.skip(kv, k.mul(k.to(I64, k.and(unit, k.i(1))), row_size)),
+        k.times(k.shr(unit, k.i(1)), 2048),
+    )
+    for d in 0..16 { k.set(to[d], k.at_many(p, k.plus(k.times(lane, 4), d.to_i32() * 128), 4)) }
+}
+
+priv fn t3_values(mut k: Kernel, values: Ptr, b: V, last: V, team: V, lane: V, to: [Var]) -> () {
+    k.when(k.le(b, last)) { k =>
+        let p = k.skip(values, k.add(k.times(b, 2048), k.times(k.and(team, k.i(1)), 128)))
+        for u in 0..8 { k.set(to[u], k.at_many(p, k.plus(k.times(lane, 4), u.to_i32() * 256), 4)) }
+    }
+}

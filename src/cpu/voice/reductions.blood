@@ -1,0 +1,133 @@
+namespace witness.cpu.voice
+
+@derive(Copy)
+struct Part { v: f32, m2: f32, n: f32 }
+
+priv const REDUCE_MEAN: u64 = 0
+priv const REDUCE_NORM: u64 = 1
+priv const REDUCE_DEVIATION: u64 = 2
+
+@inline(always)
+fn with_value(kind: u64, s: Part, x: f32) -> Part {
+    if kind == REDUCE_MEAN { return Part { v: s.v + x, m2: 0.0, n: 0.0 } }
+    if kind == REDUCE_NORM { return Part { v: std.f32.fma(x, x, s.v), m2: 0.0, n: 0.0 } }
+    let n = s.n + 1.0
+    let delta = x - s.v
+    let mean = s.v + delta / n
+    Part { v: mean, m2: std.f32.fma(delta, x - mean, s.m2), n: n }
+}
+
+@inline(always)
+fn joined(kind: u64, a: Part, b: Part) -> Part {
+    if kind <= REDUCE_NORM { return Part { v: a.v + b.v, m2: 0.0, n: 0.0 } }
+    if a.n == 0.0 { return b }
+    if b.n == 0.0 { return a }
+    let delta = b.v - a.v
+    let n = a.n + b.n
+    let r = b.n / n
+    Part {
+        v: std.f32.fma(r, delta, a.v),
+        m2: std.f32.fma(r, a.n * (delta * delta), a.m2 + b.m2),
+        n: n,
+    }
+}
+
+fn reduce_body(mut out: [f32], x: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (start, k, threads, kind) = (p[0], p[1], p[2], p[3])
+    let each = if kind <= REDUCE_NORM { 4 } else { 2 }
+    let nought = Part { v: 0.0, m2: 0.0, n: 0.0 }
+    let s: [Part; 512] = [nought; 512]
+    for t in 0..threads {
+        let l: [Part; 4] = [nought; 4]
+        if k >= 128 {
+            let shift = start % each
+            let (base, end) = (start, k)
+            if shift > 0 {
+                if t >= shift && t < each { l[0] = with_value(kind, l[0], x[start - shift + t]) }
+                base = start - shift + each
+                end = k + shift - each
+            }
+            let i = t
+            while i * each + each - 1 < end {
+                for v in 0..each { l[v] = with_value(kind, l[v], x[base + i * each + v]) }
+                i = i + threads
+            }
+            let i = end - end % each + t
+            if i < end { l[0] = with_value(kind, l[0], x[base + i]) }
+        } else {
+            let i = t
+            while i + (each - 1) * threads < k {
+                for v in 0..each { l[v] = with_value(kind, l[v], x[start + i + v * threads]) }
+                i = i + threads * each
+            }
+            for v in 0..each {
+                if i < k {
+                    l[v] = with_value(kind, l[v], x[start + i])
+                    i = i + threads
+                }
+            }
+        }
+        for v in 1..each { l[0] = joined(kind, l[0], l[v]) }
+        s[t] = l[0]
+    }
+    let o = threads / 2
+    while o >= 32 {
+        for t in 0..o { s[t] = joined(kind, s[t], s[t + o]) }
+        o = o / 2
+    }
+    let o = 1u64
+    while o < std.num.min(threads, 32) {
+        let t = 0u64
+        while t < std.num.min(threads, 32) {
+            s[t] = joined(kind, s[t], s[t + o])
+            t = t + 2 * o
+        }
+        o = o * 2
+    }
+    out[0] = if kind == REDUCE_MEAN {
+        s[0].v * (1.0 / k.to_f32())
+    } else if kind == REDUCE_NORM {
+        std.f32.sqrt(s[0].v)
+    } else {
+        std.f32.sqrt(s[0].m2 / (if s[0].n > 1.0 { s[0].n - 1.0 } else { 0.0 }))
+    }
+}
+
+fn center_body(mut x: [f32], a: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let n = p[0]
+    let steps = x.len() / n
+    let sums = if steps >= 128 { 8 } else { 1u64 }
+    for i in 0..n {
+        let s: [f32; 8] = [0.0; 8]
+        for q in 0..sums {
+            let l: [f32; 4] = [0.0; 4]
+            let t = q
+            while t + 3 * sums < steps {
+                for v in 0..4 { l[v] = l[v] + x[(t + v * sums) * n + i] }
+                t = t + 4 * sums
+            }
+            for v in 0..4 {
+                if t < steps {
+                    l[v] = l[v] + x[t * n + i]
+                    t = t + sums
+                }
+            }
+            s[q] = ((l[0] + l[1]) + l[2]) + l[3]
+        }
+        let o = sums / 2
+        while o > 0 {
+            for q in 0..o { s[q] = s[q] + s[q + o] }
+            o = o / 2
+        }
+        let m = s[0] * (1.0 / steps.to_f32())
+        for t in 0..steps { x[t * n + i] = x[t * n + i] - m }
+    }
+}
+
+fn maximum_body(mut out: [f32], x: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let m = -std.f32.INFINITY
+    for v in x {
+        if v > m { m = v }
+    }
+    out[0] = m
+}

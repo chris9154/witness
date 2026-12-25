@@ -1,0 +1,49 @@
+namespace program_tests.waits
+
+test "clock: five minutes of standstill are no fault" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let runs: Vec<(str, program_tests.program.Run)> = []
+        let kinds = ["vulkan"].to_vec()
+        if program_tests.stage.has_metal() { kinds.push("metal") }
+        for kind in kinds {
+            for (when, disk) in [("card", "0"), ("disk", "2000")] {
+                let name = "asleep-${kind}-${when}"
+                let env: Vec<(str, str)> = [
+                    ("WITNESS_DEVICE", kind.clone()),
+                    ("STANDIN_TOKENS", "24"),
+                    ("STANDIN_LAUNCH_US", "50"),
+                    ("STANDIN_READ_AHEAD_US", disk.clone()),
+                    ("STANDIN_ASLEEP", when.clone()),
+                ]
+                if kind == "metal" {
+                    for (k, v) in program_tests.stage.around_metal(s, "", "") {
+                        if k == "WITNESS_THREADS" { env.push((k.clone(), v.clone())) }
+                    }
+                    program_tests.stage.vouch_metal([
+                        ("WITNESS_MODELS", "${s}/models"),
+                        ("WITNESS_KERNELS", "${s}/bin/kernels"),
+                    ])?
+                }
+                runs.push((
+                    name.clone(),
+                    program_tests.program.start_speaking(
+                        name, "One here. Two are here. Three. And here is four. Five.", env
+                    )?,
+                ))
+            }
+        }
+        let found: Vec<str> = []
+        for (name, run) in move runs {
+            let r = program_tests.program.Run.end(move run)?
+            let took = r.err.split(" seconds of speech in ")
+            if r.code != 0 || !program_tests.stage.exists("${s}/${name}.wav") {
+                found.push("${name}: ${r.err}")
+            } else if took.len() != 2 || took[1].split(".")[0].len() != 3 {
+                found.push("${name}: its clock was not moved: ${r.err}")
+            }
+        }
+        if !found.is_empty() { std.sys.Stdio.eprintln(std.text.join(found, "\n")) }
+        assert found.is_empty()
+    }
+}

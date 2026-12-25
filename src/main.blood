@@ -1,0 +1,17 @@
+namespace witness
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            std.tasks.PoolTasks,
+            witness.device.Drivers,
+            witness.os.Io,
+            witness.pack.ahead.Files,
+            witness.pack.ahead.Disk.Live,
+        } {
+            witness.cli.start()
+        }
+    }
+}

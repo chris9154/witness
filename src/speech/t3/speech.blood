@@ -1,0 +1,124 @@
+namespace witness.speech.t3
+
+const START: i32 = 6561
+const STOP: i32 = 6562
+const SILENCE: i32 = 4299
+priv const NO_SPEECH: i32 = -11
+const STATE_NUMBERS: u64 = 128
+const STOP_FLAG: u64 = 32
+const DRAWN: u64 = 64
+const CLOSE: u64 = 96
+const MOST_CLOSE: u64 = 31
+
+pub struct Speech {
+    pub tokens: Vec<i32>,
+    pub sampled: u64,
+    pub offset: u64,
+    pub ended: bool = true,
+}
+
+@derive(Copy)
+struct Progress { end: End, drawn: u64, close: u64 }
+
+@derive(Copy)
+enum End { Open, Stopped, NoOdds }
+
+fn end_of(flag: i32) -> Option<End> {
+    match flag {
+        0 => .Some(.Open),
+        1 => .Some(.Stopped),
+        2 => .Some(.NoOdds),
+        _ => .None,
+    }
+}
+
+fn progress(state: [i32], asked: u64) -> Progress fails { witness.device.Error } {
+    let (flag, drawn) = (state[STOP_FLAG], state[DRAWN])
+    if end_of(flag) is .Some(end) && drawn >= 1 && drawn <= asked.to_i32() {
+        return Progress {
+            end: end,
+            drawn: drawn.to_u64(),
+            close: std.num.max(state[CLOSE], 0).to_u64(),
+        }
+    }
+    fail wrong("the GPU reports ${drawn} tokens of ${asked}, stop flag ${flag}")
+}
+
+fn whole_progress(state: [i32], asked: u64) -> Progress fails { witness.device.Error } {
+    let p = progress(state, asked)?
+    if p.end is .Open && p.drawn != asked {
+        fail wrong("the GPU reports ${p.drawn} tokens of ${asked}, and no stop")
+    }
+    p
+}
+
+fn close_steps(state: [i32], p: Progress) -> Vec<u64> fails { witness.device.Error } {
+    if state[CLOSE] < 0 { fail wrong("the GPU reports ${state[CLOSE]} close steps") }
+    let steps: Vec<u64> = []
+    let least = 0i32
+    for i in 0..std.num.min(p.close, MOST_CLOSE) {
+        let step = state[CLOSE + 1 + i]
+        if step < least || step.to_u64() >= p.drawn {
+            fail wrong("the GPU reports close step ${step} of ${p.drawn}")
+        }
+        steps.push(step.to_u64())
+        least = step + 1
+    }
+    steps
+}
+
+fn wrong(msg: str) -> witness.device.Error {
+    witness.device.Error { op: "t3", code: -1, msg: msg.clone() }
+}
+
+fn no_speech(token: i32) -> witness.device.Error {
+    witness.device.Error {
+        op: "t3.finish",
+        code: NO_SPEECH,
+        msg: "With these settings the model gives no usable probabilities (token ${token}). The original stops there as well. Use less extreme ones",
+    }
+}
+
+fn drawn_tokens(gpu: witness.device.Device, at: witness.device.DevPtr, n: u64) -> Vec<i32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let all: Vec<i32> = Vec.filled(n, 0)
+    if n > 0 { gpu.download_i32(mut all.items.slice_mut(0, n), at)? }
+    if !inside(all.view_of(), VOCAB) {
+        fail wrong("the GPU returned token ids outside the vocabulary")
+    }
+    all
+}
+
+fn speech_of(all: Vec<i32>) -> Speech {
+    Speech {
+        tokens: spoken(all.view_of()),
+        sampled: all.len(),
+        offset: witness.speech.text.philox.after_t3(all.len()),
+        ended: all.len() < MAX_TOKENS || all.contains(STOP),
+    }
+}
+
+priv fn said_by(gpu: witness.device.Device, j: Job, state: [i32; 128], asked: u64) -> Speech
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let p = whole_progress(state, asked)?
+    if p.end is .NoOdds { fail no_speech(state[DRAWN]) }
+    speech_of(drawn_tokens(gpu, j.tokens, p.drawn)?)
+}
+
+priv fn spoken(all: [i32]) -> Vec<i32> {
+    let from: u64 = 0
+    let to = all.len()
+    for i in 0..all.len() {
+        if all[i] == START && from == 0 { from = i + 1 }
+        if all[i] == STOP && to == all.len() { to = i }
+    }
+    let out: Vec<i32> = Vec.with_capacity(all.len())
+    for i in from..to {
+        if all[i] < START { out.push(all[i]) }
+    }
+    out
+}

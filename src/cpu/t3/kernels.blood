@@ -1,0 +1,183 @@
+namespace witness.cpu.t3
+
+pub const FIRST_HALF_KERNEL: u64 = 64
+pub const FIRST_FULL_KERNEL: u64 = 128
+pub const FIRST_DRAFT_KERNEL: u64 = 256
+pub const FIRST_CHECK_KERNEL: u64 = 288
+pub const FIRST_SMALL_KERNEL: u64 = 320
+priv const TYPES_APART: u64 = 64
+
+@derive(Copy)
+enum Kernel {
+    Attend,
+    Project,
+    Expand,
+    Contract,
+    Head,
+    Sample,
+    Begin,
+    PreEmbed,
+    PreNorm,
+    PreQkv,
+    PreAttention,
+    PreOut,
+    PreGateUp,
+    PreDown,
+    PreHead,
+    CondSmall,
+    CondEmbed,
+    CondNorm,
+    CondLinear,
+    CondAttention,
+    Rank,
+    FirstPass,
+    KeepPast,
+    CheckEmbed,
+    CheckNorm,
+    CheckQkv,
+    CheckAttention,
+    CheckProject,
+    CheckExpand,
+    CheckContract,
+    CheckLogits,
+    CheckSample,
+    DraftResume,
+    SmallStep,
+    SmallCheck,
+    SmallKeep,
+    SmallMany,
+    Several,
+}
+
+priv const KERNELS: [(str, Kernel); 23] = [
+    ("attend", .Attend),
+    ("project", .Project),
+    ("expand", .Expand),
+    ("contract", .Contract),
+    ("head", .Head),
+    ("sample", .Sample),
+    ("begin", .Begin),
+    ("pre_embed", .PreEmbed),
+    ("pre_norm", .PreNorm),
+    ("pre_qkv", .PreQkv),
+    ("pre_attention", .PreAttention),
+    ("pre_out", .PreOut),
+    ("pre_gate_up", .PreGateUp),
+    ("pre_down", .PreDown),
+    ("pre_head", .PreHead),
+    ("cond_small", .CondSmall),
+    ("cond_embed", .CondEmbed),
+    ("cond_norm", .CondNorm),
+    ("cond_linear", .CondLinear),
+    ("cond_attention", .CondAttention),
+    ("rank", .Rank),
+    ("first_pass", .FirstPass),
+    ("keep_past", .KeepPast),
+]
+
+priv const CHECK_KERNELS: [(str, Kernel); 10] = [
+    ("check_embed", .CheckEmbed),
+    ("check_norm", .CheckNorm),
+    ("check_qkv", .CheckQkv),
+    ("check_attention", .CheckAttention),
+    ("check_project", .CheckProject),
+    ("check_expand", .CheckExpand),
+    ("check_contract", .CheckContract),
+    ("check_logits", .CheckLogits),
+    ("check_sample", .CheckSample),
+    ("draft_resume", .DraftResume),
+]
+
+priv const SMALL_KERNELS: [(str, Kernel); 5] = [
+    ("small_step", .SmallStep), ("small_check", .SmallCheck), ("small_keep", .SmallKeep),
+    ("small_many", .SmallMany), ("several", .Several),
+]
+
+fn kernel_of(j: witness.cpu.kernels.Job) -> Kernel {
+    if j.kernel >= FIRST_SMALL_KERNEL {
+        SMALL_KERNELS[j.kernel - FIRST_SMALL_KERNEL].1
+    } else if j.kernel >= FIRST_CHECK_KERNEL {
+        CHECK_KERNELS[j.kernel - FIRST_CHECK_KERNEL].1
+    } else {
+        KERNELS[j.kernel % TYPES_APART].1
+    }
+}
+
+priv fn place_in(names: [(str, Kernel)], name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i].0 == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn find(module: u64, name: str) -> Option<u64> {
+    if module == FIRST_DRAFT_KERNEL {
+        if place_in(SMALL_KERNELS, name) is .Some(i) { return .Some(FIRST_SMALL_KERNEL + i) }
+        if place_in(CHECK_KERNELS, name) is .Some(i) { return .Some(FIRST_CHECK_KERNEL + i) }
+    }
+    if place_in(KERNELS, name) is .Some(i) { .Some(module + i) } else { .None }
+}
+
+pub fn units(j: witness.cpu.kernels.Job) -> u64 {
+    match kernel_of(j) {
+        .Attend | .Project | .Contract => 16,
+        .Expand => 32,
+        .Head | .PreHead => 33,
+        .Sample | .Begin | .Rank => 1,
+        .PreEmbed | .CondEmbed => j.x,
+        .PreNorm => half_up(j.x / 2),
+        .PreQkv | .PreOut | .PreDown => 16,
+        .PreAttention => half_up(j.x) * 16,
+        .PreGateUp => 32,
+        .CondSmall => 16,
+        .CondNorm => half_up(j.x / 16),
+        .CondLinear => half_up(j.x) * 8,
+        .CondAttention => j.x * j.y,
+        .FirstPass => first_pass_units(j),
+        .KeepPast | .SmallKeep => j.x * 16,
+        .CheckEmbed => j.x / 16,
+        .CheckNorm => j.x / 4,
+        .CheckQkv | .CheckProject | .CheckContract => 16 * halves_of_pairs(j.x / 2),
+        .CheckAttention => j.x * 4,
+        .CheckExpand => 32,
+        .CheckLogits => 33,
+        .CheckSample | .DraftResume => 1,
+        .SmallStep => small_units(j),
+        .SmallCheck => check_units(j),
+        .SmallMany => many_units(j),
+        .Several => several_units(j),
+    }
+}
+
+pub fn after(j: witness.cpu.kernels.Job, unit: u64) -> u64 {
+    match kernel_of(j) {
+        .SmallStep => small_after(j, unit),
+        .SmallMany => many_after(j, unit),
+        .SmallCheck | .Several | .FirstPass => check_after(j, unit),
+        _ => 0,
+    }
+}
+
+pub fn run(j: witness.cpu.kernels.Job, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let a = witness.cpu.raw.words(j.args)
+    match kernel_of(j) {
+        .SmallStep => small_run(j, a, unit, room),
+        .SmallCheck => check_run(j, a, unit, room),
+        .SmallKeep => small_keep(a, unit),
+        .SmallMany => many_run(j, a, unit, room),
+        .Several => several_run(j, a, unit, room),
+        .CheckEmbed => check_embed(a, unit),
+        .CheckNorm => check_norm(a, unit),
+        .CheckQkv => check_qkv(a, j.x / 2, unit, room),
+        .CheckAttention => check_attention(a, unit, room),
+        .CheckProject => check_add(a, j.x / 2, unit, room, DIM, 64, OUT_AT),
+        .CheckExpand => check_expand(a, j.x / 2, unit, room),
+        .CheckContract => check_add(a, j.x / 2, unit, room, 4096, 128, DOWN_AT),
+        .CheckLogits => check_logits(a, j.x / 2, unit, room),
+        .CheckSample => if !has_stopped(a) { check_sample(a, room) },
+        .DraftResume => resume(a, plain(size_of(j)), room),
+        kernel => run_plain(j, kernel, a, unit, room),
+    }
+}

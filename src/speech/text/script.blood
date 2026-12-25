@@ -1,0 +1,141 @@
+namespace witness.speech.text.sentences
+
+pub struct Script { pub lines: Vec<str>, pub quiet: Vec<u64> }
+
+pub fn script(text: str, language: str) -> Script {
+    let flat = flowing(text)
+    let said = spoken_pieces(flat, language)
+    if said.is_empty() {
+        said = [Piece { line: l.clone(), begins: false, ends: false } for l in cut(flat, language)]
+    }
+    let s = Script { lines: [], quiet: [] }
+    for p in together(said, language) {
+        s.quiet.push(silence_before(p, s.lines.is_empty()))
+        s.lines.push(p.line.clone())
+    }
+    s
+}
+
+fn silence_before(p: Piece, is_first: bool) -> u64 {
+    if is_first {
+        0
+    } else if p.begins {
+        witness.speech.text.pace.GAP + witness.speech.text.pace.PARAGRAPH
+    } else {
+        witness.speech.text.pace.GAP
+    }
+}
+
+fn spoken_pieces(text: str, language: str) -> Vec<Piece> {
+    let said: Vec<Piece> = []
+    let begins_paragraph = true
+    for line in lines_of(text) {
+        if line.is_empty() {
+            begins_paragraph = true
+            continue
+        }
+        let cuts = cut(witness.speech.lang.unicode.text(line), language)
+        for l in with_marks_beside_their_words(cuts) {
+            if says_something(l) {
+                said.push(Piece { line: l.clone(), begins: begins_paragraph, ends: false })
+                begins_paragraph = false
+            }
+        }
+        if !said.is_empty() { said[said.len() - 1].ends = true }
+    }
+    said
+}
+
+pub fn whole(text: str) -> Script { Script { lines: [text.clone()], quiet: [0] } }
+
+pub fn lines(text: str, language: str) -> Vec<str> { script(text, language).lines }
+
+fn cut(text: str, language: str) -> Vec<str> {
+    if language.is_empty() {
+        split(text, true, true)
+    } else {
+        witness.speech.text.multilingual.split(text, language == "en")
+    }
+}
+
+fn says_something(line: str) -> bool {
+    for c in line.chars() {
+        if is_word(c) && c != UNDERSCORE { return true }
+    }
+    false
+}
+
+const LEAST_WEIGHT: u64 = 10
+const FIGURE_WEIGHT: u64 = 3
+
+fn weight(line: str) -> u64 {
+    let n = 0u64
+    for c in line.chars() {
+        if is_letter(c) && c != UNDERSCORE {
+            n = n + witness.speech.text.multilingual.width(c)
+        } else if is_word(c) && c != UNDERSCORE {
+            n = n + FIGURE_WEIGHT
+        }
+    }
+    n
+}
+
+struct Piece { line: str, begins: bool, ends: bool }
+
+fn together(said: Vec<Piece>, language: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let too_short: Option<Piece> = .None
+    for p in said {
+        let (one, was_joined) = match too_short {
+            .Some(before) => (joined(before, p), true),
+            .None => (p.clone(), false),
+        }
+        if weight(one.line) < LEAST_WEIGHT {
+            too_short = .Some(move one)
+            continue
+        }
+        if was_joined { fit(one, language, mut out) } else { out.push(move one) }
+        too_short = .None
+    }
+    if too_short is .Some(rest) {
+        let last = match (try out.pop()) {
+            .Ok(before) => joined(before, rest),
+            .Err(_) => rest.clone(),
+        }
+        fit(last, language, mut out)
+    }
+    out
+}
+
+fn joined(a: Piece, b: Piece) -> Piece {
+    let t = witness.speech.lang.unicode.points(a.line)
+    let n = t.len()
+    while n > 1 && closes(t[n - 1]) { n = n - 1 }
+    let solid = has_no_spaces(t[t.len() - 1]) || has_no_spaces(std.text.scalar_at(b.line, 0))
+    let (stop, space) = if solid { ("。", "") } else { (".", " ") }
+    if !a.ends || !is_word(t[n - 1]) { stop = "" }
+    Piece { line: "${a.line}${stop}${space}${b.line}", begins: a.begins, ends: b.ends }
+}
+
+fn fit(p: Piece, language: str, mut out: Vec<Piece>) -> () {
+    let pieces: Vec<str> = []
+    cut_at_pauses(witness.speech.lang.unicode.points(p.line).view_of(), mut pieces)
+    let parts: Vec<str> = []
+    for l in pieces {
+        if language.is_empty() {
+            parts.push(l.clone())
+        } else {
+            witness.speech.text.multilingual.narrow(
+                witness.speech.lang.unicode.points(l).view_of(), mut parts
+            )
+        }
+    }
+    let lines = with_marks_beside_their_words(parts)
+    for k in 0..lines.len() {
+        out.push(Piece {
+            line: lines[k].clone(),
+            begins: p.begins && k == 0,
+            ends: p.ends && k + 1 == lines.len(),
+        })
+    }
+}

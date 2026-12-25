@@ -1,0 +1,20 @@
+namespace witness.speech.long
+
+pub struct SoundModels {
+    pub flow: view witness.speech.flow.Flow,
+    pub vocoder: view witness.speech.vocoder.Vocoder,
+    pub flow_pack: view witness.pack.Pack,
+    pub vocoder_pack: view witness.pack.Pack,
+}
+
+pub struct Lines {
+    pub ids: view Vec<Vec<i32>>,
+    pub voice: view witness.speech.t3.Voice,
+    pub conditioning: view witness.speech.voice.Conditioning,
+    pub seed: u64,
+    pub settings: view witness.speech.settings.Settings,
+    pub trims_end: bool,
+    pub first_soon: bool = false,
+}
+
+pub struct DraftPlaces { pub first: witness.device.DevPtr, pub bytes: u64, pub count: u64 }

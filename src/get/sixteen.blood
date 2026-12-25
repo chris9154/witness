@@ -1,0 +1,137 @@
+namespace witness.get.sixteen
+
+pub const FORMAT: str = "lines 12+4"
+pub const HEAD: u64 = 17055744
+const LAYERS: u64 = 30
+const AT_A_TIME: u64 = 4
+
+struct Layer { plain: Vec<f32>, words: Vec<u32>, scales: Vec<u32>, last: Vec<f32> }
+
+@inline(always)
+fn row_of(i: u64) -> u64 { i / 1024 * 16 + i / 4 % 16 }
+
+@derive(Copy)
+struct Lines { first: u64, count: u64, outputs: u64, run: u64, gap: u64 }
+
+fn Lines.at(l: Lines, i: u64) -> u64 { (l.first + i + i / l.run * l.gap) * l.outputs }
+
+fn add_scales(mut to: Layer, w: [f32], lines: Lines) -> Vec<f32> fails { witness.get.file.Failed } {
+    let top: Vec<f32> = std.Vec.filled(lines.count / 64 * lines.outputs, 0.0)
+    for i in 0..lines.count {
+        let line = lines.at(i)
+        let row = row_of(i) * lines.outputs
+        for o in 0..lines.outputs {
+            top[row + o] = witness.get.split.larger(top[row + o], w[line + o])?
+        }
+    }
+    let scales = [witness.get.split.scale(t) * witness.get.split.SIXTEEN_BIT_STEP for t in top]
+    for g in 0..scales.len() / 16 {
+        for l in 0..8 {
+            let lower = std.f32.to_bits(scales[g * 16 + l]) >> 16
+            let upper = std.f32.to_bits(scales[g * 16 + l + 8]) & 4294901760
+            to.scales.push(lower | upper)
+        }
+    }
+    scales
+}
+
+@inline(always) @overflow(wrap)
+fn number(w: f32, s: f32) -> u32 {
+    std.f64.round_ties_even(w.to_f64() / s.to_f64()).to_i32().to_u32() & 65535
+}
+
+fn matrix(mut to: Layer, w: [f32], k: u64, outputs: u64, run: u64) -> ()
+    fails { witness.get.file.Failed }
+{
+    let parts = w.len() / (k * outputs)
+    let is_tiled = run < k
+    let scales: Vec<Vec<f32>> = []
+    for p in 0..parts {
+        scales.push(add_scales(mut to, w, Lines {
+            first: p * run,
+            count: k,
+            outputs,
+            run,
+            gap: if is_tiled { (parts - 1) * run } else { 0 },
+        })?)
+    }
+    for line in 0..w.len() / outputs {
+        let (p, i) = if is_tiled {
+            (line / run % parts, line / (run * parts) * run + line % run)
+        } else {
+            (line / k, line % k)
+        }
+        let row = row_of(i) * outputs
+        for g in 0..outputs / 16 {
+            for l in 0..8 {
+                let o = g * 16 + l
+                let lower = number(w[line * outputs + o], scales[p][row + o])
+                let upper = number(w[line * outputs + o + 8], scales[p][row + o + 8])
+                to.words.push(lower | upper << 16)
+            }
+        }
+    }
+}
+
+fn layer(s: witness.get.file.Safe, i: u64) -> Layer
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let is_head = i == LAYERS
+    let count = if is_head { 4194304 } else { 8388608 }
+    let to = Layer {
+        plain: [],
+        words: Vec.with_capacity(count),
+        scales: Vec.with_capacity(count / 64),
+        last: [],
+    }
+    let m = if is_head { witness.get.t3.head(s)? } else { witness.get.t3.layer(s, i)? }
+    to.plain = m[0].clone()
+    matrix(mut to, m[1], 1024, if is_head { 256 } else { 192 }, 1024)?
+    if is_head {
+        to.last = m[2].clone()
+        return to
+    }
+    matrix(mut to, m[2], 1024, 256, 64)?
+    matrix(mut to, m[3], 1024, 256, 1024)?
+    matrix(mut to, m[4], 4096, 256, 128)?
+    to
+}
+
+pub fn pack(s: witness.get.file.Safe, mut o: witness.get.file.Out, tokenizer: [u8]) -> ()
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { witness.get.file.Failed }
+{
+    witness.get.t3.front(s, mut o, false)?
+    let first = 0u64
+    while first <= LAYERS {
+        let group = [i for i in first..std.num.min(first + AT_A_TIME, LAYERS + 1)]
+        let made = std.tasks.par_map(group) { i => try layer(s, i) }
+        for k in 0..group.len() {
+            match made[k] {
+                .Ok(l) => store(l, first + k, mut o)?,
+                .Err(e) => fail witness.get.file.stop("${s.path}: ${e.msg}"),
+            }
+        }
+        first += AT_A_TIME
+    }
+    o.begin("t3.numbers", "u8", [FORMAT.len()])
+    o.put_u8(std.bytes.of_str(FORMAT))?
+    o.begin("tokenizer.json", "u8", [tokenizer.len()])
+    o.put_u8(tokenizer)?
+}
+
+fn store(l: Layer, i: u64, mut o: witness.get.file.Out) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    if i == LAYERS {
+        o.begin("t3.head", "u8", [HEAD])
+    } else {
+        o.begin("t3.layer.${i}", "u8", [witness.cpu.t3.SCALED_LAYER_BYTES])
+    }
+    o.put(l.plain)?
+    o.put_u32(l.words)?
+    o.put_u32(l.scales)?
+    o.put(l.last)?
+}

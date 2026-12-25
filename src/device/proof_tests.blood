@@ -1,0 +1,206 @@
+namespace witness.device.proof
+
+test "a proven chip has a note of its own" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, witness.os.Machine.Live, witness.device.Plain } {
+            let own = std.r#test.TempDir.new()?
+            defer own.close_quiet()
+            let dir = own.path()
+            let at = place(dir, ["/models/t3-v3-split.cbw"])
+            assert at.ends_with("_${witness.kernels.stamp.KERNELS[0..12]}_t3-v3-split")
+                && !at.contains(" ")
+            if std.os.target() is .MacOs {
+                assert chip().starts_with("Apple ") && at.contains("/.known/Apple-")
+            }
+            assert at != place(dir, ["/models/t3.cbw"]) && read_note(at) is .None
+            assert place_on(dir, 20, ["/models/t3.cbw"]).contains("_20-cores_")
+            if std.os.target() is .MacOs { assert witness.metal.gpu_cores() > 0 }
+            assert write_note(at, Known { wrong: "expf" })
+                && (read_note(at) ?? Known { wrong: "" }).wrong == "expf"
+            assert write_note(at, Known { wrong: "", slow: 4 })
+                && (read_note(at) ?? Known { wrong: "?" }).wrong.is_empty()
+                && (read_note(at) ?? Known { wrong: "" }).slow == 4
+            assert !write_note("/dev/null/x/y", Known { wrong: "" })
+            provide { witness.device.fake.Desk.Fake } {
+                witness.device.fake.Desk.put_text(at, "\n4\n")
+                assert (read_note(at) ?? Known { wrong: "?" }).slow == 4
+                    && witness.device.fake.Desk.reads() == ["${at} 256"]
+            }
+        }
+    }
+}
+
+test "slowness follows from the fastest round" {
+    for (ms, n) in [(0u64, 1u64), (23, 1), (32, 1), (33, 2), (230, 10), (5000, 16), (
+        std.u64.MAX,
+        16,
+    )] {
+        assert times_slower(ms) == n
+    }
+}
+
+test "rounds are repeated until two agree about the fastest" {
+    assert !are_steady([]) && !are_steady([23]) && !are_steady([23, 60, 90])
+    assert are_steady([90, 24, 23]) && are_steady([0, 0])
+}
+
+test "a note that is damaged is no proof" {
+    provide { witness.device.fake.Desk.Fake, witness.os.Libc } {
+        for note in ["", "\n", "\n0\n", "\n17\n", "\nx\n", "\n4\nmore", "\n4\n\n", "4"] {
+            witness.device.fake.Desk.put_text("/note", note)
+            assert read_note("/note") is .None
+        }
+    }
+}
+
+priv fn long_differs(kind: witness.device.Kind) -> str
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let gpu = witness.device.open(kind, witness.device.hold()?, ROOM)?
+    defer gpu.deinit()
+    let got = witness.speech.flow.long_sums(gpu)?
+    let same = got.len() == LONG.len()
+    for i in 0..LONG.len() { same = same && got[i] == LONG[i] }
+    if same { "" } else { std.text.join(["${x}" for x in got], " ") }
+}
+
+test "proof on the processor: attention" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, witness.device.Drivers } {
+            let odd = long_differs(.Cpu)?
+            if !odd.is_empty() { std.sys.Stdio.eprintln(odd) }
+            assert odd.is_empty()
+        }
+    }
+}
+
+priv fn top_differs(kind: witness.device.Kind) -> str
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let gpu = witness.device.open(kind, witness.device.hold()?, ROOM)?
+    defer gpu.deinit()
+    let got = witness.speech.t3.top_sums(gpu)?
+    if got.len() == 2 && got[0] == TOP[0] && got[1] == TOP[1] {
+        ""
+    } else {
+        std.text.join(["${x}" for x in got], " ")
+    }
+}
+
+test "the processor finds the numbers for --top-p" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, witness.device.Drivers } {
+            let odd = top_differs(.Cpu)?
+            if !odd.is_empty() { std.sys.Stdio.eprintln(odd) }
+            assert odd.is_empty()
+        }
+    }
+}
+
+@tag("gpu")
+test "Apple's GPU finds the numbers for --top-p" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, witness.device.Drivers } {
+            if !witness.device.may_use_graphics_card(.Some(.Metal)) { return () }
+            let odd = top_differs(.Metal)?
+            if !odd.is_empty() { std.sys.Stdio.eprintln(odd) }
+            assert odd.is_empty()
+        }
+    }
+}
+
+priv fn fast_odd(kind: witness.device.Kind) -> str
+    needs { witness.device.Drivers, witness.os.Io, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let pack = witness.pack.open("${witness.os.places.models()}/flow.cbw")?
+    defer pack.close()
+    let gpu = witness.device.open(
+        kind, witness.device.hold()?, ROOM + if kind.is_card() { pack.size } else { 0 }
+    )?
+    defer gpu.deinit()
+    witness.speech.flow.bring(gpu, mut pack)?
+    let got = witness.speech.flow.fast_sum(gpu, pack.tensor(witness.speech.flow.TENSOR)?)?
+    if got == FAST { "" } else { "${got}" }
+}
+
+@tag("models")
+test "proof on the processor: fast sound" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, witness.device.Drivers, witness.os.Io } {
+            if !witness.device.has_weights(["flow.cbw"]) { return () }
+            let odd = fast_odd(.Cpu)?
+            if !odd.is_empty() { std.sys.Stdio.eprintln(odd) }
+            assert odd.is_empty()
+        }
+    }
+}
+
+@tag("models", "gpu")
+test "proof on a graphics chip: fast sound" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, witness.device.Drivers, witness.os.Io } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["flow.cbw"]) { return () }
+            let odd = fast_odd(witness.device.choose()?)?
+            if !odd.is_empty() { std.sys.Stdio.eprintln(odd) }
+            assert odd.is_empty()
+        }
+    }
+}
+
+@tag("gpu")
+test "proof on Apple's GPU: attention" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, witness.device.Drivers } {
+            if !witness.device.may_use_graphics_card(.Some(.Metal)) { return () }
+            let odd = long_differs(.Metal)?
+            if !odd.is_empty() { std.sys.Stdio.eprintln(odd) }
+            assert odd.is_empty()
+        }
+    }
+}
+
+@tag("gpu")
+test "proof on Apple's GPU: frames" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, witness.device.Drivers } {
+            if !witness.device.may_use_graphics_card(.Some(.Metal)) { return () }
+            let cases: Vec<(bool, u64, u64)> = [(true, 2050, 0), (false, 2558, 2528)]
+            let both: Vec<Vec<u32>> = []
+            for kind in [witness.device.Kind.Cpu, witness.device.Kind.Metal] {
+                let gpu = witness.device.open(kind, witness.device.hold()?, ROOM)?
+                defer gpu.deinit()
+                both.push(witness.speech.flow.long_sums(gpu, cases)?)
+            }
+            let same = true
+            for i in 0..cases.len() {
+                if both[0][i] != both[1][i] {
+                    same = false
+                    std.sys.Stdio.eprintln(
+                        "${cases[i].1} frames, with positions ${cases[i].0}: another sum"
+                    )
+                }
+            }
+            assert same
+        }
+    }
+}
+
+test "every model has a sentence for the proof" {
+    for m in witness.get.list.MODELS.split(", ") {
+        assert witness.device.proof.sample(m) is .Some(_)
+    }
+    for (name, long) in [(witness.get.list.DEFAULT, "multilingual-v3"), ("v2", "multilingual-v2"), (
+        "multilingual",
+        "multilingual-v2",
+    )] {
+        let .Some(s) = witness.device.proof.sample(name) else {
+            assert false
+            return ()
+        }
+        assert s.model == long
+    }
+}

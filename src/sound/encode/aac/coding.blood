@@ -1,0 +1,331 @@
+namespace witness.sound.encode.aac
+
+struct Attempt { scale_factors: Vec<i64>, quantized: Vec<u64>, books: Vec<u64>, bits: u64 }
+
+const UNIT_SCALE_FACTOR: i64 = 100
+const MOST_SCALE_CHANGE: i64 = 60
+
+fn attempt(g: Granule, noise_offset: f64) -> Attempt {
+    let s = g.spectrum
+    let bands = s.starts.len() - 1
+    let louder = std.f64.exp2(noise_offset)
+    let t = Attempt {
+        scale_factors: Vec.filled(bands, 0),
+        quantized: Vec.filled(FRAME, 0),
+        books: Vec.filled(bands, 0),
+        bits: 0,
+    }
+    let before: Option<i64> = .None
+    for b in 0..bands {
+        let noise = s.allowed_noise[b] * louder
+        if s.is_masked(b, noise) { continue }
+        let factor = scale_factor(UNIT_SCALE_FACTOR + s.quarter_steps(b, noise), before)
+        let scale = witness.sound.encode.step_scale(factor - UNIT_SCALE_FACTOR)
+        let audible = false
+        for i in s.starts[b]..s.starts[b + 1] {
+            t.quantized[i] = s.quantized(i, scale)
+            audible = audible || t.quantized[i] > 0
+        }
+        if audible {
+            t.scale_factors[b] = factor
+            t.books[b] = 1
+            before = .Some(factor)
+        }
+    }
+    choose_books(g, mut t)
+    t.bits += payload_header_bits(g) + scale_factor_bits(t) + PAYLOAD_END_BITS
+    t
+}
+
+fn scale_factor(wanted: i64, before: Option<i64>) -> i64 {
+    let factor = std.num.clamp(wanted, 0, 255)
+    match before {
+        .Some(last) => if (factor - last).abs() == 1 {
+            last
+        } else {
+            std.num.clamp(factor, last - MOST_SCALE_CHANGE, last + MOST_SCALE_CHANGE)
+        },
+        .None => factor,
+    }
+}
+
+fn first_scale_factor(t: Attempt) -> i64 {
+    for b in 0..t.books.len() {
+        if t.books[b] > 0 { return t.scale_factors[b] }
+    }
+    0
+}
+
+fn scale_change_code(from: i64, to: i64) -> u64 {
+    witness.sound.aac.tables.SCALE_STEPS[(to - from + MOST_SCALE_CHANGE).to_u64()].to_u64()
+}
+
+fn scale_factor_bits(t: Attempt) -> u64 {
+    let bits = 0u64
+    let last = first_scale_factor(t)
+    for b in 0..t.books.len() {
+        if t.books[b] == 0 { continue }
+        bits += scale_change_code(last, t.scale_factors[b]) & 31
+        last = t.scale_factors[b]
+    }
+    bits
+}
+
+const LARGEST_IN_BOOK: [u64; 12] = [0, 1, 1, 2, 2, 4, 4, 7, 7, 12, 12, 8191]
+const IMPOSSIBLE: u64 = 1000000
+const ESCAPE: u64 = 16
+const ESCAPE_BOOK: u64 = 11
+
+fn lines_per_code(book: u64) -> u64 {
+    if book <= 4 { 4 } else { 2 }
+}
+
+fn has_separate_signs(book: u64) -> bool { book == 3 || book == 4 || book >= 7 }
+
+fn ternary(value: u64, line: f64) -> u64 {
+    if value == 0 {
+        1
+    } else if line < 0.0 {
+        0
+    } else {
+        2
+    }
+}
+
+fn around_four(value: u64, line: f64) -> u64 {
+    if line < 0.0 { 4 - value } else { 4 + value }
+}
+
+@inline
+fn code(book: u64, lines: [f64], q: [u64], i: u64) -> u64 {
+    let entry = if book <= 2 {
+        let at = 0u64
+        for k in i..i + 4 { at = 3 * at + ternary(q[k], lines[k]) }
+        if book == 1 {
+            witness.sound.aac.tables.BOOK_1[at]
+        } else {
+            witness.sound.aac.tables.BOOK_2[at]
+        }
+    } else if book <= 4 {
+        let at = 27 * q[i] + 9 * q[i + 1] + 3 * q[i + 2] + q[i + 3]
+        if book == 3 {
+            witness.sound.aac.tables.BOOK_3[at]
+        } else {
+            witness.sound.aac.tables.BOOK_4[at]
+        }
+    } else if book <= 6 {
+        let at = 9 * around_four(q[i], lines[i]) + around_four(q[i + 1], lines[i + 1])
+        if book == 5 {
+            witness.sound.aac.tables.BOOK_5[at]
+        } else {
+            witness.sound.aac.tables.BOOK_6[at]
+        }
+    } else {
+        let (x, y) = (q[i], q[i + 1])
+        match book {
+            7 => witness.sound.aac.tables.BOOK_7[8 * x + y],
+            8 => witness.sound.aac.tables.BOOK_8[8 * x + y],
+            9 => witness.sound.aac.tables.BOOK_9[13 * x + y],
+            10 => witness.sound.aac.tables.BOOK_10[13 * x + y],
+            _ => witness.sound.aac.tables.BOOK_11[
+                17 * std.num.min(x, ESCAPE) + std.num.min(y, ESCAPE)
+            ],
+        }
+    }
+    entry.to_u64()
+}
+
+fn escape_width(value: u64) -> u64 {
+    let width = 4u64
+    while value >= 2u64 << width { width += 1 }
+    width
+}
+
+fn book_costs(s: witness.sound.encode.Spectrum, q: [u64], band: u64) -> [u64; 12] {
+    let costs = [IMPOSSIBLE; 12]
+    let largest = 0u64
+    let sign_bits = 0u64
+    let escape_bits = 0u64
+    for i in s.starts[band]..s.starts[band + 1] {
+        if q[i] == 0 { continue }
+        largest = std.num.max(largest, q[i])
+        sign_bits += 1
+        if q[i] >= ESCAPE { escape_bits += 2 * escape_width(q[i]) - 3 }
+    }
+    for book in 1..12 {
+        if LARGEST_IN_BOOK[book] < largest { continue }
+        let bits = if has_separate_signs(book) { sign_bits } else { 0 }
+        if book == ESCAPE_BOOK { bits += escape_bits }
+        let i = s.starts[band]
+        while i < s.starts[band + 1] {
+            bits += code(book, s.lines, q, i) & 31
+            i += lines_per_code(book)
+        }
+        costs[book] = bits
+    }
+    costs
+}
+
+fn cheapest(costs: [u64; 12]) -> u64 {
+    let best = 0u64
+    for book in 1..12 {
+        if costs[book] < costs[best] { best = book }
+    }
+    best
+}
+
+fn Granule.section_length_bits(g: Granule) -> u64 {
+    if g.block == .Short { 3 } else { 5 }
+}
+
+fn choose_books(g: Granule, mut t: Attempt) {
+    let section_bits = 4 + g.section_length_bits()
+    for group in 0..g.group_sizes.len() {
+        let first_band = group * g.bands_per_group
+        let total = [0u64; 12]
+        let previous: Vec<u64> = Vec.filled(g.bands_per_group * 12, 0)
+        for b in 0..g.bands_per_group {
+            let costs = if t.books[first_band + b] == 0 {
+                let silent = [IMPOSSIBLE; 12]
+                silent[0] = 0
+                silent
+            } else {
+                book_costs(g.spectrum, t.quantized, first_band + b)
+            }
+            let next = [IMPOSSIBLE; 12]
+            let best = cheapest(total)
+            for book in 0..12 {
+                if costs[book] >= IMPOSSIBLE { continue }
+                let same_section = b > 0 && total[book] <= total[best] + section_bits
+                next[book] = costs[book]
+                    + (if same_section { total[book] } else { total[best] + section_bits })
+                previous[12 * b + book] = if same_section { book } else { best }
+            }
+            total = next
+        }
+        let book = cheapest(total)
+        t.bits += total[book]
+        for k in 0..g.bands_per_group {
+            let b = g.bands_per_group - 1 - k
+            t.books[first_band + b] = book
+            book = previous[12 * b + book]
+        }
+        t.bits += longer_section_bits(g, t.books[first_band..first_band + g.bands_per_group])
+    }
+}
+
+fn longer_section_bits(g: Granule, books: [u64]) -> u64 {
+    let width = g.section_length_bits()
+    let extra = 0u64
+    let from = 0u64
+    while from < books.len() {
+        let size = section_size(books, from)
+        extra += size / ((1u64 << width) - 1) * width
+        from += size
+    }
+    extra
+}
+
+fn section_size(books: [u64], from: u64) -> u64 {
+    let end = from
+    while end < books.len() && books[end] == books[from] { end += 1 }
+    end - from
+}
+
+const PAYLOAD_END_BITS: u64 = 6
+const END_OF_PAYLOAD: u64 = 7
+
+fn payload_header_bits(g: Granule) -> u64 {
+    if g.block == .Short { 30 } else { 26 }
+}
+
+fn write_payload(mut w: witness.sound.encode.Bits, g: Granule, t: Attempt) {
+    let single_channel_element = 0u64
+    let sine_window = 0u64
+    let no_prediction = 0u64
+    let no_pulses_no_tns_no_gain_control = 0u64
+    let first = first_scale_factor(t)
+    w.put(single_channel_element, 7)
+    w.put(first.to_u64(), 8)
+    w.put(0, 1)
+    w.put(g.block.code(), 2)
+    w.put(sine_window, 1)
+    if g.block == .Short {
+        w.put(g.bands_per_group, 4)
+        w.put(grouping_flags(g.group_sizes), 7)
+    } else {
+        w.put(g.bands_per_group, 6)
+        w.put(no_prediction, 1)
+    }
+    for group in 0..g.group_sizes.len() {
+        let from = group * g.bands_per_group
+        write_sections(mut w, t.books[from..from + g.bands_per_group], g.section_length_bits())
+    }
+    write_scale_factors(mut w, t, first)
+    w.put(no_pulses_no_tns_no_gain_control, 3)
+    for b in 0..t.books.len() {
+        if t.books[b] > 0 { write_band(mut w, g.spectrum, t, b) }
+    }
+    w.put(END_OF_PAYLOAD, 3)
+}
+
+fn grouping_flags(sizes: Vec<u64>) -> u64 {
+    let flags = 0u64
+    for size in sizes { flags = flags << size | ((1u64 << (size - 1)) - 1) }
+    flags
+}
+
+fn write_sections(mut w: witness.sound.encode.Bits, books: [u64], width: u64) {
+    let continued = (1u64 << width) - 1
+    let from = 0u64
+    while from < books.len() {
+        let size = section_size(books, from)
+        w.put(books[from], 4)
+        for _ in 0..size / continued { w.put(continued, width) }
+        w.put(size % continued, width)
+        from += size
+    }
+}
+
+fn write_code(mut w: witness.sound.encode.Bits, code: u64) { w.put(code >> 5, code & 31) }
+
+fn write_scale_factors(mut w: witness.sound.encode.Bits, t: Attempt, first: i64) {
+    let last = first
+    for b in 0..t.books.len() {
+        if t.books[b] == 0 { continue }
+        write_code(mut w, scale_change_code(last, t.scale_factors[b]))
+        last = t.scale_factors[b]
+    }
+}
+
+fn write_band(
+    mut w: witness.sound.encode.Bits,
+    s: witness.sound.encode.Spectrum,
+    t: Attempt,
+    band: u64,
+) {
+    let book = t.books[band]
+    let i = s.starts[band]
+    while i < s.starts[band + 1] {
+        let end = i + lines_per_code(book)
+        write_code(mut w, code(book, s.lines, t.quantized, i))
+        if has_separate_signs(book) {
+            for k in i..end {
+                if t.quantized[k] > 0 {
+                    w.put(if s.lines[k] < 0.0 { 1 } else { 0 }, 1)
+                }
+            }
+        }
+        if book == ESCAPE_BOOK {
+            for k in i..end { write_escape(mut w, t.quantized[k]) }
+        }
+        i = end
+    }
+}
+
+fn write_escape(mut w: witness.sound.encode.Bits, value: u64) {
+    if value < ESCAPE { return () }
+    let width = escape_width(value)
+    w.put((1u64 << (width - 3)) - 2, width - 3)
+    w.put(value - (1u64 << width), width)
+}

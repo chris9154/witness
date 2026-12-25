@@ -1,0 +1,188 @@
+namespace witness.cpu.flow
+
+struct Shape {
+    taps: u64,
+    inputs: u64,
+    pitch: u64,
+    outputs: u64,
+    out_pitch: u64,
+    frames: u64,
+    tiles: u64,
+    pad: u64 = 0,
+    twice: u64 = 0,
+    before: u64 = 0,
+}
+
+priv const GATHERED: u64 = 262144
+
+fn gathered(x: u64, tile: u64, room: u64, s: Shape) -> u64 needs { witness.cpu.kernels.Kernels } {
+    if s.taps == 1 && tile * 32 + 32 <= s.frames { return x + tile * s.pitch * 128 }
+    let whole = span(x, s.tiles * s.pitch * 32)
+    let before = if s.before > 0 && tile == 0 { span(s.before, s.inputs * 32) } else { none() }
+    write(room + GATHERED, s.inputs * s.taps * 32)
+        .read_span(whole)
+        .read_span(before)
+        .run(witness.cpu.raw.Raw.entry(gather_body, b"\0", NOTHING), [
+            s.inputs, s.taps, s.pitch, tile, s.frames, s.pad, s.twice,
+        ])
+    room + GATHERED
+}
+
+@overflow(wrap)
+fn gather_body(mut out: [f32], x: [f32], before: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let inputs = p[0]
+    let taps = p[1]
+    let pitch = p[2]
+    let tile = p[3]
+    let frames = p[4]
+    let pad = p[5]
+    let halvings = p[6]
+    let row: [f32; 96] = [0.0; 96]
+    let first = if tile == 0 { 32 } else { 0 }
+    let end = std.num.min(frames + 32 - tile * 32, 96)
+    let whole = halvings == 0 && end == 96
+    for i in 0..inputs {
+        if before.len() > 0 {
+            for l in 24..32 { row[l] = before[i * 32 + l] }
+        }
+        if whole {
+            let from = first
+            while from < 96u64 {
+                at(x, ((tile + from / 32 - 1) * pitch + i) * 32 + from % 32).store_slice(
+                    mut row, from
+                )
+                from = from + 8
+            }
+        } else {
+            for l in first..end {
+                let f = (tile * 32 + l - 32) >> halvings.to_u32()
+                row[l] = x[(f / 32 * pitch + i) * 32 + f % 32]
+            }
+        }
+        for j in 0..taps {
+            for l in [0u64, 8, 16, 24] {
+                at(row, 32 - pad + j + l).store_slice(mut out, (i * taps + j) * 32 + l)
+            }
+        }
+    }
+}
+
+fn conv(a: witness.cpu.raw.Words, unit: u64, room: u64, s: Shape, act: u64, r: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let output = a.ptr(0)
+    let input = a.ptr(2)
+    let weights = a.ptr(4)
+    let biases = a.ptr(6)
+    let batch = unit / s.tiles
+    let tile = unit % s.tiles
+    let k = s.inputs * s.taps
+    let x = gathered(input + batch * s.tiles * s.pitch * 128, tile, room, s)
+    let panels = s.outputs / 16
+    witness.cpu.product.product(
+        room, x, weights, 16, 16 * k, panels, witness.cpu.product.order(k, tile * 32, 8)
+    )
+    let n = panels * 512
+    activate(
+        output + unit * s.out_pitch * 128,
+        room,
+        n,
+        span(biases, panels * 16),
+        if r == 0 { none() } else { span(r + unit * s.outputs * 128, n) },
+        act,
+    )
+}
+
+fn solver_step(a: witness.cpu.raw.Words, tile: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let states = a.ptr(0)
+    let hidden = a.ptr(2)
+    let weight = a.ptr(4)
+    let bias = a.ptr(6)
+    let step_sizes = a.ptr(8)
+    let step = a.int(10)
+    let s = Shape {
+        taps: 1,
+        inputs: 256,
+        pitch: 256,
+        outputs: 80,
+        out_pitch: 320,
+        frames: a.int(11),
+        tiles: a.int(12),
+    }
+    for half in 0..2 {
+        let x = gathered(hidden + half * s.tiles * 32768, tile, room, s)
+        witness.cpu.product.product(
+            room + half * 10240,
+            x,
+            weight,
+            16,
+            4096,
+            5,
+            witness.cpu.product.order(256, tile * 32, 8),
+        )
+    }
+    let x = states + tile * 40960
+    write(x, 2560)
+        .read(room, 5120)
+        .read(bias, 80)
+        .read(step_sizes, 10)
+        .run(witness.cpu.raw.Raw.entry(solve_body, b"\0", NOTHING), [step])
+    witness.cpu.raw.copy(x + s.tiles * 40960, x, 2560)
+}
+
+fn mean_step(a: witness.cpu.raw.Words, tile: u64, room: u64, tiles: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let states = a.ptr(0)
+    let hidden = a.ptr(2)
+    let weight = a.ptr(4)
+    let bias = a.ptr(6)
+    let step_size = a.int(8)
+    let frames = a.int(9)
+    let x = gathered(hidden, tile, room, Shape {
+        taps: 1,
+        inputs: 256,
+        pitch: 256,
+        outputs: 80,
+        out_pitch: 320,
+        frames: frames,
+        tiles: tiles,
+    })
+    witness.cpu.product.product(
+        room, x, weight, 16, 4096, 5, witness.cpu.product.order(256, tile * 32, 8)
+    )
+    write(states + tile * 40960, 2560)
+        .read(room, 2560)
+        .read(bias, 80)
+        .run(witness.cpu.raw.Raw.entry(mean_body, b"\0", NOTHING), [step_size])
+}
+
+fn mean_body(mut x: [f32], d: [f32], bias: [f32], c0: [f32], e: [f32], p: [u64]) -> () {
+    let step_bits = p[0]
+    for i in 0..x.len() {
+        let v = d[i] + bias[i / 32]
+        x[i] = x[i] + std.f32.from_bits(step_bits.to_u32()) * v
+    }
+}
+
+fn solve_body(mut x: [f32], d: [f32], bias: [f32], dts: [f32], e: [f32], p: [u64]) -> () {
+    let step = p[0]
+    let dt = dts[step]
+    for i in 0..80 {
+        for l in 0..32 {
+            let at = i * 32 + l
+            let g = 1.7 * (d[at] + bias[i]) - 0.7 * (d[2560 + at] + bias[i])
+            x[at] = x[at] + dt * g
+        }
+    }
+}
+
+fn wide_body(mut out: [f32], x: [f16], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..std.num.min(out.len(), x.len()) { out[i] = x[i].to_f32() }
+}
+
+fn narrow_body(mut out: [f16], x: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..std.num.min(out.len(), x.len()) { out[i] = x[i].to_f16() }
+}

@@ -1,0 +1,131 @@
+namespace witness.cli
+
+priv fn run_get(args: Vec<str>) -> () needs { Commands } fails { Stop, witness.device.Error } {
+    let line = command_line(args)?
+    let r = Request { command: .Get, models: usual_models() }
+    set_options(mut r, line.options, mut [])?
+    r = with_hardware(r)?
+    let from = r.source.clone()
+    let is_light = r.asked_way == .Some(witness.speech.mode.Way.Fast)
+    let names = [std.text.lower(t) for t in line.texts]
+    for name in names {
+        if witness.get.list.of(name, .Cpu) is .None {
+            fail usage("get knows ${witness.get.list.MODELS} and convert, not ${name}")
+        }
+    }
+    if names.is_empty() { fail usage("say which model to get: ${witness.get.list.MODELS}") }
+    let on = if witness.device.named(r.device) == .Some(witness.device.Kind.Metal) {
+        witness.device.choice.Seen { kind: .Metal }
+    } else {
+        witness.device.choice.choose(r.device, r.card)?.on
+    }
+    let kind = on.kind
+    if is_light && (kind != .Cpu || !from.is_empty()) {
+        fail usage(
+            "get takes --fast with --device cpu, and not with --from: there it leaves out the exact weights",
+        )
+    }
+    if !from.is_empty() {
+        if names.len() != 1 { fail usage("--from is for one model") }
+        let _ = say_result(own_packs(names[0], kind, from, r.models)?)
+        return ()
+    }
+    let published = r.models.published()
+    let tries_here = kind == .Metal && std.os.macos()
+    let replaced = if tries_here { witness.get.list.apart(names, kind) } else { [] }
+    let loaded = try {
+        witness.get.run(names, kind, published, !replaced.is_empty(), is_light)?
+    } catch {
+        witness.get.file.Failed { msg } => fail Stop { msg },
+    }
+    if tries_here { look_at_chip_now(r, on, names, replaced)? }
+    if !replaced.is_empty() { witness.get.done(published, loaded) }
+}
+
+priv fn look_at_chip_now(
+    r: Request,
+    on: witness.device.choice.Seen,
+    names: Vec<str>,
+    replaced: Vec<str>,
+) -> ()
+    needs { Commands }
+    fails { Stop, witness.device.Error }
+{
+    let wanted = [witness.get.list.short(n) for n in names]
+    for sample in witness.device.proof.samples() {
+        let short = witness.get.list.short(sample.model)
+        if !wanted.contains(short) { continue }
+        let first = Request {
+            model: sample.model.clone(),
+            device: r.device.clone(),
+            threads: r.threads,
+            models: r.models.clone(),
+        }
+        let refusal = refusal_of_chip(first, on)?
+        let needs_processor_files = replaced.contains(short)
+        if needs_processor_files && refusal is .Some(e) {
+            if e.reason is .Undecided {
+                get_processor_files(short, r.models)?
+                needs_processor_files = false
+                refusal = refusal_of_chip(first, on)?
+            }
+        }
+        let .Some(e) = refusal else { continue }
+        if !e.another_device_can() { fail e }
+        Report.tell(notice(
+            witness.base.FALLBACK,
+            "${e.msg}. So the processor will speak, which takes longer",
+        ))
+        if needs_processor_files { get_processor_files(short, r.models)? }
+    }
+}
+
+priv fn refusal_of_chip(r: Request, on: witness.device.choice.Seen) -> Option<Stop>
+    needs { SpeakingOnDevice }
+    fails { witness.device.Error }
+{
+    let held = witness.device.hold()?
+    let refusal = why_not(r, on, held)
+    if refusal is .Some(stop) {
+        let_signals_after(held, stop)
+    } else {
+        witness.os.Machine.let_signals(held)
+    }
+    refusal
+}
+
+priv fn why_not(r: Request, on: witness.device.choice.Seen, held: witness.os.Held) -> Option<Stop>
+    needs { SpeakingOnDevice }
+{
+    let job = Job {
+        request: r.clone(),
+        reading: Reading { script: witness.speech.text.sentences.script("", "") },
+        goal: .LoadOnly,
+    }
+    try {
+        let p = plan_of(job, Progress { on: on.clone() }, [], .None)?
+        let batches = batches_of_all_ways(r, p)
+        let has_fast_flow = !r.is_small() && witness.pack.bytes_of(r.models.flow()) > 0
+        let looks = chip_looks(r, has_fast_flow, batches)
+        let _ = verdict_of_chip(r, p, looks, batches, held)?
+        .None
+    } catch {
+        Stop { msg, code, reason, option } => .Some(Stop { msg, code, reason, option }),
+        witness.device.Error { op, code, msg, kind } => .Some(
+            if code == witness.os.NOT_HERE {
+                Stop { msg: msg, reason: .DeviceCannot }
+            } else {
+                Stop { reason: .Failed, ..device_stop(op, code, msg, kind) }
+            },
+        ),
+    }
+}
+
+priv fn get_processor_files(model: str, models: Models) -> () needs { Getting } fails { Stop } {
+    std.sys.Stdio.eprintln("The processor needs files of its own for that")
+    try {
+        let _ = witness.get.run([model.clone()], .Cpu, models.published())?
+    } catch {
+        witness.get.file.Failed { msg } => fail Stop { msg },
+    }
+}

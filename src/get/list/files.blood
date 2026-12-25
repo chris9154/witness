@@ -1,0 +1,276 @@
+namespace witness.get.list
+
+pub struct File {
+    pub id: str,
+    pub home: str,
+    pub revision: str,
+    pub name: str,
+    pub bytes: u64,
+    pub sum: str,
+}
+
+const MAIN: str = "5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18"
+const TURBO: str = "749d1c1a46eb10492095d68fbcf55691ccf137cd"
+const NANO: str = "71ccd1d0081b430592cea481f4307e764e07bc64"
+
+const ZH_CMN: str = "2432cb141088d54f666894996d959294a74a13ce"
+const PT_BR: str = "b3952f18bc2eaa72b9bd7c17d2c4653bcad4770d"
+const HI: str = "82ca71273cc2a9ab19efdf8315f865c1a5af0ee7"
+const ES_ES: str = "7262b364e3222ba9446c9289e7485eadc47ed902"
+const ES_MX_LATAM: str = "27e595bf2fe7be0533ca299d9afafcde08b7cca7"
+const PT_PT: str = "d728f1a01d7d2c634462ae33e8dd16fe56f6d874"
+
+fn hub(id: str, home: str, revision: str, name: str, bytes: u64, sum: str) -> File {
+    File {
+        id: id.clone(),
+        home: home.clone(),
+        revision: revision.clone(),
+        name: name.clone(),
+        bytes: bytes,
+        sum: sum.clone(),
+    }
+}
+
+fn elsewhere(id: str, url: str, name: str, bytes: u64, sum: str) -> File {
+    File {
+        id: id.clone(),
+        home: url.clone(),
+        revision: "",
+        name: name.clone(),
+        bytes: bytes,
+        sum: sum.clone(),
+    }
+}
+
+pub fn File.url(f: File) -> str {
+    if f.revision.is_empty() {
+        "${f.home}${f.name}"
+    } else {
+        "https://huggingface.co/ResembleAI/${f.home}/resolve/${f.revision}/${f.name}"
+    }
+}
+
+pub fn files() -> Vec<File> {
+    [
+        hub(
+            "t3_cfg",
+            "chatterbox",
+            MAIN,
+            "t3_cfg.safetensors",
+            2129653744,
+            "914cb1696f47527fe8852ca8f1fe1fa63cb34f76f9c715e84e067b744dd0da81",
+        ),
+        hub(
+            "t3_v2",
+            "chatterbox",
+            MAIN,
+            "t3_mtl23ls_v2.safetensors",
+            2143989752,
+            "b1237586127ce98e7800a68e49938eb5092846862aabcb6e17b2fda7889a6c75",
+        ),
+        hub(
+            "t3_v3",
+            "chatterbox",
+            MAIN,
+            "t3_mtl23ls_v3.safetensors",
+            2143989928,
+            "5abca8321ede76f8e61f1cc0d19aea6c946b28871017ce8726f8a69203f05953",
+        ),
+        hub(
+            "t3_turbo",
+            "chatterbox-turbo",
+            TURBO,
+            "t3_turbo_v1.safetensors",
+            1915480052,
+            "fcf1f8c1d651bb7e3acd69ee5be269b4ac10c02980b7708213d598bc9f7cdf87",
+        ),
+        hub(
+            "t3_nano",
+            "chatterbox-nano",
+            NANO,
+            "t3_nano_v1.safetensors",
+            869899204,
+            "72b110185087d945dbdf54dee4e333848e1811bdd5fd6cb16ceb8da50006f0c9",
+        ),
+        hub(
+            "t3_zh_cmn",
+            "Chatterbox-Multilingual-zh-cmn",
+            ZH_CMN,
+            "t3_zh_cmn.safetensors",
+            2143989880,
+            "659d2ab081d6ab709fa1f712fb2b084e29471d53c106765566f53db960048cc9",
+        ),
+        hub(
+            "t3_pt_br",
+            "Chatterbox-Multilingual-pt-br",
+            PT_BR,
+            "t3_pt_br.safetensors",
+            2143990296,
+            "074aaf65255eb9cb960288f7cc72e09d3b5008f6e0b14868c0d4e5b0bd7cbb6c",
+        ),
+        hub(
+            "t3_hi",
+            "Chatterbox-Multilingual-hi",
+            HI,
+            "t3_hi.safetensors",
+            2143990224,
+            "89fd813802e2cf7350d609959cec4dae63dd58f445651b05009262d7e24780f9",
+        ),
+        hub(
+            "t3_es_es",
+            "Chatterbox-Multilingual-es-es",
+            ES_ES,
+            "t3_es_es.safetensors",
+            2143990264,
+            "d85844b13ea8cb45e95b8d84a55bcfeccb2d743035cf304ee3d778fc6be39546",
+        ),
+        hub(
+            "t3_es_mx_latam",
+            "Chatterbox-Multilingual-es-mx-latam",
+            ES_MX_LATAM,
+            "t3_es_mx_latam.safetensors",
+            2143990280,
+            "c66c4517f11c2b35a56e28615c0689deb864cbc411e329552223bbd0a6a063f8",
+        ),
+        hub(
+            "t3_pt_pt",
+            "Chatterbox-Multilingual-pt-pt",
+            PT_PT,
+            "t3_pt_pt.safetensors",
+            2143990296,
+            "547c6e734908621badc806f5b56d773f05271b4ae653ae448c5d068e94de12db",
+        ),
+        hub(
+            "s3gen",
+            "chatterbox",
+            MAIN,
+            "s3gen.safetensors",
+            1056484620,
+            "2b78103c654207393955e4900aac14a12de8ef25f4b09424f1ef91941f161d4e",
+        ),
+        hub(
+            "s3gen_v3",
+            "chatterbox",
+            MAIN,
+            "s3gen_v3.safetensors",
+            1056381804,
+            "4a46190f3dccc2230fbb3488a930bccc925862ee68f2662433dfcfe93ce6c2cb",
+        ),
+        hub(
+            "s3gen_turbo",
+            "chatterbox-turbo",
+            TURBO,
+            "s3gen_meanflow.safetensors",
+            1064875036,
+            "d65cb687a2ed581ee6cc297e919ffefa63386944f42364ae13b78a594945514f",
+        ),
+        hub(
+            "ve",
+            "chatterbox",
+            MAIN,
+            "ve.safetensors",
+            5695784,
+            "f0921cab452fa278bc25cd23ffd59d36f816d7dc5181dd1bef9751a7fb61f63c",
+        ),
+        hub(
+            "tokenizer",
+            "chatterbox",
+            MAIN,
+            "tokenizer.json",
+            25470,
+            "d71e3a44eabb1784df9a68e9f95b251ecbf1a7af6a9f50835856b2ca9d8c14a5",
+        ),
+        hub(
+            "graphemes",
+            "chatterbox",
+            MAIN,
+            "grapheme_mtl_merged_expanded_v1.json",
+            69989,
+            "69632f47220a788a52ce2661d096453c5655e9bf25289d89a8d832c46ee07dbf",
+        ),
+        hub(
+            "conds",
+            "chatterbox",
+            MAIN,
+            "conds.pt",
+            107374,
+            "6552d70568833628ba019c6b03459e77fe71ca197d5c560cef9411bee9d87f4e",
+        ),
+        hub(
+            "conds_turbo",
+            "chatterbox-turbo",
+            TURBO,
+            "conds.pt",
+            169454,
+            "b1852099306fd6a7814eb9d0bd10186caba7249596cc23868f78a0eefbfa5033",
+        ),
+        hub(
+            "conds_zh_cmn",
+            "Chatterbox-Multilingual-zh-cmn",
+            ZH_CMN,
+            "conds.pt",
+            73006,
+            "b305f24ad6d6385b042e6b054fb3808f838539d7969433931ee7d8ef484266f2",
+        ),
+        hub(
+            "vocab",
+            "chatterbox-turbo",
+            TURBO,
+            "vocab.json",
+            999186,
+            "f6bd25a65e4e63ca31360e9fb11c7e4f9a391a78385d640acd814092dd6eee4f",
+        ),
+        hub(
+            "merges",
+            "chatterbox-turbo",
+            TURBO,
+            "merges.txt",
+            456318,
+            "1ce1664773c50f3e0cc8842619a93edc4624525b728b188a9e0be33b7726adc5",
+        ),
+        hub(
+            "tags",
+            "chatterbox-turbo",
+            TURBO,
+            "tokenizer_config.json",
+            3878,
+            "bca16a2ac1ddbd78b8d6228f0031884cc74b6ea54b967d6f6d2ebae9ccde23e6",
+        ),
+        elsewhere(
+            "perth",
+            "https://files.pythonhosted.org/packages/77/cc/73226dd776f8e9c2975f64f4efc22988fb37e5b185ba5cccd6f2e7196954/",
+            "resemble_perth-1.0.1-py3-none-any.whl",
+            34404578,
+            "65e9c37531b1a128a4a56226b75dece4521683cf3611b0b2a5ffe234f00c9342",
+        ),
+        hub(
+            "cangjie",
+            "chatterbox",
+            MAIN,
+            "Cangjie5_TC.json",
+            1920163,
+            "7073fd9de919443ae88e0bd2449917a65fe54898a4413ed1edcc4b67f28bce8c",
+        ),
+        elsewhere(
+            "ontonotes",
+            "https://github.com/explosion/spacy-pkuseg/releases/download/v0.0.26/",
+            "spacy_ontonotes.zip",
+            34567143,
+            "b216e7f92de7ae285aeab8feba2faa8ea8216e5995ff6fb3d391cc8356db1bfe",
+        ),
+        elsewhere(
+            "pkuseg",
+            "https://files.pythonhosted.org/packages/da/55/9e9cd1063425bb9237196093b0586e221d307247a8dc25d2121882d65d73/",
+            "spacy_pkuseg-1.0.2.tar.gz",
+            2206160,
+            "20aea9aaece9fcba8e8f295b55b463bf80cd930039a8b600a51346fa73a58697",
+        ),
+        elsewhere(
+            "ipadic",
+            "https://files.pythonhosted.org/packages/e7/4e/c459f94d62a0bef89f866857bc51b9105aff236b83928618315b41a26b7b/",
+            "ipadic-1.0.0.tar.gz",
+            13413189,
+            "f5923d31eca6131acaaf18ed28d8998665b1347b640d3a6476f64650e9a71c07",
+        ),
+    ]
+}

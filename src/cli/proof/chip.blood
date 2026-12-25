@@ -1,0 +1,308 @@
+namespace witness.cli
+
+priv const FAST_SOUND: str = "the sound of the fast way"
+priv const PROCESSOR_DECIDES: str = "whether that is its fault only the processor can tell"
+
+@derive(Copy)
+priv enum Look { Numbers, Sound, Words, SeveralLines { in_half_precision: bool } }
+
+priv fn batches_of_all_ways(r: Request, p: Plan) -> Vec<bool>
+    needs { witness.device.Plain, witness.os.Io }
+{
+    if r.is_small() || !is_split_pack(p.t3[0]) { return batches_to_compare(r, p, 0) }
+    let batches: Vec<bool> = []
+    let original = witness.speech.flow.original()
+    if fits_joined_layers(witness.pack.bytes_of(p.t3[0]), false, original) { batches.push(false) }
+    if witness.speech.t3.looks_at_many(.Metal) { batches.push(true) }
+    batches
+}
+
+priv fn chip_looks(r: Request, wants_fast_sound: bool, batches: Vec<bool>) -> Vec<Look>
+    needs { std.sys.Fs }
+{
+    let looks: Vec<Look> = [.Numbers]
+    if wants_fast_sound && !r.models.have_own_flow() { looks.push(.Sound) }
+    if r.models.are_fine_tuned() { return looks }
+    looks.push(.Words)
+    for b in batches { looks.push(.SeveralLines { in_half_precision: b }) }
+    looks
+}
+
+priv fn chip_note(models: Models, t3: Vec<str>, look: Look) -> str
+    needs { witness.device.Plain, std.sys.Fs }
+{
+    witness.device.proof.place(models.published(), match look {
+        .Numbers => ["numbers"],
+        .Sound => [models.flow()],
+        .Words => t3.clone(),
+        .SeveralLines { in_half_precision } => [
+            t3[0].clone(),
+            if in_half_precision { "lines-in-half" } else { "lines" },
+        ],
+    })
+}
+
+priv fn published_t3_differs(r: Request, t3: Vec<str>) -> bool
+    needs { witness.os.Machine, witness.device.Plain, witness.os.Io, std.sys.Fs }
+{
+    let kernels = speech_kernels(r, t3)
+    let is_right = false
+    let differs = false
+    for p in witness.get.list.packs() {
+        let name = p.place().replace(".cbw", "")
+        let is_t3 = name == "t3" || name.starts_with("t3-") || is_small_model(name)
+        if p.is_small() || p.is_sixteen() || !is_t3 { continue }
+        let its_kernels = if name.ends_with("-split") {
+            "draft"
+        } else if name.starts_with("t3-") {
+            "t3f32"
+        } else {
+            name.clone()
+        }
+        let place = witness.device.proof.place(r.models.published(), [name])
+        let .Some(known) = witness.device.proof.read_note(place) else { continue }
+        if known.wrong == OTHER_SENTENCE {
+            if its_kernels == kernels { return true }
+            differs = true
+        }
+        if known.wrong.is_empty() && its_kernels == kernels { is_right = true }
+    }
+    differs && !is_right
+}
+
+priv fn published_t3_fails_at_batches(models: Models, looks: Vec<bool>) -> bool
+    needs { witness.os.Machine, witness.device.Plain, std.sys.Fs }
+{
+    for p in witness.get.list.packs() {
+        if !p.speaks() { continue }
+        for half in looks {
+            let look = Look.SeveralLines { in_half_precision: half }
+            let place = chip_note(models, [p.place()], look)
+            if witness.device.proof.read_note(place) is .Some(k) {
+                if !k.wrong.is_empty() { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn differing_chip(what: str) -> Stop needs { witness.cpu.Memory } {
+    let how = if what.starts_with(witness.device.guard.UNFIT) {
+        what.clone()
+    } else {
+        "calculates differently (${what})"
+    }
+    Stop {
+        msg: "This graphics chip (${witness.device.proof.chip()}) ${how}",
+        reason: .DeviceCannot,
+    }
+}
+
+priv fn verdict_of_chip(
+    r: Request,
+    p: Plan,
+    looks: Vec<Look>,
+    batches: Vec<bool>,
+    held: witness.os.Held,
+) -> Verdict
+    needs { SpeakingOnDevice }
+    fails { Stop, witness.device.Error }
+{
+    let v = Verdict {}
+    let is_stamped = witness.device.proof.is_stamped()
+    if r.models.are_fine_tuned() && is_stamped {
+        if published_t3_differs(r, p.t3) { fail differing_chip(OTHER_SENTENCE) }
+        v.one_at_a_time = published_t3_fails_at_batches(r.models, batches)
+    }
+    let has_begun = false
+    let cannot_write = false
+    for look in looks {
+        let place = chip_note(r.models, p.t3, look)
+        let known = witness.device.proof.known(place)
+        if known is .None {
+            if !has_begun {
+                Report.tell(witness.base.Event {
+                    event: "checking",
+                    message: "Checking once whether this graphics chip (${witness.device.proof.chip()}) calculates like the ones this program was made on. That takes some seconds",
+                })
+                has_begun = true
+            }
+            known = look_at_chip(r, p, look, v.slowdown, held)?
+            if known is .Some(k) {
+                let is_noted = is_stamped && witness.device.proof.remember(place, k)
+                if !is_noted && !cannot_write {
+                    witness.os.Notices.say(
+                        if is_stamped {
+                            "Cannot write ${place}, so this is checked each time"
+                        } else {
+                            UNKNOWN_PROGRAM
+                        },
+                    )
+                    cannot_write = true
+                }
+            }
+        }
+        judge_look(r, look, known, mut v)?
+    }
+    v
+}
+
+priv fn judge_look(
+    r: Request,
+    look: Look,
+    known: Option<witness.device.proof.Known>,
+    mut v: Verdict,
+) -> ()
+    needs { witness.os.Notices, witness.device.Plain }
+    fails { Stop }
+{
+    let .Some(k) = known else {
+        v.one_at_a_time = true
+        return ()
+    }
+    if k.wrong.is_empty() {
+        if look is .Numbers { v.slowdown = k.slow }
+        return ()
+    }
+    match look {
+        .SeveralLines { .. } => { v.one_at_a_time = true },
+        .Sound if r.chooses_way_itself() => {
+            v.needs_exact_sound = true
+            witness.os.Notices.say(
+                "This graphics chip calculates ${FAST_SOUND} differently, so the sound is made the exact way",
+            )
+        },
+        _ => fail differing_chip(k.wrong),
+    }
+}
+
+priv fn look_at_chip(
+    r: Request,
+    p: Plan,
+    look: Look,
+    slowdown: u64,
+    held: witness.os.Held,
+) -> Option<witness.device.proof.Known>
+    needs { SpeakingOnDevice }
+    fails { Stop, witness.device.Error }
+{
+    match look {
+        .Numbers => .Some(chip_numbers(held, r.threads)?),
+        .Sound => .Some(chip_fast_sound(r, held)?),
+        .Words => .Some(chip_words(r, p.on, slowdown, held)?),
+        .SeveralLines { in_half_precision } => {
+            let known = compare_several_lines(r, p.on, in_half_precision, slowdown, held)?
+            if known is .Some(k) {
+                if !k.wrong.is_empty() {
+                    let why = if k.wrong.starts_with(witness.device.guard.UNFIT) {
+                        k.wrong.clone()
+                    } else {
+                        "calculates differently"
+                    }
+                    witness.os.Notices.say(
+                        "It says one sentence after the other, because with several at once it ${why}. That takes longer. The sound is the same",
+                    )
+                }
+            }
+            known
+        },
+    }
+}
+
+priv fn chip_numbers(held: witness.os.Held, threads: u64) -> witness.device.proof.Known
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let gpu = witness.device.open(.Metal, held, witness.device.proof.ROOM, "", threads)?
+    let found = try { witness.device.proof.arithmetic(gpu)? } catch {
+        witness.device.Error { op, code, msg, kind } => {
+            gpu.close()?
+            if unfit_kernel(msg, kind is .UnfitKernel) is .Some(k) { return k }
+            fail witness.device.Error { op, code, msg, kind }
+        },
+    }
+    gpu.close()?
+    found
+}
+
+priv fn makes_other_sound(r: Request, on: witness.device.Kind, held: witness.os.Held) -> bool
+    needs { witness.device.Drivers, witness.os.Io, std.os.Libc }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let flow = witness.pack.open(r.models.flow())?
+    defer flow.close()
+    witness.device.expect.flow(flow, witness.speech.flow.fast())?
+    let device = witness.device.open(on, held, witness.device.proof.ROOM, "", r.threads)?
+    let differs = try { witness.device.proof.fast_differs(device, flow)? } catch {
+        witness.device.Error { op, code, msg, kind } => {
+            device.close()?
+            fail witness.device.Error { op, code, msg, kind }
+        },
+        witness.pack.PackError { path, msg } => {
+            device.close()?
+            fail witness.pack.PackError { path, msg }
+        },
+    }
+    device.close()?
+    differs
+}
+
+priv fn chip_fast_sound(r: Request, held: witness.os.Held) -> witness.device.proof.Known
+    needs { witness.device.Drivers, witness.os.Io, std.sys.Fs, std.os.Libc }
+    fails { Stop, witness.device.Error }
+{
+    try {
+        if !makes_other_sound(r, .Metal, held)? { return right() }
+        if !makes_other_sound(r, .Cpu, held)? { return wrong(FAST_SOUND) }
+    } catch {
+        witness.pack.PackError { path, msg } => fail missing_pack(r, path, msg),
+        witness.device.Error { op, code, msg, kind } => {
+            if unfit_kernel(msg, kind is .UnfitKernel) is .Some(k) { return k }
+            fail witness.device.Error { op, code, msg, kind }
+        },
+    }
+    fail Stop {
+        msg: "With ${r.models.flow()} the processor, too, makes another sound than it should. If the file is damaged, this makes it again: witness get flow",
+    }
+}
+
+priv fn chip_words(
+    r: Request,
+    on: witness.device.choice.Seen,
+    slowdown: u64,
+    held: witness.os.Held,
+) -> witness.device.proof.Known
+    needs { SpeakingOnDevice }
+    fails { Stop, witness.device.Error }
+{
+    let .Some(sample) = witness.device.proof.sample(r.model) else { return right() }
+    let is_same = try { says_like_original(sample, r, on, slowdown, held)? } catch {
+        Stop { msg, code, reason, option } => {
+            if unfit_kernel(msg, reason is .UnfitKernel) is .Some(k) { return k }
+            fail Stop { msg, code, reason, option }
+        },
+        _ => ?,
+    }
+    if is_same { return right() }
+    let processor = witness.device.choice.Seen { kind: .Cpu }
+    let processor_is_right = try {
+        says_like_original(sample, r, processor, slowdown, held)?
+    } catch {
+        Stop { msg, code, reason, option } if code.to_i32() > SIGNAL_BASE => fail Stop {
+            msg,
+            code,
+            reason,
+            option,
+        },
+        Stop { msg, code, .. } => fail Stop {
+            msg: "This graphics chip (${witness.device.proof.chip()}) says a sentence differently than the original, and ${PROCESSOR_DECIDES}. ${msg}",
+            code: code,
+            reason: .Undecided,
+        },
+        _ => ?,
+    }
+    if processor_is_right { return wrong(OTHER_SENTENCE) }
+    fail Stop {
+        msg: "With the files in ${r.models.folder} the processor, too, says a sentence differently than the original. This checks which one is damaged and makes it again: witness get ${witness.get.list.short(sample.model)}",
+    }
+}

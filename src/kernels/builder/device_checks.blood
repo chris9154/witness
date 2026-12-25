@@ -1,0 +1,53 @@
+namespace witness.kernels
+
+const DEVICE_CHECKS: [str; 3] = ["neighbours", "neighbours_apart", "numbers"]
+
+fn device_check_kernel(name: str, can: Can) -> Option<Program> {
+    match name {
+        "neighbours" => .Some(check_neighbours(can, "neighbours")),
+        "neighbours_apart" => {
+            let c = can
+            c.subgroups_of_32 = false
+            .Some(check_neighbours(c, "neighbours_apart"))
+        },
+        "numbers" => .Some(check_numbers(can)),
+        _ => .None,
+    }
+}
+
+const NEIGHBOUR_THREADS: u32 = 256
+const NEIGHBOUR_ROWS: u32 = 6
+
+priv fn check_neighbours(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, NEIGHBOUR_THREADS)
+    let y = k.arg(F32)
+    let x = k.table(F32)
+    let i = k.add(k.times(k.group_x(), NEIGHBOUR_THREADS.cast_signed()), k.me())
+    let v = k.at(x, i)
+    let all = [k.sum32(v), k.max32(v), k.first32(v), k.other32(v, 4), k.of8(v, 3), k.of16(v, 5)]
+    for r in 0..all.len() {
+        k.put(y, k.plus(k.times(i, NEIGHBOUR_ROWS.cast_signed()), r.to_i32()), all[r])
+    }
+    k.done()
+}
+
+priv fn check_numbers(can: Can) -> Program {
+    let k = Kernel.new(can, "numbers", 1)
+    let y = k.arg(F32)
+    let x = k.table(F32)
+    let of = [k.at(x, k.i(i)) for i in 0i32..8]
+    let half = k.to(F32, k.at(k.seen_as(x, F16), k.i(16)))
+    let all = [
+        k.div(of[0], of[1]),
+        k.sqrt(of[2]),
+        k.exp(of[0]),
+        k.sin(of[0]),
+        k.log(of[1]),
+        k.fma(of[3], of[3], of[4]),
+        k.mul(of[5], of[6]),
+        half,
+        k.add(of[0], of[7]),
+    ]
+    for r in 0..all.len() { k.put(y, k.i(r.to_i32()), all[r]) }
+    k.done()
+}

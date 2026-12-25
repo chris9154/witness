@@ -1,0 +1,51 @@
+namespace witness.kernels
+
+fn flow_linear_gelu(can: Can) -> Program {
+    let k = Kernel.new(can, "linear_gelu", FLOW_THREADS)
+    let (y, x, w, b) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let inputs = k.arg_i32()
+    let (column, tile, n) =
+        (k.times(flow_team_block(mut k), 16), k.group_y(), k.times(k.groups_x(), 32))
+    let acc = flow_linear(mut k, k.skip(x, k.times(k.mul(tile, inputs), 32)), w, inputs, column)
+    let sum = flow_plus(mut k, acc, flow_weight_row(mut k, k.skip(b, column)))
+    flow_put(mut k, flow_columns(mut k, y, tile, n, column), [k.gelu(v) for v in sum])
+    k.done()
+}
+
+priv const FLOW_MISH: i32 = 1
+priv const FLOW_SILU: i32 = 2
+
+fn flow_linear_act(can: Can) -> Program {
+    let k = Kernel.new(can, "linear_act", 32)
+    let (y, x, w, b) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (inputs, act, rows) = (k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let (column, tile, n) = (k.times(k.group_x(), 16), k.group_y(), k.times(k.groups_x(), 16))
+    let acc = [
+        k.var(v)
+        for v in flow_linear(mut k, k.skip(x, k.times(k.mul(tile, inputs), 32)), w, inputs, column)
+    ]
+    let there = k.is_there(b)
+    let bias = k.at_or(b, column, w, k.constant(F32.by(16), 0.0))
+    for c in 0..16 {
+        let v = k.get(acc[c])
+        k.set(acc[c], k.pick(there, k.add(v, k.part(bias, c.to_u32())), v))
+    }
+    k.when(k.eq(act, k.i(FLOW_MISH))) { k =>
+        for a in acc { k.set(a, k.mish(k.get(a))) }
+    }
+    k.when(k.eq(act, k.i(FLOW_SILU))) { k =>
+        for a in acc { k.set(a, k.silu(k.get(a))) }
+    }
+    let out = [k.get(a) for a in acc]
+    let row = k.add(k.times(tile, 32), k.lane())
+    k.when_else(k.eq(rows, k.i(0)), { k =>
+        flow_put(mut k, flow_columns(mut k, y, tile, n, column), out)
+    }) { k =>
+        k.when(k.lt(row, rows)) { k =>
+            let to = k.skip(y, column)
+            let at = k.mul(row, n)
+            for c in 0..16 { k.put(k.skip_bytes(to, c * 4), at, out[c]) }
+        }
+    }
+    k.done()
+}

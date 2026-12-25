@@ -1,0 +1,151 @@
+namespace witness.sound.opus.bands
+
+const MOST_BITS_OF_A_BAND: i64 = 16383
+const STRONGEST_SPREAD: u64 = 3
+
+@derive(Copy)
+pub struct Frame {
+    pub start: u64,
+    pub end: u64,
+    pub channels: u64,
+    pub log_blocks: u64,
+    pub is_transient: bool,
+}
+
+@derive(Copy)
+struct Folding { from: Option<u64>, filled: [u32; 2] }
+
+pub fn BandBits.budget(b: BandBits, band: u64, balance: i64, bits_left: i64) -> i64 {
+    if band >= b.coded_bands { return 0 }
+    let bands_left = std.num.min(3, (b.coded_bands - band).to_i64())
+    let wanted = std.num.min(bits_left + 1, b.shape[band] + balance / bands_left)
+    std.num.max(0, std.num.min(MOST_BITS_OF_A_BAND, wanted))
+}
+
+@overflow(wrap)
+pub fn Shapes.read_bands(
+    mut s: Shapes,
+    mut r: witness.sound.opus.range.Range,
+    f: Frame,
+    bits: BandBits,
+    spread: u64,
+    resolution_changes: [i64; 21],
+    total: i64,
+) -> [u32; 42] {
+    let masks: [u32; 42] = [0; 42]
+    let blocks = if f.is_transient { 1u64 << f.log_blocks } else { 1 }
+    let first = band_start(f.start, f.log_blocks)
+    let is_dual = bits.is_dual_stereo
+    let balance = bits.balance
+    s.spread = spread
+    s.intensity_from = bits.intensity_from
+    let source_band = 0u64
+    let may_replace_source = true
+    for band in f.start..f.end {
+        s.band = band
+        s.is_last_band = band + 1 == f.end
+        s.resolution_change = resolution_changes[band]
+        let at = band_start(band, f.log_blocks)
+        let lines = band_start(band + 1, f.log_blocks) - at
+        let used = r.used_eighths()
+        if band != f.start { balance -= used }
+        s.bits_left = total - used - 1
+        let budget = bits.budget(band, balance, s.bits_left)
+        let is_second = band == f.start + 1
+        if (at >= first + lines || is_second) && (may_replace_source || source_band == 0) {
+            source_band = band
+        }
+        if is_second { s.extend_first_band(at - first, lines, is_dual) }
+        let folding = s.folding(f, source_band, first, lines, blocks, masks)
+        if is_dual && band == s.intensity_from {
+            is_dual = false
+            s.average_folding_sources(at - first)
+        }
+        let p = Piece {
+            at: at,
+            lines: lines,
+            budget: budget,
+            blocks: blocks,
+            log_blocks: f.log_blocks.to_i64(),
+            gain: 1.0,
+            filled: folding.filled[0] | folding.filled[1],
+            folded_from: folding.from,
+            kept_at: if s.is_last_band { .None } else { .Some(FOLDING_AT + at - first) },
+        }
+        let filled = s.read_channels(mut r, p, f.channels, is_dual, folding.filled)
+        masks[2 * band] = filled[0]
+        masks[2 * band + 1] = filled[1]
+        balance += bits.shape[band] + used
+        may_replace_source = budget > lines.to_i64() * 8
+    }
+    masks
+}
+
+fn Shapes.read_channels(
+    mut s: Shapes,
+    mut r: witness.sound.opus.range.Range,
+    p: Piece,
+    channels: u64,
+    is_dual: bool,
+    filled: [u32; 2],
+) -> [u32; 2] {
+    if is_dual { return s.read_two_bands(mut r, p, filled) }
+    if channels == 2 { [s.read_stereo_band(mut r, p); 2] } else { [s.read_band(mut r, p); 2] }
+}
+
+fn Shapes.read_two_bands(
+    mut s: Shapes,
+    mut r: witness.sound.opus.range.Range,
+    p: Piece,
+    filled: [u32; 2],
+) -> [u32; 2] {
+    let left = p
+    left.budget = p.budget / 2
+    left.filled = filled[0]
+    let right = left
+    right.at = p.at + LINES
+    right.filled = filled[1]
+    if p.folded_from is .Some(from) { right.folded_from = .Some(from + FOLDING_LINES) }
+    if p.kept_at is .Some(kept) { right.kept_at = .Some(kept + FOLDING_LINES) }
+    [s.read_band(mut r, left), s.read_band(mut r, right)]
+}
+
+fn Shapes.extend_first_band(mut s: Shapes, first_lines: u64, lines: u64, is_dual: bool) {
+    if lines <= first_lines { return }
+    for channel in 0..(if is_dual { 2u64 } else { 1 }) {
+        let from = FOLDING_AT + FOLDING_LINES * channel
+        for k in 0..lines - first_lines {
+            s.x[from + first_lines + k] = s.x[from + 2 * first_lines - lines + k]
+        }
+    }
+}
+
+fn Shapes.folding(
+    s: Shapes,
+    f: Frame,
+    source_band: u64,
+    first: u64,
+    lines: u64,
+    blocks: u64,
+    masks: [u32; 42],
+) -> Folding {
+    let repeats = s.spread != STRONGEST_SPREAD || blocks > 1 || s.resolution_change < 0
+    if source_band == 0 || !repeats {
+        return Folding { from: .None, filled: [(1u32 << blocks.to_u32()) - 1; 2] }
+    }
+    let from = (band_start(source_band, f.log_blocks) - first).saturating_sub(lines)
+    let lowest = source_band - 1
+    while band_start(lowest, f.log_blocks) > from + first { lowest -= 1 }
+    let end = source_band
+    while end < s.band && band_start(end, f.log_blocks) < from + first + lines { end += 1 }
+    let filled = [0u32, 0]
+    for band in lowest..std.num.max(end, lowest + 1) {
+        filled[0] = filled[0] | masks[2 * band]
+        filled[1] = filled[1] | masks[2 * band + 1]
+    }
+    Folding { from: .Some(FOLDING_AT + from), filled: filled }
+}
+
+fn Shapes.average_folding_sources(mut s: Shapes, lines: u64) {
+    for k in FOLDING_AT..FOLDING_AT + lines { s.x[k] = 0.5 * (s.x[k] + s.x[FOLDING_LINES + k]) }
+}

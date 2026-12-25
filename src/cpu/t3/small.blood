@@ -1,0 +1,371 @@
+namespace witness.cpu.t3
+
+priv const ARG_KEPT_COUNT: u64 = 38
+priv const ARG_CLOSE_LIMIT: u64 = 39
+priv const ARG_PAST: u64 = 40
+priv const CLOSE_COUNT_AT: u64 = 384
+priv const CLOSE_STEPS_AT: u64 = 388
+priv const MOST_CLOSE_STEPS: u64 = 31
+
+priv const SMALL_PLAIN: u64 = 8192
+priv const SMALL_PLAIN_HEAD: u64 = 12288
+priv const HEAD_STRIP: u64 = 67840
+priv const ARG_MAP: u64 = 42
+pub const MATRICES: u64 = 7
+
+fn on_map(map: u64, layer: u64, i: u64) -> u64 needs { witness.cpu.raw.Raw } {
+    witness.cpu.raw.read_u32(map + (layer * 8 + i) * 4).to_u64()
+}
+
+fn bits_of(all: u64, matrix: u64) -> u64 { (all >> (4 * matrix)) & 15 }
+
+fn strip_bytes(k: u64, bits: u64) -> u64 { 256 + k / 32 * (64 + bits * 256) }
+
+pub fn has_product(bits: u64) -> bool { bits == 4 || bits == 5 || bits == 8 }
+
+pub fn map_of(bits: [u64]) -> Vec<u32> {
+    let map: Vec<u32> = []
+    let at = 0u64
+    for l in 0..bits.len() / MATRICES {
+        let b = bits[l * MATRICES..l * MATRICES + MATRICES]
+        let all = 0u64
+        for m in 0..MATRICES { all = all | b[m] << (4 * m) }
+        let line = [at, at + SMALL_PLAIN, 0, 0, 0, all, 0, 0]
+        line[2] = line[1]
+            + 16 * (strip_bytes(DIM, b[0]) + strip_bytes(DIM, b[1]) + strip_bytes(DIM, b[2]))
+        line[3] = line[2] + 16 * strip_bytes(DIM, b[3])
+        line[4] = line[3] + 64 * (strip_bytes(DIM, b[4]) + strip_bytes(DIM, b[5]))
+        at = line[4] + 16 * strip_bytes(4096, b[6])
+        for v in line { map.push(v.to_u32()) }
+    }
+    map.push(at.to_u32())
+    for _ in 0..7 { map.push(0) }
+    map
+}
+
+@derive(Copy)
+struct Strips { at: u64, n: u64, k: u64, bits: [u64; 4] }
+
+fn Strips.bytes(s: Strips) -> u64 {
+    let all = 0u64
+    for i in 0..s.n { all = all + strip_bytes(s.k, s.bits[i]) }
+    all
+}
+
+fn strips_of(w: u64, map: u64, layer: u64, u: u64) -> Strips needs { witness.cpu.raw.Raw } {
+    let all = on_map(map, layer, 5)
+    let (i, s) = if u < SMALL_OUT_PHASE {
+        (u, Strips {
+            at: w + on_map(map, layer, 1),
+            n: 3,
+            k: DIM,
+            bits: [bits_of(all, 0), bits_of(all, 1), bits_of(all, 2), 0],
+        })
+    } else if u < SMALL_EXPAND_PHASE {
+        (u - SMALL_OUT_PHASE, Strips {
+            at: w + on_map(map, layer, 2),
+            n: 1,
+            k: DIM,
+            bits: [bits_of(all, 3), 0, 0, 0],
+        })
+    } else if u < SMALL_DOWN_PHASE {
+        (u - SMALL_EXPAND_PHASE, Strips {
+            at: w + on_map(map, layer, 3),
+            n: 4,
+            k: DIM,
+            bits: [bits_of(all, 4), bits_of(all, 5), bits_of(all, 4), bits_of(all, 5)],
+        })
+    } else {
+        (u - SMALL_DOWN_PHASE, Strips {
+            at: w + on_map(map, layer, 4),
+            n: 1,
+            k: 4096,
+            bits: [bits_of(all, 6), 0, 0, 0],
+        })
+    }
+    Strips { at: s.at + i * s.bytes(), n: s.n, k: s.k, bits: s.bits }
+}
+
+fn head_strips(head: u64, u: u64) -> Strips {
+    Strips { at: head + SMALL_PLAIN_HEAD + u * 4 * HEAD_STRIP, n: 4, k: DIM, bits: [8; 4] }
+}
+
+priv const UNITS_OF_A_SMALL_LAYER: u64 = 80
+
+priv const SMALL_OUT_PHASE: u64 = 16
+priv const SMALL_EXPAND_PHASE: u64 = 32
+priv const SMALL_DOWN_PHASE: u64 = 64
+
+fn small_phase_of(u: u64) -> u64 {
+    if u < SMALL_OUT_PHASE {
+        0
+    } else if u < SMALL_EXPAND_PHASE {
+        SMALL_OUT_PHASE
+    } else if u < SMALL_DOWN_PHASE {
+        SMALL_EXPAND_PHASE
+    } else {
+        SMALL_DOWN_PHASE
+    }
+}
+
+fn small_units(j: witness.cpu.kernels.Job) -> u64 {
+    if j.x == 0 { 1 } else { j.x * UNITS_OF_A_SMALL_LAYER + HEAD_UNITS }
+}
+
+fn small_after(j: witness.cpu.kernels.Job, unit: u64) -> u64 {
+    let layers = j.x * UNITS_OF_A_SMALL_LAYER
+    if j.x == 0 { return 0 }
+    if unit >= layers {
+        return if unit == layers + SAMPLER_UNIT { unit } else { layers }
+    }
+    let u = unit % UNITS_OF_A_SMALL_LAYER
+    unit - u + small_phase_of(u)
+}
+
+fn small_run(j: witness.cpu.kernels.Job, a: witness.cpu.raw.Words, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    if has_stopped(a) { return }
+    if j.x == 0 { return small_sample(a, room, plain(size_of(j))) }
+    let layer = unit / UNITS_OF_A_SMALL_LAYER
+    let (w, map) = (a.ptr(ARG_WEIGHTS), j.args + ARG_MAP * 4)
+    if layer >= j.x {
+        let u = unit - j.x * UNITS_OF_A_SMALL_LAYER
+        return if u < SAMPLER_UNIT {
+            small_head(a, w + on_map(map, j.x, 0), u, room)
+        } else {
+            small_sample(a, room, plain(size_of(j)))
+        }
+    }
+    let u = unit % UNITS_OF_A_SMALL_LAYER
+    let s = strips_of(w, map, layer, u)
+    let norm = w + on_map(map, layer, 0)
+    if u < SMALL_OUT_PHASE {
+        small_attend(a, norm, s, layer, u, room)
+    } else if u < SMALL_EXPAND_PHASE {
+        small_add(a, s, norm + 4096, u - SMALL_OUT_PHASE, room, a.ptr(ARG_HEARD))
+    } else if u < SMALL_DOWN_PHASE {
+        small_expand(a, norm + 4096, s, u - SMALL_EXPAND_PHASE, room)
+    } else {
+        small_add(
+            a, s, w + on_map(map, layer + 1, 0), u - SMALL_DOWN_PHASE, room, a.ptr(ARG_WIDENED)
+        )
+    }
+}
+
+priv const NORMED_AT: u64 = 17408
+priv const SQUARES_AT: u64 = 21760
+
+priv const PLACE_FOURS: u64 = 32768
+priv const PLACE_OUT: u64 = 65536
+
+@derive(Copy)
+struct Normed { x: u64, one: u32, two: u32 }
+
+priv const BITS_OF_ONE: u32 = 1065353216
+
+fn small_norm(a: witness.cpu.raw.Words, w: u64, first: bool, room: u64) -> Normed
+    needs { witness.cpu.kernels.Kernels }
+{
+    if first {
+        write(room, 2048)
+            .read(a.ptr(ARG_INPUT), 2048)
+            .read(w, DIM)
+            .run(witness.cpu.raw.Raw.entry(small_norm_body, b"\0", NOTHING), [])
+        small_fours(room, DIM, room + PLACE_FOURS)
+        return Normed { x: room + PLACE_FOURS, one: BITS_OF_ONE, two: BITS_OF_ONE }
+    }
+    write(room, 2)
+        .read(a.ptr(ARG_WIDENED) + SQUARES_AT, 512)
+        .run(witness.cpu.raw.Raw.entry(factors_body, b"\0", NOTHING), [])
+    Normed {
+        x: a.ptr(ARG_WIDENED) + NORMED_AT,
+        one: witness.cpu.raw.read_u32(room),
+        two: witness.cpu.raw.read_u32(room + 4),
+    }
+}
+
+fn plain_inputs(x: u64) -> Normed { Normed { x: x, one: BITS_OF_ONE, two: BITS_OF_ONE } }
+
+fn Normed.alone(x: Normed) -> Normed { Normed { x: x.x, one: x.one, two: 0 } }
+
+fn small_fours(x: u64, k: u64, to: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    write(to, k / 32 * WORDS_OF_A_GROUP)
+        .read(x, 2 * k)
+        .run(witness.cpu.raw.Raw.entry(fours_body, b"\0", NOTHING), [])
+}
+
+fn small_strips(s: Strips, x: Normed, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    row(room, 0, x)
+    let at = s.at
+    for i in 0..s.n {
+        rows(room + PLACE_OUT + i * 512, 512, at, s.k, s.bits[i], room, 1)
+        at = at + strip_bytes(s.k, s.bits[i])
+    }
+}
+
+fn small_attend(a: witness.cpu.raw.Words, norm: u64, s: Strips, layer: u64, h: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    small_strips(s, small_norm(a, norm, layer == 0, room), room)
+    let cap = a.int(ARG_CAP)
+    let pos = a.int(ARG_PROMPT) + a.int(ARG_STEP) - 1
+    let rope = span(a.ptr(ARG_ROPE) + pos * 256, 64)
+    let (q, k) = (room + PLACE_OUT + 1536, room + PLACE_OUT + 2048)
+    for r in 0..2 {
+        let made = room + PLACE_OUT + r * 256
+        write(q + r * 256, 64)
+            .read(made, 64)
+            .read_span(rope)
+            .run(witness.cpu.raw.Raw.entry(small_turn_body, b"\0", NOTHING), [])
+        write(k, 64)
+            .read(made + 512, 64)
+            .read_span(rope)
+            .run(witness.cpu.raw.Raw.entry(small_turn_body, b"\0", NOTHING), [])
+        keep(past_of(a.ptr(ARG_PAST), cap, layer, h, r), cap, pos, k, 1, made + 1024)
+    }
+    small_fours(q, 64, room + PLACE_FOURS)
+    for r in 0..2 { small_hear(past_of(a.ptr(ARG_PAST), cap, layer, h, r), cap, pos, r, room) }
+    small_fours(room, 64, a.ptr(ARG_HEARD) + h * 2 * WORDS_OF_A_GROUP * 4)
+}
+
+fn small_hear(past: u64, cap: u64, pos: u64, r: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let e = room + WIDE_AT
+    let blocks = pos / 8 + 1
+    write(e, blocks * 8)
+        .read(past, blocks * EIGHT_POSITIONS_BYTES)
+        .read(room + PLACE_FOURS, 2 * WORDS_OF_A_GROUP)
+        .run(witness.cpu.raw.Raw.entry_draft(near_body, b"\0", NOTHING), [r, pos + 1])
+    write(room + r * 256, 64)
+        .read(past + cap / 8 * EIGHT_POSITIONS_BYTES, blocks * EIGHT_POSITIONS_BYTES)
+        .read(e, pos + 1)
+        .run(witness.cpu.raw.Raw.entry_draft(heard_body, b"\0", NOTHING), [])
+}
+
+fn small_turn_body(mut out: [f32], v: [f32], rope: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..32 {
+        let (x, y) = rotated(v[i], v[i + 32], rope[2 * i], rope[2 * i + 1])
+        out[i] = x
+        out[i + 32] = y
+    }
+}
+
+fn small_add(a: witness.cpu.raw.Words, s: Strips, norm: u64, unit: u64, room: u64, input: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    small_strips(s, plain_inputs(input), room)
+    small_added(
+        a.ptr(ARG_INPUT) + unit * 256, 4096, room + PLACE_OUT, norm, unit, a.ptr(ARG_WIDENED)
+    )
+}
+
+fn small_added(x: u64, apart: u64, made: u64, norm: u64, unit: u64, hidden: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    for r in 0..2 {
+        write(x + r * apart, 64)
+            .read(made + r * 256, 64)
+            .run(witness.cpu.raw.Raw.entry(add_body, b"\0", NOTHING), [])
+    }
+    small_weighed(x, apart, norm, unit, hidden + NORMED_AT, hidden + SQUARES_AT)
+}
+
+fn small_weighed(x: u64, apart: u64, norm: u64, unit: u64, to: u64, squares: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    write(to + unit * 2 * WORDS_OF_A_GROUP * 4, 2 * WORDS_OF_A_GROUP)
+        .read(x, 64)
+        .read(x + apart, 64)
+        .read(norm + unit * 256, 64)
+        .run(witness.cpu.raw.Raw.entry(weighed_body, b"\0", NOTHING), [])
+    write(squares + unit * 128, 2)
+        .read(x, 64)
+        .read(x + apart, 64)
+        .run(witness.cpu.raw.Raw.entry(squares_body, b"\0", NOTHING), [])
+}
+
+fn weighed_body(mut out: [f32], x: [f32], y: [f32], w: [f32], d: [f32], p: [u64]) -> () {
+    for g in 0..2 {
+        let v = four_of(w, g * 32)
+        let (one, two) = (four_of(x, g * 32), four_of(y, g * 32))
+        group(
+            mut out[g * WORDS_OF_A_GROUP..(g + 1) * WORDS_OF_A_GROUP],
+            [one[0] * v[0], one[1] * v[1], one[2] * v[2], one[3] * v[3]],
+            [two[0] * v[0], two[1] * v[1], two[2] * v[2], two[3] * v[3]],
+        )
+    }
+}
+
+fn squares_body(mut out: [f32], x: [f32], y: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (s, t) = (c(0.0), c(0.0))
+    for i in 0..8 {
+        let (v, z) = (at(x, i * 8), at(y, i * 8))
+        s = fma(v, v, s)
+        t = fma(z, z, t)
+    }
+    out[0] = s.reduce_add()
+    out[1] = t.reduce_add()
+}
+
+fn factors_body(mut out: [f32], squares: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for r in 0..2 {
+        let sum = 0.0f32
+        for u in 0..16 { sum = sum + squares[u * 32 + r] }
+        out[r] = 1.0 / std.f32.sqrt(sum * 0.0009765625 + 0.00001)
+    }
+}
+
+fn small_expand(a: witness.cpu.raw.Words, norm: u64, s: Strips, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    small_strips(s, small_norm(a, norm, false, room), room)
+    small_gated(room + PLACE_OUT, a.ptr(ARG_WIDENED) + unit * 4 * WORDS_OF_A_GROUP * 4, room)
+}
+
+fn small_gated(strips: u64, to: u64, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    for s in 0..2 {
+        for r in 0..2 {
+            let made = strips + s * 1024 + r * 256
+            write(room + (r * 128 + s * 64) * 4, 64)
+                .read(made, 64)
+                .read(made + 512, 64)
+                .run(witness.cpu.raw.Raw.entry(small_gate_body, b"\0", NOTHING), [])
+        }
+    }
+    small_fours(room, 128, to)
+}
+
+fn small_gate_body(mut out: [f32], gate: [f32], up: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for l in 0..8 {
+        let g = at(gate, l * 8)
+        (g / (c(1.0) + witness.cpu.math.exp_native(c(0.0) - g)) * at(up, l * 8)).store_slice(
+            mut out, l * 8
+        )
+    }
+}
+
+fn small_head(a: witness.cpu.raw.Words, w: u64, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    if unit == 32 { return small_tail(a, a.ptr(ARG_INPUT), w, room) }
+    small_strips(head_strips(w, unit), small_norm(a, w, false, room), room)
+    for s in 0..4 { process_logits(a, unit * 256 + s * 64, 64, room + PLACE_OUT + s * 512) }
+}
+
+fn small_tail(a: witness.cpu.raw.Words, x: u64, w: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    norm_two(room, x, w, room + PLACE_OUT, 4)
+    write(room + PLACE_OUT, 4)
+        .read(w + 4096, 2048)
+        .read(room, 2048)
+        .run(witness.cpu.raw.Raw.entry(tail_chains, b"\0", NOTHING), [])
+    process_logits(a, 8192, 2, room + PLACE_OUT)
+}
+
+@inline(always)
+fn both_rows(a: [i32; 4], b: [i32; 4]) -> simd<i32, 8> {
+    std.simd.i32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}

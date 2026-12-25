@@ -1,0 +1,196 @@
+namespace vulkan_standin
+
+test "a launch's results arrive once the program has seen the counter" {
+    provide { std.Unsafe } {
+        provide { Sys, Own, std.sys.Host, std.mem.Arena } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            for (k, v) in [("STANDIN_TOKENS", "1"), ("STANDIN_LAUNCH_US", "20000"), (
+                "STANDIN_TAPE",
+                "${dir.path()}/launches.tape",
+            )] {
+                told(k, v)?
+            }
+            let log = start(dir, "counted")?
+            let d = desk()
+            let k = module("draft_sample")
+            w64(place(d.args) + 80, place(d.card))
+            w64(place(d.args) + 88, place(d.card) + 4096)
+            w64(place(d.args) + 104, 1)
+            assert open_list(d.list) == 0
+            launch(d, k, 160)
+            copy(d, d.card, d.both, 8192)
+            let began = std.perf.now_ns()
+            assert hand_over(d, 1) == 0
+            assert r32(place(d.both) + 4096 + STATE_SPOKEN) == 0
+            if wait(d, 1, 1) == TIMEOUT {
+                assert r32(place(d.both) + 4096 + STATE_SPOKEN) == 0 && wait(d, 1, 2000) == 0
+            }
+            assert std.perf.now_ns() - began >= 20000000
+                && counted(d.counter, made(8)) == 0
+                && r64(d.counter) == 1
+            assert r32(place(d.both) + 4096 + STATE_SPOKEN) == 1
+                && r32(place(d.both) + 4096 + STATE_STOPPED) == 1
+                && r32(place(d.both)) == STOP_TOKEN
+            assert lines(log, "launch")? == [2]
+                && lines(log, "from-card")? == [8192]
+                && lines(log, "wrong")?.is_empty()
+            let tape = std.sys.Fs.read_text("${dir.path()}/launches.tape")?
+            assert tape.contains("function ${k} draft_sample vulkan\n")
+                && tape.contains("launch ${k} 2 1 1 256 1 1 ")
+                && tape.contains("ended ")
+                && tape.contains("commit 1\n")
+        }
+    }
+}
+
+test "a mistake that a card would punish is in the log" {
+    provide { std.Unsafe } {
+        provide { Sys, Own, std.sys.Host, std.mem.Arena } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            told("STANDIN_LAUNCH_US", "1000")?
+            let log = start(dir, "wrong")?
+            let d = desk()
+            let k = module("norm256")
+            let want: Vec<u64> = []
+            for fault in [
+                FREED_IN_USE, CHANGED_IN_USE, OUT_OF_BOUNDS, MALFORMED, GROUP_COUNT,
+                MISSING_BARRIER,
+            ] {
+                let turn = want.len() + 1
+                assert open_list(d.list) == 0
+                if fault != OUT_OF_BOUNDS { launch(d, k, 64) }
+                match fault {
+                    OUT_OF_BOUNDS => launch(d, k, 5000),
+                    MALFORMED => launch(d, 0, 64),
+                    GROUP_COUNT => {
+                        barrier(d.list, 1)
+                        dispatch(d.list, 65536, 1, 1)
+                    },
+                    MISSING_BARRIER => dispatch(d.list, 2, 1, 1),
+                    _ => (),
+                }
+                assert hand_over(d, turn) == 0
+                if fault == FREED_IN_USE { let _ = pool_again(d.pool) }
+                if fault == CHANGED_IN_USE { w64(place(d.args), turn) }
+                assert wait(d, turn, 2000) == 0
+                want.push(fault)
+                assert lines(log, "wrong")? == want
+            }
+        }
+    }
+}
+
+test "a buffer is free once the last submission that reaches it has ended" {
+    provide { std.Unsafe } {
+        provide { Sys, Own, std.sys.Host, std.mem.Arena } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            told("STANDIN_LAUNCH_US", "20000")?
+            let log = start(dir, "reached")?
+            let d = desk()
+            let k = module("norm256")
+            let (copied, launched, unused) = (block(65536, 0), block(65536, 0), block(65536, 0))
+            assert open_list(d.list) == 0
+            copy(d, d.both, copied, 8192)
+            w64(place(d.args) + 8, place(launched) + 256)
+            launch(d, k, 64)
+            assert hand_over(d, 1) == 0
+            free(r64(unused + BUFFER_MEMORY))
+            assert lines(log, "wrong")?.is_empty()
+            free(r64(copied + BUFFER_MEMORY))
+            free(r64(launched + BUFFER_MEMORY))
+            assert lines(log, "wrong")? == [FREED_IN_USE, FREED_IN_USE]
+            assert wait(d, 1, 2000) == 0
+            free(r64(d.card + BUFFER_MEMORY))
+            assert lines(log, "wrong")?.len() == 2
+        }
+    }
+}
+
+test "memory that is freed twice is in the log, nothing is not" {
+    provide { std.Unsafe } {
+        provide { Sys, Own, std.sys.Host, std.mem.Arena } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let log = start(dir, "twice")?
+            let to = made(8)
+            assert allocate(info(32, [(16, 65536)]), to) == 0
+            free(0)
+            free(r64(to))
+            assert lines(log, "wrong")?.is_empty()
+            free(r64(to))
+            assert lines(log, "wrong")? == [FREED_TWICE]
+        }
+    }
+}
+
+test "a named call fails and a named submit hangs" {
+    provide { std.Unsafe } {
+        provide { Sys, Own, std.sys.Host, std.mem.Arena } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            for (k, v) in [("STANDIN_FAIL", "vkAllocateMemory:4:-2"), (
+                "STANDIN_HANG_AT_SUBMIT",
+                "2",
+            )] {
+                told(k, v)?
+            }
+            let log = start(dir, "refuses")?
+            let d = desk()
+            let out = made(16)
+            assert allocate(info(32, [(16, 4096)]), out) == OUT_OF_DEVICE_MEMORY && r64(out) == 0
+            assert allocate(info(32, [(16, 4096)]), out) == 0
+            for turn in 1..3 {
+                assert open_list(d.list) == 0
+                launch(d, module("norm256"), 64)
+                assert hand_over(d, turn) == 0
+                assert wait(d, turn, 30) == if turn == 1 { 0 } else { TIMEOUT }
+            }
+            assert counted(d.counter, out) == 0 && r64(out) == 1 && lines(log, "wrong")?.is_empty()
+        }
+    }
+}
+
+test "a lost card stays lost" {
+    provide { std.Unsafe } {
+        provide { Sys, Own, std.sys.Host, std.mem.Arena } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            for (k, v) in [("STANDIN_FAIL", "vkQueueSubmit:1:-4"), (
+                "STANDIN_FAIL_AFTER_LAUNCHES",
+                "0",
+            )] {
+                told(k, v)?
+            }
+            let _log = start(dir, "lost")?
+            let d = desk()
+            assert open_list(d.list) == 0
+            assert hand_over(d, 1) == DEVICE_LOST
+                && wait(d, 1, 5) == DEVICE_LOST
+                && counted(d.counter, made(8)) == DEVICE_LOST
+                && hand_over(d, 2) == DEVICE_LOST
+        }
+    }
+}
+
+test "a draft is wrong where the test wants it" {
+    provide { std.Unsafe } {
+        provide { Sys, Own, std.sys.Host, std.mem.Arena } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            for (k, v) in [("STANDIN_TOKENS", "9"), ("STANDIN_DRAFT_MISTAKES", "some")] {
+                told(k, v)?
+            }
+            let log = start(dir, "mistakes")?
+            let _ = desk()
+            let _ = module("draft_sample")
+            let (state, words) = (made(STATE_BYTES), made(64))
+            for at in 0..9 { said(state, words, 1, at, .Draft) }
+            assert [r32(words + 4 * at) for at in 0..9] == [1, 0, 0, 0, 0, 0, 0, 1, STOP_TOKEN]
+            assert r32(state + STATE_UNSURE) == 2 && r32(state + STATE_UNSURE + 8) == 7
+            assert r32(state + STATE_STOPPED) == 1 && lines(log, "wrong")?.is_empty()
+        }
+    }
+}

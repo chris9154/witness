@@ -1,0 +1,211 @@
+namespace program_tests.device_choice
+
+test "device: --device goes before WITNESS_DEVICE and the usual choice" {
+    provide { program_tests.stage.Host } {
+        let otherwise = if std.os.linux() { "cpu" } else { "metal" }
+        let tries: Vec<(str, str, str, str, str)> = [
+            ("ours", "", "", "", "vulkan"),
+            ("lacks", "", "", "bufferDeviceAddress", otherwise.clone()),
+            ("asked", "cpu", "", "", "cpu"),
+            ("variable", "", "cpu", "", "cpu"),
+            ("both", "vulkan", "cpu", "", "vulkan"),
+        ]
+        if !std.os.linux() { tries.push(("Metal", "metal", "", "", "metal")) }
+        for (name, option, variable, lacks, want) in tries {
+            let env: Vec<(str, str)> = [("WITNESS_DEVICE", variable.clone())]
+            if !lacks.is_empty() { env.push(("STANDIN_WITHOUT", lacks.clone())) }
+            let args: Vec<str> = ["--check"]
+            if !option.is_empty() {
+                args.push("--device")
+                args.push(option.clone())
+            }
+            let r = program_tests.program.run("device-${name}", args, env)?
+            if r.code != 0 || !r.err.contains("device      ${want}\n") {
+                std.sys.Stdio.eprintln("${name}, wanted ${want}, code ${r.code}:\n${r.err}")
+            }
+            assert r.code == 0 && r.started_no_device()
+            assert r.err.contains("device      ${want}\n")
+        }
+    }
+}
+
+test "--check: tells the threads of the processor" {
+    provide { program_tests.stage.Host } {
+        let tries: Vec<(str, str, str, str)> = [("cpu", "WITNESS_THREADS", "3", "3"), (
+            "vulkan",
+            "WITNESS_THREADS",
+            "3",
+            "",
+        )]
+        if std.os.macos() { tries.push(("metal", "WITNESS_THREADS", "3", "none beside the GPU. ")) }
+        for (device, name, value, want) in tries {
+            let r = program_tests.program.run(
+                "threads-${device}",
+                ["--check", "--device", device.clone()],
+                [(name.clone(), value.clone())],
+            )?
+            let said = std.text.join(
+                [l[8..l.len()].trim() for l in r.err.lines() if l.starts_with("threads ")], "; "
+            )
+            let is_right = if device == "metal" { said.starts_with(want) } else { said == want }
+            if r.code != 0 || !is_right {
+                std.sys.Stdio.eprintln(
+                    "${device}, ${name}=${value}, wanted ${want}, code ${r.code}:\n${r.err}"
+                )
+            }
+            assert r.code == 0 && is_right
+        }
+    }
+}
+
+test "device: unknown names are refused" {
+    provide { program_tests.stage.Host } {
+        for name in ["gpu", "amd"] {
+            let r = program_tests.program.run(
+                "device-odd-${name}", ["--check", "--device", name.clone()], []
+            )?
+            assert r.code == 2
+                && r.started_no_device()
+                && r.err.starts_with("witness: --device is vulkan, metal or cpu, not ${name}\n")
+        }
+        let r = program_tests.program.run("device-odd-variable", ["--check"], [(
+            "WITNESS_DEVICE",
+            "gpu",
+        )])?
+        assert r.code == 1
+            && r.started_no_device()
+            && r.err == "WITNESS_DEVICE is vulkan, metal or cpu, not gpu\n"
+    }
+}
+
+priv fn at_work(name: str, args: Vec<str>, threads: str) -> program_tests.program.Run
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    let all: Vec<str> = [
+        "Hello.",
+        "--device",
+        "cpu",
+        "--seed",
+        "1",
+        "-o",
+        program_tests.stage.out(name),
+    ]
+    for a in args { all.push(a.clone()) }
+    let r = program_tests.program.start(name, program_tests.program.Options {
+        args: all,
+        env: [("WITNESS_THREADS", threads.clone()), ("BLOOD_THREADS", "8")],
+    })?
+    assert r.wait_for_message("Speaking 1/1")
+    r
+}
+
+priv fn worked(pid: i32) -> Vec<str>
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed }
+{
+    if std.os.linux() {
+        let stats = [
+            program_tests.proc.text("/proc/${pid}/task/${t}/stat").split(" ")
+            for t in program_tests.stage.names_in("/proc/${pid}/task")
+        ]
+        return [std.text.join(s.slice(13, 15), " ") for s in stats if s.len() > 14]
+    }
+    let lines = program_tests.proc.run(
+        ["/bin/ps", "-M", "-p", "${pid}"], [], "", program_tests.stage.dir(), 10000
+    )?
+        .out
+        .trim()
+        .lines()
+    lines.slice(1, lines.len())
+}
+
+priv fn at_it(before: Vec<str>, after: Vec<str>) -> u64 {
+    let n: u64 = 0
+    if before.len() == after.len() {
+        for i in 0..after.len() {
+            if after[i] != before[i] { n = n + 1 }
+        }
+    }
+    n
+}
+
+test "processor: needs no lock, and --threads goes before its variable" {
+    provide { program_tests.stage.Host } {
+        let many = at_work("processor-6", ["--threads", "6"], "all")?
+        let r = at_work("processor", [], "2")?
+        let (more, fewer) = (0u64, 0u64)
+        for _ in 0..60 {
+            let (a, b) = (worked(many.child.pid)?, worked(r.child.pid)?)
+            program_tests.proc.sleep_ms(1000)
+            more = at_it(a, worked(many.child.pid)?)
+            fewer = at_it(b, worked(r.child.pid)?)
+            if more == 6 && fewer == 2 { break }
+        }
+        many.child.signal(program_tests.proc.TERM)
+        assert program_tests.program.Run.end(move many)?.code == 143
+        assert more == 6 && fewer == 2
+        let wrong = program_tests.program.run(
+            "processor-all",
+            ["Hello.", "--device", "cpu", "-o", program_tests.stage.out("processor-all")],
+            [("WITNESS_THREADS", "all")],
+        )?
+        assert wrong.code == 1
+            && wrong.last_line().starts_with("WITNESS_THREADS is a number from 1 to 256, not all")
+        assert !r.child.poll()
+        r.child.signal(program_tests.proc.INT)
+        let asked = program_tests.proc.now_ms()
+        let r = program_tests.program.Run.end(move r)?
+        assert r.code == 130
+            && r.err.contains("stopped by SIGINT")
+            && program_tests.proc.now_ms() - asked < 5000
+        assert r.started_no_device()
+            && !program_tests.stage.exists(
+                "${program_tests.stage.dir()}/run-processor/witness.lock"
+            )
+            && !program_tests.stage.exists(program_tests.stage.out("processor"))
+    }
+}
+
+test "Metal: refused without a Mac or with other kernels" {
+    provide { program_tests.stage.Host } {
+        if std.os.linux() {
+            let r = program_tests.program.speak("metal-none", "Hello.", [(
+                "WITNESS_DEVICE",
+                "metal",
+            )])?
+            assert r.code == 1
+                && r.started_no_device()
+                && r.last_line().starts_with(
+                    "Only a Mac has Metal. This machine can take --device "
+                )
+                && !program_tests.stage.exists(program_tests.stage.out("metal-none"))
+        }
+        if !std.os.linux() {
+            let r = program_tests.program.speak("vulkan-none", "Hello.", [
+                ("WITNESS_DEVICE", "vulkan"),
+                ("WITNESS_VULKAN_LIB", ""),
+            ])?
+            assert r.code == 1
+                && r.started_no_device()
+                && r.last_line().starts_with("A Mac has no Vulkan. This machine can take --device ")
+                && !program_tests.stage.exists(program_tests.stage.out("vulkan-none"))
+        }
+        let k = "${program_tests.stage.dir()}/metal-old"
+        program_tests.stage.write_kernels(k, "0000")?
+        let r = program_tests.program.speak("metal-old", "Hello.", [
+            ("WITNESS_DEVICE", "metal"),
+            ("WITNESS_KERNELS", k.clone()),
+        ])?
+        assert r.code == 1
+            && r.started_no_device()
+            && r.last_line().contains(
+                if std.os.linux() {
+                    "Only a Mac has Metal"
+                } else {
+                    "The kernels in ${k} are not the ones this program was built with. Run tools/build.sh"
+                },
+            )
+            && !program_tests.stage.exists(program_tests.stage.out("metal-old"))
+    }
+}

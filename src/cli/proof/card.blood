@@ -1,0 +1,209 @@
+namespace witness.cli
+
+priv const PUBLISHED_KERNELS: [str; 5] = ["draft", "t3f32", "t3", "turbo", "nano"]
+priv const UNKNOWN_PROGRAM: str =
+    "Cannot tell which program or driver this is, so it is checked each time"
+priv const STAMP_LETTERS: u64 = 12
+
+priv fn card_gives_original(
+    r: Request,
+    p: Plan,
+    progress: Progress,
+    lines: u64,
+    held: witness.os.Held,
+) -> bool
+    needs { SpeakingOnDevice }
+    fails { Stop, witness.device.Error }
+{
+    if !r.mode.is_exact() || r.names_other_sound() { return true }
+    let .Some(sample) = witness.device.proof.sample(r.model) else { return true }
+    let card = card_and_program(p.on)
+    let has_no_sentence = r.models.are_fine_tuned() || r.converts()
+    let known: Option<witness.device.proof.Known> = if r.converts() {
+        .None
+    } else {
+        noted(r.models, card, [speech_kernels(r, p.t3)])
+    }
+    if known is .None && has_no_sentence {
+        known = noted(r.models, card, [k.clone() for k in PUBLISHED_KERNELS])
+    }
+    if known is .None {
+        if has_no_sentence {
+            if !r.mode.promises_original() || r.converts() { return true }
+        }
+        let published = Request { models: Models { folder: r.models.published() }, ..r.clone() }
+        if has_no_sentence { require_published(published, sample)? }
+        known = compare_card(published, p, sample, card, progress.slowdown, held)?
+        if known is .None { return true }
+    }
+    if known is .Some(k) {
+        if !k.wrong.is_empty() {
+            let why = "The ${p.on.name} with Vulkan does not give the original's bytes"
+            if r.mode.promises_original() { fail Stop { msg: why, reason: .DeviceCannot } }
+            Report.tell(notice(
+                witness.base.MAY_DIFFER,
+                "${why}. ${witness.device.proof.MAY_DIFFER}; with --exact another device speaks",
+            ))
+            return true
+        }
+    }
+    if !r.mode.promises_original() || has_no_sentence { return true }
+    card_gives_original_in_batches(r, p, card, progress.slowdown, lines, held)?
+}
+
+priv fn require_published(r: Request, sample: witness.device.proof.Sample) -> ()
+    needs { witness.os.Io, std.sys.Fs, std.sys.Env }
+    fails { Stop }
+{
+    try { require_files(sentence_request(sample, r)?)? } catch {
+        witness.pack.PackError { .. } => fail Stop {
+            msg: "This graphics card has not shown yet that it gives the original's bytes. It shows that with the published model, which is not in ${r.models.folder}. This loads it: witness get ${witness.get.list.short(sample.model)}. Or the processor speaks: --device cpu",
+            reason: .DeviceCannot,
+        },
+        _ => ?,
+    }
+}
+
+priv fn compare_card(
+    r: Request,
+    p: Plan,
+    sample: witness.device.proof.Sample,
+    card: Option<str>,
+    slowdown: u64,
+    held: witness.os.Held,
+) -> Option<witness.device.proof.Known>
+    needs { SpeakingOnDevice }
+    fails { Stop, witness.device.Error }
+{
+    Report.tell(witness.base.Event {
+        event: "checking",
+        message: "Checking once whether this graphics card gives the original's bytes. That takes some seconds",
+    })
+    let known = if says_like_original(sample, r, p.on, slowdown, held)? {
+        right()
+    } else {
+        wrong(OTHER_SENTENCE)
+    }
+    let short = sentence_request(sample, r)?
+    let t3 = t3_packs(short, draft_of(short, p.kind(), false), p.kind())
+    if !known.wrong.is_empty() {
+        if changed_pack(short, t3) is .Some(path) {
+            let why = "${path} is not the file that `witness get` makes, so the sound is not the original's"
+            let way = "This makes it again: witness get ${witness.get.list.short(sample.model)}"
+            if r.mode.promises_original() {
+                fail Stop { msg: "${why}, and --exact is refused. ${way}" }
+            }
+            Report.tell(notice(
+                witness.base.MAY_DIFFER,
+                "${why}. ${witness.device.proof.MAY_DIFFER}. ${way}",
+            ))
+            return .None
+        }
+    }
+    note_down(card_note(r.models, card, with_sound(speech_kernels(short, t3))), known)
+    .Some(known)
+}
+
+priv fn card_gives_original_in_batches(
+    r: Request,
+    p: Plan,
+    card: Option<str>,
+    slowdown: u64,
+    lines: u64,
+    held: witness.os.Held,
+) -> bool
+    needs { SpeakingOnDevice }
+    fails { Stop, witness.device.Error }
+{
+    let kernels = speech_kernels(r, p.t3)
+    let all_right = true
+    for half in batches_to_compare(r, p, lines) {
+        let place = card_note(
+            r.models, card, "${kernels}+${if half { "lines-in-half" } else { "lines" }}"
+        )
+        let known = known_at(place)
+        if known is .None {
+            known = compare_several_lines(r, p.on, half, slowdown, held)?
+            if known is .Some(k) { note_down(place, k) }
+        }
+        all_right = all_right && known is .Some(k) && k.wrong.is_empty()
+    }
+    all_right
+}
+
+priv fn card_and_program(on: witness.device.choice.Seen) -> Option<str>
+    needs { witness.os.Machine, std.sys.Fs }
+{
+    if on.id.is_empty() || !witness.device.proof.is_stamped() { return .None }
+    let program = try {
+        std.sys.Fs.stat(witness.os.Machine.program())?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let kernels = witness.kernels.stamp.KERNELS[0..STAMP_LETTERS]
+    .Some("vulkan-${on.id}_${kernels}-${program.len}-${program.modified.ns}")
+}
+
+priv fn with_sound(kernels: str) -> str { "${kernels}+flow+vocoder" }
+
+priv fn card_note(models: Models, card: Option<str>, kernels: str) -> Option<str>
+    needs { std.sys.Fs }
+{
+    match card {
+        .Some(c) => .Some("${models.published()}/.known/${c}_${kernels}"),
+        .None => .None,
+    }
+}
+
+priv fn known_at(place: Option<str>) -> Option<witness.device.proof.Known>
+    needs { witness.os.Machine }
+{
+    match place {
+        .Some(p) => witness.device.proof.known(p),
+        .None => .None,
+    }
+}
+
+priv fn note_down(place: Option<str>, known: witness.device.proof.Known) -> ()
+    needs { witness.os.Notices, std.sys.Fs }
+{
+    let .Some(p) = place else {
+        witness.os.Notices.say(UNKNOWN_PROGRAM)
+        return ()
+    }
+    if !witness.device.proof.remember(p, known) {
+        witness.os.Notices.say("Cannot write ${p}, so this is checked each time")
+    }
+}
+
+priv fn noted(
+    models: Models,
+    card: Option<str>,
+    kernels: Vec<str>,
+) -> Option<witness.device.proof.Known>
+    needs { witness.os.Machine, std.sys.Fs }
+{
+    let found: Option<witness.device.proof.Known> = .None
+    for k in kernels {
+        if known_at(card_note(models, card, with_sound(k))) is .Some(known) {
+            if found is .None || !known.wrong.is_empty() { found = .Some(known) }
+        }
+    }
+    found
+}
+
+priv fn changed_pack(r: Request, t3: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let packs = r.packs()
+    let paths = t3.clone()
+    for name in [packs.flow.clone(), packs.vocoder.clone(), "watermark"] {
+        paths.push(r.models.pack(name))
+    }
+    paths.push(built_in_voice(r))
+    for path in paths {
+        for p in witness.get.list.packs() {
+            if path != "${r.models.folder}/${p.name}" { continue }
+            if !witness.get.file.is(path, p.bytes, p.sum) { return .Some(path.clone()) }
+        }
+    }
+    .None
+}

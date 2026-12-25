@@ -1,0 +1,406 @@
+namespace witness.speech.lang.japanese
+
+const NONE: u64 = std.u64.MAX
+const SPACE: u32 = 32
+const LONGEST_RUN_AS_ONE_WORD: u64 = 24
+const CHARACTERS_WITH_A_KIND: u64 = 65535
+const LONE_READING_BYTES: u64 = 16
+const TOKEN_SHORTS: u64 = 6
+const UNKNOWN_FIELDS: u64 = 3
+const HIGHEST_COST: i64 = 65536
+
+pub struct Tables {
+    priv words: witness.speech.lang.data.Words,
+    priv first_tokens: witness.speech.lang.data.Table,
+    priv tokens: witness.speech.lang.data.Table,
+    priv readings: witness.speech.lang.data.Table,
+    priv matrix: witness.speech.lang.data.Table,
+    priv kinds: witness.speech.lang.data.Table,
+    priv first_unknown: witness.speech.lang.data.Table,
+    priv unknown: witness.speech.lang.data.Table,
+    priv lone_characters: witness.speech.lang.data.Table,
+    priv lone_readings: witness.speech.lang.data.Table,
+    priv right_classes: u64,
+    priv longest_word: u64,
+}
+
+pub fn tables(p: witness.pack.Pack, d: [u8]) -> Tables
+    fails { witness.pack.PackError, witness.speech.lang.data.Damaged }
+{
+    let size = witness.speech.lang.data.exactly(p, "ja.size", "i32", 3)?
+    let (rights, lefts) = (size.u32(d, 0)?, size.u32(d, 1)?)
+    let words = witness.speech.lang.data.words(p, "ja.word")?
+    let lone = witness.speech.lang.data.table(p, "ja.lone.characters", "i32", 1)?
+    let lone_bytes = lone.bytes / 4 * LONE_READING_BYTES
+    let matrix_bytes = lefts.saturating_mul(rights).saturating_mul(2)
+    Tables {
+        words: words,
+        first_tokens: witness.speech.lang.data.exactly(
+            p, "ja.word.first", "i32", words.count() + 1
+        )?,
+        tokens: witness.speech.lang.data.table(p, "ja.tokens", "u8", TOKEN_SHORTS * 2)?,
+        readings: witness.speech.lang.data.table(p, "ja.readings", "u8", 1)?,
+        matrix: witness.speech.lang.data.exactly(p, "ja.matrix", "u8", matrix_bytes)?,
+        kinds: witness.speech.lang.data.exactly(p, "ja.kinds", "i32", CHARACTERS_WITH_A_KIND)?,
+        first_unknown: witness.speech.lang.data.table(p, "ja.unknown.first", "i32", 1)?,
+        unknown: witness.speech.lang.data.table(p, "ja.unknown.tokens", "i32", UNKNOWN_FIELDS)?,
+        lone_characters: lone,
+        lone_readings: witness.speech.lang.data.exactly(p, "ja.lone.readings", "u8", lone_bytes)?,
+        right_classes: rights,
+        longest_word: size.u32(d, 2)?,
+    }
+}
+
+@derive(Copy)
+struct Token { left: u64, right: u64, cost: i64, reading: u64, reading_bytes: u64 }
+
+fn Tables.token(t: Tables, d: [u8], i: u64) -> Token fails { witness.speech.lang.data.Damaged } {
+    let at = i.saturating_mul(TOKEN_SHORTS)
+    Token {
+        left: t.tokens.u16(d, at)?,
+        right: t.tokens.u16(d, at + 1)?,
+        cost: t.tokens.i16(d, at + 2)?,
+        reading_bytes: t.tokens.u16(d, at + 3)?,
+        reading: t.tokens.u32(d, i * (TOKEN_SHORTS / 2) + 2)?,
+    }
+}
+
+fn Tables.tokens_of(t: Tables, d: [u8], word: u64) -> (u64, u64)
+    fails { witness.speech.lang.data.Damaged }
+{
+    (t.first_tokens.u32(d, word)?, t.first_tokens.u32(d, word + 1)?)
+}
+
+fn Tables.reading(t: Tables, d: [u8], token: Token) -> str
+    fails { witness.speech.lang.data.Damaged }
+{
+    std.text.from_utf8_lossy(t.readings.slice(d, token.reading, token.reading_bytes)?)
+}
+
+fn Tables.link_cost(t: Tables, d: [u8], right: u64, left: u64) -> i64
+    fails { witness.speech.lang.data.Damaged }
+{
+    if right >= t.right_classes { fail witness.speech.lang.data.Damaged {} }
+    t.matrix.i16(d, right + t.right_classes * left)?
+}
+
+const KIND_FLAGS: u64 = 0x3FFFF
+
+@derive(Copy)
+struct Kind { bits: u64 }
+
+fn Tables.kind(t: Tables, d: [u8], c: u32) -> Kind fails { witness.speech.lang.data.Damaged } {
+    let i = if c.to_u64() < CHARACTERS_WITH_A_KIND { c.to_u64() } else { 0 }
+    Kind { bits: t.kinds.u32(d, i)? }
+}
+
+fn Kind.shares_one_with(a: Kind, b: Kind) -> bool { (a.bits & b.bits & KIND_FLAGS) != 0 }
+
+fn Kind.counts_as(k: Kind) -> u64 { k.bits >> 18 & 255 }
+
+fn Kind.longest_unknown_word(k: Kind) -> u64 { k.bits >> 26 & 15 }
+
+fn Kind.groups_runs(k: Kind) -> bool { (k.bits >> 30 & 1) == 1 }
+
+fn Kind.has_unknown_beside_known(k: Kind) -> bool { (k.bits >> 31) == 1 }
+
+fn utf8(c: u32) -> str {
+    let s = ""
+    std.text.push_scalar(mut s, c)
+    s
+}
+
+struct Candidate { end: u64, left: u64, right: u64, cost: i64, token: Option<Token> }
+
+struct Node {
+    start: u64,
+    end: u64,
+    right: u64,
+    cost: i64,
+    before: u64,
+    token: Option<Token>,
+    next_with_same_end: u64,
+}
+
+struct Lattice { nodes: Vec<Node>, last_ending_at: Vec<u64> }
+
+fn add_unknown(d: [u8], t: Tables, mut out: Vec<Candidate>, kind: Kind, end: u64) -> ()
+    fails { witness.speech.lang.data.Damaged }
+{
+    let k = kind.counts_as()
+    for i in t.first_unknown.u32(d, k)?..t.first_unknown.u32(d, k + 1)? {
+        out.push(Candidate {
+            end: end,
+            left: t.unknown.u32(d, UNKNOWN_FIELDS * i)?,
+            right: t.unknown.u32(d, UNKNOWN_FIELDS * i + 1)?,
+            cost: t.unknown.i32(d, UNKNOWN_FIELDS * i + 2)?,
+            token: .None,
+        })
+    }
+}
+
+fn add_known(d: [u8], t: Tables, mut out: Vec<Candidate>, s: [u32], at: u64) -> ()
+    fails { witness.speech.lang.data.Damaged }
+{
+    let h = std.hash.Fnv64.new()
+    let end = at
+    while end < s.len() && end - at < t.longest_word {
+        h.update(std.bytes.of_str(utf8(s[end])))
+        end = end + 1
+        let .Some(word) = t.words.find(d, h)? else { continue }
+        let (from, to) = t.tokens_of(d, word)?
+        for i in from..to {
+            let token = t.token(d, i)?
+            out.push(Candidate {
+                end: end,
+                left: token.left,
+                right: token.right,
+                cost: token.cost,
+                token: .Some(token),
+            })
+        }
+    }
+}
+
+fn candidates(d: [u8], t: Tables, s: [u32], at: u64) -> Vec<Candidate>
+    fails { witness.speech.lang.data.Damaged }
+{
+    let out: Vec<Candidate> = []
+    add_known(d, t, mut out, s, at)?
+    let first = t.kind(d, s[at])?
+    if !out.is_empty() && !first.has_unknown_beside_known() { return out }
+    let run_end = NONE
+    if first.groups_runs() {
+        let end = at + 1
+        let last = first
+        while end < s.len() && last.shares_one_with(t.kind(d, s[end])?) {
+            last = t.kind(d, s[end])?
+            end = end + 1
+        }
+        if end - at - 1 <= LONGEST_RUN_AS_ONE_WORD { add_unknown(d, t, mut out, first, end)? }
+        run_end = end
+    }
+    let end = at + 1
+    for _ in 0..first.longest_unknown_word() {
+        if end > s.len() || end == run_end { break }
+        add_unknown(d, t, mut out, first, end)?
+        if end == s.len() || !first.shares_one_with(t.kind(d, s[end])?) { break }
+        end = end + 1
+    }
+    if out.is_empty() { add_unknown(d, t, mut out, first, at + 1)? }
+    out
+}
+
+fn Lattice.cheapest_before(l: Lattice, d: [u8], t: Tables, at: u64, left: u64) -> (u64, i64)
+    fails { witness.speech.lang.data.Damaged }
+{
+    let from = NONE
+    let least = 0i64
+    let i = l.last_ending_at[at]
+    while i != NONE {
+        let cost = l.nodes[i].cost + t.link_cost(d, l.nodes[i].right, left)?
+        if from == NONE || cost < least {
+            from = i
+            least = cost
+        }
+        i = l.nodes[i].next_with_same_end
+    }
+    (from, least)
+}
+
+fn Lattice.link(mut l: Lattice, d: [u8], t: Tables, at: u64, start: u64, c: Candidate) -> ()
+    fails { witness.speech.lang.data.Damaged }
+{
+    let (before, cost) = l.cheapest_before(d, t, at, c.left)?
+    l.nodes.push(Node {
+        start: start,
+        end: c.end,
+        right: c.right,
+        cost: cost + c.cost,
+        before: before,
+        token: c.token,
+        next_with_same_end: l.last_ending_at[c.end],
+    })
+    l.last_ending_at[c.end] = l.nodes.len() - 1
+}
+
+fn Lattice.path_to(l: Lattice, last: u64) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let at = last
+    while at != 0 {
+        out.push(Word { start: l.nodes[at].start, end: l.nodes[at].end, token: l.nodes[at].token })
+        at = l.nodes[at].before
+    }
+    out.reverse()
+    out
+}
+
+@derive(Copy)
+struct Word { start: u64, end: u64, token: Option<Token> }
+
+fn words(d: [u8], t: Tables, s: [u32]) -> Vec<Word> fails { witness.speech.lang.data.Damaged } {
+    let l = Lattice {
+        nodes: [Node {
+            start: 0,
+            end: 0,
+            right: 0,
+            cost: 0,
+            before: NONE,
+            token: .None,
+            next_with_same_end: NONE,
+        }],
+        last_ending_at: Vec.filled(s.len() + 1, NONE),
+    }
+    l.last_ending_at[0] = 0
+    let space = t.kind(d, SPACE)?
+    let last = 0u64
+    for at in 0..s.len() {
+        if l.last_ending_at[at] == NONE { continue }
+        last = at
+        let begin = at
+        while begin < s.len() && space.shares_one_with(t.kind(d, s[begin])?) { begin = begin + 1 }
+        if begin == s.len() { break }
+        let found = candidates(d, t, s, begin)?
+        found.reverse()
+        for c in found { l.link(d, t, at, begin, c)? }
+        last = s.len()
+    }
+    while l.last_ending_at[last] == NONE { last = last - 1 }
+    let (end, _) = l.cheapest_before(d, t, last, 0)?
+    l.path_to(end)
+}
+
+const FIRST_KANJI: u32 = 0x4E00
+const LAST_KANJI: u32 = 0x9FFF
+
+fn is_kanji(c: u32) -> bool { c >= FIRST_KANJI && c <= LAST_KANJI }
+
+const VOICED: u32 = 0x3099
+const HALF_VOICED: u32 = 0x309A
+const FIRST_KATAKANA: u32 = 0x30A1
+const LAST_KATAKANA: u32 = 0x30FE
+const HIRAGANA_U: u32 = 0x3046
+const FROM_U_TO_VU: u32 = 78
+const KATAKANA_OFFSET: u32 = 96
+
+fn with_mark(c: u32, mark: u32) -> Option<u32> {
+    let hiragana = if c >= FIRST_KATAKANA && c <= LAST_KATAKANA { c - KATAKANA_OFFSET } else { c }
+    let is_ha_row = witness.speech.lang.unicode.is_one_of("はひふへほ", hiragana)
+    if mark == HALF_VOICED && is_ha_row { return .Some(c + 2) }
+    if mark != VOICED { return .None }
+    if is_ha_row || witness.speech.lang.unicode.is_one_of("かきくけこさしすせそたちつてとゝ", hiragana) {
+        return .Some(c + 1)
+    }
+    if hiragana == HIRAGANA_U { return .Some(c + FROM_U_TO_VU) }
+    if witness.speech.lang.unicode.is_one_of("ワヰヱヲ", c) { return .Some(c + 8) }
+    .None
+}
+
+fn composed(t: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(t.len())
+    for c in t {
+        let last = out.len()
+        if last > 0 && with_mark(out[last - 1], c) is .Some(v) {
+            out[last - 1] = v
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+
+fn reading_as_word(d: [u8], t: Tables, c: u32) -> Option<str>
+    fails { witness.speech.lang.data.Damaged }
+{
+    let h = std.hash.Fnv64.new()
+    h.update(std.bytes.of_str(utf8(c)))
+    let .Some(word) = t.words.find(d, h)? else { return .None }
+    let least = HIGHEST_COST
+    let out: Option<str> = .None
+    let (from, to) = t.tokens_of(d, word)?
+    for i in from..to {
+        let token = t.token(d, i)?
+        if token.cost < least && token.reading_bytes > 0 {
+            least = token.cost
+            out = .Some(t.reading(d, token)?)
+        }
+    }
+    out
+}
+
+fn reading_of_character(d: [u8], t: Tables, c: u32) -> str
+    fails { witness.speech.lang.data.Damaged }
+{
+    if !is_kanji(c) { return utf8(c) }
+    if reading_as_word(d, t, c)? is .Some(r) { return r }
+    let .Some(i) = t.lone_characters.find_character(d, c)? else { return utf8(c) }
+    let padded = t.lone_readings.slice(d, i * LONE_READING_BYTES, LONE_READING_BYTES)?
+    let end = 0u64
+    while end < LONE_READING_BYTES && padded[end] != 0 { end = end + 1 }
+    std.text.from_utf8_lossy(padded[0..end])
+}
+
+fn preferred_reading(c: u32, next: u32) -> Option<str> {
+    if witness.speech.lang.unicode.is_one_of("他", c) { return .Some("ほか") }
+    if witness.speech.lang.unicode.is_one_of("何", c)
+        && witness.speech.lang.unicode.is_one_of("でとのだ", next)
+    {
+        return .Some("なん")
+    }
+    .None
+}
+
+fn reading_of_word(d: [u8], t: Tables, s: [u32], w: Word) -> str
+    fails { witness.speech.lang.data.Damaged }
+{
+    if w.end == w.start + 1 {
+        let next = if w.end < s.len() { s[w.end] } else { 0 }
+        if preferred_reading(s[w.start], next) is .Some(r) { return r }
+    }
+    if w.token is .Some(token) {
+        if token.reading_bytes > 0 { return t.reading(d, token)? }
+    }
+    let out = ""
+    for c in s[w.start..w.end] { out.push(reading_of_character(d, t, c)?) }
+    out
+}
+
+const FULL_WIDTH_OFFSET: u32 = 65248
+
+fn as_in_dictionary(c: u32) -> u32 {
+    if c > SPACE && c < 127 { c + FULL_WIDTH_OFFSET } else { c }
+}
+
+fn push_all(mut out: str, s: [u32]) -> () {
+    for c in s { std.text.push_scalar(mut out, c) }
+}
+
+fn has_kanji(s: [u32]) -> bool {
+    for c in s {
+        if is_kanji(c) { return true }
+    }
+    false
+}
+
+pub fn convert(d: [u8], t: Tables, text: [u32]) -> str fails { witness.speech.lang.data.Damaged } {
+    let composed = composed(text)
+    let s = composed.view_of()
+    let out = ""
+    let at = 0u64
+    let wide: Vec<u32> = [as_in_dictionary(c) for c in s]
+    for w in words(d, t, wide)? {
+        push_all(mut out, s[at..w.start])
+        if has_kanji(s[w.start..w.end]) {
+            let reading = reading_of_word(d, t, s, w)?
+            if reading.starts_with("は") || reading.starts_with("へ") { out.push(" ") }
+            out.push(reading)
+        } else {
+            push_all(mut out, s[w.start..w.end])
+        }
+        at = w.end
+    }
+    push_all(mut out, s[at..s.len()])
+    witness.speech.lang.unicode.text(
+        witness.speech.lang.unicode.nfkd(witness.speech.lang.unicode.points(out))
+    )
+}

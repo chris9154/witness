@@ -1,0 +1,111 @@
+namespace witness.get.archive
+
+priv const MOST_FILE_BYTES: u64 = 268435456
+
+priv const TAR_BLOCK: u64 = 512
+priv const TAR_NAME_BYTES: u64 = 100
+priv const TAR_LENGTH: u64 = 124
+priv const TAR_LENGTH_END: u64 = 136
+
+priv const ZIP_LOCAL_HEADER: u32 = 67324752
+priv const ZIP_CENTRAL_HEADER: u32 = 33639248
+priv const ZIP_END: u32 = 101010256
+priv const ZIP_LOCAL_HEADER_BYTES: u64 = 30
+priv const ZIP_CENTRAL_HEADER_BYTES: u64 = 46
+priv const ZIP_END_BYTES: u64 = 22
+priv const ZIP_STORED: u64 = 0
+priv const ZIP_DEFLATED: u64 = 8
+
+priv fn damaged() -> witness.get.file.Failed { witness.get.file.stop("an archive is damaged") }
+
+priv fn missing(name: str) -> witness.get.file.Failed {
+    witness.get.file.stop("an archive has no ${name}")
+}
+
+priv fn range(b: [u8], from: u64, bytes: u64) -> [u8] from { b } fails { witness.get.file.Failed } {
+    if from > b.len() || bytes > b.len() - from { fail damaged() }
+    b[from..from + bytes]
+}
+
+priv fn u16_at(b: [u8], at: u64) -> u64 fails { witness.get.file.Failed } {
+    std.bytes.load_u16_le(range(b, at, 2)?, 0).to_u64()
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 fails { witness.get.file.Failed } {
+    std.bytes.load_u32_le(range(b, at, 4)?, 0)
+}
+
+priv fn is(b: [u8], text: str) -> bool {
+    std.bytes.cmp(b, std.bytes.of_str(text)) == std.Ordering.Equal
+}
+
+pub fn untar(b: [u8], name: str) -> Vec<u8> fails { witness.get.file.Failed } {
+    let tar = std.compress.gzip.decompress(b, MOST_FILE_BYTES) ?? fail damaged()
+    let at = 0u64
+    while at + TAR_BLOCK <= tar.len() && tar[at] != 0 {
+        let header = range(tar, at, TAR_BLOCK)?
+        let bytes = octal(header[TAR_LENGTH..TAR_LENGTH_END])?
+        let content = range(tar, at + TAR_BLOCK, bytes)?
+        if is(until_nul(header[0..TAR_NAME_BYTES]), name) { return content.to_vec() }
+        at += TAR_BLOCK + (bytes + TAR_BLOCK - 1) / TAR_BLOCK * TAR_BLOCK
+    }
+    fail missing(name)
+}
+
+priv fn until_nul(b: [u8]) -> [u8] from { b } {
+    let end = 0u64
+    while end < b.len() && b[end] != 0 { end += 1 }
+    b[0..end]
+}
+
+priv fn octal(digits: [u8]) -> u64 fails { witness.get.file.Failed } {
+    let n = 0u64
+    for d in digits {
+        if d == 0 || d == ' ' { continue }
+        if d < '0' || d > '7' { fail damaged() }
+        n = n * 8 + (d - '0').to_u64()
+    }
+    n
+}
+
+pub fn unzip(b: [u8], name: str) -> Vec<u8> fails { witness.get.file.Failed } {
+    let end = end_of_central_directory(b)?
+    let at = u32_at(b, end + 16)?.to_u64()
+    for _ in 0..u16_at(b, end + 10)? {
+        if u32_at(b, at)? != ZIP_CENTRAL_HEADER { fail damaged() }
+        let name_bytes = u16_at(b, at + 28)?
+        if is(range(b, at + ZIP_CENTRAL_HEADER_BYTES, name_bytes)?, name) {
+            return content_of(b, at)?
+        }
+        at += ZIP_CENTRAL_HEADER_BYTES + name_bytes + u16_at(b, at + 30)? + u16_at(b, at + 32)?
+    }
+    fail missing(name)
+}
+
+priv fn end_of_central_directory(b: [u8]) -> u64 fails { witness.get.file.Failed } {
+    if b.len() < ZIP_END_BYTES { fail damaged() }
+    let at = b.len() - ZIP_END_BYTES
+    while u32_at(b, at)? != ZIP_END {
+        if at == 0 { fail damaged() }
+        at -= 1
+    }
+    at
+}
+
+priv fn content_of(b: [u8], entry: u64) -> Vec<u8> fails { witness.get.file.Failed } {
+    let method = u16_at(b, entry + 10)?
+    let checksum = u32_at(b, entry + 16)?
+    let packed_bytes = u32_at(b, entry + 20)?.to_u64()
+    let bytes = u32_at(b, entry + 24)?.to_u64()
+    let local = u32_at(b, entry + 42)?.to_u64()
+    if u32_at(b, local)? != ZIP_LOCAL_HEADER || bytes > MOST_FILE_BYTES { fail damaged() }
+    let from = local + ZIP_LOCAL_HEADER_BYTES + u16_at(b, local + 26)? + u16_at(b, local + 28)?
+    let packed = range(b, from, packed_bytes)?
+    let content = match method {
+        ZIP_STORED => packed.to_vec(),
+        ZIP_DEFLATED => std.compress.deflate.inflate_raw(packed, bytes) ?? fail damaged(),
+        _ => fail damaged(),
+    }
+    if content.len() != bytes || std.hash.crc32(content) != checksum { fail damaged() }
+    content
+}

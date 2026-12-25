@@ -1,0 +1,151 @@
+namespace witness.speech.flow
+
+struct Kernels {
+    norm256: witness.device.Function,
+    norm256_mish: witness.device.Function,
+    norm256_mish_add: witness.device.Function,
+    norm512: witness.device.Function,
+    norm512_scale: witness.device.Function,
+    linear_res: witness.device.Function,
+    linear_gelu: witness.device.Function,
+    linear_act: witness.device.Function,
+    qkv: witness.device.Function,
+    qkv_bias: witness.device.Function,
+    attention: [witness.device.Function; 4],
+    attention_rel: [witness.device.Function; 4],
+    attention_half: Option<[witness.device.Function; 4]>,
+    conv3: witness.device.Function,
+    conv3_pair: witness.device.Function,
+    conv1_res: witness.device.Function,
+    lookahead: witness.device.Function,
+    conv3_res: witness.device.Function,
+    upsample: witness.device.Function,
+    normalize192: witness.device.Function,
+    embed: witness.device.Function,
+    project_step: witness.device.Function,
+    estimator_input: witness.device.Function,
+    mel_out: witness.device.Function,
+    time_table: witness.device.Function,
+    mean_input: witness.device.Function,
+    mean_times: witness.device.Function,
+    mean_step: witness.device.Function,
+    mean_start: witness.device.Function,
+    recall: witness.device.Function,
+    copy_tile: witness.device.Function,
+    stretch: witness.device.Function,
+    parts: Option<PartKernels>,
+    part_input: witness.device.Function,
+    blend: witness.device.Function,
+    halves: witness.device.Function,
+}
+
+@derive(Copy)
+struct PartKernels {
+    qkv: witness.device.Function,
+    attention: [witness.device.Function; 2],
+    conv3: witness.device.Function,
+    conv1_res: witness.device.Function,
+}
+
+priv fn kernels(gpu: witness.device.Device, module: witness.device.Module, way: Solver) -> Kernels
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let unused = witness.device.Function { raw: 0 }
+    Kernels {
+        norm256: gpu.function(module, "norm256")?,
+        norm256_mish: gpu.function(module, "norm256_mish")?,
+        norm256_mish_add: gpu.function(module, "norm256_mish_add")?,
+        norm512: gpu.function(module, "norm512")?,
+        norm512_scale: gpu.function(module, "norm512_scale")?,
+        linear_res: gpu.function(module, "linear_res")?,
+        linear_gelu: gpu.function(module, "linear_gelu")?,
+        linear_act: gpu.function(module, "linear_act")?,
+        qkv: gpu.function(module, "qkv")?,
+        qkv_bias: gpu.function(module, "qkv_bias")?,
+        attention: [
+            gpu.function(module, "attention16")?,
+            gpu.function(module, "attention8")?,
+            gpu.function(module, "attention4")?,
+            optional(gpu, module, "attention2", way.pace < 1.0 && gpu.kind != .Metal)?,
+        ],
+        attention_rel: [
+            gpu.function(module, "attention_rel16")?,
+            gpu.function(module, "attention_rel8")?,
+            gpu.function(module, "attention_rel4")?,
+            unused,
+        ],
+        attention_half: half_attention(gpu, module, way)?,
+        conv3: gpu.function(module, "conv3")?,
+        conv3_pair: optional(gpu, module, "conv3_pair", way.in_pairs(gpu))?,
+        conv1_res: gpu.function(module, "conv1_res")?,
+        lookahead: gpu.function(module, "lookahead")?,
+        conv3_res: gpu.function(module, "conv3_res")?,
+        upsample: gpu.function(module, "upsample")?,
+        normalize192: gpu.function(module, "normalize192")?,
+        embed: gpu.function(module, "embed")?,
+        project_step: gpu.function(module, "project_step")?,
+        estimator_input: gpu.function(module, "estimator_input")?,
+        mel_out: gpu.function(module, "mel_out")?,
+        time_table: gpu.function(module, "time_table")?,
+        mean_input: optional(gpu, module, "mean_input", way.mean)?,
+        mean_times: optional(gpu, module, "mean_times", way.mean || way.tabled())?,
+        mean_step: optional(gpu, module, "mean_step", way.mean)?,
+        mean_start: optional(gpu, module, "mean_start", way.keeps && way.mean)?,
+        recall: optional(gpu, module, "recall", way.keeps && !way.half)?,
+        stretch: optional(gpu, module, "stretch", gpu.stretches() && way.pace != 1.0)?,
+        copy_tile: optional(gpu, module, "copy_tile", way.keeps)?,
+        parts: if gpu.kind.is_card() && !way.keeps {
+            .Some(part_kernels(gpu, module)?)
+        } else {
+            .None
+        },
+        part_input: optional(gpu, module, "part_input", way.tabled())?,
+        blend: optional(gpu, module, "blend", way.tabled())?,
+        halves: optional(gpu, module, "halves", way.half)?,
+    }
+}
+
+priv fn optional(
+    gpu: witness.device.Device,
+    module: witness.device.Module,
+    name: str,
+    wanted: bool,
+) -> witness.device.Function
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if wanted { gpu.function(module, name)? } else { witness.device.Function { raw: 0 } }
+}
+
+priv fn half_attention(
+    gpu: witness.device.Device,
+    module: witness.device.Module,
+    way: Solver,
+) -> Option<[witness.device.Function; 4]>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if !way.half || !gpu.reads_halves() { return .None }
+    .Some([
+        gpu.function(module, "attention_half16")?,
+        gpu.function(module, "attention_half8")?,
+        gpu.function(module, "attention_half4")?,
+        optional(gpu, module, "attention_half2", way.pace < 1.0)?,
+    ])
+}
+
+priv fn part_kernels(gpu: witness.device.Device, module: witness.device.Module) -> PartKernels
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    PartKernels {
+        qkv: gpu.function(module, "qkv_parts")?,
+        attention: [
+            gpu.function(module, "attention_parts16")?,
+            gpu.function(module, "attention_parts8")?,
+        ],
+        conv3: gpu.function(module, "conv3_parts")?,
+        conv1_res: gpu.function(module, "conv1_res_parts")?,
+    }
+}

@@ -1,0 +1,93 @@
+namespace program_tests.wav
+
+pub const HEADER: u64 = 44
+pub const SAMPLES_A_TOKEN: u64 = 960
+pub const SENTENCE_PAUSE: u64 = 4560
+pub const PARAGRAPH_PAUSE: u64 = 14160
+
+pub const PCM: u16 = 1
+pub const FLOAT: u16 = 3
+
+pub fn header(rate: u32, channels: u16, bits: u16, format: u16, data: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(HEADER + data)
+    let block = channels.to_u32() * bits.to_u32() / 8
+    b.push_str("RIFF")
+    b.push_u32_le((36 + data).to_u32())
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(format)
+    b.push_u16_le(channels)
+    b.push_u32_le(rate)
+    b.push_u32_le(rate * block)
+    b.push_u16_le(block.to_u16())
+    b.push_u16_le(bits)
+    b.push_str("data")
+    b.push_u32_le(data.to_u32())
+    b
+}
+
+pub fn samples(file: [u8]) -> u64 { (file.len() - HEADER) / 2 }
+
+pub fn push_sample(mut b: std.bytes.Bytes, x: i64) -> () {
+    b.push_u16_le(((x + 65536) % 65536).to_u16())
+}
+
+pub fn u16_at(b: [u8], at: u64) -> u64 { b[at].to_u64() + b[at + 1].to_u64() * 256 }
+
+pub fn u32_at(b: [u8], at: u64) -> u64 { u16_at(b, at) + u16_at(b, at + 2) * 65536 }
+
+priv fn name_at(b: [u8], at: u64) -> str { std.text.from_utf8_lossy(b[at..at + 4]) }
+
+pub fn sample_at(b: [u8], i: u64) -> i64 {
+    let x = u16_at(b, HEADER + 2 * i).to_i64()
+    if x > 32767 { x - 65536 } else { x }
+}
+
+pub fn fault(b: [u8]) -> str {
+    if b.len() < 46 { return "only ${b.len()} bytes" }
+    if name_at(b, 0) != "RIFF"
+        || name_at(b, 8) != "WAVE"
+        || name_at(b, 12) != "fmt "
+        || name_at(b, 36) != "data"
+    {
+        return "a chunk is not where it belongs"
+    }
+    for (what, got, want) in [
+        ("RIFF size", u32_at(b, 4), b.len() - 8),
+        ("fmt size", u32_at(b, 16), 16),
+        ("format", u16_at(b, 20), 1),
+        ("channels", u16_at(b, 22), 1),
+        ("rate", u32_at(b, 24), 24000),
+        ("bytes a second", u32_at(b, 28), 48000),
+        ("bytes a frame", u16_at(b, 32), 2),
+        ("bits", u16_at(b, 34), 16),
+        ("data size", u32_at(b, 40), b.len() - HEADER),
+        ("bytes of half a sample", b.len() % 2, 0),
+    ] {
+        if got != want { return "${what}: ${got}, not ${want}" }
+    }
+    ""
+}
+
+pub fn seconds(b: [u8]) -> f64 {
+    if b.len() < HEADER { 0.0 } else { (b.len() - HEADER).to_f64() / 48000.0 }
+}
+
+pub fn difference(got: [u8], want: [u8]) -> str {
+    if got.len() != want.len() {
+        return "${samples(got)} samples, the reference has ${samples(want)}"
+    }
+    let n: u64 = 0
+    let first: u64 = 0
+    let most: i64 = 0
+    for i in 0..samples(got) {
+        let d = sample_at(got, i) - sample_at(want, i)
+        if d != 0 {
+            if n == 0 { first = i }
+            n = n + 1
+            most = std.num.max(most, if d < 0 { 0 - d } else { d })
+        }
+    }
+    if n == 0 { return "only the head differs" }
+    "${n} of ${samples(got)} samples differ, the first is ${first} (${std.text.fmt_f64_fixed_ties_even(first.to_f64() / 24000.0, 3)} s: ${sample_at(got, first)}, the reference has ${sample_at(want, first)}), by up to ${most}"
+}

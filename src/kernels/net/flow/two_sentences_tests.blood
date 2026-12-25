@@ -1,0 +1,148 @@
+namespace witness.kernels
+
+priv fn flow_parts_beside(
+    p: Program,
+    plain: str,
+    given: Vec<Given>,
+    each: Vec<u64>,
+    rows: u32,
+    x: u32,
+    tail: (u64, u64) -> Vec<Given>,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    assert p.wrong.is_empty()
+    let parts: [(u64, u64, u64); 2] = [(0, 2, 40), (2, 1, 25)]
+    let wants: Vec<Vec<Vec<u8>>> = []
+    for (first, tiles, frames) in parts {
+        let own: Vec<Given> = []
+        for i in 0..given.len() {
+            let (from, to) = (first * each[i] * 4, (first + tiles) * each[i] * 4)
+            match given[i] {
+                .In(b) => own.push(
+                    if each[i] == 0 {
+                        Given.In(b.clone())
+                    } else {
+                        Given.In([b[j] for j in from..to])
+                    },
+                ),
+                .InOut(b) => own.push(Given.InOut([b[j] for j in from..to])),
+                .I32(v) => own.push(Given.I32(v)),
+                _ => { assert false },
+            }
+        }
+        for g in tail(tiles, frames) { own.push(g.clone()) }
+        let count = if rows == 0 { tiles.to_u32() } else { (frames.to_u32() + rows - 1) / rows }
+        wants.push(flow_on_cpu(
+            plain,
+            if rows == 0 { [x, count, 1] } else { [count, x, 1] },
+            p.threads,
+            own,
+        )?)
+    }
+    let all = given.clone()
+    for f in [40i32, 25, 0, 0, 0, 0, 0, 0] { all.push(Given.I32(f)) }
+    let count = if rows == 0 { 3 } else { (39 + rows) / rows + (24 + rows) / rows }
+    let got = launched(p, if rows == 0 { flow_groups(p, [x, 3, 1]) } else { [count, x, 1] }, all)?
+    let wrong = 0u64
+    for n in 0..2 {
+        for o in 0..got.len() {
+            let (first, _, frames) = parts[n]
+            let (a, b) = (as_floats(got[o]), as_floats(wants[n][o]))
+            for i in 0..b.len() {
+                if rows > 0 && i / 16384 * 32 + i % 32 >= frames { continue }
+                if a[first * each[o] + i].to_bits() != b[i].to_bits() { wrong = wrong + 1 }
+            }
+        }
+    }
+    if wrong > 0 { dbg("${p.name}: ${wrong} numbers differ") }
+    assert wrong == 0
+}
+
+@tag("gpu")
+test "flow, two sentences: qkv_parts" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_parts_beside(
+                flow_made("qkv_parts")?,
+                "qkv",
+                [
+                    flow_out(3 * 16384),
+                    flow_out(3 * 16384),
+                    flow_out(3 * 16384),
+                    flow_in(3 * 8192, 1),
+                    flow_in(3 * 512 * 256, 2),
+                ],
+                [16384, 16384, 16384, 8192, 0],
+                0,
+                96,
+            ) { tiles, _ => [flow_i32(tiles), flow_i32(0)] }?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow, two sentences: conv3_parts and conv1_res_parts" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            flow_parts_beside(
+                flow_made("conv3_parts")?,
+                "conv3",
+                [
+                    flow_out(3 * 8192),
+                    flow_in(3 * 10240, 1),
+                    flow_in(256 * 960, 2),
+                    flow_in(256, 3),
+                    flow_i32(320),
+                    flow_i32(320),
+                    flow_i32(256),
+                ],
+                [8192, 10240, 0, 0, 0, 0, 0],
+                0,
+                16,
+            ) { tiles, frames => [flow_i32(frames), flow_i32(tiles), Given.Null] }?
+            flow_parts_beside(
+                flow_made("conv1_res_parts")?,
+                "conv1_res",
+                [
+                    flow_out(3 * 8192),
+                    flow_in(3 * 10240, 1),
+                    flow_in(256 * 320, 2),
+                    flow_in(256, 3),
+                    flow_in(3 * 8192, 4),
+                    flow_i32(320),
+                ],
+                [8192, 10240, 0, 0, 8192, 0],
+                0,
+                16,
+            ) { tiles, frames => [flow_i32(frames), flow_i32(tiles)] }?
+        }
+    }
+}
+
+@tag("gpu")
+test "flow, two sentences: attention_parts16 and 8" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            for rows in [16u32, 8] {
+                flow_parts_beside(
+                    flow_made("attention_parts${rows}")?,
+                    "attention${rows}",
+                    [
+                        flow_out(3 * 16384),
+                        flow_in(3 * 16384, 1),
+                        flow_in(3 * 16384, 2),
+                        flow_in(3 * 16384, 3),
+                    ],
+                    [16384, 16384, 16384, 16384],
+                    rows,
+                    8,
+                ) { tiles, frames => [flow_i32(frames), flow_i32(tiles), flow_i32(0)] }?
+            }
+        }
+    }
+}

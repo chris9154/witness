@@ -1,0 +1,304 @@
+namespace witness.vulkan
+
+pub fn right_note(can: witness.kernels.Can, exp2: bool, rsqrt: bool) -> str {
+    note_of(questions(can), exp2, rsqrt)
+}
+
+priv const CHECK_ROOM: u64 = 1048576
+
+pub fn card_for_tests() -> Found needs { witness.device.Drivers } fails { witness.device.Error } {
+    best(cards()?, witness.device.choice.asked_card())?
+}
+
+pub fn abilities_for_tests() -> witness.kernels.Can
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let card = card_for_tests()?
+    if card.kind == SOFTWARE_DEVICE { return witness.kernels.Can.least() }
+    witness.kernels.Can { float16: false, ..card.can }
+}
+
+pub fn why_not_exact() -> str needs { witness.device.Drivers } fails { witness.device.Error } {
+    let card = card_for_tests()?
+    if card.kind == SOFTWARE_DEVICE { return "" }
+    if !card.can.preserves_denormals { return "the ${card.name} drops numbers below 2^-126" }
+    if card.can.fused && card.can.rounds_even { return "" }
+    let gpu = open_between(witness.device.hold()?, CHECK_ROOM, CHECK_ROOM, [], false, card.uuid)?
+    let wrong = check_card(gpu, gpu.card.can)?
+    assert gpu.end() is .Clean
+    if wrong.is_empty() { "" } else { "the program refuses the ${card.name}: ${wrong}" }
+}
+
+pub fn Gpu.compiled(g: Gpu, p: witness.kernels.Program) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let pipeline = g.compile_program(g.scratch, .None, p)?
+    g.keep_pipeline(pipeline)?
+    pipeline
+}
+
+priv fn Gpu.prepared(g: Gpu, p: witness.kernels.Program) -> (u64, PipelineEntry)
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let entry = PipelineEntry {
+        threads: p.threads.to_u64(),
+        pipeline: g.compiled(p)?,
+        argument_bytes: p.argument_bytes.to_u64(),
+        address_mask: p.address_mask,
+    }
+    (g.name_index(p.name)?, entry)
+}
+
+pub fn Gpu.launch_program(
+    g: Gpu,
+    p: witness.kernels.Program,
+    groups: witness.device.Dim3,
+    args: [u8],
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.usable()?
+    let (name, entry) = g.prepared(p)?
+    g.launch_pipeline(name, entry, groups, args)?
+}
+
+priv fn part(of: u64, bytes: u64) -> witness.device.Part {
+    witness.device.Part { of: of, bytes: bytes }
+}
+
+test "memory division" {
+    let gib = 1073741824u64
+    let (t3, flow, more) = (witness.device.OF_T3, witness.device.OF_FLOW, witness.device.OF_MORE)
+    let pad = 64 * witness.device.ARENA_ALIGN
+    let parts: Vec<witness.device.Part> = [part(t3, gib), part(flow, gib / 2)]
+    assert divide_memory(3 * gib, 4 * gib, parts, false, 4 * gib)
+        == .Some(Division { arena: 4 * gib, parts: [], spare: [gib] })
+    assert divide_memory(3 * gib, 3 * gib, parts, true, 4 * gib)
+        == .Some(Division {
+            arena: 3 * gib / 2,
+            parts: [part(t3, gib + pad), part(flow, gib / 2 + pad)],
+            spare: [0],
+        })
+    assert divide_memory(3 * gib, 8 * gib, parts, false, 4 * gib)
+        == .Some(Division {
+            arena: 3 * gib,
+            parts: [part(more, 4 * gib), part(more, gib)],
+            spare: [4 * gib, gib],
+        })
+    assert divide_memory(3 * gib, 3 * gib, parts, false, 2 * gib)
+        == .Some(Division {
+            arena: 3 * gib / 2,
+            parts: [part(t3, gib + pad), part(flow, gib / 2 + pad)],
+            spare: [0],
+        })
+    assert divide_memory(3 * gib, 3 * gib, [part(t3, gib), part(t3, gib / 2)], false, 2 * gib)
+        == .Some(Division {
+            arena: 3 * gib / 2,
+            parts: [part(t3, 3 * gib / 2 + 2 * pad)],
+            spare: [0],
+        })
+    assert divide_memory(3 * gib, 3 * gib, [part(t3, gib), part(t3, gib)], false, 2 * gib)
+        == .Some(Division {
+            arena: gib,
+            parts: [part(t3, gib + pad), part(t3, gib + pad)],
+            spare: [0],
+        })
+    assert divide_memory(3 * gib, 3 * gib, parts, false, gib) is .None
+        && divide_memory(6 * gib, 6 * gib, parts, false, 4 * gib) is .None
+}
+
+priv fn card(name: str, uuid: str) -> Found {
+    Found { name: name.clone(), kind: 2, uuid: uuid.clone(), ..no_card() }
+}
+
+test "card choice" {
+    let cards: Vec<Found> = [card("One", "1"), card("Two", "2"), card("Two", "3")]
+    assert best(cards, "two")?.uuid == "2" && best(cards, "")?.uuid == "1"
+    assert with_uuid(cards, "3")?.uuid == "3"
+    assert with_uuid([card("Two", "3"), card("One", "1")], "1")?.name == "One"
+    let is_gone = try {
+        let _ = with_uuid(cards, "4")?
+        false
+    } catch { witness.device.Error { msg, .. } => msg.contains("no longer") }
+    assert is_gone
+}
+
+test "device check note" {
+    let (least, most) = (witness.kernels.Can.least(), witness.kernels.Can.most())
+    let notes = [
+        right_note(least, false, false),
+        right_note(least, true, false),
+        right_note(least, false, true),
+        right_note(least, true, true),
+        right_note(most, true, true),
+    ]
+    for i in 0..notes.len() {
+        for j in 0..i { assert notes[i] != notes[j] }
+    }
+}
+
+test "invalid kernel record" {
+    let good = "draft draft_head|256|40|3|20|1|2|3|4"
+    assert parse_record(good, 1024) is .Some(_)
+    for bad in [
+        "draft draft_head|256|40|3|33|1|2|3|4",
+        "draft draft_head|256|40|3|0|1|2|3|4",
+        "draft draft_head|2048|40|3|20|1|2|3|4",
+        "draft draft_head|0|40|3|20|1|2|3|4",
+        "draft draft_head|256|40|32|20|1|2|3|4",
+        "draft draft_head|256|x|3|20|1|2|3|4",
+        "draft draft_head|256|40|3|20|1|2|3",
+    ] {
+        assert parse_record(bad, 1024) is .None
+    }
+}
+
+priv const NUMBERS_TRIED: u64 = 99968
+
+priv fn dim(n: u64) -> witness.device.Dim3 { witness.device.Dim3.d1(n.to_u32()) }
+
+priv fn read_back(gpu: Gpu, from: witness.device.DevPtr) -> Vec<f32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let got: Vec<f32> = std.Vec.filled(NUMBERS_TRIED, 0.0)
+    gpu.download_f32(mut got.items.slice_mut(0, NUMBERS_TRIED), from)?
+    got
+}
+
+priv fn tables_arrive(gpu: Gpu) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let words = witness.kernels.constants()
+    let n = words.len() / 64 * 64
+    let to = gpu.alloc(4 * n)?
+    let args = witness.device.Args.new()
+    args.ptr(to)
+    gpu.launch_program(witness.kernels.bench_tables(gpu.card.can), dim(n / 64), args.bytes())?
+    let has: Vec<i32> = std.Vec.filled(n, 0)
+    gpu.download_i32(mut has.items.slice_mut(0, n), to)?
+    for i in 0..n {
+        if has[i].to_u32() != words[i] { return false }
+    }
+    true
+}
+
+priv fn commands_in_order(gpu: Gpu, fill: (u64, PipelineEntry), example: (u64, PipelineEntry)) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let n = NUMBERS_TRIED
+    let x: Vec<f32> = [(i % 1000).to_f64().to_f32() for i in 0..n]
+    let (a, b, c) = (gpu.alloc(4 * n)?, gpu.alloc(4 * n)?, gpu.alloc(4 * n)?)
+    let args = witness.device.Args.new()
+    args.ptr(a)
+    args.f32(7.0)
+    gpu.launch_pipeline(fill.0, fill.1, dim(n / 64), args.bytes())?
+    gpu.copy_within(c, a, 4 * n)?
+    gpu.upload_f32(a, x.view_of())?
+    args.clear()
+    args.ptr(b)
+    args.ptr(a)
+    args.f32(2.0)
+    args.i32(n.to_i32())
+    gpu.launch_pipeline(example.0, example.1, dim((n + 255) / 256), args.bytes())?
+    gpu.zero(a, 400)?
+    let (zeroed, calculated, copied) = (read_back(gpu, a)?, read_back(gpu, b)?, read_back(gpu, c)?)
+    for i in 0..n {
+        let sum = 0.0f32
+        for j in i / 32 * 32..i / 32 * 32 + 32 { sum = sum + x[j] }
+        assert copied[i] == 7.0
+        assert calculated[i] == x[i] * 2.0 + sum
+        assert zeroed[i] == if i < 100 { 0.0 } else { x[i] }
+    }
+}
+
+@tag("gpu")
+test "barriers between commands" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !witness.device.may_use_graphics_card(.Some(.Vulkan)) { return () }
+            let card = card_for_tests()?.uuid
+            let gpu = open_between(witness.device.hold()?, 16777216, 16777216, [], false, card)?
+            assert tables_arrive(gpu)?
+            let can = gpu.card.can
+            let fill = gpu.prepared(witness.kernels.bench_fill(can))?
+            let example = gpu.prepared(witness.kernels.bench_example(can))?
+            let mark = gpu.arena.mark()
+            for _ in 0..3 {
+                gpu.arena.reset(mark)
+                commands_in_order(gpu, fill, example)?
+            }
+            assert gpu.end() is .Clean
+        }
+    }
+}
+
+priv fn filling(to: witness.device.DevPtr, x: f32) -> witness.device.Args {
+    let args = witness.device.Args.new()
+    args.ptr(to)
+    args.f32(x)
+    args
+}
+
+priv fn is_refused(gpu: Gpu, to: witness.device.DevPtr, from: witness.device.DevPtr) -> bool
+    needs { witness.device.Drivers }
+{
+    try {
+        gpu.copy_within(to, from, 4)?
+        false
+    } catch { witness.device.Error { .. } => true }
+}
+
+@tag("gpu")
+test "block release during work" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !witness.device.may_use_graphics_card(.Some(.Vulkan)) { return () }
+            let (t3, flow) = (witness.device.OF_T3, witness.device.OF_FLOW)
+            let card = card_for_tests()?.uuid
+            let gpu = open_between(
+                witness.device.hold()?,
+                67108864,
+                67108864,
+                [part(t3, 33554432), part(flow, 16777216)],
+                true,
+                card,
+            )?
+            let bytes = 4 * NUMBERS_TRIED
+            let (name, fill) = gpu.prepared(witness.kernels.bench_fill(gpu.card.can))?
+            let groups = dim(NUMBERS_TRIED / 64)
+            let kept = [gpu.alloc(bytes)?, gpu.alloc(bytes)?]
+            let given_back: Vec<witness.device.DevPtr> = []
+            for (i, of) in [(0u64, t3), (1, flow)] {
+                gpu.allocate_from(of)
+                let apart = gpu.alloc(bytes)?
+                gpu.launch_pipeline(name, fill, groups, filling(apart, 7.0 + i.to_f32()).bytes())?
+                gpu.copy_within(kept[i], apart, bytes)?
+                gpu.release(of)?
+                given_back.push(apart)
+            }
+            for from in given_back { assert is_refused(gpu, kept[0], from) }
+            let got: Vec<f32> = std.Vec.filled(NUMBERS_TRIED, 0.0)
+            for i in 0..2 {
+                gpu.download_f32(mut got.items.slice_mut(0, NUMBERS_TRIED), kept[i])?
+                for v in got { assert v == 7.0 + i.to_f32() }
+            }
+            assert gpu.end() is .Clean
+        }
+    }
+}
+
+test "an error of Vulkan says whether another device can do the work" {
+    assert error("vkQueueSubmit", VK_DEVICE_LOST).kind is .DeviceLost
+    assert error("vkCreateDevice", -8).kind is .DeviceCannot
+        && error("vkCreatePipeline", -1000012000).kind is .DeviceCannot
+        && error("vkWaitSemaphores", CARD_STUCK).kind is .DeviceCannot
+    assert stuck("vkWaitSemaphores").kind is .Other && refused("", CARD_STUCK).kind is .Other
+    assert unfit("t3", "").kind is .UnfitKernel && no_vulkan("").kind is .NoVulkan
+}

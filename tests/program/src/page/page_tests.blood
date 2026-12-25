@@ -1,0 +1,566 @@
+namespace program_tests.page
+
+priv fn picture(file: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = program_tests.wav.HEADER
+    while at < file.len() {
+        let top: u64 = 0
+        for i in 0..240 {
+            if at + 2 * i < file.len() {
+                let v = file[at + 2 * i].to_u64() + 256 * file[at + 2 * i + 1].to_u64()
+                top = std.num.max(top, if v > 32768 { 65536 - v } else { v })
+            }
+        }
+        out.push((top % 256).to_u8())
+        out.push((top / 256).to_u8())
+        at = at + 480
+    }
+    out.push((program_tests.wav.samples(file.view_of()) % 240).to_u8())
+    out.push(255)
+    out
+}
+
+test "page: a speech is the file of the command line, also while it is made" {
+    provide { program_tests.stage.Host } {
+        let p = open("same", [("STANDIN_RENAME_MS", "100")])?
+        let odd = "-o is what I say, \"really\" $$HOME `date`. Gr\u{fc}\u{df}e!"
+        let w = wish(odd)
+        w.settings = [
+            Setting { name: "exaggeration", value: "0.7" },
+            Setting { name: "cfg-weight", value: "0.3" },
+            Setting { name: "temperature", value: "0.6" },
+        ]
+        let a = begin(p, w)?
+        let live = get(p, "/api/takes/${a}/sound")?
+        let shape = get(p, "/api/takes/${a}/shape")?
+        assert ended(until(p, a, over())?) == "done"
+        let file = wav(p, a)?
+        assert file.len() > 20000
+            && file
+                == typed(p, "same-odd", [
+                    "--seed", "7", "--exaggeration", "0.7", "--cfg-weight", "0.3", "--temperature",
+                    "0.6", "--", odd,
+                ])?
+        assert live.body.len() == file.len() - program_tests.wav.HEADER
+        assert live.whole && live.body == file.slice(program_tests.wav.HEADER, file.len())
+        assert shape.whole
+            && shape.body == get(p, "/api/takes/${a}/shape")?.body
+            && shape.body.len() == (file.len() - program_tests.wav.HEADER + 478) / 480 * 2 + 2
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+test "page: parts of a speech and its loudness can be asked for" {
+    provide { program_tests.stage.Host } {
+        let p = open("parts", [])?
+        let b = begin(p, wish(MANY))?
+        let t = until(p, b, over())?
+        let file = wav(p, b)?
+        assert file == typed(p, "same-many", ["--seed", "7", "--", MANY])?
+        let lines = match t.get_view("lines") {
+            .Some(l) => l.len(),
+            .None => 0,
+        }
+        assert lines == 4
+            && get(p, "/api/takes/${b}/sound?from=5000")?.body == file.slice(10044, file.len())
+        let samples = program_tests.wav.samples(file.view_of())
+        for (from, n, want) in [
+            (5000u64, 1000u64, 1000u64),
+            (0, 40000, 40000),
+            (samples - 10, 1000, 10),
+            (samples, 1000, 0),
+            (samples + 5, 1000, 0),
+        ] {
+            let r = get(p, "/api/takes/${b}/sound?from=${from}&n=${n}")?
+            assert r.status == 200
+                && r.whole
+                && r.body.len() == 2 * want
+                && r.body
+                    == file.slice(
+                        std.num.min(program_tests.wav.HEADER + 2 * from, file.len()),
+                        std.num.min(program_tests.wav.HEADER + 2 * from, file.len()) + 2 * want,
+                    )
+        }
+        let want = picture(file)
+        let r = get(p, "/api/takes/${b}/shape")?
+        assert r.whole && r.body == want
+        assert get(p, "/api/takes/${b}/shape?from=100")?.body == want.slice(200, want.len())
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+test "page: a seed of its own choice is shown and gives the same again" {
+    provide { program_tests.stage.Host } {
+        let p = open("seed", [])?
+        let w = wish("Hello.")
+        w.seed = ""
+        let c = begin(p, w)?
+        let seed = field(until(p, c, over())?, "seed")
+        assert !seed.is_empty() && wav(p, c)? == typed(p, "same-seed", ["--seed", seed, "Hello."])?
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+test "page: a recording is converted as on the command line" {
+    provide { program_tests.stage.Host } {
+        let p = open("convert", [])?
+        assert !typed(p, "same-voice", [
+            "convert", "${p.voices}/SpeakerA.wav", "--voice", "SpeakerA", "--seed", "3",
+        ])?.is_empty()
+        let speech = std.sys.Fs.read("${p.voices}/SpeakerA.wav")?
+        let d = id(ask(
+            p,
+            "POST",
+            "/api/conversions?name=My%20voice.wav&voice=saved/SpeakerA.wav&seed=3",
+            speech.view_of(),
+        )?)
+        let t = until(p, d, over())?
+        assert ended(t) == "done" && match t.get_view("wish") {
+            .Some(x) => field(x, "source"),
+            .None => "",
+        } == "My voice.wav"
+        assert wav(p, d)?
+            == typed(p, "same-convert", [
+                "convert", "${p.voices}/SpeakerA.wav", "--voice", "SpeakerA", "--seed", "3",
+            ])?
+        assert get(p, "/api/takes/${d}.wav")?.head.contains("filename=\"my-voice-wav.wav\"")
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+test "page: a new server finds the speeches of an older version" {
+    provide { program_tests.stage.Host } {
+        let p = open("older", [])?
+        let b = begin(p, wish("Hello."))?
+        assert ended(until(p, b, over())?) == "done"
+        let file = wav(p, b)?
+        assert in_takes(p) == ["${b}.json", "${b}.wav"]
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+        let note = "${program_tests.stage.dir()}/page-older/own/takes/${b}.json"
+        let new = std.sys.Fs.read_text(note)?
+        let old = new.replace(",\"way\":\"\"", "")
+        assert old != new && !old.contains("\"way\"")
+        program_tests.stage.write(note, old)?
+        let short = file.slice(0, file.len() - 200)
+        std.sys.Fs.write("${program_tests.stage.dir()}/page-older/own/takes/${b}.wav", short)?
+        let p = open("older", [])?
+        assert ended(take(p, b)?) == "done"
+            && wav(p, b)? == short
+            && get(p, "/api/takes/${b}/shape")?.body == picture(short)
+        assert ask(p, "DELETE", "/api/takes/${b}", [])?.status == 200
+            && in_takes(p).is_empty()
+            && get(p, "/api/takes/${b}.wav")?.status == 404
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+test "page: another language and a saved voice" {
+    provide { program_tests.stage.Host } {
+        let p = open("language", [("STANDIN_LAUNCH_US", "200")])?
+        let german = "Guten Morgen, die F\u{e4}hre geht um sieben."
+        let args: Vec<str> = [
+            "--model",
+            "multilingual-v2",
+            "--language",
+            "de",
+            "--voice",
+            "SpeakerA",
+            "--seed",
+            "7",
+            german.clone(),
+        ]
+        assert !typed(p, "language-voice", args)?.is_empty()
+        let w = wish(german)
+        w.model = "multilingual-v2"
+        w.language = "de"
+        w.voice = "saved/SpeakerA.wav"
+        let a = begin(p, w)?
+        assert ended(until(p, a, over())?) == "done"
+        let file = wav(p, a)?
+        assert !file.is_empty() && file == typed(p, "language-typed", args)?
+        w.voice = ""
+        let b = begin(p, w)?
+        assert ended(until(p, b, over())?) == "done" && wav(p, b)? != file
+
+        let long = begin(p, wish(std.text.join([MANY.clone() for _ in 0..12], " ")))?
+        {
+            let fd = connect(LOCALHOST, p.port)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(
+                fd,
+                std.bytes.of_str(
+                    "GET /api/takes/${long}/sound HTTP/1.1\r\nHost: 127.0.0.1:${p.port}\r\n\r\n"
+                ).view_of(),
+            )?
+            let got = std.bytes.Bytes.new()
+            while got.len() < 20000 {
+                assert std.sys.read_fd_within(
+                    fd.borrow().raw_fd(), "the page", mut got, 60000000000, false
+                )?
+                    > 0
+            }
+            assert field(take(p, long)?, "state") == "running"
+        }
+        assert ask(p, "POST", "/api/takes/${long}/stop", [])?.status == 200
+        assert field(until(p, long, over())?, "state") == "stopped"
+        let began = program_tests.proc.now_ms()
+        let r = close(move p, program_tests.proc.TERM)?
+        assert r.code == 0 && program_tests.proc.now_ms() - began < 8000
+    }
+}
+
+test "page: recordings become voices, and only own ones can be removed" {
+    provide { program_tests.stage.Host } {
+        let p = open("voices", [])?
+        let (one, other) =
+            (program_tests.stage.recording(24000, 502), program_tests.stage.recording(24000, 503))
+        let put = "/api/voices?model=english&name="
+        let r = ask(p, "POST", "${put}..%2F..%2FZo%C3%AB.wav", one.view_of())?
+        assert r.status == 200 && field(std.json.Value.parse(text(r))?, "id") == "own/Zo\u{eb}.wav"
+        assert text(ask(p, "POST", "${put}Zo%C3%AB.wav", one.view_of())?).contains(
+            "\"own/Zo\u{eb}.wav\""
+        )
+        assert text(ask(p, "POST", "${put}Zo%C3%AB.wav", other.view_of())?).contains(
+            "\"own/Zo\u{eb} 2.wav\""
+        )
+        let w = wish("Hello.")
+        w.voice = "own/Zo\u{eb}.wav"
+        let made = begin(p, w)?
+        assert field(until(p, made, over())?, "state") == "done"
+        let a = begin(p, w)?
+        assert ended(until(p, a, over())?) == "done"
+        let file = "${program_tests.stage.dir()}/page-voices/one.wav"
+        std.sys.Fs.write(file, one.view_of().to_vec())?
+        assert wav(p, a)? == typed(p, "voices-typed", ["--voice", file, "--seed", "7", "Hello."])?
+
+        for (name, sound) in [
+            ("noise.wav", std.bytes.of_str("RIFF, and then nothing that is a sound")),
+            ("empty.wav", std.bytes.of_str("")),
+            ("a.exe", one.view_of().to_vec()),
+            ("..", one.view_of().to_vec()),
+        ] {
+            let r = ask(p, "POST", "${put}${name}", sound.view_of())?
+            assert r.status == 400 && !text(r).is_empty() && !text(r).contains(p.folder)
+        }
+        let kept = program_tests.stage.names_in("${p.folder}/voices")
+        assert kept.len() == 2
+        assert ask(p, "DELETE", "/api/voices?id=own/Zo%C3%AB%202.wav", [])?.status == 200
+            && ask(p, "DELETE", "/api/voices?id=saved/SpeakerA.wav", [])?.status == 400
+        assert program_tests.stage.names_in("${p.folder}/voices").len() == 1
+            && program_tests.stage.exists("${p.voices}/SpeakerA.wav")
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+test "page: one speech at a time, each can be stopped" {
+    provide { program_tests.stage.Host } {
+        let p = open("stop", [("STANDIN_LAUNCH_US", "100")])?
+        let a = begin(p, wish("${MANY} ${MANY} ${MANY}"))?
+        let speech = program_tests.stage.recording(24000, 505)
+        let voice = "/api/voices?id=own/mine.wav"
+        assert ask(p, "POST", "/api/voices?name=mine.wav", speech.view_of())?.status == 200
+        let w = wish("Hello.")
+        w.voice = "own/mine.wav"
+        let b = begin(p, w)?
+        let c = begin(p, wish("Hello again."))?
+        assert ask(p, "DELETE", voice, [])?.status == 409
+        assert field(until(p, a, ["running"])?, "state") == "running"
+        assert field(take(p, c)?, "state") == "waiting" && field(take(p, c)?, "ahead") == "2"
+        let r = get(p, "/api/now")?
+        let now = std.json.Value.parse(text(r))?
+        assert now.len() == 3 && !text(r).contains("microphone") && text(r).len() < 1000
+        for (i, id, state) in [(0u64, a.clone(), "running"), (1, b.clone(), "waiting"), (
+            2,
+            c.clone(),
+            "waiting",
+        )] {
+            let .Some(t) = now.at_view(i) else {
+                assert false
+                continue
+            }
+            assert field(t, "id") == id && field(t, "state") == state && field(t, "ahead") == "${i}"
+        }
+        assert ask(p, "POST", "/api/takes/${b}/stop", [])?.status == 200
+            && field(take(p, b)?, "state") == "stopped"
+            && field(take(p, c)?, "ahead") == "1"
+            && get(p, "/api/takes/${b}/sound")?.status == 404
+        assert ask(p, "DELETE", voice, [])?.status == 200
+        assert ask(p, "DELETE", "/api/takes/${a}", [])?.status == 409
+        assert ask(p, "POST", "/api/takes/${a}/stop", [])?.status == 200
+        assert field(until(p, a, over())?, "state") == "stopped"
+        assert ended(until(p, c, over())?) == "done"
+        assert in_takes(p) == ["${c}.json", "${c}.wav"]
+        let w = wish("Hello.")
+        w.settings = [Setting { name: "temperature", value: "abc" }]
+        let t = until(p, begin(p, w)?, over())?
+        assert field(t, "state") == "failed"
+            && field(t, "note") == "temperature needs a number, not abc"
+        assert text(get(p, "/api/now")?) == "[]"
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+priv fn model(state: std.json.Value, id: str) -> std.json.Value fails { std.json.Bad } {
+    if state.get_view("models") is .Some(all) {
+        for i in 0..all.len() {
+            if all.at_view(i) is .Some(m) {
+                if field(m, "id") == id { return std.json.Value.parse(m.encode())? }
+            }
+        }
+    }
+    std.json.Value.parse("{}")?
+}
+
+test "page: exact and fast are those of the command line" {
+    provide { program_tests.stage.Host } {
+        let text_of = "Hello there, my friend."
+        for (name, usual) in [("exact", "1"), ("fast", "0"), ("", "")] {
+            let p = open("way-${name}", [("WITNESS_EXACT", usual.clone())])?
+            assert field(std.json.Value.parse(text(get(p, "/api/state")?))?, "way") == name
+            let made: Vec<Vec<u8>> = []
+            for way in ["exact", "fast", ""] {
+                let w = wish(text_of)
+                w.way = way.clone()
+                let id = begin(p, w)?
+                let t = until(p, id, over())?
+                assert field(t, "state") == "done" && match t.get_view("wish") {
+                    .Some(x) => field(x, "way"),
+                    .None => "none",
+                } == way
+                assert field(t, "way")
+                    == (if name.is_empty() && way.is_empty() { "fast" } else { "" })
+                made.push(wav(p, id)?)
+            }
+            assert made[0].len() > 20000
+                && made[0] != made[1]
+                && made[2] == made[if name == "exact" { 0u64 } else { 1 }]
+            assert made[0]
+                == typed(p, "way-${name}-exact", ["--exact", "--seed", "7", text_of.clone()])?
+            assert made[1]
+                == typed(p, "way-${name}-fast", ["--fast", "--seed", "7", text_of.clone()])?
+            let w = wish(text_of)
+            w.way = "best"
+            assert begin(p, w)?.is_empty()
+            assert close(move p, program_tests.proc.TERM)?.code == 0
+        }
+        let p = open("ways", [(
+            "WITNESS_MODELS",
+            program_tests.mode.without("page", "flow_turbo.cbw")?,
+        )])?
+        let state = std.json.Value.parse(text(get(p, "/api/state")?))?
+        let m = model(state, "english")?
+        assert field(m, "there") == "true" && field(m, "both") == "true"
+        assert field(model(state, "turbo")?, "both") == "false"
+            && field(model(state, "turbo")?, "there") == "false"
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+priv fn pauses(file: Vec<u8>) -> Vec<u64> {
+    let (found, n): (Vec<u64>, u64) = ([], 0)
+    let i: u64 = program_tests.wav.HEADER
+    while i + 1 < file.len() {
+        if file[i] == 0 && file[i + 1] == 0 {
+            n = n + 1
+        } else {
+            if n > 2000 { found.push(n) }
+            n = 0
+        }
+        i = i + 2
+    }
+    found
+}
+
+test "page: pace and pauses are those of the command line" {
+    provide { program_tests.stage.Host } {
+        let p = open("pace", [])?
+        assert usual(p, "pace", "slowest")? == "0.6" && usual(p, "pace", "fastest")? == "1.5"
+        for (pace, pause) in [("1.5", 2880u64), ("0.6", 7680), (
+            "",
+            program_tests.wav.SENTENCE_PAUSE,
+        )] {
+            let w = wish(MANY)
+            let args: Vec<str> = ["--seed", "7"]
+            if !pace.is_empty() {
+                w.settings = [Setting { name: "pace", value: pace.clone() }]
+                args.push("--pace")
+                args.push(pace.clone())
+            }
+            args.push("--")
+            args.push(MANY.clone())
+            let id = begin(p, w)?
+            let t = until(p, id, over())?
+            let file = wav(p, id)?
+            assert field(t, "state") == "done" && file == typed(p, "pace-${pause}", args)?
+            let found = pauses(file)
+            assert found.len() == 3
+            for n in found { assert n >= pause && n < pause + program_tests.wav.SAMPLES_A_TOKEN }
+        }
+        let w = wish("Hello.")
+        w.settings = [Setting { name: "pace", value: "2" }]
+        let t = until(p, begin(p, w)?, over())?
+        assert field(t, "state") == "failed"
+            && field(t, "note").starts_with("pace has to be from 0.6")
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+priv fn usual(p: Page, kind: str, name: str) -> str
+    needs { std.sys.Net, std.os.Libc }
+    fails { std.sys.IoError, std.json.Bad }
+{
+    match std.json.Value.parse(text(get(p, "/api/state")?))?.get_view(kind) {
+        .Some(x) => field(x, name),
+        .None => "",
+    }
+}
+
+test "page: the usual pace" {
+    provide { program_tests.stage.Host } {
+        for (mode, pace, pause) in [("", "0.9", 5280u64), ("0", "0.9", 5280), (
+            "1",
+            "1",
+            program_tests.wav.SENTENCE_PAUSE,
+        )] {
+            let p = open("usual-${mode}", [("WITNESS_EXACT", mode.clone())])?
+            for (way, want) in [("neither", pace.clone()), ("exact", "1"), ("fast", "0.9")] {
+                assert std.num.parse_f64(usual(p, "pace", way)?)? == std.num.parse_f64(want)?
+            }
+            for (way, said) in [("", ""), ("exact", ""), ("fast", ""), ("exact", "0.9")] {
+                let w = wish(MANY)
+                w.way = way.clone()
+                let args: Vec<str> = ["--seed", "7"]
+                if !way.is_empty() { args.push("--${way}") }
+                if !said.is_empty() {
+                    w.settings = [Setting { name: "pace", value: said.clone() }]
+                    args.push("--pace=${said}")
+                }
+                for a in ["--", MANY] { args.push(a.clone()) }
+                let id = begin(p, w)?
+                let t = until(p, id, over())?
+                let want = if !said.is_empty() || way == "fast" {
+                    5280
+                } else if way == "exact" {
+                    program_tests.wav.SENTENCE_PAUSE
+                } else {
+                    pause
+                }
+                let file = wav(p, id)?
+                assert field(t, "state") == "done"
+                    && file == typed(p, "usual-${mode}-${way}${said}", args)?
+                for n in pauses(file) {
+                    assert n >= want && n < want + program_tests.wav.SAMPLES_A_TOKEN
+                }
+            }
+            let hello = "Hello there, my friend."
+            for (name, speed, args) in [
+                ("none", "", ""),
+                ("null", ", \"speed\": null", ""),
+                ("own", ", \"speed\": 1.0", "--pace 1"),
+                ("slow", ", \"speed\": 0.9", "--pace 0.9"),
+            ] {
+                let all: Vec<str> = ["--seed", "7"]
+                for a in args.split(" ") {
+                    if !a.is_empty() { all.push(a.clone()) }
+                }
+                all.push(hello.clone())
+                let r = post_speech(p, order("english", hello, "", speed))?
+                assert r.status == 200 && r.body == typed(p, "usual-${mode}-speed-${name}", all)?
+            }
+            assert close(move p, program_tests.proc.TERM)?.code == 0
+        }
+    }
+}
+
+test "page: a finished speech can be read and removed" {
+    provide { program_tests.stage.Host } {
+        let p = open("files", [("STANDIN_RENAME_MS", "200")])?
+        for k in 0..3 {
+            let a = begin(p, wish("Hello."))?
+            assert !a.is_empty() && get(p, "/api/takes/${a}/sound?from=400000000")?.whole
+            if k == 0 {
+                assert ask(p, "DELETE", "/api/takes/${a}", [])?.status == 200
+                program_tests.proc.sleep_ms(500)
+                assert in_takes(p).is_empty()
+            } else {
+                assert in_takes(p) == ["${a}.json", "${a}.wav"]
+                assert ask(p, "DELETE", "/api/takes/${a}", [])?.status == 200
+            }
+        }
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+test "page: SIGINT leaves nothing half made" {
+    provide { program_tests.stage.Host } {
+        let p = open("end", [("STANDIN_LAUNCH_US", "200")])?
+        let a = begin(p, wish("${MANY} ${MANY}"))?
+        assert p.run.wait_for_call("launch", 200) && field(take(p, a)?, "state") == "running"
+        let folder = "${p.folder}/takes"
+        let r = close(move p, program_tests.proc.INT)?
+        assert r.code == 0
+            && r.err.contains("Stopping the speech in the making\n")
+            && program_tests.stage.names_in(folder).is_empty()
+        let speaking = [one.clone() for one in r.by_process() if one.count("CreateDevice") > 0]
+        assert speaking.len() == 1 && speaking[0].fault() == ""
+    }
+}
+
+test "page: waiting recordings are removed" {
+    provide { program_tests.stage.Host } {
+        let folder = "${program_tests.stage.dir()}/page-left/own"
+        let p = open("left", [("STANDIN_LAUNCH_US", "400")])?
+        let speech = program_tests.stage.recording(24000, 504)
+        let spoken = "${begin(p, wish("${MANY} ${MANY}"))?}.input"
+        let put = "/api/conversions?name=x.wav&voice=saved/SpeakerA.wav&seed=3"
+        let (b, c, d) = (
+            id(ask(p, "POST", put, speech.view_of())?),
+            id(ask(p, "POST", put, speech.view_of())?),
+            id(ask(p, "POST", put, speech.view_of())?),
+        )
+        assert !d.is_empty()
+            && [n.clone() for n in in_takes(p) if n.ends_with(".input") && n != spoken].len() == 3
+        assert ask(p, "POST", "/api/takes/${b}/stop", [])?.status == 200
+            && ask(p, "DELETE", "/api/takes/${c}", [])?.status == 200
+        assert [n.clone() for n in in_takes(p) if n.ends_with(".input") && n != spoken]
+            == ["${d}.input"]
+        assert close(move p, program_tests.proc.INT)?.code == 0
+            && program_tests.stage.names_in("${folder}/takes").is_empty()
+    }
+}
+
+test "page: paragraphs and headings are cut as on the command line" {
+    provide { program_tests.stage.Host } {
+        let p = open("cuts", [])?
+        let file = typed(p, "cuts", [
+            "--seed",
+            "7",
+            "--",
+            "CHAPTER I.\n\nThe first one. The second one.\n\nThe third one.",
+        ])?
+        let a = begin(p, wish("CHAPTER I.\n\nThe first one. The second one.\n\nThe third one."))?
+        let t = until(p, a, over())?
+        assert field(t, "state") == "done" && wav(p, a)? == file
+        assert match t.get_view("lines") {
+            .Some(l) => std.json.encode(l.clone()),
+            .None => "",
+        } == "[\"CHAPTER I. The first one.\",\"The second one.\",\"The third one.\"]"
+        assert file.len()
+            == program_tests.wav.HEADER
+                + 2
+                    * (
+                        3 * 24 * program_tests.wav.SAMPLES_A_TOKEN
+                            + program_tests.wav.SENTENCE_PAUSE
+                            + program_tests.wav.PARAGRAPH_PAUSE
+                    )
+        let r = post_speech(
+            p,
+            order(
+                "english", "CHAPTER I.\\n\\nThe first one. The second one.\\n\\nThe third one.", ""
+            ),
+            "1.0",
+        )?
+        assert r.status == 200 && r.body == file
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}

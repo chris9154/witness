@@ -1,0 +1,30 @@
+namespace witness.sound.encode.opus
+
+test "encoder and decoder agree on the range" {
+    let pcm = witness.sound.encode.speech(24000)
+    for i in 0..24000 {
+        pcm.push(0)
+        pcm.push(if i == 17000 { 127 } else { 0 })
+    }
+    for i in 0..12000 {
+        let hot = i * i % 7 > 2
+        pcm.push(if hot { 255 } else { 0 })
+        pcm.push(if hot { 127 } else { 128 })
+    }
+    let e = Opus.new()
+    let d = witness.sound.opus.decoder.Decoder.new(1, 24000)
+    let sizes = [0u64, 0]
+    for i in 0..pcm.len() / 2 {
+        e.take(witness.sound.encode.sample_at(pcm, i).to_f32())
+        if e.packets.is_empty() { continue }
+        assert d.decode_packet(e.packets[0]).len() == 480 && d.final_range == e.final_range
+        if e.packets[0].len() == 160 {
+            sizes[0] += 1
+        } else {
+            assert e.packets[0].len() == 3
+            sizes[1] += 1
+        }
+        e.packets = []
+    }
+    assert sizes[0] + sizes[1] == 125 && sizes[1] > 40
+}

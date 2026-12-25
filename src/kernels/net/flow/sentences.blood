@@ -1,0 +1,52 @@
+namespace witness.kernels
+
+@derive(Copy)
+struct FlowPart { first: V, tiles: V, frames: V, row: V }
+
+fn flow_part(mut k: Kernel, rows: i32, row: V) -> FlowPart {
+    let none = k.i(0)
+    let out = FlowPart { first: none, tiles: none, frames: none, row: none }
+    let (before, tiles) = (none, none)
+    for _ in 0u32..8 {
+        let f = k.arg_i32()
+        let t = k.shr(k.plus(f, 31), k.i(5))
+        let here = k.ge(row, before)
+        out = FlowPart {
+            first: k.pick(here, tiles, out.first),
+            tiles: k.pick(here, t, out.tiles),
+            frames: k.pick(here, f, out.frames),
+            row: k.pick(here, k.sub(row, before), out.row),
+        }
+        before = k.add(before, k.div(k.plus(f, rows - 1), k.i(rows)))
+        tiles = k.add(tiles, t)
+    }
+    out
+}
+
+fn flow_conv3_parts(can: Can) -> Program {
+    let k = Kernel.new(can, "conv3_parts", FLOW_THREADS)
+    let (y, x, w, b) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (inputs, x_channels, y_channels) = (k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let (column, at) = (k.times(flow_team_block(mut k), 16), k.group_y())
+    let p = flow_part(mut k, 32, at)
+    let from = k.skip(x, k.times(k.mul(p.first, x_channels), 32))
+    let acc = flow_conv(mut k, from, x_channels, w, 3, inputs, column, p.row, p.frames, 2)
+    let out = flow_plus(mut k, acc, flow_weight_row(mut k, k.skip(b, column)))
+    flow_put(mut k, flow_columns(mut k, y, at, y_channels, column), out)
+    k.done()
+}
+
+fn flow_conv1_res_parts(can: Can) -> Program {
+    let k = Kernel.new(can, "conv1_res_parts", FLOW_THREADS)
+    let (y, x, w, b, h) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32), k.table(F32))
+    let inputs = k.arg_i32()
+    let (column, at) = (k.times(flow_team_block(mut k), 16), k.group_y())
+    let p = flow_part(mut k, 32, at)
+    let from = k.skip(x, k.times(k.mul(p.first, inputs), 32))
+    let acc = flow_conv(mut k, from, inputs, w, 1, inputs, column, p.row, p.frames, 0)
+    let sum = flow_plus(mut k, acc, flow_weight_row(mut k, k.skip(b, column)))
+    let c256 = k.i(256)
+    let rest = flow_get(mut k, flow_columns(mut k, h, at, c256, column))
+    flow_put(mut k, flow_columns(mut k, y, at, c256, column), flow_plus(mut k, rest, sum))
+    k.done()
+}

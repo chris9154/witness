@@ -1,0 +1,151 @@
+namespace vulkan_standin
+
+priv const VULKAN_1_1_FEATURES: u32 = 49
+const VULKAN_1_2_FEATURES: u32 = 51
+priv const VULKAN_1_3_FEATURES: u32 = 53
+const FEATURES_2: u32 = 1000059000
+const SUBGROUP_SIZE_FEATURES: u32 = 1000225002
+priv const SHADER_FMA_FEATURES: u32 = 1000579000
+priv const FLOAT16_INT8_FEATURES: u32 = 1000082000
+const MEMORY_BUDGET: u32 = 1000237000
+
+const BUFFER_ADDRESSES: u64 = 1
+const SUBGROUP_SIZES: u64 = 2
+const FULL_SUBGROUPS: u64 = 4
+
+fn has(name: str) -> bool needs { Host } { !setting(c"STANDIN_WITHOUT").split(",").contains(name) }
+
+fn enabled(feature: u64) -> bool needs { std.Unsafe } { get(FEATURES) & feature != 0 }
+
+fn switches(kind: u32) -> (u64, Vec<(str, u64)>) {
+    match kind {
+        FEATURES_2 => (55, [("shaderFloat64", 156), ("shaderInt64", 160), ("shaderInt16", 164)]),
+        49 => (12, [("storageBuffer16BitAccess", 16)]),
+        51 => (47, [
+            ("storageBuffer8BitAccess", 24),
+            ("shaderFloat16", 44),
+            ("shaderInt8", 48),
+            ("scalarBlockLayout", 140),
+            ("timelineSemaphore", 164),
+            ("bufferDeviceAddress", 168),
+            ("vulkanMemoryModel", 180),
+        ]),
+        SUBGROUP_SIZE_FEATURES => (2, [("subgroupSizeControl", 16), ("computeFullSubgroups", 20)]),
+        53 =>
+            (15, [("subgroupSizeControl", 44), ("computeFullSubgroups", 48), ("maintenance4", 72)]),
+        SHADER_FMA_FEATURES =>
+            (3, [("shaderFmaFloat16", 16), ("shaderFmaFloat32", 20), ("shaderFmaFloat64", 24)]),
+        FLOAT16_INT8_FEATURES => (2, [("shaderFloat16", 16), ("shaderInt8", 20)]),
+        _ => (0, []),
+    }
+}
+
+fn features(to: u64) -> () needs { Host } {
+    let _ = call("vkGetPhysicalDeviceFeatures2", 0)
+    let at = to
+    while at != 0 {
+        let (n, names) = switches(r32(at))
+        if n == 0 { note("unknown-structure", r32(at).to_u64()) }
+        for i in 0..n { w32(at + 16 + 4 * i, 1) }
+        for (name, place) in names {
+            if !has(name) { w32(at + place, 0) }
+        }
+        at = r64(at + 8)
+    }
+}
+
+@export("vkGetPhysicalDeviceFeatures2")
+pub fn vk_features(card: u64, to: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { features(to) }
+    }
+}
+
+fn on_offer() -> Vec<str> needs { Host } {
+    [
+        e.clone()
+        for e in ["VK_KHR_shader_fma", "VK_EXT_memory_budget", "VK_EXT_pci_bus_info"]
+        if has(e)
+    ]
+}
+
+fn extensions(n: u64, to: u64) -> i32 needs { Host } {
+    let r = call("vkEnumerateDeviceExtensionProperties", 0)
+    if r != 0 { return r }
+    let all = on_offer()
+    let room = r32(n).to_u64()
+    if to != 0 {
+        for i in 0..std.num.min(room, all.len()) {
+            put_text(to + 260 * i, all[i], 256)
+            w32(to + 260 * i + 256, 1)
+        }
+    }
+    w32(n, all.len().to_u32())
+    if to != 0 && room < all.len() { INCOMPLETE } else { 0 }
+}
+
+@export("vkEnumerateDeviceExtensionProperties")
+pub fn vk_extensions(card: u64, layer: u64, n: u64, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { extensions(n, to) }
+    }
+}
+
+fn device(info: u64, to: u64) -> i32 needs { Host } {
+    let r = call("vkCreateDevice", 0)
+    started()
+    let _ = Sys.usleep((1000 * count(c"STANDIN_DEVICE_MS")).to_u32())
+    if r != 0 { return r }
+    for i in 0..r32(info + 48).to_u64() {
+        let name = text_at(r64(r64(info + 56) + 8 * i))
+        if !on_offer().contains(name) {
+            note("lacks-${name}", 0)
+            return EXTENSION_NOT_PRESENT
+        }
+    }
+    let at = r64(info + 8)
+    while at != 0 {
+        let (_, names) = switches(r32(at))
+        for (name, place) in names {
+            if r32(at + place) != 0 {
+                if !has(name) {
+                    note("lacks-${name}", 0)
+                    return FEATURE_NOT_PRESENT
+                }
+                set(
+                    FEATURES,
+                    get(FEATURES) | match name {
+                        "bufferDeviceAddress" => BUFFER_ADDRESSES,
+                        "subgroupSizeControl" => SUBGROUP_SIZES,
+                        "computeFullSubgroups" => FULL_SUBGROUPS,
+                        _ => 0,
+                    },
+                )
+            }
+        }
+        at = r64(at + 8)
+    }
+    w64(to, made(16))
+    0
+}
+
+@export("vkCreateDevice")
+pub fn vk_device(card: u64, info: u64, how: u64, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { device(info, to) }
+    }
+}
+
+@export("vkDestroyDevice")
+pub fn vk_no_device(d: u64, how: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { gone("vkDestroyDevice", d) }
+    }
+}
+
+@export("vkGetDeviceQueue")
+pub fn vk_queue(d: u64, family: u32, i: u32, to: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { let _ = new("vkGetDeviceQueue", to, 16) }
+    }
+}

@@ -1,0 +1,57 @@
+namespace witness.cli
+
+priv fn convert_recording(
+    gpu: witness.device.Device,
+    r: Request,
+    f: Files,
+    sounds: std.sync.Channel<Vec<f32>>,
+    tl: witness.base.timeline.Timeline,
+) -> witness.speech.voice.Conditioning
+    needs { witness.device.Drivers, witness.os.Io, Report }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    let at = tl.now()
+    let weights: view witness.pack.Pack = f.token_packs[0]
+    let encoder = witness.speech.voice.prepare(gpu, weights)?
+    let flow = witness.speech.flow.prepare(gpu, f.flow.tensor(witness.speech.flow.TENSOR)?)?
+    flow.far(gpu, f.positions[0].tensor(witness.speech.flow.POSITIONS)?)?
+    let vocoder = witness.speech.vocoder.prepare(
+        gpu, f.vocoder.tensor(witness.speech.vocoder.TENSOR)?
+    )?
+    let sound = SoundModel { flow: move flow, vocoder: move vocoder }
+    tl.add(witness.base.timeline.PREPARE, at)
+    Report.tell(witness.base.Event {
+        event: "sentence",
+        message: "Converting ${r.recording}",
+        line: .Some(1),
+    })
+    let who = match f.voice {
+        .Ready { voice } => voice.clone(),
+        .NewOnDevice { heard } => new_voice(gpu, weights, encoder, heard, tl)?,
+        .NewBesideDevice { .. } => new_voice(gpu, weights, encoder, f.recordings[0].heard, tl)?,
+    }
+    at = tl.now()
+    weights.wait(gpu)?
+    let mark = gpu.mark()
+    let samples = gpu.alloc(f.recording.len() * 4)?
+    gpu.upload_f32(samples, f.recording.view_of())?
+    let tokens = encoder.tokens(gpu, samples, f.recording.len())?
+    gpu.reset(mark)
+    tl.add(witness.base.timeline.T3, at)
+    at = tl.now()
+    f.flow.wait(gpu)?
+    f.vocoder.wait(gpu)?
+    f.positions[0].wait(gpu)?
+    tl.add(witness.base.timeline.REST, at)
+    send(sounds, [])?
+    let voice = flow_voice(gpu, sound.flow, who)?
+    let frames = witness.speech.flow.frames_of(sound.flow, voice, tokens.len())
+    if frames * witness.speech.vocoder.SAMPLES_PER_FRAME <= witness.speech.sound.TOO_SHORT {
+        fail Stop {
+            msg: "The recording ${r.recording} is too short to convert: 32 ms of speech or less would come out",
+        }
+    }
+    let speech = witness.speech.t3.Speech { sampled: 0, tokens: move tokens, offset: 0 }
+    send_sound(gpu, sound, voice, speech, r.seed.value, false, sounds, tl)?
+    who
+}

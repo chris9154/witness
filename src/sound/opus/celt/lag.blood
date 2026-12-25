@@ -1,0 +1,105 @@
+namespace witness.sound.opus.celt
+
+const LONGEST_LAG: u64 = 720
+const LAGS: u64 = 620
+
+fn Celt.find_lag(c: Celt) -> u64 {
+    let x = c.whitened_past_at_half_rate()
+    let length = PAST - LONGEST_LAG
+    let newest: Vec<f32> = [x[LONGEST_LAG / 2 + 2 * i] for i in 0..length / 4]
+    let whole: Vec<f32> = [x[2 * i] for i in 0..(length + LAGS) / 4]
+    let coarse: Vec<f32> = [product(newest, whole[i..i + length / 4]) for i in 0..LAGS / 4]
+    let (best, second) = two_best_lags(coarse, whole, length / 4)
+    let fine = Vec.filled(LAGS / 2, 0.0f32)
+    for i in 0..LAGS / 2 {
+        let from_best = (i.to_i64() - 2 * best.to_i64()).abs()
+        let from_second = (i.to_i64() - 2 * second.to_i64()).abs()
+        if from_best <= 2 || from_second <= 2 {
+            let recent = x[LONGEST_LAG / 2..LONGEST_LAG / 2 + length / 2]
+            fine[i] = std.f32.max(-1.0, product(recent, x[i..i + length / 2]))
+        }
+    }
+    let (place, _) = two_best_lags(fine, x, length / 2)
+    (LONGEST_LAG.to_i64() - 2 * place.to_i64() - offset_to_peak(fine, place)).to_u64()
+}
+
+fn offset_to_peak(correlations: [f32], place: u64) -> i64 {
+    if place == 0 || place >= correlations.len() - 1 { return 0 }
+    let left = correlations[place - 1]
+    let middle = correlations[place]
+    let right = correlations[place + 1]
+    if right - left > 0.7 * (middle - left) {
+        -1
+    } else if left - right > 0.7 * (middle - right) {
+        1
+    } else {
+        0
+    }
+}
+
+fn Celt.whitened_past_at_half_rate(c: Celt) -> Vec<f32> {
+    let x = Vec.filled(PAST / 2, 0.0f32)
+    for channel in 0..c.channels {
+        let p = ROW * channel
+        x[0] += 0.25 * c.past[p + 1] + 0.5 * c.past[p]
+        for i in 1..PAST / 2 {
+            x[i] += 0.25 * c.past[p + 2 * i - 1]
+                + 0.25 * c.past[p + 2 * i + 1]
+                + 0.5 * c.past[p + 2 * i]
+        }
+    }
+    let correlations = autocorrelation(x, 4)
+    correlations[0] = correlations[0] * 1.0001
+    for i in 1..5 {
+        let w = 0.008 * i.to_f32()
+        correlations[i] = correlations[i] - correlations[i] * w * w
+    }
+    let a = linear_predictor(correlations, 4)
+    let w = 1.0f32
+    for i in 0..4 {
+        w = 0.9 * w
+        a[i] = a[i] * w
+    }
+    let b = [a[0] + 0.8, a[1] + 0.8 * a[0], a[2] + 0.8 * a[1], a[3] + 0.8 * a[2], 0.8 * a[3]]
+    let m: [f32; 5] = [0.0; 5]
+    for sample in mut x {
+        let v = sample
+        sample = v + b[0] * m[0] + b[1] * m[1] + b[2] * m[2] + b[3] * m[3] + b[4] * m[4]
+        m = [v, m[0], m[1], m[2], m[3]]
+    }
+    x
+}
+
+fn product(x: [f32], y: [f32]) -> f32 {
+    let s = 0.0f32
+    for i in 0..x.len() { s += x[i] * y[i] }
+    s
+}
+
+fn two_best_lags(correlations: [f32], y: [f32], length: u64) -> (u64, u64) {
+    let energy = 1.0f32
+    for i in 0..length { energy += y[i] * y[i] }
+    let scores: [f32; 2] = [-1.0, -1.0]
+    let energies: [f32; 2] = [0.0, 0.0]
+    let places: [u64; 2] = [0, 1]
+    for i in 0..correlations.len() {
+        if correlations[i] > 0.0 {
+            let v = correlations[i] * 1e-12
+            let score = v * v
+            if score * energies[1] > scores[1] * energy {
+                if score * energies[0] > scores[0] * energy {
+                    scores = [score, scores[0]]
+                    energies = [energy, energies[0]]
+                    places = [i, places[0]]
+                } else {
+                    scores[1] = score
+                    energies[1] = energy
+                    places[1] = i
+                }
+            }
+        }
+        if i + length < y.len() { energy += y[i + length] * y[i + length] - y[i] * y[i] }
+        energy = std.f32.max(1.0, energy)
+    }
+    (places[0], places[1])
+}

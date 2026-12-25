@@ -1,0 +1,339 @@
+namespace witness.pack
+
+priv const MOST_PARTS: u64 = 12
+priv const TAKEN: u64 = 1
+priv const MAP_BOUNDARY: u64 = 16384
+priv const BYTES_PER_UPLOAD: u64 = 8388608
+priv const HEADER_BYTES: u64 = 32
+priv const TENSOR_BOUNDARY: u64 = 4096
+priv const SEEK_END: i32 = 2
+priv const MOST_INDEX_BYTES: u64 = 16777216
+
+pub struct PackError { pub path: str, pub msg: str }
+
+pub enum DType { F32, F16, I32, U8 }
+
+pub fn DType.name(d: DType) -> str {
+    match d {
+        .F32 => "f32",
+        .F16 => "f16",
+        .I32 => "i32",
+        .U8 => "u8",
+    }
+}
+
+priv fn DType.width(d: DType) -> u64 {
+    match d {
+        .F32 | .I32 => 4,
+        .F16 => 2,
+        .U8 => 1,
+    }
+}
+
+pub struct Tensor {
+    pub name: str,
+    pub dtype: DType,
+    pub shape: Vec<u64>,
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+pub fn Tensor.count(t: Tensor) -> u64 {
+    let n: u64 = 1
+    for d in t.shape { n = n.saturating_mul(d) }
+    n
+}
+
+priv struct PlacedPart { from: std.sync.Atomic<u64>, address: std.sync.Atomic<u64> }
+
+priv struct OwnPlace { address: std.sync.Atomic<u64>, pieces: std.sync.Atomic<u64> }
+
+pub struct Pack {
+    pub path: str,
+    pub size: u64,
+    pub tensors: Vec<Tensor>,
+    priv index: Map<str, u64>,
+    priv fd: i32,
+    priv first: u64,
+    priv device: std.sync.Atomic<u64>,
+    priv mapped: std.sync.Atomic<bool>,
+    priv later: std.sync.Atomic<bool>,
+    priv parts: Vec<PlacedPart>,
+    priv part_count: std.sync.Atomic<u64>,
+    priv fed: std.sync.Atomic<u64>,
+    priv cut: std.sync.Atomic<u64>,
+    priv fed_rest: std.sync.Atomic<u64>,
+    priv own: Vec<OwnPlace>,
+}
+
+@derive(std.Json)
+priv struct Entry { name: str, dtype: str, shape: Vec<u64>, offset: u64, bytes: u64 }
+
+@derive(std.Json)
+priv struct Index { tensors: Vec<Entry> }
+
+priv fn get(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Acquire) }
+
+priv fn put(a: std.sync.Atomic<u64>, v: u64) -> () { a.store(v, std.sync.Ordering.Release) }
+
+pub fn whole(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
+
+priv fn bad(path: str, msg: str) -> PackError { PackError { path: path.clone(), msg: msg.clone() } }
+
+pub fn is_pack(b: [u8]) -> bool {
+    b.len() >= 8 && std.bytes.cmp(b[0..8], b"CBPACK01") == std.Ordering.Equal
+}
+
+priv fn open_file(path: str) -> i32 needs { witness.os.Io } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) ?? return -1
+        witness.os.Io.open(name, std.os.O_CLOEXEC)
+    }
+}
+
+pub fn bytes_of(path: str) -> u64 needs { witness.os.Io } {
+    let fd = open_file(path)
+    if fd < 0 { return 0 }
+    let end = witness.os.Io.lseek(fd, 0, SEEK_END)
+    let _ = witness.os.Io.close(fd)
+    std.num.max(end, 0).to_u64()
+}
+
+pub fn open(path: str) -> Pack needs { witness.os.Io } fails { PackError } {
+    let fd = open_file(path)
+    if fd < 0 { fail bad(path, "cannot open it") }
+    errdefer { let _ = witness.os.Io.close(fd) }
+    let header = read_header(path, fd)?
+    let entries = read_index(path, fd, header)?
+    let (tensors, index) = checked_tensors(path, move entries, header)?
+    let own: Vec<OwnPlace> = [
+        OwnPlace { address: std.sync.Atomic.new(0), pieces: std.sync.Atomic.new(0) }
+        for _ in 0..tensors.len()
+    ]
+    Pack {
+        path: path.clone(),
+        size: header.file_bytes,
+        tensors: move tensors,
+        index: move index,
+        fd,
+        first: header.first,
+        device: std.sync.Atomic.new(0),
+        mapped: std.sync.Atomic.new(false),
+        later: std.sync.Atomic.new(false),
+        parts: [
+            PlacedPart { from: std.sync.Atomic.new(0), address: std.sync.Atomic.new(0) }
+            for _ in 0..MOST_PARTS
+        ],
+        part_count: std.sync.Atomic.new(0),
+        fed: std.sync.Atomic.new(0),
+        cut: std.sync.Atomic.new(header.file_bytes),
+        fed_rest: std.sync.Atomic.new(0),
+        own: move own,
+    }
+}
+
+@derive(Copy)
+priv struct Header { index_bytes: u64, first: u64, file_bytes: u64 }
+
+priv fn read_header(path: str, fd: i32) -> Header needs { witness.os.Io } fails { PackError } {
+    let end = witness.os.Io.lseek(fd, 0, SEEK_END)
+    let head: [u8; 32] = [0; 32]
+    if end < TENSOR_BOUNDARY.to_i64()
+        || witness.os.Io.pread_u8(fd, mut head, whole(HEADER_BYTES), 0) != HEADER_BYTES.to_i64()
+        || !is_pack(head)
+    {
+        fail bad(path, "not a pack")
+    }
+    let h = Header {
+        index_bytes: std.bytes.load_u64_le(head, 8),
+        first: std.bytes.load_u64_le(head, 16),
+        file_bytes: std.bytes.load_u64_le(head, 24),
+    }
+    if h.file_bytes != end.to_u64()
+        || h.first % TENSOR_BOUNDARY != 0
+        || h.first < TENSOR_BOUNDARY
+        || h.first > h.file_bytes
+        || h.index_bytes > h.first - HEADER_BYTES
+        || h.index_bytes > MOST_INDEX_BYTES
+    {
+        fail bad(path, "damaged header")
+    }
+    h
+}
+
+priv fn read_index(path: str, fd: i32, h: Header) -> Vec<Entry>
+    needs { witness.os.Io }
+    fails { PackError }
+{
+    let n = h.index_bytes
+    let text = std.bytes.Bytes.zeroed(n)
+    if witness.os.Io.pread_u8(fd, mut text.slice_mut(0, n), whole(n), HEADER_BYTES.to_i64())
+        != n.to_i64()
+    {
+        fail bad(path, "cannot read the index")
+    }
+    let index: Index = try { std.json.decode<Index>(std.bytes.Bytes.into_str(move text)?)? } catch {
+        std.json.Bad { .. } => fail bad(path, "damaged index"),
+        std.Malformed { .. } => fail bad(path, "damaged index"),
+    }
+    if index.tensors.is_empty() || index.tensors[0].offset != h.first {
+        fail bad(path, "damaged index")
+    }
+    index.tensors
+}
+
+priv fn dtype_named(name: str) -> Option<DType> {
+    match name {
+        "f32" => .Some(.F32),
+        "f16" => .Some(.F16),
+        "i32" => .Some(.I32),
+        "u8" => .Some(.U8),
+        _ => .None,
+    }
+}
+
+priv fn checked_tensors(
+    path: str,
+    move entries: Vec<Entry>,
+    h: Header,
+) -> (Vec<Tensor>, Map<str, u64>)
+    fails { PackError }
+{
+    let tensors: Vec<Tensor> = Vec.with_capacity(entries.len())
+    let index: Map<str, u64> = Map.new()
+    let end_of_last = h.first
+    for e in move entries {
+        let t = Tensor {
+            name: e.name.clone(),
+            dtype: dtype_named(e.dtype) ?? fail bad(path, "unknown dtype ${e.dtype}"),
+            shape: e.shape.clone(),
+            offset: e.offset,
+            bytes: e.bytes,
+        }
+        if t.offset < end_of_last
+            || t.offset % TENSOR_BOUNDARY != 0
+            || t.bytes > h.file_bytes
+            || t.offset > h.file_bytes - t.bytes
+            || t.count().saturating_mul(t.dtype.width()) != t.bytes
+            || index.contains(t.name)
+        {
+            fail bad(path, "damaged entry ${t.name}")
+        }
+        end_of_last = t.offset + t.bytes
+        index.insert(e.name.clone(), tensors.len())
+        tensors.push(move t)
+    }
+    (tensors, index)
+}
+
+pub fn Pack.end_before(mut p: Pack, name: str) -> () fails { PackError } {
+    let k = p.find(name)?
+    p.size = p.tensors[k].offset
+    put(p.cut, p.size)
+    for i in k..p.tensors.len() { let _ = p.index.remove(p.tensors[i].name) }
+    p.tensors.truncate(k)
+}
+
+pub fn Pack.has(p: Pack, name: str) -> bool { p.index.contains(name) }
+
+pub fn Pack.find(p: Pack, name: str) -> u64 fails { PackError } {
+    try {
+        p.index.get(name)?
+    } catch {
+        std.NotFound { .. } => fail bad(p.path, "no tensor ${name}"),
+    }
+}
+
+pub fn Pack.offset_of(p: Pack, name: str) -> u64 fails { PackError } {
+    p.tensors[p.find(name)?].offset
+}
+
+pub fn Pack.tensor(p: Pack, name: str) -> witness.device.DevPtr fails { PackError } {
+    let base = get(p.device)
+    if base == 0 { fail bad(p.path, "not on the device yet") }
+    let k = p.find(name)?
+    let own = get(p.own[k].address)
+    if own == TAKEN { fail bad(p.path, "${name} is not on the device any more") }
+    if own != 0 { return witness.device.DevPtr.from_u64(own) }
+    let at = p.tensors[k].offset
+    witness.device.DevPtr.from_u64(
+        if p.is_later() {
+            get(p.parts[p.part_of(at)].address).wrapping_add(at)
+        } else {
+            base + at - p.first
+        },
+    )
+}
+
+pub fn Pack.read_f32(p: Pack, name: str) -> Vec<f32> needs { witness.os.Io } fails { PackError } {
+    let t = p.tensors[p.find(name)?]
+    let n = t.bytes / 4
+    let out: Vec<f32> = std.Vec.filled(n, 0.0)
+    if !(t.dtype is .F32)
+        || witness.os.Io.pread_f32(
+            p.fd, mut out.items.slice_mut(0, n), whole(t.bytes), t.offset.to_i64()
+        )
+            != t.bytes.to_i64()
+    {
+        fail bad(p.path, "cannot read ${name} as f32")
+    }
+    out
+}
+
+pub fn Pack.read_row_f32(p: Pack, mut out: [f32], name: str, row: u64) -> ()
+    needs { witness.os.Io }
+    fails { PackError }
+{
+    let t = p.tensors[p.find(name)?]
+    let bytes = out.len() * 4
+    if !(t.dtype is .F32)
+        || row >= t.bytes / bytes
+        || witness.os.Io.pread_f32(p.fd, mut out, whole(bytes), (t.offset + row * bytes).to_i64())
+            != bytes.to_i64()
+    {
+        fail bad(p.path, "cannot read row ${row} of ${name}")
+    }
+}
+
+pub fn Pack.read_i32(p: Pack, name: str) -> Vec<i32> needs { witness.os.Io } fails { PackError } {
+    let t = p.tensors[p.find(name)?]
+    let n = t.bytes / 4
+    let out: Vec<i32> = std.Vec.filled(n, 0)
+    if !(t.dtype is .I32)
+        || witness.os.Io.pread_i32(
+            p.fd, mut out.items.slice_mut(0, n), whole(t.bytes), t.offset.to_i64()
+        )
+            != t.bytes.to_i64()
+    {
+        fail bad(p.path, "cannot read ${name} as i32")
+    }
+    out
+}
+
+pub fn Pack.read_at(p: Pack, mut out: [u8], at: u64) -> ()
+    needs { witness.os.Io }
+    fails { PackError }
+{
+    let n = out.len()
+    if witness.os.Io.pread_u8(p.fd, mut out, whole(n), at.to_i64()) != n.to_i64() {
+        fail bad(p.path, "cannot read ${n} bytes at ${at}")
+    }
+}
+
+pub fn Pack.read_bytes(p: Pack, name: str) -> std.bytes.Bytes
+    needs { witness.os.Io }
+    fails { PackError }
+{
+    let t = p.tensors[p.find(name)?]
+    let out = std.bytes.Bytes.zeroed(t.bytes)
+    if witness.os.Io.pread_u8(
+        p.fd, mut out.slice_mut(0, t.bytes), whole(t.bytes), t.offset.to_i64()
+    )
+        != t.bytes.to_i64()
+    {
+        fail bad(p.path, "cannot read ${name}")
+    }
+    out
+}
+
+pub fn Pack.close(move p: Pack) -> () needs { witness.os.Io } { let _ = witness.os.Io.close(p.fd) }

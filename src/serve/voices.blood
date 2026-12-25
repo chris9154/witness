@@ -1,0 +1,135 @@
+namespace witness.serve
+
+@derive(std.Json)
+struct Voice { id: str, name: str, own: bool }
+
+const OWN: str = "own"
+const SAVED: str = "saved"
+
+fn Config.own_voices(s: Config) -> str { "${s.folder}/voices" }
+
+fn voice_files(folder: str, own: bool) -> Vec<Voice> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if e.name.starts_with(".") || e.kind == .Dir { continue }
+        let end = ending(e.name)
+        if end == ".wav" || own && !end.is_empty() { files.push(e.name.clone()) }
+    }
+    files.sort()
+    [voice_of(file, own) for file in files]
+}
+
+fn voice_of(file: str, own: bool) -> Voice {
+    let id = "${if own { OWN } else { SAVED }}/${file}"
+    Voice { id: id, name: voice_name(id), own: own }
+}
+
+fn Config.voices(s: Config) -> Vec<Voice> needs { std.sys.Fs } {
+    let all = voice_files(s.own_voices(), true)
+    for v in voice_files(s.saved_voices, false) { all.push(v.clone()) }
+    all
+}
+
+fn voice_name(id: str) -> str {
+    let from = (id.find("/") ?? return id.clone()) + 1
+    id[from..id.len() - ending(id).len()].clone()
+}
+
+fn Config.voice_path(s: Config, id: str) -> Option<str> needs { std.sys.Fs } {
+    for v in s.voices() {
+        if v.id != id { continue }
+        let (folder, prefix) = if v.own {
+            (s.own_voices(), OWN)
+        } else {
+            (s.saved_voices.clone(), SAVED)
+        }
+        return .Some("${folder}${id[prefix.len()..id.len()]}")
+    }
+    .None
+}
+
+const UNKNOWN_ENDING: str =
+    "This file is neither a recording nor a voice. These are: ${witness.serve.ENDINGS}"
+const MOST_SAME_NAMES: u64 = 1000
+
+fn reason_against_voice(name: str, model: str, bytes: [u8]) -> Option<str> needs { std.sys.Stdio } {
+    if witness.pack.is_pack(bytes) { return .None }
+    let way = if witness.speech.turbo.t3.size(model) is .Some(_) {
+        witness.speech.turbo.way(true)
+    } else {
+        witness.speech.voice.Mode {}
+    }
+    try {
+        if witness.speech.voice.conds.is_archive(bytes) {
+            let _ = witness.speech.voice.conds.read(bytes)?
+        } else {
+            let _ = witness.speech.voice.make.hear(
+                name, bytes, way, witness.sound.FOR_ADDED_VOICES
+            )?
+        }
+        .None
+    } catch {
+        witness.speech.voice.conds.CondsError { msg } => .Some("The voice ${name} is ${msg}"),
+        witness.speech.voice.make.Failed { msg } => .Some(msg),
+    }
+}
+
+fn Server.add_voice(server: Server, r: witness.serve.http.Request, body: std.bytes.Bytes) -> Answer
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    let name = filename(r.parameter("name"))
+    if name.is_empty() { return plain_text(400, UNKNOWN_ENDING) }
+    let reason = server.voice_check.with { mut _one_at_a_time =>
+        reason_against_voice(name, r.parameter("model"), body.view_of())
+    }
+    if reason is .Some(why) { return plain_text(400, why) }
+    server.config.write_voice(name, body)
+}
+
+fn Config.write_voice(s: Config, name: str, body: std.bytes.Bytes) -> Answer needs { std.sys.Fs } {
+    let end = ending(name)
+    let stem = name[0..name.len() - end.len()].clone()
+    for n in 1..MOST_SAME_NAMES {
+        let suffix = if n == 1 { "" } else { " ${n}" }
+        let file = "${stem}${suffix}${end}"
+        let path = "${s.own_voices()}/${file}"
+        let added = json(std.json.encode(voice_of(file, true)))
+        try {
+            write_new(path, body.view_of())?
+            return added
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .Exists) { break }
+            },
+        }
+        if has_content(path, body.view_of()) { return added }
+    }
+    plain_text(500, "Cannot write into ${s.folder}")
+}
+
+fn has_content(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    if size_of(path) != bytes.len() { return false }
+    try { std.sys.Fs.read(path)? == bytes.to_vec() } catch { std.sys.IoError { .. } => false }
+}
+
+fn Server.remove_voice(server: Server, id: str) -> Answer needs { std.sys.Fs } {
+    server.takes.with { mut l =>
+        if l.is_voice_needed(id) {
+            plain_text(409, "A speech that is not finished needs this voice")
+        } else {
+            server.config.remove_voice(id)
+        }
+    }
+}
+
+fn Config.remove_voice(s: Config, id: str) -> Answer needs { std.sys.Fs } {
+    if !id.starts_with("${OWN}/") {
+        return plain_text(400, "Only voices that were added here can be removed here")
+    }
+    let path = s.voice_path(id) ?? return plain_text(404, "This voice is not there any more")
+    if is_removed(path) {
+        json("true")
+    } else {
+        plain_text(500, "Cannot remove this voice from ${s.folder}")
+    }
+}

@@ -1,0 +1,271 @@
+namespace witness.cpu.t3
+
+fn cond_small(a: witness.cpu.raw.Words, unit: u64, room: u64, size: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let conditioning = a.ptr(0)
+    let speaker = a.ptr(2)
+    let emotion = a.int(4)
+    let speaker_weight = a.ptr(6)
+    let speaker_bias = a.ptr(8)
+    let emotion_weight = a.ptr(10)
+    let unroll = a.int(12)
+    let first = unit * 64
+    let o = witness.cpu.product.order(256, first, unroll)
+    let w = floats(speaker_weight + first * 256 * size, 16384, room + WIDE_AT, size)
+    write(conditioning + first * 4, 64)
+        .read(w, 16384)
+        .read(speaker, 256)
+        .read(floats(speaker_bias + first * size, 64, room, size), 64)
+        .run(witness.cpu.raw.Raw.entry(cond_small_body, b"\0", NOTHING), [o.start, o.main])
+    write(conditioning + (33 * DIM + first) * 4, 64)
+        .read(floats(emotion_weight + first * size, 64, room, size), 64)
+        .run(witness.cpu.raw.Raw.entry(scale_body, b"\0", NOTHING), [emotion])
+}
+
+@inline(always)
+fn chain_at(i: u64, start: u64, main: u64) -> u64 {
+    if i >= main {
+        i
+    } else if start + i < main {
+        start + i
+    } else {
+        start + i - main
+    }
+}
+
+fn cond_small_body(mut out: [f32], w: [f32], x: [f32], bias: [f32], d: [f32], p: [u64]) -> () {
+    let (start, main) = (p[0], p[1])
+    for o in 0..out.len() {
+        let s = 0.0f32
+        for i in 0..256 {
+            let k = chain_at(i, start, main)
+            s = std.f32.fma(w[o * 256 + k], x[k], s)
+        }
+        out[o] = s + bias[o]
+    }
+}
+
+fn scale_body(mut out: [f32], w: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let factor_bits = p[0]
+    let by = std.f32.from_bits(factor_bits.to_u32())
+    for i in 0..out.len() { out[i] = w[i] * by }
+}
+
+fn cond_embed(a: witness.cpu.raw.Words, t: u64, room: u64, size: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let embedded = a.ptr(0)
+    let ids = a.ptr(2)
+    let vectors = a.ptr(4)
+    let places = a.ptr(6)
+    let token_count = a.int(8)
+    let to = embedded + t * 4096
+    if t >= token_count {
+        witness.cpu.raw.clear(to, DIM)
+        return
+    }
+    let id = if ids == 0 { t } else { witness.cpu.raw.read_u32(ids + t * 4).to_u64() }
+    let e = floats(vectors + id * DIM * size, DIM, room, size)
+    if ids == 0 {
+        witness.cpu.raw.copy(to, e, DIM)
+    } else {
+        witness.cpu.raw.sum(to, e, floats(places + t * DIM * size, DIM, room + 4096, size), DIM)
+    }
+}
+
+fn cond_norm(a: witness.cpu.raw.Words, tokens: u64, u: u64, room: u64, size: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let normed = a.ptr(0)
+    let x = a.ptr(2)
+    let weight = a.ptr(4)
+    let bias = a.ptr(6)
+    let w = span(floats(weight, DIM, room, size), DIM)
+    let b = span(floats(bias, DIM, room + 4096, size), DIM)
+    let n = lanes(tokens / 16, u)
+    for l in 0..n {
+        write(pair(normed, u, DIM) + l * 4, DIM * n - n + 1)
+            .read(x + (u * 32 + l) * 4096, DIM)
+            .read_span(w)
+            .read_span(b)
+            .run(witness.cpu.raw.Raw.entry(cond_norm_body, b"\0", NOTHING), [n])
+    }
+}
+
+@derive(Copy)
+struct Moments { mean: f32, spread: f32 }
+
+fn joined(a: Moments, b: Moments, count: f32) -> Moments {
+    let d = b.mean - a.mean
+    Moments {
+        mean: 0.5 * a.mean + 0.5 * b.mean,
+        spread: std.f32.fma(d * d, count * 0.5, a.spread + b.spread),
+    }
+}
+
+fn cond_norm_body(mut out: [f32], x: [f32], w: [f32], bias: [f32], d0: [f32], p: [u64]) -> () {
+    let lane_count = p[0]
+    let zero = Moments { mean: 0.0, spread: 0.0 }
+    let groups: [Moments; 8] = [zero; 8]
+    let inverse = [1.0f32, 0.5, 0.33333331, 0.25]
+    for v in 0..8 {
+        let m: [Moments; 32] = [zero; 32]
+        for l in 0..32 {
+            let first = (v * 32 + l) * 4
+            let s = Moments { mean: x[first], spread: 0.0 }
+            for i in 1..4 {
+                let d = x[first + i] - s.mean
+                s.mean = std.f32.fma(d, inverse[i], s.mean)
+                s.spread = std.f32.fma(d, x[first + i] - s.mean, s.spread)
+            }
+            m[l] = s
+        }
+        let half = 16u64
+        let count = 4.0f32
+        while half > 0 {
+            for i in 0..half { m[i] = joined(m[i], m[i + half], count) }
+            half = half / 2
+            count = count * 2.0
+        }
+        groups[v] = m[0]
+    }
+    let half = 4u64
+    let count = 128.0f32
+    while half > 0 {
+        for i in 0..half { groups[i] = joined(groups[i], groups[i + half], count) }
+        half = half / 2
+        count = count * 2.0
+    }
+    let r = witness.cpu.reference.rsq_one(groups[0].spread / 1024.0 + 0.00001)
+    for i in 0..x.len() {
+        out[i * lane_count] = std.f32.fma(w[i], r * (x[i] - groups[0].mean), bias[i])
+    }
+}
+
+fn cond_linear(a: witness.cpu.raw.Words, blocks: u64, unit: u64, room: u64, size: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let weights = a.ptr(0)
+    let biases = a.ptr(2)
+    let input = a.ptr(4)
+    let output = a.ptr(6)
+    let residual = a.ptr(8)
+    let unroll = a.int(10)
+    let u = unit / 8
+    let strip = unit % 8
+    multiply_pair(
+        wide_lanes(input, u, DIM, blocks, room),
+        Lines {
+            at: weights + (strip / 2 * 262144 + strip % 2 * 128) * size,
+            pitch: 256,
+            run: DIM,
+            gap: 0,
+        },
+        DIM,
+        8,
+        strip * 128,
+        unroll,
+        room,
+        size,
+    )
+    let bias = span(floats(biases + strip * 128 * size, 128, room + SCRATCH_AT, size), 128)
+    for l in 0..lanes(blocks, u) {
+        let at = ((u * 32 + l) * DIM + strip * 128) * 4
+        write(output + at, 128)
+            .read(room, 4096)
+            .read_span(bias)
+            .read_span(
+                if residual == 0 || residual == output { none() } else { span(residual + at, 128) }
+            )
+            .run(witness.cpu.raw.Raw.entry(linear_body, b"\0", NOTHING), [
+                l,
+                if residual == output { 1 } else { 0 },
+            ])
+    }
+}
+
+fn linear_body(mut out: [f32], v: [f32], bias: [f32], add: [f32], d: [f32], p: [u64]) -> () {
+    let (lane, has_residual) = (p[0], p[1])
+    for i in 0..out.len() {
+        let s = v[i * 32 + lane] + bias[i]
+        out[i] = if has_residual == 1 {
+            out[i] + s
+        } else if add.len() == 0 {
+            s
+        } else {
+            add[i] + s
+        }
+    }
+}
+
+fn cond_attention(a: witness.cpu.raw.Words, queries: u64, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let heard = a.ptr(0)
+    let query_rows = a.ptr(2)
+    let keys = a.ptr(4)
+    let values = a.ptr(6)
+    let nk = a.int(8)
+    let t = unit % queries
+    let h = unit / queries
+    let n = lanes(queries / 16, t / 32)
+    let all = (nk - 1) * DIM + 256
+    write(room, 256)
+        .read(query_rows + (t * DIM + h * 256) * 4, 256)
+        .read(keys + h * 1024, all)
+        .run(witness.cpu.raw.Raw.entry(cond_weights, b"\0", NOTHING), [nk])
+    write(room + 1024, 256)
+        .read(room, 256)
+        .read(values + h * 1024, all)
+        .run(witness.cpu.raw.Raw.entry(cond_values, b"\0", NOTHING), [nk])
+    write(pair(heard, t / 32, DIM) + (h * 256 * n + t % 32) * 4, 255 * n + 1)
+        .read(room + 1024, 256)
+        .run(witness.cpu.raw.Raw.entry(lane_body, b"\0", NOTHING), [n])
+}
+
+fn lane_body(mut out: [f32], x: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let lane_count = p[0]
+    for i in 0..x.len() { out[i * lane_count] = x[i] }
+}
+
+fn cond_weights(mut e: [f32], q: [f32], k: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let keys = p[0]
+    let top = std.f32.NEG_INFINITY
+    for key in 0..256 {
+        let s = std.f32.NEG_INFINITY
+        if key < keys {
+            let o = witness.cpu.product.order(256, key, 12)
+            s = 0.0
+            for i in 0..256 {
+                let j = chain_at(i, o.start, o.main)
+                s = std.f32.fma(q[j] * 0.25, k[key * 1024 + j] * 0.25, s)
+            }
+        }
+        e[key] = s
+        top = std.f32.max(top, s)
+    }
+    let sums: [f32; 32] = [0.0; 32]
+    let i = 0u64
+    while i < 256 {
+        let x = witness.cpu.math.exp(at(e, i) - witness.cpu.math.c(top))
+        x.store_slice(mut e, i)
+        (at(sums, i % 32) + x).store_slice(mut sums, i % 32)
+        i = i + 8
+    }
+    let sum = witness.cpu.math.attention.lanes_down(sums)
+    for i in 0..256 { e[i] = e[i] / sum }
+}
+
+fn cond_values(mut out: [f32], e: [f32], v: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let keys = p[0]
+    for i in 0..256 {
+        let o = witness.cpu.product.order(keys, i, 8)
+        let s = 0.0f32
+        for j in 0..keys {
+            let k = chain_at(j, o.start, o.main)
+            s = std.f32.fma(e[k], v[k * 1024 + i], s)
+        }
+        out[i] = s
+    }
+}

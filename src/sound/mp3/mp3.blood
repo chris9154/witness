@@ -1,0 +1,202 @@
+namespace witness.sound.mp3
+
+const GRANULE: u64 = 576
+const FULL_SCALE: f64 = 32768.0
+const DECODER_DELAY: u64 = 529
+const MOST_RESERVOIR_BYTES: u64 = 511
+const MOST_RESERVED_SAMPLES: u64 = 1u64 << 22
+
+@derive(Copy)
+struct Trim { skipped: u64, kept: u64 }
+
+@derive(Copy)
+struct EncoderInfo { trim: Option<Trim> }
+
+struct Decoder {
+    tables: Tables,
+    history: Vec<f64>,
+    overlap: Vec<f64>,
+    reservoir: Vec<u8>,
+    positions: Vec<u64>,
+    samples: Vec<f32>,
+}
+
+pub fn read(
+    file: [u8],
+    limit: witness.sound.Limit = witness.sound.FOR_FILES,
+) -> witness.sound.Interleaved
+    fails { witness.sound.Refused }
+{
+    let (from, to) = sound_between_tags(file)
+    let b = file[from..to]
+    let at = match find_frame(b, 0) {
+        .Some(at) => at,
+        .None => fail witness.sound.Refused {
+            msg: "no MP3 file that can be read",
+            reason: .Unknown,
+        },
+    }
+    let first = read_header(b, at)
+    if first.layer != 3 {
+        fail witness.sound.unsupported("an MPEG file of layer ${first.layer}, not MP3")
+    }
+    let trim = Trim { skipped: 0, kept: 2 * limit.decoded_samples }
+    if read_encoder_info(b, at, first) is .Some(info) {
+        trim = info.trim ?? trim
+        at += first.size
+    }
+    let samples = decode_frames(b, at, first, limit)?
+    let n = samples.len() / first.channels
+    if n <= trim.skipped { fail witness.sound.damaged("an MP3 file without sound") }
+    let end = std.num.min(n, trim.skipped + trim.kept)
+    witness.sound.keep_only(mut samples, trim.skipped * first.channels, end * first.channels)
+    witness.sound.Interleaved { rate: first.rate, channels: first.channels, samples: move samples }
+}
+
+fn read_encoder_info(b: [u8], frame: u64, h: FrameHeader) -> Option<EncoderInfo> {
+    let end = frame + h.size
+    let at = h.side_info_at(frame) + h.side_info_bytes()
+    let is_info = witness.sound.has(b, at, "Xing") || witness.sound.has(b, at, "Info")
+    if at + 12 > end || !is_info { return .None }
+    let flags = b[at + 7]
+    if flags & 1 == 0 { return .Some(EncoderInfo { trim: .None }) }
+    let samples = witness.sound.be(b, at + 8, 4) * h.samples
+    at += 12
+        + (if flags & 2 != 0 { 4 } else { 0 })
+        + (if flags & 4 != 0 { 100 } else { 0 })
+        + (if flags & 8 != 0 { 4 } else { 0 })
+    let skipped = 0u64
+    let padding = 0u64
+    if at + 36 <= end && b[at] != 0 {
+        let delays = witness.sound.be(b, at + 21, 3)
+        skipped = (delays >> 12) + DECODER_DELAY
+        padding = (delays & 4095).saturating_sub(DECODER_DELAY)
+    }
+    if samples <= skipped + padding { return .Some(EncoderInfo { trim: .None }) }
+    .Some(EncoderInfo { trim: .Some(Trim { skipped: skipped, kept: samples - skipped - padding }) })
+}
+
+fn decode_frames(b: [u8], from: u64, first: FrameHeader, limit: witness.sound.Limit) -> Vec<f32>
+    fails { witness.sound.Refused }
+{
+    let expected = (b.len() / first.size + 2) * first.samples * first.channels
+    let decoder = Decoder.new(expected)
+    let at = from
+    let previous: Option<u64> = .None
+    while at + HEADER_BYTES <= b.len() {
+        let following = header_of_next_frame(b, at, previous)
+        if following is .None {
+            match find_frame(b, at) {
+                .Some(found) => { at = found },
+                .None => { break },
+            }
+            decoder.forget_previous_frames()
+        }
+        let h = following ?? read_header(b, at)
+        if h.rate != first.rate || h.channels != first.channels || h.layer != 3 {
+            fail witness.sound.unsupported("an MP3 file whose format changes in the middle")
+        }
+        limit.check_decoded(decoder.samples.len())?
+        limit.check_length(decoder.samples.len() / h.channels, h.rate)?
+        decoder.decode_frame(b, at, h)
+        previous = .Some(at)
+        at += h.size
+    }
+    let Decoder { samples, .. } = move decoder
+    samples
+}
+
+fn Decoder.new(expected_samples: u64) -> Decoder {
+    Decoder {
+        tables: Tables.new(),
+        history: Vec.filled(2 * HISTORY, 0.0),
+        overlap: Vec.filled(2 * SUBBANDS * OVERLAP, 0.0),
+        reservoir: [],
+        positions: Vec.filled(2 * MOST_BANDS, 0),
+        samples: Vec.with_capacity(std.num.min(expected_samples, MOST_RESERVED_SAMPLES)),
+    }
+}
+
+fn Decoder.forget_previous_frames(mut d: Decoder) {
+    for v in mut d.history { v = 0.0 }
+    for v in mut d.overlap { v = 0.0 }
+    d.reservoir.clear()
+}
+
+fn Decoder.decode_frame(mut d: Decoder, b: [u8], at: u64, h: FrameHeader) {
+    match read_side_info(h, b, at) {
+        .Some(side) => d.decode_main_data(h, side, b[side.main_data_at..at + h.size]),
+        .None => d.reservoir.clear(),
+    }
+}
+
+fn Decoder.decode_main_data(mut d: Decoder, h: FrameHeader, side: SideInfo, own_data: [u8]) {
+    let has_all_data = d.reservoir.len() >= side.reservoir_bytes
+    let data = d.reservoir[d.reservoir.len().saturating_sub(side.reservoir_bytes)..].to_vec()
+    for v in own_data { data.push(v) }
+    let used = 0u64
+    if has_all_data {
+        used = d.decode_granules(h, side.granules, data)
+    } else {
+        for _ in 0..h.samples * h.channels { d.samples.push(0.0) }
+    }
+    let unneeded = std.num.max(used, data.len().saturating_sub(MOST_RESERVOIR_BYTES))
+    d.reservoir = data[unneeded..].to_vec()
+}
+
+fn Decoder.decode_granules(mut d: Decoder, h: FrameHeader, granules: [Granule], data: [u8]) -> u64 {
+    for v in mut d.positions { v = 0 }
+    let r = witness.sound.Bits { at: 0, end: data.len() * 8 }
+    for part in 0..granules.len() / h.channels {
+        d.decode_granule(h, granules[part * h.channels..(part + 1) * h.channels], mut r, data)
+    }
+    std.num.min((r.at + 7) / 8, data.len())
+}
+
+fn Decoder.decode_granule(
+    mut d: Decoder,
+    h: FrameHeader,
+    granules: [Granule],
+    mut r: witness.sound.Bits,
+    data: [u8],
+) {
+    let x = Vec.filled(2 * GRANULE, 0.0f64)
+    for c in 0..h.channels {
+        let g = granules[c]
+        let end = r.at + g.coded_bits
+        let gains = band_gains(
+            h, g, mut r, data, mut d.positions[c * MOST_BANDS..(c + 1) * MOST_BANDS], c == 1
+        )
+        read_spectrum(
+            g,
+            h.rate_row,
+            mut r,
+            end,
+            data,
+            gains,
+            d.tables.powers,
+            mut x[c * GRANULE..(c + 1) * GRANULE],
+        )
+        r.at = end
+    }
+    if h.channels == 2 { join_channels(h, granules, mut d.positions[MOST_BANDS..], mut x) }
+    let sound = Vec.filled(2 * GRANULE, 0.0f64)
+    for c in 0..h.channels {
+        spectrum_to_subbands(
+            d.tables,
+            h,
+            granules[c],
+            mut x[c * GRANULE..(c + 1) * GRANULE],
+            mut d.overlap[c * SUBBANDS * OVERLAP..(c + 1) * SUBBANDS * OVERLAP],
+        )
+        subbands_to_samples(
+            d.tables,
+            mut x[c * GRANULE..(c + 1) * GRANULE],
+            mut d.history[c * HISTORY..(c + 1) * HISTORY],
+            mut sound[c * GRANULE..(c + 1) * GRANULE],
+        )
+    }
+    for i in 0..GRANULE {
+        for c in 0..h.channels { d.samples.push((sound[c * GRANULE + i] / FULL_SCALE).to_f32()) }
+    }
+}

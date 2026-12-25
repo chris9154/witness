@@ -1,0 +1,236 @@
+namespace witness.vulkan
+
+const MAX_SUBMISSIONS: u64 = 32
+pub const MOST_LAUNCHES: u64 = 64
+const FIRST_LAUNCHES: u64 = 8
+const ARGUMENT_BYTES: u64 = 0x4000
+priv const BIND_POINT_COMPUTE: u32 = 1
+priv const ARGUMENT_ALIGN: u64 = 16
+const PUSH_CONSTANT_BYTES: u64 = 24
+
+const NO_COMMAND: u64 = 0
+priv const LAUNCH: u64 = 1
+const COPY: u64 = 2
+
+@inline
+fn Gpu.recording_buffer(g: Gpu, argument_bytes: u64) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let buffer = get(g.recording)
+    let argument_limit = (get(g.submitted) % MAX_SUBMISSIONS + 1) * ARGUMENT_BYTES
+    if buffer != 0 && get(g.argument_end) + argument_bytes <= argument_limit {
+        buffer
+    } else {
+        g.begin_recording()?
+    }
+}
+
+@cold
+priv fn Gpu.begin_recording(g: Gpu) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.submit()?
+    witness.device.go_on(g.held)?
+    g.wait_for_free_buffer()?
+    let i = get(g.submitted) % MAX_SUBMISSIONS
+    g.check_submit(
+        "vkResetCommandPool", Lib.reset_pool(g.api.reset_command_pool, g.device, g.pools[i], 0)
+    )?
+    g.check_submit(
+        "vkBeginCommandBuffer",
+        Lib.begin_commands(g.api.begin_command_buffer, g.buffers[i], g.slot(BEGIN_SLOT)),
+    )?
+    put(g.argument_end, i * ARGUMENT_BYTES)
+    put(g.bound_pipeline, 0)
+    put(g.recorded, 0)
+    put(g.recording, g.buffers[i])
+    g.buffers[i]
+}
+
+priv fn Gpu.wait_for_free_buffer(g: Gpu) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    loop {
+        let next = get(g.submitted) + 1
+        if next <= MAX_SUBMISSIONS || g.reached(next - MAX_SUBMISSIONS)? { return () }
+        g.wait_until(next - MAX_SUBMISSIONS)?
+    }
+}
+
+fn Gpu.submit(g: Gpu) -> () needs { witness.device.Drivers } fails { witness.device.Error } {
+    let buffer = get(g.recording)
+    if buffer == 0 { return () }
+    put(g.recording, 0)
+    g.check_submit("vkEndCommandBuffer", Lib.end_commands(g.api.end_command_buffer, buffer))?
+    let i = get(g.submitted) % MAX_SUBMISSIONS
+    let number = get(g.submitted) + 1
+    let launches = if get(g.last_command) == LAUNCH { get(g.recorded) } else { 0 }
+    put(g.submitted_ms[i], witness.os.Machine.now_ms())
+    put(g.submitted_launches[i], launches)
+    let _ = write_words(g.slot(SUBMIT_SLOT) + COMMAND_BUFFER_AT, [buffer])
+    let _ = write_words(g.slot(TIMELINE_SLOT) + SIGNAL_VALUE_AT, [number])
+    g.check_submit(
+        "vkQueueSubmit", Lib.submit(g.api.queue_submit, g.queue, 1, g.slot(SUBMIT_SLOT), 0)
+    )?
+    put(g.submission_ends[i], get(g.upload_head))
+    put(g.submitted, number)
+    put(g.submit_after, std.num.min(2 * get(g.submit_after), get(g.most_launches)))
+}
+
+@inline
+fn Gpu.recorded_command(g: Gpu, what: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    put(g.last_command, what)
+    let n = get(g.recorded) + 1
+    put(g.recorded, n)
+    if n >= get(g.submit_after) { g.submit()? }
+}
+
+@inline
+fn Gpu.barrier_before(g: Gpu, buffer: u64, what: u64) -> () needs { Lib } {
+    let last = get(g.last_command)
+    if last == NO_COMMAND { return () }
+    let (stages, barrier) = if last == LAUNCH && what == LAUNCH {
+        (PIPELINE_STAGE_COMPUTE, KERNEL_BARRIER_SLOT)
+    } else {
+        (PIPELINE_STAGE_COMPUTE | PIPELINE_STAGE_TRANSFER, FULL_BARRIER_SLOT)
+    }
+    g.memory_barrier(buffer, stages, stages, barrier)
+}
+
+@inline
+fn Gpu.memory_barrier(g: Gpu, buffer: u64, from: u32, to: u32, slot: u64) -> () needs { Lib } {
+    Lib.barrier(g.api.cmd_pipeline_barrier, buffer, from, to, 0, 1, g.slot(slot), 0, 0, 0, 0)
+}
+
+priv const SOFTWARE_SLOWDOWN: u64 = 16
+
+pub fn Gpu.pace(g: Gpu, launches: u64) -> () {
+    put(g.wanted_launches, std.num.min(launches, MOST_LAUNCHES))
+    put(g.quick_launches, std.num.min(get(g.quick_launches), FIRST_LAUNCHES))
+    g.limit_launches()
+}
+
+pub fn Gpu.slower(g: Gpu, times: u64) -> () {
+    let of_device = if g.card.kind == SOFTWARE_DEVICE { SOFTWARE_SLOWDOWN } else { 1 }
+    put(g.slowdown, std.num.max(times, 1) * of_device)
+    g.limit_launches()
+}
+
+fn Gpu.most_wanted(g: Gpu) -> u64 { std.num.max(get(g.wanted_launches) / get(g.slowdown), 1) }
+
+fn Gpu.limit_launches(g: Gpu) -> () {
+    put(g.most_launches, std.num.min(get(g.quick_launches), g.most_wanted()))
+    put(g.submit_after, std.num.min(get(g.submit_after), get(g.most_launches)))
+}
+
+pub fn Gpu.launch(
+    g: Gpu,
+    f: witness.device.Function,
+    groups: witness.device.Dim3,
+    group_size: witness.device.Dim3,
+    args: [u8],
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.usable()?
+    let threads = group_size.x.to_u64() * group_size.y.to_u64() * group_size.z.to_u64()
+    if threads == 0 || threads > g.card.can.threads.to_u64() {
+        fail unfit(
+            g.name_of(f.raw),
+            "${threads} threads a group, and it has ${g.card.can.threads} at most",
+        )
+    }
+    g.launch_pipeline(f.raw, g.pipeline(f.raw, threads)?, groups, args)?
+}
+
+fn Gpu.launch_pipeline(
+    g: Gpu,
+    f: u64,
+    entry: PipelineEntry,
+    groups: witness.device.Dim3,
+    args: [u8],
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let most = g.card.groups
+    let too_many_groups = groups.x > most[0] || groups.y > most[1] || groups.z > most[2]
+    if too_many_groups || args.len() > ARGUMENT_BYTES { fail g.launch_error(f, groups, args.len()) }
+    g.check_arguments(f, entry, args)?
+    g.dispatch(entry.pipeline, groups, args)?
+}
+
+priv fn Gpu.dispatch(g: Gpu, pipeline: u64, groups: witness.device.Dim3, args: [u8]) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let buffer = g.recording_buffer(args.len())?
+    let at = get(g.argument_end)
+    let _ = witness.cpu.Memory.put(g.arguments.mapped + at, args, size(args.len()))
+    let end = at + args.len()
+    put(g.argument_end, (end + ARGUMENT_ALIGN - 1) / ARGUMENT_ALIGN * ARGUMENT_ALIGN)
+    g.barrier_before(buffer, LAUNCH)
+    if get(g.bound_pipeline) != pipeline {
+        Lib.bind_pipeline(g.api.cmd_bind_pipeline, buffer, BIND_POINT_COMPUTE, pipeline)
+        put(g.bound_pipeline, pipeline)
+    }
+    let pushed: [u64; 3] = [g.arguments.address + at, g.math_tables.address, args.len()]
+    Lib.push(
+        g.api.cmd_push_constants,
+        buffer,
+        g.layout,
+        SHADER_STAGE_COMPUTE,
+        0,
+        PUSH_CONSTANT_BYTES.to_u32(),
+        pushed,
+    )
+    Lib.dispatch(g.api.cmd_dispatch, buffer, groups.x, groups.y, groups.z)
+    g.recorded_command(LAUNCH)?
+}
+
+priv fn Gpu.check_arguments(g: Gpu, f: u64, entry: PipelineEntry, args: [u8]) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if args.len() < entry.argument_bytes {
+        fail refused(
+            "The kernel ${g.name_of(f)} reads ${entry.argument_bytes} bytes of arguments and is launched with ${args.len()}",
+            INTERNAL_ERROR,
+        )
+    }
+    let unchecked = entry.address_mask
+    while unchecked != 0 {
+        let at = 8 * unchecked.trailing_zeros()
+        let address = std.bytes.load_u64_le(args, at)
+        if address != 0 && !g.is_allocated(address) {
+            fail refused(
+                "The kernel ${g.name_of(f)} is launched with a tensor outside of the arena, argument at byte ${at}",
+                INTERNAL_ERROR,
+            )
+        }
+        unchecked = unchecked & (unchecked - 1)
+    }
+}
+
+priv fn Gpu.is_allocated(g: Gpu, address: u64) -> bool {
+    address >= g.arena.base && address - g.arena.base < g.arena.cap
+        || g.extra_block_of(address, 1) is .Some(_)
+}
+
+@cold
+priv fn Gpu.launch_error(g: Gpu, f: u64, n: witness.device.Dim3, bytes: u64) -> witness.device.Error
+    needs { witness.os.Libc }
+{
+    let most = g.card.groups
+    unfit(
+        g.name_of(f),
+        "${n.x} x ${n.y} x ${n.z} groups with ${bytes} bytes of arguments, and it takes ${most[0]} x ${most[1]} x ${most[2]} groups and ${ARGUMENT_BYTES} bytes",
+    )
+}

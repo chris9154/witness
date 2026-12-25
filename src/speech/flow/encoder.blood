@@ -1,0 +1,164 @@
+namespace witness.speech.flow
+
+struct Encoder {
+    x: witness.device.DevPtr,
+    y: witness.device.DevPtr,
+    hidden: witness.device.DevPtr,
+    normed: witness.device.DevPtr,
+    q: witness.device.DevPtr,
+    k: witness.device.DevPtr,
+    v: witness.device.DevPtr,
+    attended: witness.device.DevPtr,
+    wide: witness.device.DevPtr,
+    p: witness.device.DevPtr,
+}
+
+fn encoder_bytes(tiles: u64) -> u64 {
+    let s = witness.device.Space.counting()
+    let _ = encoder_in(mut s, tiles)
+    s.used
+}
+
+priv fn encoder_in(mut s: witness.device.Space, tiles: u64) -> Encoder {
+    Encoder {
+        x: s.take(tile_bytes(tiles, 512)),
+        y: s.take(tile_bytes(tiles, 512)),
+        hidden: s.take(tile_bytes(tiles, 512)),
+        normed: s.take(tile_bytes(tiles, 512)),
+        q: s.take(tile_bytes(tiles, 512)),
+        k: s.take(tile_bytes(tiles, 512)),
+        v: s.take(tile_bytes(tiles, 512)),
+        attended: s.take(tile_bytes(tiles, 512)),
+        wide: s.take(tile_bytes(tiles, 2048)),
+        p: s.take(tile_bytes(2 * tiles, 512)),
+    }
+}
+
+priv fn conformer(
+    gpu: witness.device.Device,
+    m: Flow,
+    l: Conformer,
+    s: Encoder,
+    y: witness.device.DevPtr,
+    x: witness.device.DevPtr,
+    frames: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let tiles = tiles_of(frames)
+    norm(gpu, m.k.norm512, s.normed, x, l.norm1, ENCODER_EPSILON, tiles, 512)?
+    let a = witness.device.Args.with_capacity(96)
+    a.ptr(s.q)
+    a.ptr(s.k)
+    a.ptr(s.v)
+    a.ptr(s.normed)
+    both(mut a, l.qkv)
+    a.int(tiles)
+    products(gpu, m.k.qkv_bias, 96, tiles, a)?
+    linear(
+        gpu,
+        m,
+        s.p,
+        m.positions.add((m.reach - tiles) * 512 * 128),
+        Layer { w: l.pos, b: witness.device.DevPtr.null() },
+        512,
+        512,
+        PLAIN,
+        0,
+        2 * tiles,
+    )?
+    a.clear()
+    a.ptr(s.attended)
+    a.ptr(s.q)
+    a.ptr(s.k)
+    a.ptr(s.v)
+    a.int(frames)
+    a.int(tiles)
+    a.ptr(s.p.add(tiles * 512 * 128))
+    a.ptr(l.u)
+    a.ptr(l.v)
+    attention(gpu, m.k.attention_rel, 0, frames, 1, a)?
+    linear_res(gpu, m, s.hidden, s.attended, l.out, x, 512, 512, 512, tiles)?
+    norm(gpu, m.k.norm512, s.normed, s.hidden, l.norm2, ENCODER_EPSILON, tiles, 512)?
+    linear(gpu, m, s.wide, s.normed, l.up, 512, 2048, SILU, 0, tiles)?
+    linear_res(gpu, m, y, s.wide, l.down, s.hidden, 2048, 512, 512, tiles)?
+}
+
+priv fn conformers(
+    gpu: witness.device.Device,
+    m: Flow,
+    from: u64,
+    to: u64,
+    s: Encoder,
+    spare: witness.device.DevPtr,
+    x: witness.device.DevPtr,
+    frames: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    for pair in 0..(to - from) / 2 {
+        let i = from + 2 * pair
+        part(gpu, frames)?
+        conformer(gpu, m, m.w.encoders[i], s, spare, x, frames)?
+        part(gpu, frames)?
+        conformer(gpu, m, m.w.encoders[i + 1], s, x, spare, frames)?
+    }
+}
+
+priv fn encode(
+    gpu: witness.device.Device,
+    m: Flow,
+    mu: witness.device.DevPtr,
+    voice: Voice,
+    tokens: witness.device.DevPtr,
+    count: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let half = tiles_of(count)
+    let frames = 2 * count
+    launches_a_buffer(gpu, frames)
+    defer { gpu.pace(0) }
+    let full = tiles_of(frames)
+    let place = witness.device.Space.at(gpu.alloc(encoder_bytes(full))?)
+    let s = encoder_in(mut place, full)
+    let (x, y) = (s.x, s.y)
+    let a = witness.device.Args.with_capacity(64)
+    a.ptr(x)
+    a.ptr(m.w.table)
+    a.ptr(voice.tokens)
+    a.ptr(tokens)
+    a.int(voice.token_count)
+    a.int(count)
+    waves(gpu, m.k.embed, 4, half, a)?
+    linear(gpu, m, s.hidden, x, m.w.embed, 512, 512, PLAIN, 0, half)?
+    norm_scaled(gpu, m, y, s.hidden, m.w.embed_norm, half)?
+    a.clear()
+    a.ptr(s.hidden)
+    a.ptr(y)
+    both(mut a, m.w.look1)
+    a.int(count)
+    products(gpu, m.k.lookahead, 32, half, a)?
+    a.clear()
+    a.ptr(x)
+    a.ptr(s.hidden)
+    both(mut a, m.w.look2)
+    a.ptr(y)
+    a.int(count)
+    products(gpu, m.k.conv3_res, 32, half, a)?
+    conformers(gpu, m, 0, 6, s, y, x, count)?
+    a.clear()
+    a.ptr(y)
+    a.ptr(x)
+    both(mut a, m.w.up_conv)
+    a.int(frames)
+    products(gpu, m.k.upsample, 32, full, a)?
+    linear(gpu, m, s.hidden, y, m.w.up_embed, 512, 512, PLAIN, 0, full)?
+    norm_scaled(gpu, m, x, s.hidden, m.w.up_norm, full)?
+    conformers(gpu, m, 6, 10, s, y, x, frames)?
+    norm(gpu, m.k.norm512, s.normed, x, m.w.after_norm, EPSILON, full, 512)?
+    linear(gpu, m, mu, s.normed, m.w.to_mu, 512, 80, PLAIN, 0, full)?
+}

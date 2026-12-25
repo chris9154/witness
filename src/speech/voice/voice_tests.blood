@@ -1,0 +1,70 @@
+namespace witness.speech.voice
+
+test "the weight layout fills the pack exactly" {
+    let bytes = ceil_div(FFT_HALVES * 4, PAGE) * PAGE
+    for (_, count) in layout().tensors { bytes = bytes + ceil_div(count * 4, PAGE) * PAGE }
+    assert bytes == WEIGHTS
+}
+
+test "a pack with a shorter tensor is refused" {
+    provide { std.sys.Host, witness.os.Io } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/voice.cbw"
+        std.sys.Fs.write(
+            path,
+            witness.pack.file_of([("window.400", "f32", [399], Vec.filled(1596, 0))])
+                .view_of()
+                .to_vec(),
+        )?
+        let p = witness.pack.open(path)?
+        defer p.close()
+        assert !has(p, "window.400", "f32", TOKENIZER_FFT)?
+        assert has(p, "window.400", "f32", 399)?
+        assert !has(p, "window.400", "i32", 399)?
+    }
+}
+
+test "code counts of long recordings" {
+    let second = 16000u64
+    assert count(second) == 25
+    assert count(30 * second) == 750
+    assert count(56 * second) == 1400
+    assert count(57 * second) == 1425
+}
+
+test "recordings: an empty last window" {
+    for frames in [
+        2999u64, 3000, 3001, 5200, 5201, 5300, 5396, 5400, 5401, 5404, 7801, 8000, 8001
+    ] {
+        for w in windows(frames) {
+            assert w.first_code <= w.end_code
+            assert w.first_code == w.end_code || w.end_code <= codes_of(w.valid)
+        }
+    }
+    assert count(5300 * TOKENIZER_HOP) == 1275
+    assert count(5400 * TOKENIZER_HOP) == 1300
+}
+
+test "a voice pack keeps every value" {
+    provide { std.sys.Host, witness.os.Io } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/voice.cbv"
+        let c = Conditioning {
+            speaker: Vec.filled(SPEAKER_VALUES, 0.25),
+            speech_tokens: [6560, 0, 7],
+            prompt_tokens: [1, 2],
+            mel: Vec.filled(4 * MEL_CHANNELS, -11.5),
+            embedding: Vec.filled(X_VECTOR_VALUES, 1.5),
+        }
+        std.sys.Fs.write(path, c.pack().view_of().to_vec())?
+        let p = witness.pack.open(path)?
+        defer p.close()
+        let back = unpack(p)?
+        assert back.speaker == c.speaker && back.embedding == c.embedding && back.mel == c.mel
+        assert back.speech_tokens == c.speech_tokens && back.prompt_tokens == c.prompt_tokens
+        assert p.read_f32("t3.emotion_adv")? == [0.5]
+        assert p.read_i32("gen.prompt_token_len")? == [2]
+    }
+}

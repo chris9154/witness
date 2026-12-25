@@ -1,0 +1,239 @@
+namespace witness.cpu.vocoder.conv_blocks
+
+fn steps_from_sums(
+    room: u64,
+    a: witness.cpu.raw.Words,
+    row: u64,
+    some: u64,
+    t0: u64,
+    n: u64,
+    width: u64,
+    apart: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let plain = span(room + STEPS_AT, some * 1024)
+    let os = a.int(20)
+    let place = (row * os + t0) * 4
+    let far = (some - 1) * os + n
+    write_span(plain)
+        .read(room + SUMS_AT, (some + 1) / 2 * NUMBERS_OF_SUMS)
+        .read(a.ptr(6) + row * 4, some)
+        .run(witness.cpu.raw.Raw.entry(back_body, b"\0", NOTHING), [width, apart])
+    let (out, act) = (a.ptr(0), a.ptr(14))
+    let (alpha, inverse) = (span(a.ptr(8) + row * 4, some), span(a.ptr(10) + row * 4, some))
+    if a.int(22) == RESIDUAL {
+        let r = if a.ptr(12) == out { none() } else { span(a.ptr(12) + place, far) }
+        write(out + place, far)
+            .read_span(plain)
+            .read_span(r)
+            .run(witness.cpu.raw.Raw.entry(residual_body, b"\0", NOTHING), [some, n, os])
+        if act != 0 {
+            write(act + place, far)
+                .read(out + place, far)
+                .read_span(alpha)
+                .read_span(inverse)
+                .run(witness.cpu.raw.Raw.entry(act_body, b"\0", NOTHING), [some, n, os, os])
+        }
+    } else {
+        write(out + place, far)
+            .read_span(plain)
+            .read_span(alpha)
+            .read_span(inverse)
+            .run(witness.cpu.raw.Raw.entry(act_body, b"\0", NOTHING), [some, n, os, 1024])
+    }
+}
+
+@overflow(wrap)
+fn back_body(mut out: [f32], s: [f32], bias: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (m, middle, apart) = (33 - p[0], (p[0] - 1) / 2, p[1])
+    for o in 0..bias.len() {
+        let v: [f32; 1032] = [0.0; 1032]
+        let from = o / 2 * NUMBERS_OF_SUMS + o % 2 * 32
+        for l in 0..4 {
+            points(mut v[l * 8..l * 8 + 1000], s[from + l * 8..from + l * 8 + 2952], c(bias[o]))
+        }
+        let v = v[middle * 32..(middle + m) * 32 + 8]
+        place_steps(mut out[o * 1024..o * 1024 + 1024], v, m, apart)
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn place_steps(mut out: [f32], v: [f32], m: u64, apart: u64) -> () {
+    if apart == 1 {
+        let j = 0u64
+        while j < m {
+            let k = std.num.min(j, m - 4)
+            for g in 0..8 {
+                let q: [[f32; 4]; 4] = [[0.0; 4]; 4]
+                for r in 0..4 {
+                    q[r] = std.simd.f32x4.load_slice(v, (k + r) * 32 + g * 4).to_array()
+                }
+                for i in 0..4 {
+                    std.simd.f32x4.from_array([q[0][i], q[1][i], q[2][i], q[3][i]]).store_slice(
+                        mut out, std.num.min((g * 4 + i) * m, BLOCKS * m) + k
+                    )
+                }
+            }
+            j = j + 4
+        }
+    } else if apart == 3 {
+        for q in 0..10 {
+            for j in 0..m {
+                std.simd.f32x4.load_slice(v, j * 32 + q * 3).store_slice(mut out, (q * m + j) * 3)
+            }
+        }
+    } else {
+        for q in 0..6 {
+            for j in 0..m { at(v, j * 32 + q * 5).store_slice(mut out, (q * m + j) * 5) }
+        }
+    }
+}
+
+@overflow(wrap)
+fn points(mut v: [f32], s: [f32], bias: simd<f32, 8>) -> ()
+    requires v.len() == 1000 && s.len() == 2952
+{
+    let (y0, y16, y8) = (at(s, 0), at(s, 64), from_products(s, 8))
+    let (z1, z15) = merge_pairs(s, 1)
+    let (z2, z14) = merge_pairs(s, 2)
+    let (z3, z13) = merge_pairs(s, 3)
+    let (z4, z12) = merge_pairs(s, 4)
+    let (z5, z11) = merge_pairs(s, 5)
+    let (z6, z10) = merge_pairs(s, 6)
+    let (z7, z9) = merge_pairs(s, 7)
+    let z = sixteen_points(true, Sixteen {
+        p: Four {
+            a: Cf { x: y0 + y16, y: y0 - y16 },
+            b: z4,
+            c: Cf { x: c(2.0) * y8.x, y: c(-2.0) * y8.y },
+            d: z12,
+        },
+        q: Four { a: z1, b: z5, c: z9, d: z13 },
+        r: Four { a: z2, b: z6, c: z10, d: z14 },
+        s: Four { a: z3, b: z7, c: z11, d: z15 },
+    })
+    keep(mut v, 0, bias, z.p.a)
+    keep(mut v, 1, bias, z.q.a)
+    keep(mut v, 2, bias, z.r.a)
+    keep(mut v, 3, bias, z.s.a)
+    keep(mut v, 4, bias, z.p.b)
+    keep(mut v, 5, bias, z.q.b)
+    keep(mut v, 6, bias, z.r.b)
+    keep(mut v, 7, bias, z.s.b)
+    keep(mut v, 8, bias, z.p.c)
+    keep(mut v, 9, bias, z.q.c)
+    keep(mut v, 10, bias, z.r.c)
+    keep(mut v, 11, bias, z.s.c)
+    keep(mut v, 12, bias, z.p.d)
+    keep(mut v, 13, bias, z.q.d)
+    keep(mut v, 14, bias, z.r.d)
+    keep(mut v, 15, bias, z.s.d)
+}
+
+@inline(always)
+fn keep(mut v: [f32], n: u64, bias: simd<f32, 8>, z: Cf) -> () requires v.len() == 1000 && n < 16 {
+    (z.x + bias).store_slice(mut v, 64 * n)
+    (z.y + bias).store_slice(mut v, 64 * n + 32)
+}
+
+@inline(always) @overflow(wrap)
+fn merge_pairs(s: [f32], f: u64) -> (Cf, Cf) requires s.len() == 2952 && f > 0 && f < 8 {
+    let (a, e) = (from_products(s, f), from_products(s, 16 - f))
+    let b = Cf { x: e.x, y: e.y.neg() }
+    let (w, q) = (sum(a, b), less(a, b))
+    let t = times_complex(q, -sin(f), cos(f))
+    let u = less(w, t)
+    (sum(w, t), Cf { x: u.x, y: u.y.neg() })
+}
+
+@inline(always) @overflow(wrap)
+fn from_products(s: [f32], f: u64) -> Cf requires s.len() == 2952 && f > 0 && f < 16 {
+    let q = 192 * f - 64
+    let k = at(s, q)
+    Cf { x: k - at(s, q + 64), y: k + at(s, q + 128) }
+}
+
+@overflow(wrap)
+fn residual_body(mut out: [f32], y: [f32], r: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let outputs = p[0]
+    let (n, os) = (p[1], p[2])
+    for o in 0..outputs {
+        let row = y[o * 1024..o * 1024 + n]
+        if r.len() == 0 {
+            more(mut out[o * os..o * os + n], row)
+        } else {
+            both_of(mut out[o * os..o * os + n], row, r[o * os..o * os + n])
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn more(mut out: [f32], y: [f32]) -> () requires y.len() == out.len() {
+    let t = 0u64
+    while t + 8 <= out.len() {
+        (at(y, t) + at(out, t)).store_slice(mut out, t)
+        t = t + 8
+    }
+    while t < out.len() {
+        out[t] = y[t] + out[t]
+        t = t + 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn both_of(mut out: [f32], y: [f32], r: [f32]) -> ()
+    requires y.len() == out.len() && r.len() == out.len()
+{
+    let t = 0u64
+    while t + 8 <= out.len() {
+        (at(y, t) + at(r, t)).store_slice(mut out, t)
+        t = t + 8
+    }
+    while t < out.len() {
+        out[t] = y[t] + r[t]
+        t = t + 1
+    }
+}
+
+@overflow(wrap)
+fn act_body(mut out: [f32], y: [f32], alpha: [f32], inverse: [f32], d: [f32], p: [u64]) -> () {
+    let outputs = p[0]
+    let (n, os, apart) = (p[1], p[2], p[3])
+    for o in 0..outputs {
+        snakes(mut out[o * os..o * os + n], y[o * apart..o * apart + n], c(alpha[o]), c(inverse[o]))
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn snakes(mut out: [f32], y: [f32], a: simd<f32, 8>, inverse: simd<f32, 8>) -> ()
+    requires y.len() == out.len()
+{
+    let t = 0u64
+    while t + 8 <= out.len() {
+        let x = at(y, t)
+        fma(inverse, square_of_sine(x * a), x).store_slice(mut out, t)
+        t = t + 8
+    }
+    if t < out.len() {
+        let v: [f32; 8] = [0.0; 8]
+        for l in t..out.len() { v[l - t] = y[l] }
+        let x = std.simd.f32x8.from_array(v)
+        let r = fma(inverse, square_of_sine(x * a), x).to_array()
+        for l in t..out.len() { out[l] = r[l - t] }
+    }
+}
+
+@inline(always)
+fn square_of_sine(x: simd<f32, 8>) -> simd<f32, 8> {
+    let n = fma(x, c(0.31830987), c(ROUNDING_OFFSET)) - c(ROUNDING_OFFSET)
+    let t = fma(n, c(0.00000008742278), fma(n, c(-3.1415927), x))
+    let u = t * t
+    let p = fma(
+        u, fma(u, fma(u, c(0.0000026000546), c(-0.00019806615)), c(0.008333017)), c(-0.16666657)
+    )
+    let s = fma(t * u, p, t)
+    s * s
+}
+
+priv const ROUNDING_OFFSET: f32 = 12582912.0

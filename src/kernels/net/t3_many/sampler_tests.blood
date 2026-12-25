@@ -1,0 +1,350 @@
+namespace witness.kernels
+
+@tag("gpu")
+test "t3 many: sampler" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let vocab = 8194u64
+            let logits = t3m_random(6 * vocab, 34, 4.0)
+            let seen: Vec<i32> = [(if i % 5 == 0 { 1 } else { 0 }) for i in 0..3 * vocab]
+            let (emb, pos) = (t3m_random(vocab * 1024, 35, 1.0), t3m_random(64 * 1024, 36, 1.0))
+            let (steps, rows, seeds) = ([3u64, 20, 0], [0u64, 4, 2], [77u64, 12345678912345, 1])
+            let slots: Vec<i32> = []
+            for l in 0..3 {
+                slots.push((seeds[l] & 4294967295).to_u32().to_i32())
+                slots.push((seeds[l] >> 32).to_u32().to_i32())
+                slots.push(steps[l].to_i32())
+                slots.push(rows[l].to_i32())
+            }
+            let state: Vec<i32> = Vec.filled(384, 0)
+            state[2 * 128 + 32] = 1
+            let given = t3m_given([
+                (1, Given.In(t3m_halves(emb))),
+                (2, Given.In(t3m_halves(pos))),
+                (6, Given.In(ints(slots))),
+                (7, Given.InOut(floats(t3m_zeros(8192)))),
+                (13, Given.In(floats(logits))),
+                (15, Given.InOut(ints(seen))),
+                (16, Given.InOut(ints(Vec.filled(3000, -7)))),
+                (17, Given.InOut(ints(state))),
+            ])
+            given.push(Given.I32(2))
+            let .Some(p) = kernel(
+                "many", "batch_sample", witness.vulkan.abilities_for_tests()?, 512
+            ) else {
+                assert false
+                return ()
+            }
+            let out = launched(p, [3, 1, 1], given)?
+            let (x, said, tokens, states) =
+                (as_floats(out[0]), as_ints(out[1]), as_ints(out[2]), as_ints(out[3]))
+            for l in 0..2 {
+                let step = steps[l] + 2
+                let z: Vec<f64> = []
+                let top = -1000000.0f64
+                for i in 0..vocab {
+                    let (a, b) = (
+                        logits[rows[l] * vocab + i].to_f64(),
+                        logits[(rows[l] + 1) * vocab + i].to_f64(),
+                    )
+                    let v = a + 0.5 * (a - b)
+                    if seen[l * vocab + i] != 0 {
+                        v = if v < 0.0 { v * 1.2 } else { v / 1.2 }
+                    }
+                    z.push(v * 1.25)
+                    if z[i] > top { top = z[i] }
+                }
+                let (best, token) = (-1.0f64, 0u64)
+                for i in 0..vocab {
+                    let e = std.f64.exp(z[i] - top)
+                    let u = witness.cpu.math.noise.uniform(
+                        witness.cpu.math.noise.draw(seeds[l], step * 4, i)[0]
+                    )
+                    let wait =
+                        -(witness.cpu.math.log(std.simd.f32x8.splat(u)).to_array()[0].to_f64())
+                    if e >= 0.05 && e / wait > best {
+                        best = e / wait
+                        token = i
+                    }
+                }
+                let right = tokens[l * 1000 + step] == token.to_i32()
+                    && said[l * vocab + token] == 1
+                    && states[l * 128 + 64] == step.to_i32() + 1
+                    && states[l * 128 + 32] == 0
+                if !right {
+                    dbg(
+                        "line ${l}: token ${tokens[l * 1000 + step]} for ${token}, step ${states[l * 128 + 64]}, stopped ${states[l * 128 + 32]}",
+                    )
+                }
+                assert right
+                for r in 0..2 {
+                    for i in 0..1024 {
+                        assert x[(rows[l] + r) * 1024 + i]
+                            == emb[token * 1024 + i] + pos[(step + 1) * 1024 + i]
+                    }
+                }
+            }
+            assert states[2 * 128 + 64] == 0 && tokens[2002] == -7
+        }
+    }
+}
+
+priv const T3M_LOOKED: u64 = 24
+
+priv struct T3mLooked {
+    logits: Vec<f32>,
+    seen: Vec<i32>,
+    emb: Vec<f32>,
+    pos: Vec<f32>,
+    slots: Vec<i32>,
+    state: Vec<i32>,
+}
+
+priv fn t3m_looked() -> T3mLooked {
+    let slots: Vec<i32> = []
+    let state: Vec<i32> = Vec.filled(T3M_LOOKED * 128, 0)
+    for l in 0..T3M_LOOKED {
+        for v in [
+            (1000 + 77 * l).to_i32(),
+            l.to_i32(),
+            (3 + l).to_i32(),
+            if l == 5 { -1 } else { (2 * l).to_i32() },
+        ] {
+            slots.push(v)
+        }
+        state[l * 128 + 96] = [0i32, 1, 30, 31, 40][l % 5]
+    }
+    state[6 * 128 + 32] = 1
+    T3mLooked {
+        logits: t3m_random(2 * T3M_LOOKED * 8194, 71, 4.0),
+        seen: [(if i % 5 == 0 { 1 } else { 0 }) for i in 0..T3M_LOOKED * 8194],
+        emb: t3m_random(8194 * 1024, 35, 1.0),
+        pos: t3m_random(64 * 1024, 36, 1.0),
+        slots: move slots,
+        state: move state,
+    }
+}
+
+priv fn t3m_look(a: T3mLooked, close: Option<f32>) -> Vec<Vec<u8>>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let given = t3m_given([
+        (1, Given.In(t3m_halves(a.emb))),
+        (2, Given.In(t3m_halves(a.pos))),
+        (6, Given.In(ints(a.slots))),
+        (7, Given.InOut(floats(t3m_zeros(2 * T3M_LOOKED * 1024)))),
+        (13, Given.In(floats(a.logits))),
+        (15, Given.InOut(ints(a.seen))),
+        (16, Given.InOut(ints(Vec.filled(T3M_LOOKED * 1000, -7)))),
+        (17, Given.InOut(ints(a.state))),
+    ])
+    given.push(Given.I32(2))
+    if close is .Some(c) { given.push(Given.F32(c)) }
+    let .Some(p) = kernel(
+        "many",
+        if close is .Some(_) { "batch_draft_sample" } else { "batch_sample" },
+        witness.vulkan.abilities_for_tests()?,
+        512,
+    ) else {
+        assert false
+        return []
+    }
+    launched(p, [T3M_LOOKED.to_u32(), 1, 1], given)?
+}
+
+@tag("gpu")
+test "t3 many: sampler with close decisions counted" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let a = t3m_looked()
+            let plain = t3m_look(a, .None)?
+            let told = t3m_look(a, .Some(0.0))?
+            for i in 0..4 { assert told[i] == plain[i] }
+        }
+    }
+}
+
+priv fn t3m_processed(a: T3mLooked, l: u64) -> (Vec<f32>, Vec<i32>) {
+    let seen = a.seen.slice(l * 8194, (l + 1) * 8194)
+    let z: Vec<f32> = []
+    for i in 0..8194 {
+        let (c, u) = (a.logits[2 * l * 8194 + i], a.logits[(2 * l + 1) * 8194 + i])
+        let v = c + 0.5 * (c - u)
+        if seen[i] != 0 {
+            v = v * (if v < 0.0 { 1.2 } else { 0.8333333 })
+        }
+        z.push(v * 1.25)
+    }
+    (move z, move seen)
+}
+
+priv fn t3m_decided(a: T3mLooked, l: u64, close: f64) -> (i32, Vec<i32>, u64) {
+    let step = 5 + l
+    let (z, _) = t3m_processed(a, l)
+    let top = -1000000.0f64
+    for v in z {
+        if v.to_f64() > top { top = v.to_f64() }
+    }
+    let (win, second, token, edge) = (-1.0f64, -1.0f64, 0u64, false)
+    for i in 0..8194 {
+        let e = std.f64.exp(z[i].to_f64() - top)
+        if e < 0.05 * close { continue }
+        let u = witness.cpu.math.noise.uniform(
+            witness.cpu.math.noise.draw((l << 32) + 1000 + 77 * l, step * 4, i)[0]
+        )
+        let v = e / -(witness.cpu.math.log(std.simd.f32x8.splat(u)).to_array()[0].to_f64())
+        if e >= 0.05 && v > win {
+            if win > second { second = win }
+            win = v
+            token = i
+            edge = e * close < 0.05
+        } else if v > second {
+            second = v
+        }
+    }
+    let why = if edge {
+        2
+    } else if second >= close * win {
+        1
+    } else {
+        0u64
+    }
+    let state = a.state.slice(l * 128, l * 128 + 128)
+    let old = state[96]
+    state[64] = step.to_i32() + 1
+    if why > 0 {
+        if old < 31 { state[97 + old.to_u64()] = step.to_i32() }
+        state[96] = old + 1
+    }
+    (token.to_i32(), move state, why)
+}
+
+priv fn t3m_look_right(close: f32) -> [u64; 3]
+    needs { std.sys.Stdio, witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = t3m_looked()
+    let reasons = [0u64, 0, 0]
+    let out = t3m_look(a, .Some(close))?
+    let (tokens, states) = (as_ints(out[2]), as_ints(out[3]))
+    let bad = 0u64
+    for l in 0..T3M_LOOKED {
+        let mine = states.slice(l * 128, l * 128 + 128)
+        if l == 5 || l == 6 {
+            assert mine == a.state.slice(l * 128, l * 128 + 128)
+                && tokens.slice(l * 1000, l * 1000 + 1000).all({ t => t == -7 })
+            continue
+        }
+        let (token, state, why) = t3m_decided(a, l, close.to_f64())
+        reasons[why] = reasons[why] + 1
+        if mine != state || tokens[l * 1000 + 5 + l] != token {
+            bad = bad + 1
+            dbg(
+                "line ${l}: token ${tokens[l * 1000 + 5 + l]} for ${token}, close ${mine[96]} for ${state[96]}, reason ${why}",
+            )
+        }
+    }
+    std.sys.Stdio.eprintln(
+        "close ${close}: ${reasons[0]} not, ${reasons[1]} because of another token, ${reasons[2]} because of the cut",
+    )
+    assert bad == 0
+    reasons
+}
+
+priv fn t3m_alone_right(close: f32, reason: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = t3m_looked()
+    for l in 0..T3M_LOOKED {
+        if l == 5 || l == 6 { continue }
+        let (token, state, why) = t3m_decided(a, l, close.to_f64())
+        if why != reason { continue }
+        let (z, seen) = t3m_processed(a, l)
+        let alone = [
+            Given.Null,
+            Given.In(floats(a.emb)),
+            Given.In(floats(a.pos)),
+            Given.Null,
+            Given.InOut(floats(t3m_zeros(2048))),
+            Given.Null,
+            Given.Null,
+            Given.Null,
+            Given.In(floats(z)),
+            Given.InOut(ints(seen)),
+            Given.InOut(ints(Vec.filled(1000, -7))),
+            Given.InOut(ints(a.state.slice(l * 128, l * 128 + 128))),
+            Given.Null,
+            Given.U64((l << 32) + 1000 + 77 * l),
+            Given.I32(1000),
+            Given.I32(0),
+        ].to_vec()
+        for v in [0.5f32, 1.2, 0.8333333, 1.25, 0.05, 0.0] { alone.push(Given.F32(v)) }
+        alone.push(Given.Null)
+        alone.push(Given.I32((5 + l).to_i32()))
+        alone.push(Given.F32(close))
+        let .Some(p) = kernel(
+            "draft", "draft_sample", witness.vulkan.abilities_for_tests()?, 0
+        ) else {
+            assert false
+            return ()
+        }
+        let one = launched(p, [1, 1, 1], alone)?
+        assert as_ints(one[2])[5 + l] == token && as_ints(one[3]) == state
+        return ()
+    }
+    assert false
+}
+
+@tag("gpu")
+test "t3 many: close decisions at the default distance" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let _ = t3m_look_right(0.995)?
+        }
+    }
+}
+
+@tag("gpu")
+test "t3 many: close decisions of both kinds" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            for n in t3m_look_right(0.8)? { assert n > 0 }
+        }
+    }
+}
+
+@tag("gpu")
+test "t3 many: draft_sample without a close decision" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            t3m_alone_right(0.8, 0)?
+        }
+    }
+}
+
+@tag("gpu")
+test "t3 many: draft_sample with a close second token" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            t3m_alone_right(0.8, 1)?
+        }
+    }
+}
+
+@tag("gpu")
+test "t3 many: draft_sample with the winner near the cut" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            t3m_alone_right(0.8, 2)?
+        }
+    }
+}

@@ -1,0 +1,297 @@
+namespace vulkan_standin
+
+priv const SUBMIT_NEXT: u64 = 0
+priv const SUBMIT_ENDS: u64 = 8
+priv const SUBMIT_COUNTER: u64 = 16
+priv const SUBMIT_VALUE: u64 = 24
+priv const SUBMIT_WATCHES: u64 = 32
+priv const SUBMIT_POOL: u64 = 40
+priv const SUBMIT_BYTES: u64 = 48
+
+priv const WATCH_NEXT: u64 = 0
+priv const WATCH_KIND: u64 = 8
+priv const WATCH_AT: u64 = 16
+priv const WATCH_LENGTH: u64 = 24
+priv const WATCH_HASH_OR_COPY: u64 = 32
+priv const WATCH_RECORD_BYTES: u64 = 48
+
+priv const MUST_NOT_CHANGE: u64 = 0
+priv const ARRIVES_AT_THE_END: u64 = 1
+
+const SEMAPHORE_TYPE: u32 = 1000207002
+const TIMELINE_SUBMIT: u32 = 1000207003
+priv const TIMELINE: u32 = 1
+
+priv const MOST_GROUPS: u64 = 65535
+priv const LARGEST_KEPT_COPY: u64 = 1048576
+priv const LARGEST_TAPED_COPY: u64 = 65536
+priv const NEVER: u64 = 9223372036854775807
+
+fn is_under_way(submit: u64) -> bool needs { std.Unsafe } {
+    let q = get(OLDEST_SUBMIT)
+    while q != 0 && q != submit { q = r64(q + SUBMIT_NEXT) }
+    q != 0
+}
+
+priv fn watch(q: u64, kind: u64, at: u64, n: u64, hash_or_copy: u64) -> () needs { Host } {
+    let w = made(WATCH_RECORD_BYTES)
+    w64(w + WATCH_NEXT, r64(q + SUBMIT_WATCHES))
+    w64(w + WATCH_KIND, kind)
+    w64(w + WATCH_AT, at)
+    w64(w + WATCH_LENGTH, n)
+    w64(w + WATCH_HASH_OR_COPY, hash_or_copy)
+    w64(q + SUBMIT_WATCHES, w)
+}
+
+priv fn tape_launch(p: u64, groups: (u64, u64, u64), a: u64, n: u64) -> () needs { Host } {
+    if !taped() { return () }
+    let (x, y, z) = groups
+    let threads = "${r64(p)} ${r64(p + 8)} ${r64(p + 16)}"
+    tape("launch ${p} ${x} ${y} ${z} ${threads} ${digits(a, n)}\n")
+}
+
+priv fn launched(q: u64, c: u64) -> () needs { Host } {
+    let (x, y, z) = (r64(c + LAUNCH_X), r64(c + LAUNCH_Y), r64(c + LAUNCH_Z))
+    let (kernel, a) = (r64(c + LAUNCH_PIPELINE), r64(c + LAUNCH_ARGUMENTS))
+    let n = r64(c + LAUNCH_ARGUMENT_BYTES)
+    if add(LAUNCHED, 1) == get(SIGTERM_AT) { let _ = Sys.kill(Sys.getpid(), SIGTERM) }
+    note("launch", x * y * z)
+    if kernel == 0 || a == 0 || n == 0 {
+        wrong(MALFORMED)
+        return ()
+    }
+    if x * y * z == 0 || std.num.max(x, std.num.max(y, z)) > MOST_GROUPS { wrong(GROUP_COUNT) }
+    if holds(a, n) == 0 {
+        wrong(OUT_OF_BOUNDS)
+        return ()
+    }
+    used_by(q, a)
+    used_by(q, r64(c + LAUNCH_TABLES))
+    for i in 0..n / 8 { used_by(q, r64(a + 8 * i)) }
+    let name = text_at(kernel + PIPELINE_NAME)
+    let arguments = hash(a, n)
+    watch(q, MUST_NOT_CHANGE, a, n, arguments)
+    mix_into_work(arguments)
+    mix_into_work(hash(kernel + PIPELINE_NAME, std.bytes.of_str(name).len()))
+    mix_into_work(x)
+    tape_launch(kernel, (x, y, z), a, n)
+    answer(name, x, a, n)
+}
+
+priv fn copied_from_card(q: u64, from: u64, to: u64, n: u64) -> () needs { Host } {
+    note("from-card", n)
+    let kept = made(n)
+    let _ = Sys.copy(kept, from, size(n))
+    let voice_divides_by_its_length = get(MAKES_VOICE) != 0 && n % 1024 == 0
+    if voice_divides_by_its_length {
+        for i in 0..n / 4 { w32(kept + 4 * i, 1.0f32.to_bits()) }
+    }
+    watch(q, ARRIVES_AT_THE_END, to, n, kept)
+}
+
+priv fn copied_to_card(q: u64, from: u64, to: u64, n: u64) -> () needs { Host } {
+    note("to-card", n)
+    if taped() {
+        tape("copy ${to} ${n}\n")
+        if n <= LARGEST_TAPED_COPY { tape("data ${to} ${digits(from, n)}\n") }
+    }
+    if n > LARGEST_KEPT_COPY {
+        watch(q, MUST_NOT_CHANGE, from, 4096, hash(from, 4096))
+        return ()
+    }
+    let bytes = hash(from, n)
+    watch(q, MUST_NOT_CHANGE, from, n, bytes)
+    mix_into_work(bytes)
+    let _ = Sys.copy(to, from, size(n))
+}
+
+priv fn copied(q: u64, from: u64, to: u64, n: u64) -> () needs { Host } {
+    let (a, b) = (holds(from, n), holds(to, n))
+    used_by(q, from)
+    used_by(q, to)
+    if a == 0 || b == 0 {
+        wrong(OUT_OF_BOUNDS)
+    } else if seen_by_both(b) {
+        copied_from_card(q, from, to, n)
+    } else if seen_by_both(a) {
+        copied_to_card(q, from, to, n)
+    } else {
+        note("on-card", n)
+        if n <= LARGEST_KEPT_COPY { let _ = Sys.copy(to, from, size(n)) }
+    }
+}
+
+priv fn filled(q: u64, at: u64, n: u64, v: u32) -> () needs { Host } {
+    note("fill", n)
+    used_by(q, at)
+    if taped() { tape("zero ${at} ${n}\n") }
+    if n <= LARGEST_KEPT_COPY {
+        for i in 0..n / 4 { w32(at + 4 * i, v) }
+    }
+}
+
+priv fn end_watches(q: u64) -> () needs { Host } {
+    let w = r64(q + SUBMIT_WATCHES)
+    while w != 0 {
+        let (at, n) = (r64(w + WATCH_AT), r64(w + WATCH_LENGTH))
+        if r64(w + WATCH_KIND) == ARRIVES_AT_THE_END {
+            let _ = Sys.copy(at, r64(w + WATCH_HASH_OR_COPY), size(n))
+        } else if hash(at, n) != r64(w + WATCH_HASH_OR_COPY) {
+            wrong(CHANGED_IN_USE)
+        }
+        w = r64(w + WATCH_NEXT)
+    }
+}
+
+fn settle(counter: u64) -> () needs { Host } {
+    let now = std.perf.now_ns()
+    loop {
+        let q = get(OLDEST_SUBMIT)
+        if q == 0 || r64(q + SUBMIT_ENDS) > now || r64(q + SUBMIT_COUNTER) != counter { return () }
+        end_watches(q)
+        w64(counter, r64(q + SUBMIT_VALUE))
+        let pool = r64(q + SUBMIT_POOL)
+        if pool != 0 { w64(pool + POOL_UNDER_WAY, r64(pool + POOL_UNDER_WAY) - 1) }
+        set(OLDEST_SUBMIT, r64(q + SUBMIT_NEXT))
+        if r64(q + SUBMIT_NEXT) == 0 { set(NEWEST_SUBMIT, 0) }
+    }
+}
+
+priv fn run_list(q: u64, c: u64) -> u64 needs { Host } {
+    if r64(c + LIST_OPEN) != 0 { wrong(MALFORMED) }
+    let pool = r64(c + LIST_POOL)
+    if r64(q + SUBMIT_POOL) == 0 {
+        w64(q + SUBMIT_POOL, pool)
+        w64(pool + POOL_UNDER_WAY, r64(pool + POOL_UNDER_WAY) + 1)
+    }
+    w64(c + LIST_SUBMITTED, 1)
+    let (at, launches) = (r64(c + LIST_FIRST), 0u64)
+    for _ in 0..r64(c + LIST_LENGTH) {
+        match r64(at + COMMAND_KIND) {
+            LAUNCH => {
+                launches = launches + 1
+                launched(q, at)
+            },
+            COPY => copied(q, r64(at + COPY_FROM), r64(at + COPY_TO), r64(at + COPY_BYTES)),
+            _ => filled(q, r64(at + FILL_AT), r64(at + FILL_BYTES), r64(at + FILL_VALUE).to_u32()),
+        }
+        at = r64(at + COMMAND_NEXT)
+    }
+    launches
+}
+
+priv fn end_after(launches: u64) -> u64 needs { Host } {
+    let start = std.num.max(std.perf.now_ns(), get(BUSY_UNTIL))
+    let nth = add(SUBMITS, 1)
+    let hangs = get(HANG_AT) != 0 && nth >= get(HANG_AT)
+    let end = if hangs { NEVER } else { start + launches * get(LAUNCH_US) * 1000 }
+    set(BUSY_UNTIL, std.num.min(end, NEVER / 2))
+    end
+}
+
+priv fn timeline_of(info: u64) -> u64 needs { std.Unsafe } {
+    let more = r64(info + 8)
+    while more != 0 && r32(more) != TIMELINE_SUBMIT { more = r64(more + 8) }
+    let signalled = r32(info + 56)
+    if more == 0 || signalled != 1 || r32(more + 32) != 1 { 0 } else { more }
+}
+
+fn submit(n: u32, infos: u64) -> i32 needs { Host } {
+    let r = call("vkQueueSubmit", n.to_u64())
+    if r != 0 { return r }
+    for i in 0..n.to_u64() {
+        let info = infos + 72 * i
+        let q = made(SUBMIT_BYTES)
+        let launches = 0u64
+        for k in 0..r32(info + 40).to_u64() {
+            launches = launches + run_list(q, r64(r64(info + 48) + 8 * k))
+        }
+        w64(q + SUBMIT_ENDS, end_after(launches))
+        let timeline = timeline_of(info)
+        if timeline == 0 {
+            wrong(MALFORMED)
+            continue
+        }
+        w64(q + SUBMIT_COUNTER, r64(r64(info + 64)))
+        w64(q + SUBMIT_VALUE, r64(r64(timeline + 40)))
+        let newest = get(NEWEST_SUBMIT)
+        if newest == 0 { set(OLDEST_SUBMIT, q) } else { w64(newest + SUBMIT_NEXT, q) }
+        set(NEWEST_SUBMIT, q)
+        if taped() { tape("commit ${launches}\n") }
+    }
+    0
+}
+
+@export("vkQueueSubmit")
+pub fn vk_submit(q: u64, n: u32, infos: u64, fence: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { submit(n, infos) }
+    }
+}
+
+fn counter(info: u64, to: u64) -> i32 needs { Host } {
+    let r = new("vkCreateSemaphore", to, 16)
+    if r != 0 { return r }
+    let more = r64(info + 8)
+    if more == 0 || r32(more) != SEMAPHORE_TYPE || r32(more + 16) != 1 {
+        wrong(NOT_ENABLED)
+        return 0
+    }
+    w64(r64(to), r64(more + 24))
+    0
+}
+
+@export("vkCreateSemaphore")
+pub fn vk_counter(d: u64, info: u64, how: u64, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { counter(info, to) }
+    }
+}
+
+@export("vkDestroySemaphore")
+pub fn vk_no_counter(d: u64, s: u64, how: u64) -> () {
+    provide { std.Unsafe } {
+        provide { Sys } { gone("vkDestroySemaphore", s) }
+    }
+}
+
+fn counted(s: u64, to: u64) -> i32 needs { Host } {
+    let r = call("vkGetSemaphoreCounterValue", 0)
+    if r != 0 { return r }
+    settle(s)
+    if pending() { not_yet() }
+    w64(to, r64(s))
+    0
+}
+
+@export("vkGetSemaphoreCounterValue")
+pub fn vk_counted(d: u64, s: u64, to: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { counted(s, to) }
+    }
+}
+
+fn waited(info: u64, ns: u64) -> i32 needs { Host } {
+    let r = call("vkWaitSemaphores", ns / 1000)
+    if r != 0 { return r }
+    if ns > 10000000000 { note("wait-without-limit", ns / 1000000000) }
+    if r32(info + 20) != 1 {
+        wrong(NOT_ENABLED)
+        return ERROR_UNKNOWN
+    }
+    let (s, value, began) = (r64(r64(info + 24)), r64(r64(info + 32)), std.perf.now_ns())
+    loop {
+        let took = std.perf.now_ns() - began
+        settle(s)
+        if r64(s) >= value { return 0 }
+        if took >= ns { return TIMEOUT }
+        let _ = Sys.usleep((std.num.min(ns - took, 200000) / 1000 + 1).to_u32())
+    }
+}
+
+@export("vkWaitSemaphores")
+pub fn vk_waited(d: u64, info: u64, ns: u64) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { waited(info, ns) }
+    }
+}

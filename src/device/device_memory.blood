@@ -1,0 +1,159 @@
+namespace witness.device
+
+pub fn Device.alloc(d: Device, bytes: u64) -> DevPtr fails { Error } {
+    match d.kind {
+        .Vulkan => d.vulkan[0].alloc(bytes)?,
+        .Metal => d.metal[0].arena.alloc(bytes)?,
+        .Cpu => d.cpu[0].arena.alloc(bytes)?,
+    }
+}
+
+pub const OF_T3: u64 = 1
+pub const OF_FLOW: u64 = 2
+pub const OF_MORE: u64 = 3
+pub const OF_PLACES: u64 = 4
+pub const OF_VOICE: u64 = 5
+pub const OF_LINE: u64 = 6
+
+@derive(Copy, Eq)
+pub struct Part { pub of: u64, pub bytes: u64 }
+
+pub fn Device.spare(d: Device, least: u64) -> Vec<u64> {
+    if d.kind == .Vulkan { d.vulkan[0].spare_bytes() } else { [d.capacity() - least] }
+}
+
+pub fn Device.allocate_from(d: Device, n: u64) -> () {
+    if d.kind == .Vulkan { d.vulkan[0].allocate_from(n) }
+}
+
+pub fn Device.release(d: Device, n: u64) -> () needs { Drivers } fails { Error } {
+    if d.kind == .Vulkan { d.vulkan[0].release(n)? }
+}
+
+pub fn Device.capacity(d: Device) -> u64 {
+    match d.kind {
+        .Vulkan => d.vulkan[0].arena.cap,
+        .Metal => d.metal[0].arena.cap,
+        .Cpu => d.cpu[0].arena.cap,
+    }
+}
+
+pub fn Device.mark(d: Device) -> u64 {
+    match d.kind {
+        .Vulkan => d.vulkan[0].arena.mark(),
+        .Metal => d.metal[0].arena.mark(),
+        .Cpu => d.cpu[0].arena.mark(),
+    }
+}
+
+pub fn Device.reset(d: Device, mark: u64) -> () {
+    match d.kind {
+        .Vulkan => d.vulkan[0].arena.reset(mark),
+        .Metal => d.metal[0].arena.reset(mark),
+        .Cpu => d.cpu[0].arena.reset(mark),
+    }
+}
+
+pub fn Device.within(d: Device, from: u64, bytes: u64) -> () {
+    match d.kind {
+        .Vulkan => d.vulkan[0].arena.within(from, bytes),
+        .Metal => d.metal[0].arena.within(from, bytes),
+        .Cpu => d.cpu[0].arena.within(from, bytes),
+    }
+}
+
+pub fn Device.upload(d: Device, dst: DevPtr, src: [u8]) -> () needs { Drivers } fails { Error } {
+    match d.kind {
+        .Vulkan => d.vulkan[0].upload(dst, src)?,
+        .Metal => d.metal[0].upload(dst, src)?,
+        .Cpu => d.cpu[0].upload(dst, src),
+    }
+}
+
+pub fn Device.upload_f32(d: Device, dst: DevPtr, src: [f32]) -> ()
+    needs { Drivers }
+    fails { Error }
+{
+    match d.kind {
+        .Vulkan => d.vulkan[0].upload_f32(dst, src)?,
+        .Metal => d.metal[0].upload_f32(dst, src)?,
+        .Cpu => d.cpu[0].upload_f32(dst, src),
+    }
+}
+
+pub fn Device.upload_i32(d: Device, dst: DevPtr, src: [i32]) -> ()
+    needs { Drivers }
+    fails { Error }
+{
+    match d.kind {
+        .Vulkan => d.vulkan[0].upload_i32(dst, src)?,
+        .Metal => d.metal[0].upload_i32(dst, src)?,
+        .Cpu => d.cpu[0].upload_i32(dst, src),
+    }
+}
+
+pub fn Device.upload_raw(d: Device, dst: DevPtr, src: u64, bytes: u64) -> ()
+    needs { Drivers }
+    fails { Error }
+{
+    match d.kind {
+        .Vulkan => d.vulkan[0].upload_raw(dst, src, bytes)?,
+        .Metal => d.metal[0].upload_raw(dst, src, bytes)?,
+        .Cpu => d.cpu[0].move_bytes(dst.raw, src, bytes),
+    }
+}
+
+pub fn Device.download(d: Device, mut dst: [u8], src: DevPtr) -> ()
+    needs { Drivers }
+    fails { Error }
+{
+    if d.kind == .Cpu { d.sync()? }
+    match d.kind {
+        .Vulkan => d.vulkan[0].download(mut dst, src)?,
+        .Metal => d.metal[0].download(mut dst, src)?,
+        .Cpu => d.cpu[0].download(mut dst, src),
+    }
+}
+
+pub fn Device.download_f32(d: Device, mut dst: [f32], src: DevPtr) -> ()
+    needs { Drivers }
+    fails { Error }
+{
+    if d.kind == .Cpu { d.sync()? }
+    match d.kind {
+        .Vulkan => d.vulkan[0].download_f32(mut dst, src)?,
+        .Metal => d.metal[0].download_f32(mut dst, src)?,
+        .Cpu => d.cpu[0].download_f32(mut dst, src),
+    }
+}
+
+pub fn Device.download_i32(d: Device, mut dst: [i32], src: DevPtr) -> ()
+    needs { Drivers }
+    fails { Error }
+{
+    if d.kind == .Cpu { d.sync()? }
+    match d.kind {
+        .Vulkan => d.vulkan[0].download_i32(mut dst, src)?,
+        .Metal => d.metal[0].download_i32(mut dst, src)?,
+        .Cpu => d.cpu[0].download_i32(mut dst, src),
+    }
+}
+
+pub fn Device.copy_within(d: Device, dst: DevPtr, src: DevPtr, bytes: u64) -> ()
+    needs { Drivers }
+    fails { Error }
+{
+    match d.kind {
+        .Vulkan => d.vulkan[0].copy_within(dst, src, bytes)?,
+        .Metal => d.metal[0].copy_within(dst, src, bytes)?,
+        .Cpu => d.cpu[0].move_bytes(dst.raw, src.raw, bytes),
+    }
+}
+
+pub fn Device.zero(d: Device, dst: DevPtr, bytes: u64) -> () needs { Drivers } fails { Error } {
+    match d.kind {
+        .Vulkan => d.vulkan[0].zero(dst, bytes)?,
+        .Metal => d.metal[0].zero(dst, bytes)?,
+        .Cpu => d.cpu[0].zero(dst, bytes),
+    }
+}

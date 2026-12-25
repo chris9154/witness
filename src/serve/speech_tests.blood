@@ -1,0 +1,86 @@
+namespace witness.serve
+
+test "request fields" {
+    let o = read(std.bytes.of_str(
+        "{\"model\": \"tts-1\", \"input\": \"Hello.\\n\", \"voice\": \"alloy\", \"instructions\": \"Cheerful\", \"response_format\": \"WAV\", \"speed\": 1.0, \"seed\": 7, \"stream_format\": \"audio\", \"user\": {\"a\": [1]}}",
+    ))?
+    assert o.text == "Hello.\n"
+        && o.model == "tts-1"
+        && o.voice == "alloy"
+        && o.format == "wav"
+        && o.seed == "7"
+        && o.language == ""
+        && (o.speed ?? 0.0) == 1.0
+    let o = read(std.bytes.of_str(
+        "{\"input\": \"Hello.\", \"voice\": {\"id\": \"Anna\"}, \"speed\": null, \"seed\": \"-3\", \"response_format\": null, \"language\": \"DE\"}",
+    ))?
+    assert o.model == ""
+        && o.voice == "Anna"
+        && o.format == ""
+        && o.seed == "-3"
+        && o.language == "de"
+        && o.speed is .None
+    assert o.exact is .None
+        && read(std.bytes.of_str("{\"input\": \"a\", \"exact\": true}"))?.exact == .Some(true)
+        && read(std.bytes.of_str("{\"input\": \"a\", \"exact\": false}"))?.exact == .Some(false)
+    for (body, field) in [
+        ("{\"input\": \"a\", \"exact\": \"yes\"}", "exact"),
+        ("", ""),
+        ("[]", ""),
+        ("{}", "input"),
+        ("{\"input\": \" \\n\"}", "input"),
+        ("{\"input\": 5}", "input"),
+        ("{\"input\": \"a\", \"model\": 1}", "model"),
+        ("{\"input\": \"a\", \"voice\": [\"alloy\"]}", "voice"),
+        ("{\"input\": \"a\", \"speed\": 2}", "speed"),
+        ("{\"input\": \"a\", \"speed\": \"fast\"}", "speed"),
+        ("{\"input\": \"a\", \"seed\": 1.5}", "seed"),
+        ("{\"input\": \"a\", \"seed\": \"-\"}", "seed"),
+        ("{\"input\": \"a\", \"seed\": \"18446744073709551616\"}", "seed"),
+        ("{\"input\": \"a\", \"seed\": \"-9223372036854775809\"}", "seed"),
+        ("{\"input\": \"a\", \"stream_format\": \"sse\"}", "stream_format"),
+    ] {
+        let got = try {
+            let _ = read(std.bytes.of_str(body))?
+            "read"
+        } catch { Refusal { field, .. } => field }
+        assert got == field
+    }
+}
+
+test "OpenAI names" {
+    for (name, model, voice) in [
+        ("tts-1", true, false),
+        ("tts-1-hd", true, false),
+        ("gpt-4o-mini-tts", true, false),
+        ("gpt-4o-mini-tts-2025-12-15", true, false),
+        ("tts-1-hdx", false, false),
+        ("tts-1-2025-12-15x", false, false),
+        ("tts-1-20\n", false, false),
+        ("tts-2", false, false),
+        ("", false, false),
+        ("alloy", false, true),
+        ("nova", false, true),
+        ("Alloy", false, false),
+        ("v3", false, false),
+    ] {
+        assert (openai_model(name) is .Some(_)) == model && is_openai_voice(name) == voice
+    }
+}
+
+test "formats and error bodies" {
+    assert format("")?.name == "wav"
+        && format("pcm")?.kind == "audio/pcm"
+        && format("mp3")?.kind == "audio/mpeg"
+        && format("opus")?.kind == "audio/opus"
+    let got = try {
+        let _ = format("ogg")?
+        ""
+    } catch { Refusal { why, .. } => why }
+    assert got.ends_with("These are: wav, pcm, mp3, opus, aac, flac")
+    assert error_body(400, Refusal { field: "voice", why: "No \"x\"" })
+        == "{\"error\":{\"message\":\"No \\\"x\\\"\",\"type\":\"invalid_request_error\",\"param\":\"voice\",\"code\":null}}"
+    assert error_body(500, Refusal { field: "", why: "Gone" }).contains(
+        "\"type\":\"server_error\",\"param\":null"
+    )
+}

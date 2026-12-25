@@ -1,0 +1,358 @@
+namespace witness.cli
+
+priv const MOST_LINES_IN_BATCH: u64 = 16
+
+priv fn require_named_model(r: Request) -> () needs { std.sys.Fs } fails { Stop } {
+    if r.model_named || r.converts() || r.models.has(r.model) { return () }
+    let others: Vec<str> = [
+        m.clone()
+        for m in witness.get.list.MODELS.split(", ")
+        if r.models.has(m)
+    ]
+    let last = others.pop() ?? return ()
+    let named = if others.is_empty() { last } else { "${std.text.join(others, ", ")} or ${last}" }
+    let device = if r.device.is_empty() { "" } else { " --device ${r.device}" }
+    fail Stop {
+        msg: "${witness.get.list.DEFAULT}, which speaks if --model names no other, is not in ${r.models.folder}. Load it (witness get ${witness.get.list.DEFAULT}${device}), or take a model that is there: --model ${named}",
+    }
+}
+
+priv fn require_files(r: Request) -> ()
+    needs { witness.os.Io, std.sys.Fs, std.sys.Env }
+    fails { Stop, witness.pack.PackError }
+{
+    match voice_of(r)? {
+        .Pack { path } => require_file(path)?,
+        .VoiceFile { .. } => (),
+        .Recording { .. } => r.models.require("voice")?,
+    }
+    let packs = r.packs()
+    if r.converts() {
+        if !exists(r.recording) { fail Stop { msg: "Cannot read ${r.recording}" } }
+        r.models.require("positions")?
+        r.models.require("voice")?
+    } else if !r.models.has(r.model) {
+        r.models.require(packs.t3)?
+    }
+    for name in [packs.flow.clone(), packs.vocoder.clone(), "watermark"] { r.models.require(name)? }
+}
+
+priv struct T3Parts {
+    feed_cuts: Vec<Vec<u64>>,
+    first_part_end: u64,
+    in_half_precision: bool,
+    joined_bytes: u64,
+}
+
+priv fn t3_parts(r: Request, p: Plan, mut t3: Vec<witness.pack.Pack>, lines: u64) -> T3Parts
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    if r.converts() {
+        return T3Parts {
+            feed_cuts: [witness.device.expect.steps(t3[0])?],
+            first_part_end: t3[0].size,
+            in_half_precision: false,
+            joined_bytes: 0,
+        }
+    }
+    let kind = p.kind()
+    let cuts = [witness.device.expect.steps(t3[i])? for i in 0..t3.len()]
+    if first_unneeded_tensor(p.last_word) is .Some(tensor) {
+        witness.device.expect.t3(t3[0], kind)?
+        t3[0].end_before(tensor)?
+        cuts[0] = [c for c in cuts[0] if c < t3[0].size]
+    }
+    let last = t3.len() - 1
+    let in_half = (p.last_word == .TwelveBits || p.batches_draft)
+        && kind != .Cpu
+        && lines > 1
+        && !p.one_at_a_time
+        && witness.speech.t3.takes_many(r.settings)
+        && (kind != .Metal || fits_joined_layers(t3[0].on_card(), true, p.way))
+    T3Parts {
+        feed_cuts: move cuts,
+        first_part_end: if p.last_word == .Exact {
+            witness.device.expect.cut(t3[if r.is_small() { 0 } else { last }], kind)?
+        } else {
+            t3[last].size
+        },
+        in_half_precision: in_half,
+        joined_bytes: if !p.batches_exact && !in_half {
+            0
+        } else if kind.is_card() && !p.batches_draft {
+            witness.speech.t3.joined_on_card(t3[0], in_half)?
+        } else {
+            witness.speech.t3.joined_layers_bytes(in_half)
+        },
+    }
+}
+
+priv struct TextPart {
+    tokens: Vec<Vec<i32>> = [],
+    longest: u64 = 0,
+    unit: u64 = 2,
+    batches: bool = false,
+}
+
+priv fn text_part(
+    job: Job,
+    p: Plan,
+    t3: Vec<witness.pack.Pack>,
+    parts: T3Parts,
+    lines: Vec<str>,
+) -> TextPart
+    needs { witness.os.Io, std.os.Libc }
+    fails { Stop, witness.pack.PackError }
+{
+    let r = job.request
+    if r.is_small() || r.converts() { return TextPart {} }
+    let last = t3.len() - 1
+    if p.last_word == .Exact {
+        for i in 0..t3.len() { witness.device.expect.t3(t3[i], p.kind())? }
+    }
+    let drafter = if witness.speech.t3.is_small(t3[0]) { last } else { 0 }
+    if text_rows(t3[drafter])? != text_rows(t3[last])? {
+        fail Stop { msg: "${t3[0].path} is not a draft of ${t3[last].path}" }
+    }
+    let in_one_piece = job.reads_one_piece()
+    let unit = witness.speech.t3.unit(t3[last])?
+    TextPart {
+        tokens: witness.device.expect.lines(
+            t3[last], lines, r.language, r.models.folder, in_one_piece
+        )?,
+        longest: witness.speech.t3.max_text(if in_one_piece { 4 } else { unit }),
+        unit: if parts.in_half_precision { 2 } else { unit },
+        batches: p.kind() != .Cpu
+            && lines.len() > 1
+            && last == 0
+            && !p.one_at_a_time
+            && (parts.joined_bytes > 0 || !witness.speech.t3.is_split(t3[0]))
+            && witness.speech.t3.takes_many(r.settings),
+    }
+}
+
+priv fn text_rows(t3: witness.pack.Pack) -> u64 fails { witness.pack.PackError } {
+    t3.tensors[t3.find("t3.text_emb")?].shape[0]
+}
+
+priv fn open_small_model(
+    r: Request,
+    p: Plan,
+    t3: Vec<witness.pack.Pack>,
+    flow: witness.pack.Pack,
+    vocoder: witness.pack.Pack,
+    encoder: Vec<witness.pack.Pack>,
+    lines: Vec<str>,
+) -> witness.speech.turbo.Session
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { Stop, witness.pack.PackError }
+{
+    let settings = try {
+        turbo_settings(r.given_settings)?
+    } catch {
+        WrongSetting { why } => fail usage(why),
+    }
+    let kind = p.kind()
+    let talk = witness.speech.turbo.open(r.model, r.models.folder, t3[0], lines, settings)?
+    errdefer talk.close()
+    if !encoder.is_empty() { talk.window = witness.speech.turbo.window(r.models.folder)? }
+    if t3.len() == 2 {
+        witness.device.expect.turbo_small(t3[1], talk.size)?
+        talk.few = true
+        talk.checked = p.draft == .ForLarger
+    }
+    let encoder_bytes = bytes_on_card(encoder)
+    let block = p.on.at_once().saturating_sub(
+        vocoder.on_card()
+            + encoder_bytes
+            + p.way.room(MOST_VOICE_FRAMES, kind)
+            + BESIDE_SMALL_MODEL_LINES,
+    )
+    let weights = t3[0].on_card() + flow.on_card() + vocoder.on_card() + encoder_bytes
+    let free = std.num.min(room_for_small_model(kind, weights, p.on), block)
+    talk.fit(free)
+    if !talk.few && witness.speech.turbo.t3.can_cut(kind) && p.draft != .Off { talk.drafts(free) }
+    if kind == .Cpu && witness.device.memory.free() is .Some(memory) {
+        talk.fit_beside(memory_with(r, often_read(r, p), 1), memory)
+    }
+    talk
+}
+
+priv fn kept_voice_of(r: Request, kind: witness.device.Kind, voice: str) -> str
+    needs { std.sys.Fs }
+{
+    let path = "${r.models.folder}/${witness.speech.turbo.voice_cache.name(r.model)}"
+    if r.is_small()
+        && kind == .Cpu
+        && !r.models.are_fine_tuned()
+        && voice == built_in_voice(r)
+        && exists(path)
+    {
+        path
+    } else {
+        ""
+    }
+}
+
+priv fn open_speaker_voice(
+    r: Request,
+    kind: witness.device.Kind,
+    move found: FoundVoice,
+    mut recordings: Vec<witness.speech.voice.make.Recording>,
+) -> SpeakerVoice
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let FoundVoice { pack, new, not_kept } = move found
+    if move not_kept is .Some(voice) { return .Ready { voice: move voice } }
+    let .Some(heard) = move new else { return .Ready { voice: read_voice(r, pack)? } }
+    if kind != .Metal { return .NewOnDevice { heard: move heard } }
+    let window = if r.is_small() { witness.speech.turbo.window(r.models.folder)? } else { [] }
+    let tokens = heard.tokens()
+    recordings.push(witness.speech.voice.make.Recording {
+        heard: move heard,
+        weights: witness.speech.voice.weights(r.models.folder)?,
+        window: move window,
+    })
+    .NewBesideDevice { tokens: tokens }
+}
+
+priv fn voice_tokens(voice: SpeakerVoice) -> u64 {
+    match voice {
+        .Ready { voice: ready } => ready.prompt_tokens.len(),
+        .NewOnDevice { heard } => heard.tokens(),
+        .NewBesideDevice { tokens } => tokens,
+    }
+}
+
+priv fn open_token_packs(r: Request, p: Plan) -> Vec<witness.pack.Pack>
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let packs: Vec<witness.pack.Pack> = []
+    errdefer close_all(move packs)
+    if r.converts() {
+        packs.push(witness.speech.voice.weights(r.models.folder)?)
+    } else {
+        for path in p.t3 { packs.push(witness.pack.open(path)?) }
+    }
+    packs
+}
+
+priv fn open_flow(r: Request, way: witness.speech.flow.Solver) -> witness.pack.Pack
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let p = witness.pack.open(r.models.pack(way.pack))?
+    errdefer p.close()
+    witness.device.expect.flow(p, way)?
+    p
+}
+
+priv fn open_vocoder(r: Request, name: str) -> witness.pack.Pack
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let p = witness.pack.open(r.models.pack(name))?
+    errdefer p.close()
+    witness.device.expect.vocoder(p)?
+    p
+}
+
+priv fn open_positions(r: Request) -> witness.pack.Pack
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let p = witness.pack.open(r.models.pack("positions"))?
+    errdefer p.close()
+    witness.device.expect.positions(p)?
+    p
+}
+
+priv fn open_watermark(r: Request) -> witness.pack.Pack
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let p = witness.pack.open(r.models.pack("watermark"))?
+    errdefer p.close()
+    witness.device.expect.watermark(p)?
+    p
+}
+
+priv fn open_files(job: Job, p: Plan, lines: Vec<str>) -> Files
+    needs {
+        witness.device.Drivers,
+        witness.os.Io,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Stdio,
+        std.os.Libc,
+        Report,
+    }
+    fails { Stop, witness.pack.PackError }
+{
+    let r = job.request
+    let kind = p.kind()
+    let names = r.packs()
+    let found = prepared_voice(r)?
+    let voice_pack = found.pack.clone()
+    let recordings: Vec<witness.speech.voice.make.Recording> = []
+    errdefer close_recordings(move recordings)
+    let voice = open_speaker_voice(r, kind, move found, mut recordings)?
+    let encoder: Vec<witness.pack.Pack> = []
+    errdefer close_all(move encoder)
+    if voice is .NewOnDevice { .. } && !r.converts() {
+        encoder.push(witness.speech.voice.weights(r.models.folder)?)
+    }
+    let recording: Vec<f32> = []
+    let positions: Vec<witness.pack.Pack> = []
+    errdefer close_all(move positions)
+    if r.converts() {
+        recording = recording_to_convert(r.recording, voice_tokens(voice))?
+        positions.push(open_positions(r)?)
+    }
+    let t3 = open_token_packs(r, p)?
+    errdefer close_all(move t3)
+    let parts = t3_parts(r, p, mut t3, lines.len())?
+    let way = p.way.clone()
+    let flow = open_flow(r, way)?
+    errdefer flow.close()
+    let vocoder = open_vocoder(r, names.vocoder)?
+    errdefer vocoder.close()
+    let small_model: Vec<witness.speech.turbo.Session> = []
+    errdefer close_talks(move small_model)
+    if r.is_small() { small_model.push(open_small_model(r, p, t3, flow, vocoder, encoder, lines)?) }
+    let text = text_part(job, p, t3, parts, lines)?
+    let watermark = open_watermark(r)?
+    let f = Files {
+        token_packs: move t3,
+        feed_cuts: move parts.feed_cuts,
+        first_part_end: parts.first_part_end,
+        joined_bytes: parts.joined_bytes,
+        in_half_precision: parts.in_half_precision,
+        last_word: p.last_word,
+        recording: move recording,
+        positions: move positions,
+        flow: move flow,
+        way: move way,
+        vocoder: move vocoder,
+        voice: move voice,
+        recordings: move recordings,
+        voice_pack: voice_pack,
+        kept_voice: kept_voice_of(r, kind, voice_pack),
+        voice_encoder: move encoder,
+        watermark: move watermark,
+        text_tokens: move text.tokens,
+        longest_text: text.longest,
+        batches: text.batches,
+        shape: witness.speech.t3.shape(kind, text.unit, parts.in_half_precision).at_most(
+            MOST_LINES_IN_BATCH
+        ),
+        small_model: move small_model,
+        lines_at_once: p.lines_at_once,
+        lines_after_first: p.lines_after_first,
+    }
+    f.way.by_turns = f.computes_voice_by_turns(r, p, lines.len())
+    f
+}

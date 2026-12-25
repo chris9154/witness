@@ -1,0 +1,145 @@
+namespace witness.speech.watermark
+
+const WINDOW: u64 = 2048
+const HOP: u64 = 320
+const BINS: u64 = 1025
+const LOUDNESS: u64 = 2050
+const SPECTRA: u64 = 2051
+const LANES: u64 = 8
+priv const NYQUIST: u64 = 1024
+priv const TWIDDLES_AT: u64 = 10242
+const WINDOW_AT: u64 = 12290
+const TABLES: u64 = 14338
+priv const QUIETEST: f32 = 0.000000001
+priv const FLOOR_DB: f32 = 180.0
+priv const RANGE_DB: f32 = 195.0
+priv const ONE_BY_WINDOW: f32 = 0.00048828125
+
+fn analyse(x: [f32], n: u64, tables: [f32], tails: [u64], b: u64, mut out: [simd<f32, 8>]) {
+    let a = Vec.filled(WINDOW, spl(0.0))
+    let t = Vec.filled(WINDOW, spl(0.0))
+    let w = tables[WINDOW_AT..TABLES]
+    let count = std.num.min(LANES, n - b * LANES)
+    for i in 0..WINDOW {
+        let v = [0.0f32; 8]
+        for l in 0..count { v[l] = x[(b * LANES + l) * HOP + i] }
+        a[i] = std.simd.f32x8.from_array(v) * spl(w[i])
+    }
+    transform(mut a, mut t, tables[TWIDDLES_AT..WINDOW_AT], false)
+    for f in 0..BINS {
+        let re = if f == 0 { a[0] } else { a[2 * f - 1] }
+        let im = if f % NYQUIST == 0 { spl(0.0) } else { a[2 * f] }
+        out[f] = hypot(re, im)
+        out[BINS + f] = atan2(im, re)
+    }
+    for i in tails {
+        if i / (LANES * BINS) == b {
+            let l = i / BINS % LANES
+            let f = i % BINS
+            let re = std.simd.f32x8.lane(if f == 0 { a[0] } else { a[2 * f - 1] }, l)
+            let im = if f % NYQUIST == 0 { 0.0 } else { std.simd.f32x8.lane(a[2 * f], l) }
+            set_lane(mut out[f], l, hypot_scalar(re, im))
+            set_lane(mut out[BINS + f], l, atan2_scalar(im, re))
+        }
+    }
+    for f in 0..BINS {
+        let m = log10(pick(out[f] < spl(QUIETEST), spl(QUIETEST), out[f]))
+        out[f] = (spl(20.0) * m + spl(FLOOR_DB)) / spl(RANGE_DB)
+    }
+    let s = [spl(0.0); 32]
+    for j in 0..32 {
+        let lo = out[j]
+        let hi = out[512 + j]
+        for k in 1..16 {
+            lo = lo + out[k * 32 + j]
+            hi = hi + out[512 + k * 32 + j]
+        }
+        s[j] = lo + hi
+    }
+    let sum = out[1024]
+    for j in 0..8 { sum = sum + (((s[j] + s[8 + j]) + s[16 + j]) + s[24 + j]) }
+    out[LOUDNESS] = sum
+}
+
+@inline(always)
+fn set_lane(mut v: simd<f32, 8>, l: u64, x: f32) {
+    let a = std.simd.f32x8.to_array(v)
+    a[l] = x
+    v = std.simd.f32x8.from_array(a)
+}
+
+fn synthesise(
+    spec: [simd<f32, 8>],
+    res: [f32],
+    loud: [bool],
+    tables: [f32],
+    b: u64,
+    mut out: [f32],
+) {
+    let a = Vec.filled(WINDOW, spl(0.0))
+    let t = Vec.filled(WINDOW, spl(0.0))
+    let count = out.len() / WINDOW
+    let rows = res.len() / BAND
+    for f in 0..BINS {
+        let m = spec[f]
+        if f < BAND {
+            let v = [0.0f32; 8]
+            for l in 0..count {
+                if loud[b * LANES + l] { v[l] = res[place(f, b * LANES + l, rows)] }
+            }
+            m = m + std.simd.f32x8.from_array(v)
+        }
+        let q = (m * spl(RANGE_DB) + spl(-FLOOR_DB)) / spl(20.0)
+        let p = std.simd.f32x8.to_array(pick(q < spl(10.0), q, spl(10.0)))
+        let c = std.simd.f32x8.to_array(spec[BINS + f])
+        let s = c
+        for l in 0..8 {
+            let (u, v) = cis(c[l])
+            let m = pow10(p[l])
+            c[l] = m * u
+            s[l] = m * v
+        }
+        a[if f == 0 { 0 } else { 2 * f - 1 }] = std.simd.f32x8.from_array(c)
+        if f % NYQUIST != 0 { a[2 * f] = std.simd.f32x8.from_array(s) }
+    }
+    transform(mut a, mut t, tables[TWIDDLES_AT..WINDOW_AT], true)
+    let w = tables[WINDOW_AT..TABLES]
+    for i in 0..WINDOW {
+        let v = std.simd.f32x8.to_array(a[i] * spl(w[i] * ONE_BY_WINDOW))
+        for l in 0..count { out[l * WINDOW + i] = v[l] }
+    }
+}
+
+fn overlap(frames: [f32], w: [f32], first: u64, mut out: [f32]) {
+    let env = Vec.filled(out.len(), 0.0f32)
+    let last = first + out.len()
+    let t = if first < WINDOW { 0 } else { (first - WINDOW) / HOP + 1 }
+    while t * WINDOW < frames.len() && t * HOP < last {
+        let from = std.num.max(first, t * HOP)
+        let to = std.num.min(last, t * HOP + WINDOW)
+        let x = frames[t * WINDOW + from - t * HOP..t * WINDOW + to - t * HOP]
+        let v = w[from - t * HOP..to - t * HOP]
+        for i in 0..to - from {
+            out[from - first + i] += x[i]
+            env[from - first + i] += v[i] * v[i]
+        }
+        t += 1
+    }
+    for i in 0..out.len() { out[i] /= env[i] }
+}
+
+fn spectra(x: [f32], tables: [f32], frames: u64) -> Vec<simd<f32, 8>> needs { std.tasks.Tasks } {
+    let n = x.len()
+    let padded = Vec.filled(n + WINDOW, 0.0f32)
+    for i in 0..n { padded[NYQUIST + i] = x[i] }
+    for i in 0..NYQUIST {
+        padded[i] = x[NYQUIST - i]
+        padded[NYQUIST + n + i] = x[n - 2 - i]
+    }
+    let spec = Vec.filled((frames + 7) / LANES * SPECTRA, spl(0.0))
+    let tails = scalars(frames * BINS)
+    std.tasks.par_for_chunks_mut(mut spec, SPECTRA) { b, mut out =>
+        analyse(padded, frames, tables, tails, b, mut out)
+    }
+    spec
+}

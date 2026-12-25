@@ -1,0 +1,179 @@
+namespace witness.get
+
+const PERTH_WEIGHTS: str = "perth/perth_net/pretrained/implicit/perth_net_250000.pth.tar"
+
+struct Sources { large: str, small: Map<str, str>, english_in_half: bool }
+
+fn Sources.path(s: Sources, id: str) -> str fails { witness.get.file.Failed } {
+    s.small.get_cloned(id) ?? fail stop("The file ${id} is missing")
+}
+
+fn Sources.read(s: Sources, id: str) -> Vec<u8>
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    witness.get.file.read(s.path(id)?)?
+}
+
+fn write(
+    p: witness.get.list.Pack,
+    large: str,
+    small: Map<str, str>,
+    part: str,
+    english_in_half: bool,
+) -> ()
+    needs { witness.os.Io, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock }
+    fails { witness.get.file.Failed }
+{
+    let s = Sources { large: large.clone(), small: small.clone(), english_in_half }
+    if p.name.ends_with(".cbv") { return write_voice(p, s, part)? }
+    let o = witness.get.file.out(part, witness.get.split.page(p.is_for_metal()))?
+    try { fill(p, s, mut o)? } catch {
+        witness.get.file.Failed { msg } => {
+            o.close()
+            remove(part)
+            fail stop(msg)
+        },
+    }
+    o.seal()?
+}
+
+fn write_voice(p: witness.get.list.Pack, s: Sources, part: str) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let id = p.small[0].clone()
+    let exaggeration = if id == "conds_turbo" { 0.0 } else { 0.5 }
+    let voice = try { witness.speech.voice.conds.read(s.read(id)?)?.voice } catch {
+        witness.speech.voice.conds.CondsError { msg } => fail stop("${id}: ${msg}"),
+        witness.get.file.Failed { msg } => fail stop(msg),
+    }
+    witness.get.file.whole(part, voice.pack(exaggeration).view_of())?
+}
+
+fn fill(p: witness.get.list.Pack, s: Sources, mut o: witness.get.file.Out) -> ()
+    needs { witness.os.Io, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock }
+    fails { witness.get.file.Failed }
+{
+    match p.name {
+        "positions.cbw" => witness.get.flow.far(mut o)?,
+        "zh.cbw" => witness.get.lang.chinese(
+            mut o, s.read("cangjie")?, s.read("ontonotes")?, s.read("pkuseg")?
+        )?,
+        "ja.cbw" => witness.get.lang.japanese(mut o, s.read("ipadic")?)?,
+        "watermark.cbw" | "detector.cbw" => fill_watermark(p, s, mut o)?,
+        _ => {
+            let weights = open_weights(s.large)?
+            let written = try fill_from(p, s, weights, mut o)
+            weights.close()
+            written?
+        },
+    }
+}
+
+fn open_weights(path: str) -> witness.get.file.Safe
+    needs { witness.os.Io, std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    if !path.ends_with(".cbw") { return witness.get.file.safe(path)? }
+    let p = try {
+        witness.pack.open(path)?
+    } catch {
+        witness.pack.PackError { msg, .. } => fail stop("${path}: ${msg}"),
+    }
+    defer p.close()
+    witness.get.file.packed(p)?
+}
+
+fn fill_watermark(p: witness.get.list.Pack, s: Sources, mut o: witness.get.file.Out) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let archive = witness.get.file.read(s.large)?
+    let weights = witness.get.archive.unzip(archive, PERTH_WEIGHTS)?
+    try {
+        let t = witness.speech.voice.conds.tensors(weights, "model")?
+        if p.name == "watermark.cbw" {
+            witness.get.watermark.pack(t, mut o)?
+        } else {
+            witness.get.watermark.detector(t, mut o)?
+        }
+    } catch {
+        witness.speech.voice.conds.CondsError { msg } => fail stop(
+            "The watermark's weights are ${msg}"
+        ),
+        witness.get.file.Failed { msg } => fail stop(msg),
+    }
+}
+
+fn fill_from(
+    p: witness.get.list.Pack,
+    s: Sources,
+    weights: witness.get.file.Safe,
+    mut o: witness.get.file.Out,
+) -> ()
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock }
+    fails { witness.get.file.Failed }
+{
+    if p.is_small() { return fill_small(p, weights, mut o)? }
+    match p.name {
+        "t3.cbw" => witness.get.t3.pack(weights, mut o, s.english_in_half, s.read("tokenizer")?)?,
+        "t3-v3-split.cbw" | "metal/t3-v3-split.cbw" => witness.get.split.pack(
+            weights, mut o, p.is_for_metal(), s.read("graphemes")?
+        )?,
+        "t3-v3-16.cbw" => {
+            let tokenizer = if s.large.ends_with(".cbw") {
+                weights.u8("tokenizer.json")?
+            } else {
+                s.read("graphemes")?
+            }
+            witness.get.sixteen.pack(weights, mut o, tokenizer)?
+        },
+        "flow.cbw" | "flow_turbo.cbw" => witness.get.flow.pack(weights, mut o)?,
+        "vocoder.cbw" | "vocoder-v3.cbw" => witness.get.vocoder.pack(weights, mut o)?,
+        "turbo.cbw" | "nano.cbw" => witness.get.turbo.pack(weights, mut o)?,
+        "turbo_words.cbw" | "nano_words.cbw" => fill_words(s, weights, mut o)?,
+        "voice_turbo.cbw" => {
+            o.begin("window.400", "f32", [400])
+            o.put(weights.values("tokenizer.window", 400)?)?
+        },
+        "voice.cbw" => {
+            let encoder = witness.get.file.safe(s.path("ve")?)?
+            let written = try witness.get.voice.pack(weights, encoder, mut o)
+            encoder.close()
+            written?
+        },
+        _ => witness.get.t3.pack(weights, mut o, false, s.read("graphemes")?)?,
+    }
+}
+
+fn fill_words(s: Sources, weights: witness.get.file.Safe, mut o: witness.get.file.Out) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let merges = std.text.from_utf8(s.read("merges")?) ?? fail stop("merges.txt is damaged")
+    witness.get.turbo.words(weights, mut o, s.read("vocab")?, merges, s.read("tags")?)?
+}
+
+fn fill_small(
+    p: witness.get.list.Pack,
+    weights: witness.get.file.Safe,
+    mut o: witness.get.file.Out,
+) -> ()
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock }
+    fails { witness.get.file.Failed }
+{
+    let (bits, lines) = match p.name {
+        "t3-v3-small.cbw" => (witness.get.small.V3, witness.get.lines.V3.to_vec()),
+        "t3-small.cbw" => (witness.get.small.ENGLISH, witness.get.lines.ENGLISH.to_vec()),
+        "turbo-small.cbw" => (witness.get.small.TURBO, witness.get.lines.TURBO.to_vec()),
+        "nano-small.cbw" => (witness.get.small.NANO, witness.get.lines.NANO.to_vec()),
+        _ => fail stop("${p.name} cannot be made yet"),
+    }
+    let said = witness.get.small.lines(lines)
+    if weights.has("tfmr.wpe.weight") {
+        witness.get.small.gpt(weights, mut o, bits, said)?
+    } else {
+        witness.get.small.llama(weights, mut o, bits, said)?
+    }
+}

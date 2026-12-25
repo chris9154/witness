@@ -1,0 +1,28 @@
+namespace witness.get.small
+
+test "lines are read by their digits" {
+    let speaker = std.text.join(["!!!!!" for _ in 0..255], "")
+    let l = lines(["v3FQpA${speaker}!#%~ l!!!", "#!%! #!!~ l!~~~ !%!#"])
+    assert l.voices.len() == 1 && l.voices[0].speaker.len() == 256 && l.voices[0].prompt == [1, 272]
+    assert l.said.len() == 2
+        && l.said[0].voice == 0
+        && l.said[0].text == [1, 182]
+        && l.said[0].tokens == [91, 90]
+    assert l.said[1].text == [753570] && l.said[1].tokens == [2, 1]
+    assert l.voices[0].speaker[1] == 0.0
+}
+
+test "every matrix has its number of bits" {
+    for (table, layers, matrices) in [(V3, 30u64, 7u64), (TURBO, 24, 6), (NANO, 12, 6)] {
+        let bits = bits_of(table)
+        assert bits.len() == layers
+        for l in bits {
+            assert l.len() == matrices
+            for b in l { assert b == 4 || b == 5 || b == 8 }
+        }
+    }
+}
+
+test "a small pack is told with its name and size" {
+    assert told("nano-small.cbw", "55 MB").starts_with("55 MB of that are nano-small.cbw")
+}

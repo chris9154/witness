@@ -1,0 +1,249 @@
+namespace witness.cli
+
+pub enum VoiceSource {
+    Pack { path: str },
+    VoiceFile { path: str, bytes: Vec<u8>, pack: str, is_cached: bool },
+    Recording { path: str, bytes: Vec<u8>, pack: str },
+}
+
+pub fn VoiceSource.is_new(v: VoiceSource) -> bool { v is .Recording { .. } }
+
+pub fn VoiceSource.pack(v: VoiceSource) -> str {
+    match v {
+        .Pack { path } => path.clone(),
+        .VoiceFile { pack, .. } => pack.clone(),
+        .Recording { pack, .. } => pack.clone(),
+    }
+}
+
+pub fn VoiceSource.named(v: VoiceSource) -> str {
+    match v {
+        .Pack { path } => path.clone(),
+        .VoiceFile { path, .. } => path.clone(),
+        .Recording { path, .. } => path.clone(),
+    }
+}
+
+priv fn built_in_voice(r: Request) -> str {
+    if r.is_small() {
+        "${r.models.folder}/voices/turbo/default.cbv"
+    } else {
+        "${r.models.folder}/voices/${model_files(r.model).voice}.cbv"
+    }
+}
+
+priv fn voice_of(r: Request) -> VoiceSource needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    if r.voice.is_empty() { return .Pack { path: built_in_voice(r) } }
+    let path = if exists(r.voice) || r.voice.contains("/") {
+        r.voice.clone()
+    } else {
+        "${witness.os.places.voices()}/${r.voice}.wav"
+    }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Stop { msg: unreadable_voice(r.voice, path) },
+    }
+    if witness.pack.is_pack(bytes) { return .Pack { path: path } }
+    let is_voice_file = witness.speech.voice.conds.is_archive(bytes)
+    let suffix = if is_voice_file && r.is_small() {
+        "-${r.model}"
+    } else if r.evens_loudness {
+        ""
+    } else {
+        "-asis"
+    }
+    let folder = std.path.parent(built_in_voice(r)) ?? r.models.folder
+    let pack = "${folder}/${witness.device.guard.sha256_hex(bytes)}${suffix}.cbv"
+    let is_cached = exists(pack)
+    if is_voice_file {
+        return .VoiceFile { path: path, bytes: move bytes, pack: pack, is_cached: is_cached }
+    }
+    if is_cached { return .Pack { path: pack } }
+    .Recording { path: path, bytes: move bytes, pack: pack }
+}
+
+priv fn unreadable_voice(asked: str, path: str) -> str needs { std.sys.Fs } {
+    if exists(path) {
+        "Cannot read the recording ${path}"
+    } else if path == asked {
+        "There is no recording ${path}"
+    } else {
+        "There is no recording ${asked} here, and no ${path}"
+    }
+}
+
+pub struct FoundVoice {
+    pub pack: str,
+    pub new: Option<witness.speech.voice.Heard> = .None,
+    pub not_kept: Option<witness.speech.voice.Conditioning> = .None,
+}
+
+priv fn prepared_voice(r: Request) -> FoundVoice
+    needs { witness.os.Io, std.sys.Fs, std.sys.Env, std.sys.Stdio, Report }
+    fails { Stop }
+{
+    let is_check = r.command == .Check
+    match voice_of(r)? {
+        .Pack { path } => FoundVoice { pack: path.clone() },
+        .VoiceFile { path, bytes, pack, is_cached } => {
+            let voice = converted_voice_file(r, path, bytes)?
+            if is_check && !is_cached {
+                return FoundVoice { pack: pack.clone(), not_kept: .Some(move voice) }
+            }
+            if !is_cached { keep_voice(voice, r.models, pack)? }
+            FoundVoice { pack: pack.clone() }
+        },
+        .Recording { path, bytes, pack } => {
+            let heard = heard_voice(r, path, bytes)?
+            if is_check {
+                std.sys.Stdio.eprintln(
+                    "voice       new: ${path} has no voice pack yet. The first time it speaks makes one",
+                )
+                return FoundVoice { pack: pack.clone(), new: .Some(move heard) }
+            }
+            Report.tell(witness.base.Event {
+                event: "voice",
+                message: "New voice: making the voice pack of ${path}, once",
+            })
+            FoundVoice { pack: pack.clone(), new: .Some(move heard) }
+        },
+    }
+}
+
+priv fn heard_voice(r: Request, path: str, bytes: [u8]) -> witness.speech.voice.Heard
+    needs { std.sys.Stdio }
+    fails { Stop }
+{
+    let way = if r.is_small() {
+        witness.speech.turbo.way(r.evens_loudness)
+    } else {
+        witness.speech.voice.Mode {}
+    }
+    try { witness.speech.voice.make.hear(path, bytes, way)? } catch {
+        witness.speech.voice.make.Failed { msg } => fail Stop {
+            msg: msg,
+            reason: if is_too_short(path, bytes, way.longer) { .ShortRecording } else { .Failed },
+        },
+    }
+}
+
+priv fn is_too_short(path: str, bytes: [u8], least: u64) -> bool needs { std.sys.Stdio } {
+    try {
+        let wav = witness.sound.recording.read(path, bytes)?
+        wav.samples.len() * witness.sound.wav.RATE.to_u64() <= least * wav.rate
+    } catch { witness.sound.recording.Refused { .. } => false }
+}
+
+priv fn keep_voice(voice: witness.speech.voice.Conditioning, models: Models, pack: str) -> ()
+    needs { std.sys.Fs }
+    fails { Stop }
+{
+    try {
+        witness.speech.voice.make.keep(voice, models.folder, pack)?
+    } catch {
+        witness.speech.voice.make.Failed { msg } => fail Stop { msg },
+    }
+}
+
+priv fn converted_voice_file(
+    r: Request,
+    path: str,
+    bytes: [u8],
+) -> witness.speech.voice.Conditioning
+    needs { witness.os.Io, std.sys.Fs }
+    fails { Stop }
+{
+    let found = try {
+        witness.speech.voice.conds.read(bytes)?
+    } catch {
+        witness.speech.voice.conds.CondsError { msg } => fail Stop {
+            msg: "The voice file ${path} is ${msg}",
+        },
+    }
+    let fits = try {
+        voice_fits_model(r, found)?
+    } catch {
+        witness.pack.PackError { path: pack, msg } => fail pack_stop(pack, msg),
+    }
+    if !fits {
+        let way_out = if r.is_small() || r.command == .Voice {
+            ""
+        } else {
+            ". If that model is here, too, this makes a file that ${r.model} takes: witness voice ${witness.os.quoted(path)} -o NEW.pt"
+        }
+        fail Stop {
+            reason: .OtherModel,
+            msg: "The voice file ${path} belongs to another model: what it stores of its speech tokens is not what this one makes of them${way_out}",
+        }
+    }
+    let witness.speech.voice.conds.Found { voice, .. } = move found
+    voice
+}
+
+priv fn voice_fits_model(r: Request, found: witness.speech.voice.conds.Found) -> bool
+    needs { witness.os.Io, std.sys.Fs }
+    fails { witness.pack.PackError }
+{
+    if found.embedded.is_empty() { return true }
+    let tokens = found.voice.speech_tokens.view_of()
+    let embedded = found.embedded.view_of()
+    if r.is_small() {
+        return witness.speech.turbo.embeds(r.model, r.models.folder, tokens, embedded)?
+    }
+    let any_will_do = !r.model_named && !r.speaks()
+    let models: Vec<str> = if any_will_do {
+        witness.speech.text.multilingual.ALL.split(" ")
+    } else {
+        [r.model.clone()]
+    }
+    let was_compared = false
+    for m in models {
+        let .Some(path) = r.models.t3_of(m) else { continue }
+        was_compared = true
+        let t3 = witness.pack.open(path)?
+        defer t3.close()
+        if witness.speech.t3.embeds(t3, tokens, embedded)? { return true }
+    }
+    !was_compared
+}
+
+priv fn read_voice(r: Request, path: str) -> witness.speech.voice.Conditioning
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let p = witness.pack.open(path)?
+    defer p.close()
+    witness.device.expect.voice(
+        p, if r.is_small() { witness.speech.turbo.t3.MAX_PROMPT } else { 256 }
+    )?
+    witness.speech.voice.unpack(p)?
+}
+
+priv fn recording_to_convert(path: str, voice_tokens: u64) -> Vec<f32>
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Stop }
+{
+    let file = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Stop { msg: "Cannot read ${path}" },
+    }
+    let samples = try {
+        witness.speech.voice.listen(witness.sound.recording.read(path, file)?)?
+    } catch {
+        witness.sound.recording.Refused { msg } => fail Stop {
+            msg: "The recording ${path} is ${msg}",
+        },
+        witness.speech.voice.VoiceError { msg } => fail Stop {
+            msg: "The recording ${path} cannot be converted: ${msg}",
+        },
+    }
+    let most = witness.speech.flow.FAR_TOKENS - voice_tokens
+    if witness.speech.voice.count(samples.len()) > most {
+        fail Stop {
+            msg: "The recording ${path} is ${samples.len() / 16000} seconds long. In one piece it can be ${most / 25} seconds, so cut it in two at a pause",
+        }
+    }
+    samples
+}

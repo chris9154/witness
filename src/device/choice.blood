@@ -1,0 +1,334 @@
+namespace witness.device.choice
+
+priv const ORDER: [witness.device.Kind; 3] = [.Vulkan, .Metal, .Cpu]
+
+pub fn order() -> Vec<witness.device.Kind> { ORDER[0..ORDER.len()].to_vec() }
+
+pub struct Seen {
+    pub kind: witness.device.Kind,
+    pub name: str = "",
+    pub lacks: str = "",
+    pub there: bool = true,
+    pub total: u64 = 0,
+    pub free: u64 = 0,
+    pub largest_block: u64 = 0,
+    pub is_integrated: bool = false,
+    pub id: str = "",
+    pub uuid: str = "",
+}
+
+priv fn no(kind: witness.device.Kind, lacks: str, there: bool = true, name: str = "") -> Seen {
+    Seen { kind: kind, name: name.clone(), lacks: lacks.clone(), there: there }
+}
+
+pub fn Seen.title(s: Seen) -> str {
+    match s.kind {
+        .Cpu => "the processor",
+        .Metal => "the Mac's GPU",
+        .Vulkan => "the ${s.name} with Vulkan",
+    }
+}
+
+pub fn asked_card() -> str needs { witness.os.Machine } {
+    witness.os.Machine.env("WITNESS_CARD").trim()
+}
+
+priv fn refused(why: str, code: i32) -> witness.device.Error { witness.device.refused(why, code) }
+
+priv const INTEGRATED: u32 = 1
+priv const SOFTWARE: u32 = 4
+
+pub fn look(kind: witness.device.Kind, card: str = "") -> Seen needs { witness.device.Drivers } {
+    match kind {
+        .Vulkan => vulkan(card),
+        .Metal => if std.os.macos() {
+            Seen { kind: kind }
+        } else {
+            no(kind, "Only a Mac has Metal", false)
+        },
+        .Cpu => Seen { kind: kind },
+    }
+}
+
+priv fn unasked(card: str) -> (str, bool) needs { witness.os.Machine, witness.os.Libc } {
+    let own = !witness.os.Machine.env("WITNESS_VULKAN_LIB").is_empty()
+    if own { return ("", true) }
+    if std.os.macos() { return ("A Mac has no Vulkan", false) }
+
+    if card.is_empty() && !witness.vulkan.drawn() {
+        return ("This computer has no graphics card, or its driver is not there", false)
+    }
+    ("", true)
+}
+
+priv fn vulkan(card: str) -> Seen needs { witness.device.Drivers } {
+    let (why, there) = unasked(card)
+    if !why.is_empty() { return no(.Vulkan, why, there) }
+    let f = try { witness.vulkan.best(witness.vulkan.cards()?, card)? } catch {
+        witness.device.Error { op, code, msg, kind } => {
+            let e = witness.device.Error { op, code, msg, kind }
+            return no(
+                .Vulkan,
+                witness.device.Error.format(e),
+                !(std.os.target() is .Windows && kind is .NoVulkan),
+            )
+        },
+    }
+    Seen {
+        kind: .Vulkan,
+        name: f.name.clone(),
+        total: f.total,
+        free: f.free,
+        largest_block: f.one_block(),
+        is_integrated: f.kind == INTEGRATED,
+        id: f.id.clone(),
+        uuid: f.uuid.clone(),
+    }
+}
+
+pub struct Choice { pub on: Seen, pub why: str }
+
+pub fn choose(asked: str = "", card: str = "") -> Choice
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let name = if asked.is_empty() { witness.device.asked() } else { asked.clone() }
+    if !name.is_empty() {
+        let .Some(kind) = witness.device.named(name) else {
+            fail refused(
+                "WITNESS_DEVICE is vulkan, metal or cpu, not ${name}", witness.os.BAD_SETTING
+            )
+        }
+        let s = look(kind, card)
+        if !s.lacks.is_empty() { fail refused("${s.lacks}. ${WITHOUT}", witness.os.NOT_HERE) }
+        return Choice { on: s, why: "" }
+    }
+    if !card.is_empty() { return Choice { on: the_named(card)?, why: "" } }
+    first()
+}
+
+pub fn in_turn(held: witness.os.Held, asked: str = "", card: str = "") -> Choice
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if !asks_vulkan(asked, card) { return choose(asked, card)? }
+    let lock = witness.vulkan.turn(held)?
+    errdefer free(lock)
+    let c = choose(asked, card)?
+    if !c.on.kind.is_card() { free(lock) }
+    c
+}
+
+priv fn free(lock: i32) -> () needs { witness.os.Machine } {
+    if lock >= 0 { witness.os.Machine.close(lock) }
+}
+
+pub fn free_card() -> () needs { witness.os.Machine } {
+    free(witness.os.Machine.lock_open(witness.device.guard.lock_path()))
+}
+
+priv fn asks_vulkan(asked: str, card: str) -> bool needs { witness.os.Machine, witness.os.Libc } {
+    let name = if asked.is_empty() { witness.device.asked() } else { asked.clone() }
+    if !name.is_empty() {
+        return witness.device.named(name) is .Some(k) && k == .Vulkan && unasked(card).0.is_empty()
+    }
+    unasked(card).0.is_empty()
+}
+
+priv const WITHOUT: str = "Without --device the program takes what it can use"
+
+priv fn first() -> Choice needs { witness.device.Drivers } {
+    let why = ""
+    for k in order() {
+        let s = look(k)
+        if s.is_integrated { continue }
+        if s.lacks.is_empty() {
+            return Choice { on: s, why: if k == .Cpu { why } else { "" } }
+        }
+        if s.there { why = s.lacks.clone() }
+    }
+    Choice { on: Seen { kind: .Cpu }, why: why }
+}
+
+priv fn the_named(card: str) -> Seen
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let v = look(.Vulkan, card)
+    if !v.lacks.is_empty() {
+        fail refused(
+            "${v.lacks}. Without --card and WITNESS_CARD the program takes what it can use",
+            witness.os.BAD_SETTING,
+        )
+    }
+    v
+}
+
+pub fn strict(asked: str, card: str) -> bool needs { witness.os.Machine } {
+    !asked.is_empty() || !witness.device.asked().is_empty() || !card.is_empty()
+}
+
+pub const LOST: str = "The driver has lost the graphics card while it was working"
+
+pub fn plain(why: str) -> str {
+    std.text.replace(
+        std.text.replace(
+            why,
+            ". Close a program that uses the GPU and try again. ${witness.device.guard.WITHOUT}",
+            "",
+        ),
+        ". ${witness.device.guard.WITHOUT}",
+        "",
+    )
+}
+
+pub fn sentence(why: str, now: Seen, from: u64 = 0, same: bool = false) -> str {
+    let what = "${plain(why)}. So ${now.title()} ${TAKES_OVER}${if from > 1 { " from sentence ${from} on" } else { "" }}"
+    if now.kind != .Cpu { return what }
+    "${what}, which takes longer${if same { ". The sound is the same" } else { "" }}"
+}
+
+pub const TAKES_OVER: str = "does this"
+pub const FROM: str = " from sentence "
+
+pub fn memory(on: Seen) -> Option<witness.device.guard.Vram> needs { witness.device.Drivers } {
+    if on.kind != .Vulkan { return .None }
+    let now = try {
+        witness.vulkan.with_uuid(witness.vulkan.cards()?, on.uuid)?
+    } catch {
+        witness.device.Error { .. } => return .None,
+    }
+    if now.total == 0 {
+        .None
+    } else {
+        .Some(witness.device.guard.Vram { total: now.total, free: now.free })
+    }
+}
+
+pub fn Seen.at_once(s: Seen) -> u64 {
+    if s.kind != .Vulkan || s.largest_block == 0 { std.u64.MAX } else { s.largest_block }
+}
+
+pub fn arena(free: u64) -> u64 { free.saturating_sub(witness.device.guard.HEADROOM) }
+
+pub struct Offer { pub id: str, pub name: str }
+pub const CARD: str = "card:"
+
+pub fn offers(card: str) -> Vec<Offer> needs { witness.device.Drivers } {
+    let out: Vec<Offer> = []
+    for k in order() {
+        if k == .Cpu {
+            out.push(Offer { id: k.name(), name: "Processor" })
+            continue
+        }
+        if k == .Metal {
+            if std.os.macos() { out.push(Offer { id: k.name(), name: "This Mac's GPU" }) }
+            continue
+        }
+        if !unasked(card).0.is_empty() { continue }
+        let found = try {
+            witness.vulkan.cards()?
+        } catch {
+            witness.device.Error { .. } => continue,
+        }
+        for f in found {
+            if f.lacks.is_empty() && f.kind != SOFTWARE {
+                out.push(Offer { id: "${CARD}${f.name}", name: "${f.name}, with Vulkan" })
+            }
+        }
+    }
+    out
+}
+
+pub fn report(asked: str, card: str, threads: u64) -> str needs { witness.device.Drivers } {
+    let out: Vec<str> = []
+    try {
+        let c = choose(asked, card)?
+        out.push("This would speak: ${c.on.title()}  (--device ${c.on.kind.name()})")
+        if !c.why.is_empty() { out.push("Because: ${c.why}") }
+    } catch {
+        witness.device.Error { op, code, msg, kind } => out.push(
+            "Nothing would speak: ${witness.device.Error.format(witness.device.Error { op, code, msg, kind })}",
+        ),
+    }
+    out.push("")
+    out.push("What was found, in the order in which it is taken:")
+    for k in order() {
+        for l in lines(k, card, threads) { out.push(l.clone()) }
+    }
+    let said: Vec<str> = []
+    for name in [
+        "WITNESS_DEVICE", "WITNESS_CARD", "WITNESS_KERNELS", "WITNESS_VULKAN_LIB",
+        "VK_ICD_FILENAMES", "VK_DRIVER_FILES",
+    ] {
+        if witness.os.Machine.is_set(name) {
+            said.push("  ${name}=${witness.os.Machine.env(name)}")
+        }
+    }
+    if !said.is_empty() {
+        out.push("")
+        out.push("Settings that count here:")
+        for s in said { out.push(s.clone()) }
+    }
+    "${std.text.join(out, "\n")}\n"
+}
+
+priv fn line(kind: witness.device.Kind, what: str) -> str {
+    "  ${kind.name()}${std.text.repeat(" ", 8 - kind.name().len())}${what}"
+}
+
+priv fn memory_of(total: u64, free: u64) -> str {
+    if total == 0 {
+        ""
+    } else {
+        ", ${witness.device.memory.gigabytes(total)} of memory, ${witness.device.memory.gigabytes(free)} free"
+    }
+}
+
+priv fn lines(kind: witness.device.Kind, card: str, threads: u64) -> Vec<str>
+    needs { witness.device.Drivers }
+{
+    match kind {
+        .Vulkan => {
+            let (why, _) = unasked(card)
+            if !why.is_empty() { return [line(kind, "no: ${why}")] }
+            let found = try {
+                witness.vulkan.cards()?
+            } catch {
+                witness.device.Error { op, code, msg, .. } => return [line(
+                    .Vulkan,
+                    "no: ${witness.device.Error.format(witness.device.Error { op, code, msg })}",
+                )],
+            }
+            if found.is_empty() { return [line(kind, "no: Vulkan finds no graphics card here")] }
+            let real = false
+            for f in found {
+                real = real || f.lacks.is_empty() && f.kind != INTEGRATED && f.kind != SOFTWARE
+            }
+            [line(kind, card_line(f, real)) for f in found]
+        },
+        .Metal => [line(
+            kind,
+            if std.os.macos() { "yes: the GPU of this Mac" } else { "no: only a Mac has it" },
+        )],
+        .Cpu => [line(kind, "yes: threads: ${kind.threads(threads)}")],
+    }
+}
+
+priv fn card_line(card: witness.vulkan.Found, has_other: bool) -> str {
+    if !card.lacks.is_empty() {
+        let memory = if card.kind == SOFTWARE {
+            ON_PROCESSOR
+        } else {
+            memory_of(card.total, card.free)
+        }
+        return "no: ${card.name}${memory}. It lacks ${card.lacks}"
+    }
+    if card.kind == SOFTWARE { return "only if it is named: ${card.name}${ON_PROCESSOR}" }
+    let memory = memory_of(card.total, card.free)
+    if card.kind != INTEGRATED { return "yes: ${card.name}${memory}" }
+    let option = if has_other { "--card \"${card.name}\"" } else { "--device vulkan" }
+    "only if it is named: ${card.name}${memory}, a chip inside the processor. To try it: ${option}"
+}
+
+priv const ON_PROCESSOR: str = ", a driver that calculates on the processor"

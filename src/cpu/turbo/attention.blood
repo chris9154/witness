@@ -1,0 +1,173 @@
+namespace witness.cpu.turbo
+
+@derive(Copy)
+struct Cache { voice: u64, kv: u64, voice_cap: u64, cap: u64, shared: u64, heads: u64 }
+
+fn Cache.common(c: Cache, row: u32, block: u64) -> bool { row == VOICE_ROW || block < c.shared }
+
+fn Cache.keys(c: Cache, row: u32, h: u64, block: u64) -> u64 {
+    if c.common(row, block) {
+        c.voice + h * c.voice_cap * 512 + block * 8192
+    } else {
+        c.kv + (row.to_u64() * c.heads + h) * c.cap * 512 + (block - c.shared) * 8192
+    }
+}
+
+fn Cache.values(c: Cache, row: u32, h: u64, block: u64) -> u64 {
+    c.keys(row, h, block) + (if c.common(row, block) { c.voice_cap } else { c.cap }) * 256
+}
+
+fn attention(
+    a: witness.cpu.raw.Words,
+    many: u64,
+    unit: u64,
+    groups: u64,
+    room: u64,
+    n: u64,
+    list: u64,
+    live: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let heard = a.ptr(0)
+    let queries = a.ptr(2)
+    let voice_cache = a.ptr(4)
+    let cache = a.ptr(6)
+    let seats = a.ptr(8)
+    let voice_cap = a.int(12)
+    let cap = a.int(13)
+    let shared = a.int(14)
+    if token_count(live) == 0 { return }
+    let (h, first) = (unit / groups, unit % groups * many)
+    let block = if list == 0 {
+        first / 16
+    } else {
+        witness.cpu.raw.read_u32(list + first / 16 * 4).to_u64()
+    }
+    let k = Cache {
+        voice: voice_cache,
+        kv: cache,
+        voice_cap: voice_cap,
+        cap: cap,
+        shared: shared,
+        heads: n / 64,
+    }
+    for t in first % 16..first % 16 + many {
+        attend_token(
+            k,
+            h,
+            seats + (block * 16 + t) * 8,
+            queries + ((block * 16 + t) * n + h * 64) * 4,
+            heard + ((block * n + h * 64) * 16 + t) * 4,
+            room,
+        )
+    }
+}
+
+fn attend_token(k: Cache, h: u64, seat: u64, query: u64, to: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let row = witness.cpu.raw.read_u32(seat)
+    if row == NO_ROW { return }
+    let pos = witness.cpu.raw.read_u32(seat + 4).to_u64()
+    let blocks = pos / 32 + 1
+    let common = if row == VOICE_ROW { blocks } else { std.num.min(k.shared, blocks) }
+    let q = span(query, 64)
+    if common > 0 {
+        write(room, common * 32)
+            .read(k.keys(row, h, 0), common * 2048)
+            .read_span(q)
+            .run(witness.cpu.raw.Raw.entry(score_body, b"\0", NOTHING), [])
+    }
+    if common < blocks {
+        write(room + common * 128, (blocks - common) * 32)
+            .read(k.keys(row, h, common), (blocks - common) * 2048)
+            .read_span(q)
+            .run(witness.cpu.raw.Raw.entry(score_body, b"\0", NOTHING), [])
+    }
+    write(room, blocks * 32).run(
+        if pos < 2048 {
+            witness.cpu.raw.Raw.entry(shares_body, b"\0", NOTHING)
+        } else {
+            witness.cpu.raw.Raw.entry(long_body, b"\0", NOTHING)
+        },
+        [pos, h * (pos + 1) % 4],
+    )
+    let sums = span(room + SCRATCH_AT, 64)
+    let here = std.num.min(common * 32, pos + 1)
+    if here > 0 {
+        write_span(sums)
+            .read(room, here)
+            .read(k.values(row, h, 0), here * 64)
+            .run(witness.cpu.raw.Raw.entry(read_body, b"\0", NOTHING), [0])
+    }
+    if here < pos + 1 {
+        write_span(sums)
+            .read(room + here * 4, pos + 1 - here)
+            .read(k.values(row, h, common), (pos + 1 - here) * 64)
+            .run(witness.cpu.raw.Raw.entry(read_body, b"\0", NOTHING), [here])
+    }
+    write(to, 1009).read_span(sums).run(witness.cpu.raw.Raw.entry(apart_body, b"\0", NOTHING), [])
+}
+
+@overflow(wrap)
+fn score_body(mut e: [f32], k: [f32], q: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    witness.cpu.math.attention.scores(mut e, k, q)
+}
+
+@overflow(wrap)
+fn shares_body(mut e: [f32], a: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let last = p[0]
+    witness.cpu.math.attention.shares(mut e, last)
+}
+
+@overflow(wrap)
+fn long_body(mut e: [f32], a: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (last, odd_start) = (p[0], p[1])
+    assert last < MOST_POSITIONS
+    let top = c(witness.cpu.math.attention.greatest(mut e, last))
+    for i in 0..e.len() / 8 {
+        witness.cpu.math.exp_native(at(e, i * 8) - top).store_slice(mut e, i * 8)
+    }
+    let n = last + 1
+    let groups: [f32; 32] = [0.0; 32]
+    for w in 0..16 {
+        let s: [f32; 32] = [0.0; 32]
+        for l in 0..32 {
+            let t = w * 32 + l
+            if n % 4 == 0 {
+                let i = t * 4
+                while i < n {
+                    for j in 0..4 { s[l] = s[l] + e[i + j] }
+                    i = i + 2048
+                }
+            } else if odd_start > 0 {
+                let i = if t >= odd_start { t - odd_start } else { t + 512 - odd_start }
+                while i < n {
+                    s[l] = s[l] + e[i]
+                    i = i + 512
+                }
+            } else {
+                for j in 0..4 { s[l] = s[l] + e[t * 4 + j] }
+                if 2048 + t < n { s[l] = s[l] + e[2048 + t] }
+            }
+        }
+        groups[w] = witness.cpu.math.attention.lanes_down(s)
+    }
+    let by = c(1.0 / witness.cpu.math.attention.lanes_down(groups))
+    for i in 0..e.len() / 8 { (at(e, i * 8) * by).store_slice(mut e, i * 8) }
+}
+
+@overflow(wrap)
+fn read_body(mut out: [f32], e: [f32], v: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let positions_before = p[0]
+    let s: [simd<f32, 8>; 8] = [c(0.0); 8]
+    if positions_before > 0 {
+        for l in 0..8 { s[l] = at(out, l * 8) }
+    }
+    for k in 0..e.len() {
+        let x = c(e[k])
+        for l in 0..8 { s[l] = fma(x, at(v, k * 64 + l * 8), s[l]) }
+    }
+    for l in 0..8 { s[l].store_slice(mut out, l * 8) }
+}

@@ -1,0 +1,12 @@
+namespace witness.cpu.raw
+
+pub fn address_of_longs(v: [u64]) -> u64 needs { Raw } { Raw.of_longs(v, b"\0", NOTHING) }
+
+@inline(never)
+pub fn keep_bytes(v: [u8]) -> () needs { Raw } { let _ = address_of_bytes(v) }
+
+@inline(never)
+pub fn keep_words(v: [u32]) -> () needs { Raw } { let _ = address_of_words(v) }
+
+@inline(never)
+pub fn keep_longs(v: [u64]) -> () needs { Raw } { let _ = address_of_longs(v) }

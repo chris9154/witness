@@ -1,0 +1,189 @@
+namespace witness.vulkan
+
+const UPLOAD_RING_BYTES: u64 = 0x100_0000
+priv const UPLOAD_PIECE_BYTES: u64 = 0x40_0000
+priv const UPLOAD_ALIGN: u64 = 64
+const DOWNLOAD_PIECE_BYTES: u64 = 0x10_0000
+
+fn Gpu.locate(g: Gpu, p: witness.device.DevPtr, bytes: u64) -> (u64, u64)
+    fails { witness.device.Error }
+{
+    if g.extra_block_of(p.raw, bytes) is .Some(i) {
+        let b = g.extra_blocks[i].block
+        return (b.buffer, p.raw - b.address)
+    }
+    if p.raw < g.arena.base || bytes > g.arena.cap || p.raw - g.arena.base > g.arena.cap - bytes {
+        fail refused("A copy of ${bytes} bytes outside of the arena", INTERNAL_ERROR)
+    }
+    (g.arena_block.buffer, p.raw - g.arena.base)
+}
+
+fn Gpu.record_copy(g: Gpu, from: u64, from_at: u64, to: u64, to_at: u64, bytes: u64) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let recording = g.recording_buffer(0)?
+    g.barrier_before(recording, COPY)
+    let part: [u64; 3] = [from_at, to_at, bytes]
+    Lib.copy(g.api.cmd_copy_buffer, recording, from, to, 1, part)
+    recording
+}
+
+pub fn Gpu.upload_raw(g: Gpu, dst: witness.device.DevPtr, src: u64, bytes: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let (buffer, to) = g.locate(dst, bytes)?
+    let at = 0u64
+    while at < bytes {
+        let n = std.num.min(bytes - at, UPLOAD_PIECE_BYTES)
+        g.upload_piece(buffer, to + at, src + at, n)?
+        at = at + n
+    }
+}
+
+priv fn Gpu.upload_piece(g: Gpu, buffer: u64, to: u64, src: u64, bytes: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.usable()?
+    let from = g.reserve_upload(bytes)?
+    let _ = witness.cpu.Memory.bytes(g.uploads.mapped + from, src, size(bytes))
+    let _ = g.record_copy(g.uploads.buffer, from, buffer, to, bytes)?
+    g.recorded_command(COPY)?
+}
+
+fn Gpu.upload_to_buffer(g: Gpu, buffer: u64, to: u64, bytes: [u8]) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if bytes.len() > UPLOAD_PIECE_BYTES {
+        fail refused("Tables of more than ${UPLOAD_PIECE_BYTES / MIB} MiB", INTERNAL_ERROR)
+    }
+    let from = witness.os.Lib.addr_u8(bytes, 0, size(0))
+    g.upload_piece(buffer, to, from, bytes.len())?
+}
+
+priv fn Gpu.reserve_upload(g: Gpu, bytes: u64) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    loop {
+        let head = get(g.upload_head)
+        let fits_before_end = head % UPLOAD_RING_BYTES + bytes <= UPLOAD_RING_BYTES
+        let next_round = (head / UPLOAD_RING_BYTES + 1) * UPLOAD_RING_BYTES
+        let from = if fits_before_end { head } else { next_round }
+        let end = from + bytes
+        if end - get(g.upload_tail) <= UPLOAD_RING_BYTES {
+            let _ = g.recording_buffer(0)?
+            put(g.upload_head, (end + UPLOAD_ALIGN - 1) / UPLOAD_ALIGN * UPLOAD_ALIGN)
+            return from % UPLOAD_RING_BYTES
+        }
+        g.submit()?
+        if get(g.completed) == get(g.submitted) {
+            put(g.upload_tail, head)
+        } else {
+            g.wait_until(get(g.completed) + 1)?
+        }
+    }
+}
+
+pub fn Gpu.upload(g: Gpu, dst: witness.device.DevPtr, src: [u8]) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.upload_raw(dst, witness.os.Lib.addr_u8(src, 0, size(0)), src.len())?
+}
+
+pub fn Gpu.upload_f32(g: Gpu, dst: witness.device.DevPtr, src: [f32]) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.upload_raw(dst, witness.os.Lib.addr_f32(src, 0, size(0)), src.len() * 4)?
+}
+
+pub fn Gpu.upload_i32(g: Gpu, dst: witness.device.DevPtr, src: [i32]) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.upload_raw(dst, witness.os.Lib.addr_i32(src, 0, size(0)), src.len() * 4)?
+}
+
+priv fn Gpu.download_raw(g: Gpu, dst: u64, src: witness.device.DevPtr, bytes: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let (buffer, from) = g.locate(src, bytes)?
+    let at = 0u64
+    while at < bytes {
+        let n = std.num.min(bytes - at, DOWNLOAD_PIECE_BYTES)
+        g.usable()?
+        let recording = g.record_copy(buffer, from + at, g.downloads.buffer, 0, n)?
+        g.memory_barrier(
+            recording, PIPELINE_STAGE_TRANSFER, PIPELINE_STAGE_HOST, READ_BACK_BARRIER_SLOT
+        )
+        put(g.last_command, COPY)
+        g.sync()?
+        let _ = witness.cpu.Memory.bytes(dst + at, g.downloads.mapped, size(n))
+        at = at + n
+    }
+}
+
+pub fn Gpu.download(g: Gpu, mut dst: [u8], src: witness.device.DevPtr) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let n = dst.len()
+    g.download_raw(witness.os.Lib.addr_mut_u8(mut dst, 0, size(0)), src, n)?
+}
+
+pub fn Gpu.download_f32(g: Gpu, mut dst: [f32], src: witness.device.DevPtr) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let n = dst.len() * 4
+    g.download_raw(witness.os.Lib.addr_mut_f32(mut dst, 0, size(0)), src, n)?
+}
+
+pub fn Gpu.download_i32(g: Gpu, mut dst: [i32], src: witness.device.DevPtr) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let n = dst.len() * 4
+    g.download_raw(witness.os.Lib.addr_mut_i32(mut dst, 0, size(0)), src, n)?
+}
+
+pub fn Gpu.copy_within(
+    g: Gpu,
+    dst: witness.device.DevPtr,
+    src: witness.device.DevPtr,
+    bytes: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if bytes == 0 { return () }
+    g.usable()?
+    let ((from, from_at), (to, to_at)) = (g.locate(src, bytes)?, g.locate(dst, bytes)?)
+    let _ = g.record_copy(from, from_at, to, to_at, bytes)?
+    g.recorded_command(COPY)?
+}
+
+pub fn Gpu.zero(g: Gpu, dst: witness.device.DevPtr, bytes: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if bytes == 0 { return () }
+    g.usable()?
+    let (buffer, at) = g.locate(dst, bytes)?
+    if at % 4 != 0 || bytes % 4 != 0 {
+        fail refused(
+            "Vulkan sets only whole numbers of 4 bytes to 0, not ${bytes} bytes from ${at} on",
+            INTERNAL_ERROR,
+        )
+    }
+    let recording = g.recording_buffer(0)?
+    g.barrier_before(recording, COPY)
+    Lib.fill(g.api.cmd_fill_buffer, recording, buffer, at, bytes, 0)
+    g.recorded_command(COPY)?
+}

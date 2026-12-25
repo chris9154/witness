@@ -1,0 +1,70 @@
+namespace witness.kernels
+
+pub fn kernel(module: str, name: str, can: Can, threads: u32) -> Option<Program> {
+    if can.is_metal {
+        if mac_kernel(module, name, can) is .Some(p) { return .Some(p) }
+    }
+    match module {
+        "vocoder" => voc_kernel(name, can, threads),
+        "voice" => voice_kernel(name, can, threads),
+        "check" => device_check_kernel(name, can),
+        "math" => math_kernel(name, can),
+        "many" | "t3_batch" | "t3_batchf32" => t3_many_kernel(module, name, can),
+        "flow" => flow_kernel(name, can),
+        "draft" => match draft_check_kernel(name, can) {
+            .Some(p) => .Some(p),
+            .None => t3_all(
+                name, can, threads, if name.starts_with("draft_") { .Words } else { .Floats }
+            ),
+        },
+        "t3" => t3_all(name, can, threads, .Halves),
+        "t3f32" => t3_all(name, can, threads, .Floats),
+        "turbo" | "nano" => turbo_kernel(module, name, can),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+pub enum Beforehand { Soon { threads: u32 }, Later, Never }
+
+pub fn beforehand(module: str, name: str) -> Beforehand {
+    match name {
+        "voc_cumsum" => .Soon { threads: 512 },
+        "mean_rows" | "norm_rows" | "std_rows" => .Never,
+        "attention8"
+            | "attention4"
+            | "attention2"
+            | "attention_rel8"
+            | "attention_rel4"
+            | "attention_rel2"
+            | "attention_parts8"
+            | "attention_half8"
+            | "attention_half4"
+            | "attention_half2"
+            | "attention_long" =>
+            .Never,
+        "check_embed"
+            | "check_norm"
+            | "check_qkv"
+            | "check_attention"
+            | "check_project"
+            | "check_expand"
+            | "check_contract"
+            | "check_logits"
+            | "check_sample"
+            | "draft_resume" =>
+            .Later,
+        "rank"
+            | "restore"
+            | "restore_half"
+            | "qkv_parts"
+            | "attention_parts16"
+            | "conv3_parts"
+            | "conv1_res_parts"
+            | "estimator_input"
+            | "project_step"
+            | "time_table" =>
+            .Later,
+        _ => if module == "check" || module == "math" { .Never } else { .Soon { threads: 0 } },
+    }
+}

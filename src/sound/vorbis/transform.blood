@@ -1,0 +1,139 @@
+namespace witness.sound.vorbis
+
+struct Transform { n: u64, trig: Vec<f32>, order: Vec<u64>, window: Vec<f32> }
+
+fn rounded_to_ten_decimals(v: f64) -> f64 { std.f64.floor(v * 1e10 + 0.5) / 1e10 }
+
+fn transform(n: u64) -> Transform {
+    let pi = std.f64.PI
+    let t = Transform { n: n, trig: Vec.filled(n + n / 4, 0.0), order: [], window: [] }
+    for i in 0..n / 4 {
+        let a = pi / n.to_f64() * (4 * i).to_f64()
+        let c = pi / (2 * n).to_f64() * (2 * i + 1).to_f64()
+        t.trig[2 * i] = std.f64.cos(a).to_f32()
+        t.trig[2 * i + 1] = (-std.f64.sin(a)).to_f32()
+        t.trig[n / 2 + 2 * i] = std.f64.cos(c).to_f32()
+        t.trig[n / 2 + 2 * i + 1] = std.f64.sin(c).to_f32()
+    }
+    for i in 0..n / 8 {
+        let a = pi / n.to_f64() * (4 * i + 2).to_f64()
+        t.trig[n + 2 * i] = (std.f64.cos(a) * 0.5).to_f32()
+        t.trig[n + 2 * i + 1] = (-std.f64.sin(a) * 0.5).to_f32()
+    }
+    let bits = bits_in(n) - 1
+    for i in 0..n / 8 {
+        let mirrored = 0u64
+        for j in 0..bits - 1 {
+            if (n / 4 >> j) & i != 0 { mirrored = mirrored | (1 << j) }
+        }
+        t.order.push((n / 2 - 1 - mirrored) - 1)
+        t.order.push(mirrored)
+    }
+    for i in 0..n / 2 {
+        let s = std.f64.sin((i.to_f64() + 0.5) / n.to_f64() * pi)
+        t.window.push(rounded_to_ten_decimals(std.f64.sin(pi / 2.0 * (s * s))).to_f32())
+    }
+    t
+}
+
+fn butterflies(mut x: [f32], trig: [f32], step: u64) {
+    let half = x.len() / 2
+    for p in 0..half / 2 {
+        let i = half - 2 - 2 * p
+        let c = trig[p * step]
+        let s = trig[p * step + 1]
+        let r0 = x[half + i] - x[i]
+        let r1 = x[half + i + 1] - x[i + 1]
+        x[half + i] += x[i]
+        x[half + i + 1] += x[i + 1]
+        x[i] = r1 * s + r0 * c
+        x[i + 1] = r1 * c - r0 * s
+    }
+}
+
+fn Transform.to_samples(t: Transform, mut x: [f32]) {
+    let half = t.n / 2
+    t.rotate_spectrum(mut x)
+    let size = half
+    let step = 4u64
+    while size > 32 {
+        for j in 0..half / size {
+            butterflies(mut x[half + j * size..half + (j + 1) * size], t.trig, step)
+        }
+        size = size / 2
+        step = step * 2
+    }
+    for j in 0..half / 32 {
+        last_stages_in_order_of_libsndfile(mut x[half + 32 * j..half + 32 * j + 32])
+    }
+    t.reorder(mut x)
+    t.rotate_samples(mut x)
+}
+
+fn Transform.rotate_spectrum(t: Transform, mut x: [f32]) {
+    let half = t.n / 2
+    let quarter = t.n / 4
+    let trig = t.trig
+    for k in 0..t.n / 16 {
+        let i = half - 7 - 8 * k
+        let o = half + quarter - 4 - 4 * k
+        let w = quarter + 4 * k
+        x[o] = -x[i + 2] * trig[w + 3] - x[i] * trig[w + 2]
+        x[o + 1] = x[i] * trig[w + 3] - x[i + 2] * trig[w + 2]
+        x[o + 2] = -x[i + 6] * trig[w + 1] - x[i + 4] * trig[w]
+        x[o + 3] = x[i + 4] * trig[w + 1] - x[i + 6] * trig[w]
+    }
+    for k in 0..t.n / 16 {
+        let i = half - 8 - 8 * k
+        let o = half + quarter + 4 * k
+        let w = quarter - 4 - 4 * k
+        x[o] = x[i + 4] * trig[w + 3] + x[i + 6] * trig[w + 2]
+        x[o + 1] = x[i + 4] * trig[w + 2] - x[i + 6] * trig[w + 3]
+        x[o + 2] = x[i] * trig[w + 1] + x[i + 2] * trig[w]
+        x[o + 3] = x[i] * trig[w] - x[i + 2] * trig[w + 1]
+    }
+}
+
+fn Transform.reorder(t: Transform, mut x: [f32]) {
+    let half = t.n / 2
+    let trig = t.trig
+    for k in 0..t.n / 16 {
+        let w0 = 4 * k
+        let w1 = half - 4 - 4 * k
+        for m in 0..2 {
+            let p = half + t.order[4 * k + 2 * m]
+            let q = half + t.order[4 * k + 2 * m + 1]
+            let c = trig[t.n + 4 * k + 2 * m]
+            let s = trig[t.n + 4 * k + 2 * m + 1]
+            let r0 = x[p + 1] - x[q + 1]
+            let r1 = x[p] + x[q]
+            let r2 = r1 * c + r0 * s
+            let r3 = r1 * s - r0 * c
+            r0 = (x[p + 1] + x[q + 1]) * 0.5
+            r1 = (x[p] - x[q]) * 0.5
+            x[w0 + 2 * m] = r0 + r2
+            x[w1 + 2 - 2 * m] = r0 - r2
+            x[w0 + 2 * m + 1] = r1 + r3
+            x[w1 + 3 - 2 * m] = r3 - r1
+        }
+    }
+}
+
+fn Transform.rotate_samples(t: Transform, mut x: [f32]) {
+    let half = t.n / 2
+    let quarter = t.n / 4
+    let trig = t.trig
+    for k in 0..quarter {
+        let c = trig[half + 2 * k]
+        let s = trig[half + 2 * k + 1]
+        let a = x[2 * k]
+        let b = x[2 * k + 1]
+        x[half + quarter - 1 - k] = a * s - b * c
+        x[half + quarter + k] = -(a * c + b * s)
+    }
+    for k in 0..quarter {
+        x[k] = x[half + k]
+        x[half - 1 - k] = -x[half + k]
+    }
+    for k in 0..quarter { x[half + k] = x[t.n - 1 - k] }
+}

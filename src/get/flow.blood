@@ -1,0 +1,218 @@
+namespace witness.get.flow
+
+pub const NEAR: u64 = 2560
+pub const FAR: u64 = 8064
+
+pub fn blocks(w: [f32], m: u64) -> Vec<f32> {
+    let k = w.len() / m
+    let groups = (m + 15) / 16
+    let r: Vec<f32> = std.Vec.filled(groups * 16 * k, 0.0)
+    for x in 0..m {
+        let at = x / 16 * 16 * k + x % 16
+        for j in 0..k { r[at + j * 16] = w[x * k + j] }
+    }
+    r
+}
+
+fn put(mut o: witness.get.file.Out, x: [f32]) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    o.put(x)?
+    o.fill(256)
+}
+
+fn weight(s: witness.get.file.Safe, mut o: witness.get.file.Out, n: str) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let outputs = outputs_of(s, n)?
+    put(mut o, blocks(s.f32(n)?, outputs))?
+}
+
+fn outputs_of(s: witness.get.file.Safe, n: str) -> u64 fails { witness.get.file.Failed } {
+    let shape = s.shape(n)?
+    if shape.len() < 2 || shape.contains(0) {
+        fail witness.get.file.stop("${n} of ${s.path} has no outputs and inputs")
+    }
+    shape[0]
+}
+
+fn layer(s: witness.get.file.Safe, mut o: witness.get.file.Out, n: str) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    weight(s, mut o, "${n}.weight")?
+    put(mut o, s.values("${n}.bias", outputs_of(s, "${n}.weight")?)?)?
+}
+
+fn norm(s: witness.get.file.Safe, mut o: witness.get.file.Out, n: str) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    put(mut o, s.f32("${n}.weight")?)?
+    put(mut o, s.f32("${n}.bias")?)?
+}
+
+fn conformer(s: witness.get.file.Safe, mut o: witness.get.file.Out, n: str) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let a = "${n}.self_attn."
+    norm(s, mut o, "${n}.norm_mha")?
+    for c in ["q", "k", "v"] { weight(s, mut o, "${a}linear_${c}.weight")? }
+    for c in ["q", "k", "v"] { o.put(s.f32("${a}linear_${c}.bias")?)? }
+    o.fill(256)
+    weight(s, mut o, "${a}linear_pos.weight")?
+    put(mut o, s.f32("${a}pos_bias_u")?)?
+    put(mut o, s.f32("${a}pos_bias_v")?)?
+    layer(s, mut o, "${a}linear_out")?
+    norm(s, mut o, "${n}.norm_ff")?
+    layer(s, mut o, "${n}.feed_forward.w_1")?
+    layer(s, mut o, "${n}.feed_forward.w_2")?
+}
+
+fn resnet(s: witness.get.file.Safe, mut o: witness.get.file.Out, n: str) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    layer(s, mut o, "${n}.block1.block.0")?
+    norm(s, mut o, "${n}.block1.block.2")?
+    layer(s, mut o, "${n}.mlp.1")?
+    layer(s, mut o, "${n}.block2.block.0")?
+    norm(s, mut o, "${n}.block2.block.2")?
+    layer(s, mut o, "${n}.res_conv")?
+}
+
+fn transformers(s: witness.get.file.Safe, mut o: witness.get.file.Out, n: str) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    for j in 0..4 {
+        let b = "${n}.${j}"
+        norm(s, mut o, "${b}.norm1")?
+        for c in ["q", "k", "v"] { weight(s, mut o, "${b}.attn1.to_${c}.weight")? }
+        layer(s, mut o, "${b}.attn1.to_out.0")?
+        norm(s, mut o, "${b}.norm3")?
+        layer(s, mut o, "${b}.ff.net.0.proj")?
+        layer(s, mut o, "${b}.ff.net.2")?
+    }
+}
+
+pub fn pack(s: witness.get.file.Safe, mut o: witness.get.file.Out) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    o.begin("flow", "f32", [])
+    put(mut o, s.f32("flow.input_embedding.weight")?)?
+    layer(s, mut o, "flow.spk_embed_affine_layer")?
+    let e = "flow.encoder."
+    layer(s, mut o, "${e}embed.out.0")?
+    norm(s, mut o, "${e}embed.out.1")?
+    layer(s, mut o, "${e}pre_lookahead_layer.conv1")?
+    layer(s, mut o, "${e}pre_lookahead_layer.conv2")?
+    positions(mut o, NEAR)?
+    for i in 0..6 { conformer(s, mut o, "${e}encoders.${i}")? }
+    layer(s, mut o, "${e}up_layer.conv")?
+    layer(s, mut o, "${e}up_embed.out.0")?
+    norm(s, mut o, "${e}up_embed.out.1")?
+    for i in 0..4 { conformer(s, mut o, "${e}up_encoders.${i}")? }
+    norm(s, mut o, "${e}after_norm")?
+    layer(s, mut o, "flow.encoder_proj")?
+    let d = "flow.decoder.estimator."
+    layer(s, mut o, "${d}time_mlp.linear_1")?
+    layer(s, mut o, "${d}time_mlp.linear_2")?
+    resnet(s, mut o, "${d}down_blocks.0.0")?
+    transformers(s, mut o, "${d}down_blocks.0.1")?
+    layer(s, mut o, "${d}down_blocks.0.2")?
+    for i in 0..12 {
+        resnet(s, mut o, "${d}mid_blocks.${i}.0")?
+        transformers(s, mut o, "${d}mid_blocks.${i}.1")?
+    }
+    resnet(s, mut o, "${d}up_blocks.0.0")?
+    transformers(s, mut o, "${d}up_blocks.0.1")?
+    layer(s, mut o, "${d}up_blocks.0.2")?
+    layer(s, mut o, "${d}final_block.block.0")?
+    norm(s, mut o, "${d}final_block.block.2")?
+    layer(s, mut o, "${d}final_proj")?
+    let mixer = "${d}time_embed_mixer.weight"
+    let is_mean_flow = s.has(mixer)
+    if is_mean_flow { weight(s, mut o, mixer)? }
+    let way = if is_mean_flow {
+        witness.speech.flow.turbo()
+    } else {
+        witness.speech.flow.original()
+    }
+    o.need_floats(way.floats)?
+    o.count(4)
+}
+
+pub fn far(mut o: witness.get.file.Out) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    o.begin("positions", "f32", [FAR * 1024])
+    positions(mut o, FAR)?
+}
+
+fn positions(mut o: witness.get.file.Out, reach: u64) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let waves = witness.get.file.table(witness.get.tables.WAVES, 256)
+    let r: Vec<f32> = std.Vec.filled(16384, 0.0)
+    for t in 0..reach / 16 {
+        for l in 0..32 {
+            let row = t * 32 + l
+            let p = if row < reach { (reach - row).to_f32() } else { (row - reach).to_f32() }
+            for g in 0..32 {
+                let x: [f32; 8] = [0.0; 8]
+                let far = false
+                for i in 0..8 {
+                    x[i] = p * waves[g * 8 + i]
+                    if x[i] >= 125.0 { far = true }
+                    if row < reach { x[i] = -x[i] }
+                }
+                for i in 0..8 {
+                    r[(g * 8 + i) * 64 + l] = sin(x[i], far)
+                    r[(g * 8 + i) * 64 + 32 + l] = cos(x[i], far)
+                }
+            }
+        }
+        o.put(r)?
+    }
+}
+
+const PI_IN: f32 = 0.31830987
+
+fn reduced(x: f32, q: f32, by: f32, far: bool) -> f32 {
+    if far {
+        fma(
+            q,
+            -0.00000000012154201 * by,
+            fma(q, -0.0000006277114 * by, fma(q, -0.00096702576 * by, fma(q, -3.140625 * by, x))),
+        )
+    } else {
+        fma(q, -0.0000000019841873 * by, fma(q, -0.00011315942 * by, fma(q, -3.1414795 * by, x)))
+    }
+}
+
+fn fma(a: f32, b: f32, c: f32) -> f32 { std.f32.fma(a, b, c) }
+
+fn wave(x: f32, down: bool) -> f32 {
+    let s = x * x
+    let d = if down { -x } else { x }
+    let u = fma(fma(fma(0.0000026083159, s, -0.00019810691), s, 0.008333079), s, -0.1666666)
+    s * (u * d) + d
+}
+
+fn sin(x: f32, far: bool) -> f32 {
+    if x == 0.0 { return x }
+    let q = std.f32.round_ties_even(x * PI_IN)
+    wave(reduced(x, q, 1.0, far), q.to_i32() & 1 == 1)
+}
+
+fn cos(x: f32, far: bool) -> f32 {
+    let q = std.f32.round_ties_even(x * PI_IN - 0.5) * 2.0 + 1.0
+    wave(reduced(x, q, 0.5, far), q.to_i32() & 2 == 0)
+}

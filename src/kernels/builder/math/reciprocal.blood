@@ -1,0 +1,106 @@
+namespace witness.kernels
+
+pub fn Kernel.chip_rcp(mut k: Kernel, x: V) -> V {
+    if k.can.is_metal {
+        let y = mac_rcps(mut k, [x])
+        y[0]
+    } else {
+        math_chip_rcp(mut k, x)
+    }
+}
+
+fn math_chip_rcp(mut k: Kernel, x: V) -> V {
+    let b = math_bits(mut k, x)
+    let table = k.known(U32, AT_RCP)
+    let row = k.at_many(table, math_int(mut k, math_and(mut k, math_right(mut k, b, 16), 124)), 4)
+    let r = math_and(mut k, math_left(mut k, b, 6), LOW_24_BITS)
+    let f = k.to(F32, r)
+    let half = math_right(mut k, r, 7)
+    let h = k.to(F32, half)
+    let (c2, c3) = (math_float(mut k, k.part(row, 2)), math_float(mut k, k.part(row, 3)))
+    let w = k.to(U32, k.mul(k.mul(k.fma(c3, f, c2), k.mul(h, h)), k.f(4096.0)))
+    let p = math_product(mut k, k.part(row, 1), r)
+    let more = k.pick(
+        k.ge(math_upper(mut k, p), k.u(MANTISSA_UNIT)), k.u(SIGN_BIT), k.u(0xc000_0000)
+    )
+    let t = k.add(p, k.to(U64, more))
+    let z = k.sub(k.part(row, 0), math_upper(mut k, t))
+    let v = k.var(math_right(mut k, k.add(z, math_right(mut k, w, 12)), 5))
+    let near = k.lt(
+        k.add(k.add(math_left(mut k, z, 27), math_left(mut k, w, 15)), k.u(0x40_0000)),
+        k.u(0x100_0000),
+    )
+    let tie = k.eq(k.to(U32, t), k.u(0))
+    k.when(k.either(near, tie)) { k =>
+        let whole2 = k.to(I64, k.to(I32, k.mul(c2, k.f(17179869184.0))))
+        let whole3 = k.to(I64, k.to(I32, k.mul(c3, k.f(288230376151711744.0))))
+        let sum = math_square(mut k, k.to(I64, z), whole2, whole3, k.to(I64, r), k.to(I64, half))
+        let y = math_choose(
+            mut k,
+            sum,
+            tie,
+            65536,
+            16777,
+            AT_BITS_RCP,
+            witness.cpu.reference.tables.THIRD_RCP,
+            math_and(mut k, b, MANTISSA_BITS),
+        )
+        k.set(v, y)
+    }
+    let digits = k.get(v)
+    math_float(
+        mut k,
+        k.or(
+            k.add(digits, k.sub(k.u(0x7e00_0000), math_and(mut k, b, EXPONENT_BITS))),
+            math_and(mut k, b, SIGN_BIT),
+        ),
+    )
+}
+
+priv fn math_quarters(mut k: Kernel, x: V) -> (V, V) {
+    let b = math_bits(mut k, x)
+    let n = k.xor(math_and(mut k, b, LOW_24_BITS), k.u(MANTISSA_UNIT))
+    let e = k.sub(
+        k.sub(math_int(mut k, math_right(mut k, b, 23)), math_int(mut k, math_right(mut k, n, 23))),
+        k.i(127),
+    )
+    (n, math_bits(mut k, k.shr(e, k.i(1))))
+}
+
+pub fn Kernel.rsqrt(mut k: Kernel, x: V) -> V {
+    let own = k.can.own_rsqrt
+    math_rsqrt(mut k, x, own)
+}
+
+fn math_rsqrt(mut k: Kernel, x: V, own: bool) -> V {
+    if own { return k.own_rsqrt(x) }
+    let (n, e) = math_quarters(mut k, x)
+    let r = k.to(I64, math_and(mut k, math_left(mut k, n, 6), LOW_24_BITS))
+    let (first, c2, c3, tie) = math_line(mut k, AT_RSQ, math_right(mut k, n, 18), r, 22)
+    let sum = math_square(mut k, first, c2, c3, r, math_right64(mut k, r, 7))
+    let y = math_choose(
+        mut k, sum, tie, 25165, 16357, AT_BITS_RSQ, witness.cpu.reference.tables.THIRD_RSQ, n
+    )
+    math_float(mut k, k.sub(k.add(y, k.u(0x3e80_0000)), math_left(mut k, e, 23)))
+}
+
+fn math_chip_sqrt(mut k: Kernel, x: V) -> V {
+    let (n, e) = math_quarters(mut k, x)
+    let r = k.to(I64, math_and(mut k, math_left(mut k, n, 5), LOW_24_BITS))
+    let (first, c2, c3, tie) = math_line(mut k, AT_SQRT, math_right(mut k, n, 19), r, 23)
+    let sum = math_square(mut k, first, c2, c3, r, math_right64(mut k, r, 7))
+    let y = math_choose(
+        mut k, sum, tie, 16357, 26214, AT_BITS_SQRT, witness.cpu.reference.tables.THIRD_SQRT, n
+    )
+    math_float(mut k, k.add(k.add(y, k.u(0x3f00_0000)), math_left(mut k, e, 23)))
+}
+
+pub fn Kernel.hypot(mut k: Kernel, x: V, y: V) -> V {
+    let (a, b) = (k.abs(x), k.abs(y))
+    let m = k.max(a, b)
+    let e = k.plus(math_exponent(mut k, math_bits(mut k, m)), -126)
+    let s = math_two_to(mut k, k.neg(e))
+    let (p, q) = (k.mul(a, s), k.mul(b, s))
+    let r = math_chip_sqrt(mut k, k.fma(p, p, k.mul(q, q)))
+    k.pick(k.eq(m, k.f(0.0)), k.f(0.0), k.mul(r, math_two_to(mut k, e)))
+}

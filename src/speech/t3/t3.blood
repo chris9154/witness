@@ -1,0 +1,145 @@
+namespace witness.speech.t3
+
+pub const MAX_TOKENS: u64 = 1000
+
+pub fn max_text(unit: u64) -> u64 {
+    if unit == 4 { 500 } else { 360 }
+}
+
+const COND: u64 = 34
+priv const POSITIONS: u64 = 1536
+const LAYERS: u64 = 30
+const CHUNK: u64 = 8
+const VOCAB: u64 = 8194
+const DOUBT_BEFORE_CHECK: f32 = 0.5
+
+priv fn phase(
+    gpu: witness.device.Device,
+    t: T3,
+    j: Job,
+    f: witness.device.Function,
+    groups: u64,
+    step: u64,
+    layer: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = context_at(t, j, layer)
+    a.int(step)
+    a.int(layer)
+    gpu.launch_grid(f, groups, 1, 512, a)?
+}
+
+fn final_phase(
+    gpu: witness.device.Device,
+    t: T3,
+    j: Job,
+    f: witness.device.Function,
+    groups: u64,
+    step: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = context(t, j)
+    a.int(step)
+    a.int(0)
+    gpu.launch_grid(f, groups, 1, 512, a)?
+}
+
+fn generate(gpu: witness.device.Device, t: T3, j: Job, from: u64, to: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    for step in from..to {
+        match t.step {
+            .Small { small } => small_step(gpu, t, small, j, step)?,
+            .Layers { kernels } => layers_step(gpu, t, kernels, j, step)?,
+        }
+        gpu.checkpoint()?
+    }
+}
+
+priv fn small_step(gpu: witness.device.Device, t: T3, small: SmallLayers, j: Job, step: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = small_context(t, small, j)
+    a.int(step)
+    a.f32(DOUBT_BEFORE_CHECK)
+    a.ptr(small.room)
+    for v in small.map { a.u32(v) }
+    gpu.launch_grid(small.step, if step > 0 { LAYERS } else { 0 }, t.unit, 1, a)?
+}
+
+priv fn layers_step(gpu: witness.device.Device, t: T3, k: LayerKernels, j: Job, step: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if step > 0 {
+        for i in 0..LAYERS {
+            phase(gpu, t, j, k.attend, 16, step, i)?
+            phase(gpu, t, j, k.project, 16, step, i)?
+            phase(gpu, t, j, k.expand, 16, step, i)?
+            phase(gpu, t, j, k.contract, 16, step, i)?
+        }
+        final_phase(gpu, t, j, k.head, 17, step)?
+    }
+    if j.knobs.tail > 0.0 { final_phase(gpu, t, j, t.rank, 17, step)? }
+    let .Some(limit) = k.limit else { return final_phase(gpu, t, j, k.sample, 1, step)? }
+    let a = context(t, j)
+    a.int(step)
+    a.f32(limit)
+    gpu.launch_grid(k.sample, 1, 1, 512, a)?
+}
+
+pub fn start(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    voice: Voice,
+    ids: Vec<i32>,
+    seed: u64,
+    how: witness.speech.settings.Settings,
+) -> Job
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    fits(t, voice, ids)?
+    let j = new_job(gpu, ids.len(), voice.prompt.len(), seed, how.knobs())?
+    launch(gpu, t, pack, voice, ids, j, how)?
+    j
+}
+
+priv fn launch(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    voice: Voice,
+    ids: Vec<i32>,
+    j: Job,
+    how: witness.speech.settings.Settings,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    first_pass(gpu, t, pack, j, voice, ids, how)?
+    generate(gpu, t, j, 0, CHUNK)?
+}
+
+pub fn finish(gpu: witness.device.Device, t: T3, j: Job) -> Speech
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let state: [i32; 128] = [0; 128]
+    let asked = CHUNK
+    gpu.download_i32(mut state, j.state)?
+    while state[STOP_FLAG] == 0 && asked < MAX_TOKENS {
+        let to = std.num.min(asked + CHUNK, MAX_TOKENS)
+        generate(gpu, t, j, asked, to)?
+        asked = to
+        gpu.download_i32(mut state, j.state)?
+    }
+    said_by(gpu, j, state, asked)?
+}

@@ -1,0 +1,100 @@
+namespace witness.cpu.voice
+
+priv const MAP_GELU: u64 = 1
+priv const MAP_LOG: u64 = 2
+priv const MAP_LOG10: u64 = 3
+priv const MAP_WHISPER: u64 = 4
+
+@inline(always)
+fn larger(v: simd<f32, 8>, w: simd<f32, 8>) -> simd<f32, 8> { witness.cpu.math.larger(v, w) }
+
+@inline(always)
+fn relu(x: simd<f32, 8>) -> simd<f32, 8> { witness.cpu.math.pick(x > c(0.0), x, c(0.0)) }
+
+fn map_body(mut y: [f32], x: [f32], top: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (operation, lowest_bits) = (p[0], p[1])
+    let low = c(float(lowest_bits))
+    if operation == MAP_GELU {
+        let n = y.len() / 8 * 8
+        witness.cpu.math.gelus(mut y[0..n], x[0..n], [])
+        if n < y.len() {
+            let (v, w) = ([0.0f32; 8], [0.0f32; 8])
+            for l in n..y.len() { v[l - n] = x[l] }
+            witness.cpu.math.gelus(mut w, v, [])
+            for l in n..y.len() { y[l] = w[l - n] }
+        }
+    } else if operation == MAP_LOG {
+        each(mut y, { i => witness.cpu.math.log(larger(part(x, i), low)) })
+    } else if operation == MAP_LOG10 {
+        each(mut y, { i => witness.cpu.math.log10(larger(part(x, i), low)) })
+    } else if operation == MAP_WHISPER {
+        let floor = c(top[0] - 8.0)
+        each(mut y, { i => (larger(part(x, i), floor) + c(4.0)) * c(0.25) })
+    } else {
+        each(mut y, { i => relu(part(x, i)) })
+    }
+}
+
+fn add_body(mut y: [f32], a: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let is_rectified = p[0]
+    for i in 0..y.len() {
+        let v = a[i] + (if b.len() == 0 { y[i] } else { b[i] })
+        y[i] = if is_rectified == 0 || v > 0.0 { v } else { 0.0 }
+    }
+}
+
+fn batch_norm_body(mut y: [f32], x: [f32], mean: [f32], gamma: [f32], beta: [f32], p: [u64]) -> () {
+    let (is_rectified, variance_bits) = (p[0], p[1])
+    let r = c(witness.cpu.reference.rsq_one(float(variance_bits) + 0.00001))
+    let (m, g, b) = (
+        c(mean[0]),
+        c(if gamma.len() == 0 { 1.0 } else { gamma[0] }),
+        c(if beta.len() == 0 { 0.0 } else { beta[0] }),
+    )
+    if is_rectified == 0 {
+        each(mut y, { i => fma(r, g * (part(x, i) - m), b) })
+    } else {
+        each(mut y, { i => relu(fma(r, g * (part(x, i) - m), b)) })
+    }
+}
+
+fn context_body(mut y: [f32], x: [f32], mean: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let first = 0u64
+    while first < x.len() {
+        let end = std.num.min(first + 100, x.len())
+        let s = 0.0f32
+        for i in first..end { s = s + x[i] }
+        let v = mean[0] + s / (end - first).to_f32()
+        for i in first..end { y[i] = v }
+        first = end
+    }
+}
+
+@inline(always)
+fn sigmoid(x: simd<f32, 8>) -> simd<f32, 8> { c(1.0) / (c(1.0) + witness.cpu.math.exp(c(0.0) - x)) }
+
+fn gate_body(mut y: [f32], m: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let i = 0u64
+    while i < y.len() {
+        let v = (part(y, i) * sigmoid(part(m, i))).to_array()
+        for l in 0..std.num.min(y.len() - i, 8) { y[i + l] = v[l] }
+        i = i + 8
+    }
+}
+
+fn divide_body(mut y: [f32], x: [f32], by: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..y.len() { y[i] = x[i] / by[0] }
+}
+
+fn scale_body(mut y: [f32], x: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let factor_bits = p[0]
+    let by = float(factor_bits)
+    for i in 0..y.len() { y[i] = x[i] * by }
+}
+
+fn transpose_body(mut y: [f32], x: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let (rows, columns, first_column) = (p[0], p[1], p[2])
+    for j in 0..y.len() / rows {
+        for i in 0..rows { y[j * rows + i] = x[i * columns + first_column + j] }
+    }
+}

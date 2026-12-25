@@ -1,0 +1,83 @@
+namespace program_tests.stage
+
+priv const NOTED: str = "packs.txt"
+priv const KNOWN: str = "sums.txt"
+
+priv fn packs_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let places: Vec<str> = []
+    for folder in ["", "voices/", "voices/turbo/"] {
+        for name in names_in("${dir}/${folder}") {
+            if name.ends_with(".cbw") || name.ends_with(".cbv") { places.push("${folder}${name}") }
+        }
+    }
+    places
+}
+
+fn write_known_sums(shared: str) -> ()
+    needs { Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    let lines: Vec<str> = []
+    for folder in ["${shared}/models", "${shared}/drafts"] {
+        for place in packs_in(folder) {
+            let path = std.sys.Fs.resolve("${folder}/${place}")?
+            lines.push("${sum_of(path)?}  ${path}\n")
+        }
+    }
+    write("${shared}/${KNOWN}", std.text.join(lines, ""))?
+}
+
+pub fn sum_of(path: str) -> str needs { std.sys.Fs } fails { program_tests.proc.Failed } {
+    try {
+        witness.get.file.sum(path)?.0
+    } catch {
+        witness.get.file.Failed { msg } => fail program_tests.proc.Failed { why: msg },
+    }
+}
+
+priv fn known_sums(stage: str) -> Map<str, str> needs { Machine } {
+    let sums: Map<str, str> = Map.new()
+    for line in program_tests.proc.text("${stage}/${KNOWN}").lines() {
+        let end_of_sum = line.find("  ") ?? continue
+        sums.insert(line[end_of_sum + 2..line.len()].clone(), line[0..end_of_sum].clone())
+    }
+    sums
+}
+
+priv fn note_sums(models: str, noted: Vec<(str, str)>) -> ()
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let list = "${models}/${NOTED}"
+    let places = [place.clone() for (place, _) in noted]
+    let before = program_tests.proc.text(list)
+    let lines = [
+        "${line}\n"
+        for line in before.lines()
+        if !places.contains(line.split("  ")[line.split("  ").len() - 1])
+    ]
+    for (place, sum) in noted { lines.push("${sum}  ${place}\n") }
+    let after = std.text.join(lines, "")
+    if after != before { std.sys.Fs.write_atomic(list, std.bytes.of_str(after))? }
+}
+
+pub fn note_sum(models: str, place: str, sum: str) -> ()
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    note_sums(models, [(place.clone(), sum.clone())])?
+}
+
+fn note_linked_packs(stage: str, models: str) -> () needs { Machine } fails { std.sys.IoError } {
+    let sums = known_sums(stage)
+    let noted: Vec<(str, str)> = []
+    for place in packs_in(models) {
+        let path = std.sys.Fs.resolve("${models}/${place}")?
+        if sums.get_cloned(path) is .Some(sum) { noted.push((place.clone(), sum)) }
+    }
+    if !noted.is_empty() { note_sums(models, noted)? }
+}
+
+pub fn vouch_packs(env: Vec<(str, str)>) -> () needs { Machine } fails { std.sys.IoError } {
+    note_linked_packs(dir(), value_of(env, "WITNESS_MODELS"))?
+}

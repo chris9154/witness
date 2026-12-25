@@ -1,0 +1,209 @@
+namespace witness.speech.flow
+
+priv const LOOK_US: u64 = 20
+priv const TAKING_US: u64 = 200
+
+priv const LISTS: u64 = 3
+
+priv const HALF_WAY: u64 = 35
+pub const ROOM_BESIDE: u64 = 27262976
+
+@derive(Copy)
+struct ListCount { steps: u64 = 0, lists: u64 = 0, running: bool = false }
+
+fn ListCount.finish_list(mut c: ListCount, lists_of_step: u64) -> () {
+    if !c.running { return () }
+    c.running = false
+    c.lists = c.lists + 1
+    if c.lists == lists_of_step {
+        c.lists = 0
+        c.steps = c.steps + 1
+    }
+}
+
+priv fn wait_for_helper(gpu: witness.device.Device) -> () needs { witness.device.Drivers } {
+    while gpu.beside[0].busy() { witness.os.Machine.sleep_us(LOOK_US) }
+}
+
+pub struct HelperRun { priv run: Run, priv count: ListCount = ListCount {} }
+
+pub fn aside_bytes(frames: u64) -> u64 { SPARE_BYTES * frames }
+
+pub fn Flow.has_helper(m: Flow) -> bool { !m.beside.is_empty() && m.way.is_shared() }
+
+pub fn begin_aside(
+    gpu: witness.device.Device,
+    m: Flow,
+    voice: Voice,
+    tokens: [i32],
+    seed: u64,
+    offset: u64,
+) -> HelperRun
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let r = begin(gpu, m, voice, tokens, seed, offset, true)?
+    noise_and_times(gpu, m, r.s, r.voice, r.mu, r.tokens, r.seed, r.offset)?
+    HelperRun { run: move r }
+}
+
+pub fn HelperRun.go_on(mut a: HelperRun, gpu: witness.device.Device, m: Flow) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if gpu.beside[0].busy() { return false }
+    a.count.finish_list(LISTS)
+    let ListCount { steps: done, lists: list, .. } = a.count
+    if done == a.run.steps { return true }
+    let s = a.run.s.seen(m.away)
+    try {
+        if list + 1 == LISTS {
+            advance(gpu.beside[0], m.beside[0], s, done)?
+        } else {
+            for n in list * HALF_WAY..if list == 0 { HALF_WAY } else { PIECES } {
+                piece(gpu.beside[0], m.beside[0], s, done, n, s.before(n))?
+            }
+        }
+    } catch {
+        witness.device.Error { op, code, msg, kind } => {
+            gpu.beside[0].drop_pending()
+            fail witness.device.Error { op, code, msg, kind }
+        },
+    }
+    gpu.beside[0].start_pending()
+    a.count.running = true
+    false
+}
+
+pub fn HelperRun.take_in(move a: HelperRun, gpu: witness.device.Device, m: Flow) -> (Run, u64)
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let HelperRun { run, count } = move a
+    wait_for_helper(gpu)
+    count.finish_list(LISTS)
+    let done = count.steps
+    let mel = Mel { at: gpu.alloc(320 * run.mel.frames)?, frames: run.mel.frames }
+    let mark = gpu.mark()
+    let s = memory(gpu, m, run.s.frames)?
+    if done > 0 {
+        embed_times(gpu, m, s)?
+        gpu.copy_within(s.x, run.s.x, 2 * s.tiles * 320 * 128)?
+    }
+    (
+        Run {
+            mel: mel,
+            s: move s,
+            voice: run.voice,
+            mu: run.mu,
+            tokens: run.tokens,
+            seed: run.seed,
+            offset: run.offset,
+            steps: run.steps,
+            workspace: mark,
+        },
+        done,
+    )
+}
+
+pub fn HelperRun.finish(move a: HelperRun, gpu: witness.device.Device, m: Flow) -> Mel
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    end(gpu, m, a.run)?
+}
+
+@derive(Copy)
+pub struct HelperVoice {
+    voice: Voice,
+    s: Estimator,
+    count: ListCount = ListCount {},
+}
+
+pub fn Flow.can_take(m: Flow, mel_frames: u64) -> bool {
+    !m.beside.is_empty() && m.way.lets_take_in() && m.way.keeps_of(mel_frames) > 0
+}
+
+pub fn begin_taking(gpu: witness.device.Device, m: Flow, voice: Voice) -> HelperVoice
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let v = with_room(gpu, m, voice)?
+    let a = prepare_voice_run(gpu, m, v, true)?
+    a.begin(gpu, m, v)?
+    gpu.sync()?
+    HelperVoice { voice: v, s: a.s }
+}
+
+priv fn lists(n: u64) -> u64 {
+    if n == 0 { 3 } else { 5 }
+}
+
+fn HelperVoice.go_on(mut t: HelperVoice, gpu: witness.device.Device, m: Flow) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if gpu.beside[0].busy() { return false }
+    t.count.finish_list(lists(t.count.steps))
+    let ListCount { steps: done, lists: list, .. } = t.count
+    if done == m.way.steps() { return true }
+    let s = t.s.seen(m.away)
+    try {
+        if list + 1 == lists(done) {
+            blend(gpu.beside[0], m.beside[0], s, done)?
+        } else if list % 2 == 0 {
+            answer(gpu.beside[0], m.beside[0], s, done, list / 2, 0, HALF_WAY)?
+        } else {
+            answer(gpu.beside[0], m.beside[0], s, done, list / 2, HALF_WAY, PIECES)?
+        }
+    } catch {
+        witness.device.Error { op, code, msg, kind } => {
+            gpu.beside[0].drop_pending()
+            fail witness.device.Error { op, code, msg, kind }
+        },
+    }
+    gpu.beside[0].start_pending()
+    t.count.running = true
+    false
+}
+
+pub fn HelperVoice.work(
+    begun: HelperVoice,
+    gpu: witness.device.Device,
+    m: Flow,
+    enough: std.sync.Atomic<bool>,
+) -> HelperVoice
+    needs { witness.device.Drivers }
+{
+    let t = begun
+    while !enough.load(std.sync.Ordering.Acquire) {
+        if try { t.go_on(gpu, m)? } catch { witness.device.Error { .. } => true } { break }
+        witness.os.Machine.sleep_us(TAKING_US)
+    }
+    t
+}
+
+pub fn HelperVoice.end(left: HelperVoice, gpu: witness.device.Device, m: Flow) -> (Voice, u64)
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let t = left
+    wait_for_helper(gpu)
+    t.count.finish_list(lists(t.count.steps))
+    let ListCount { steps: done, lists: list, .. } = t.count
+    if done == m.way.steps() { return (t.voice, done) }
+    let mark = gpu.mark()
+    let s = voice_run_memory(gpu, m, t.voice, false)?
+    let tile = s.tiles * 128
+    gpu.copy_within(s.x, t.s.x, 320 * tile)?
+    gpu.copy_within(s.bare, t.s.bare, 320 * tile)?
+    gpu.copy_within(s.answers, t.s.answers, (1 + m.way.asks()) * 80 * tile)?
+    for n in done..m.way.steps() {
+        let answered = if n == done { list / 2 } else { 0 }
+        for i in answered..std.num.min(n, 1) + 1 { answer(gpu, m, s, n, i, 0, PIECES)? }
+        blend(gpu, m, s, n)?
+        gpu.checkpoint()?
+    }
+    gpu.reset(mark)
+    (t.voice, done)
+}

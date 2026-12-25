@@ -1,0 +1,87 @@
+namespace witness.cli
+
+priv fn run(args: Vec<str>, tl: witness.base.timeline.Timeline) -> ()
+    needs { Commands, std.sys.Net, std.sys.Poll, std.sys.Random }
+    fails { Stop, witness.device.Error }
+{
+    match command_of(args) {
+        .Devices => run_devices(args)?,
+        .Get => run_get(args)?,
+        .Serve => run_serve(args)?,
+        _ => {
+            let r = request_of(args, usual_models())?
+            try { run_request(r, tl)? } catch {
+                witness.pack.PackError { path, msg } => fail missing_pack(r, path, msg),
+                _ => ?,
+            }
+        },
+    }
+}
+
+priv fn run_serve(args: Vec<str>) -> ()
+    needs {
+        witness.device.Drivers,
+        std.tasks.Tasks,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Random,
+        std.sys.Stdio,
+        std.os.Libc,
+    }
+    fails { Stop }
+{
+    if args.contains("--help") || args.contains("-h") { fail help() }
+    try {
+        witness.serve.run(args.slice(1, args.len()))?
+    } catch {
+        witness.serve.Stop { msg, code } => fail Stop { msg, code },
+    }
+}
+
+priv fn run_request(given: Request, tl: witness.base.timeline.Timeline) -> ()
+    needs { Commands, std.sys.Random }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    let asked = with_hardware(given)?
+    let r = if asked.weights.is_empty() {
+        resolved(asked)
+    } else {
+        resolved(with_own_weights(asked, device_for_weights(asked)?)?)
+    }
+    if r.mode.promises_original() && r.makes_speech() {
+        for p in provisos(r) { Report.tell(notice(witness.base.NOT_EXACT, p)) }
+    }
+    match r.command {
+        .Check => {
+            let reading = reading_of(r)?
+            run_check(r, move reading)?
+        },
+        .Voice => run_voice(r)?,
+        .Watermark => run_watermark(r)?,
+        _ => run_speech(r, tl)?,
+    }
+}
+
+priv fn device_for_weights(r: Request) -> witness.device.Kind
+    needs { witness.device.Drivers }
+    fails { Stop, witness.device.Error }
+{
+    if r.command == .Check || r.command == .Watermark {
+        return able_to_do(r, witness.device.choice.choose(r.device, r.card)?)?.on.kind
+    }
+    let held = witness.device.hold()?
+    let choice = try { witness.device.choice.in_turn(held, r.device, r.card)? } catch {
+        witness.device.Error { op, code, msg, kind } => {
+            let stop = device_stop(op, code, msg, kind)
+            let_signals_after(held, stop)
+            fail stop
+        },
+    }
+    witness.os.Machine.let_signals(held)
+    if choice.on.kind.is_card() { witness.device.choice.free_card() }
+    able_to_do(r, move choice)?.on.kind
+}

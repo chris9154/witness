@@ -1,0 +1,91 @@
+namespace witness.speech.draft
+
+pub struct FinishedLine { pub ids: Vec<i32>, pub seed: u64, pub told: Vec<i32> }
+
+pub fn review(
+    gpu: witness.device.Device,
+    t: DraftAndExact,
+    pack: witness.pack.Pack,
+    rooms: Vec<witness.device.DevPtr>,
+    voice: witness.speech.t3.Voice,
+    lines: Vec<FinishedLine>,
+    how: witness.speech.settings.Settings,
+) -> Vec<Draft>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    if !t.same_pack || lines.len() > rooms.len() {
+        fail witness.device.Error {
+            op: "t3.review",
+            code: -1,
+            msg: "Internal error: ${lines.len()} lines in ${rooms.len()} places. Please report this",
+        }
+    }
+    pack.wait_through(gpu, witness.speech.t3.last_of(t.exact, HEAD))?
+    let open: Vec<Draft> = []
+    for i in 0..lines.len() { open.push(reopened(gpu, t, rooms[i], voice, lines[i], how)?) }
+    for i in 0..witness.speech.t3.LAYERS {
+        let w = witness.speech.t3.weights_of(gpu, t.exact, i)?
+        for l in open {
+            text_layer(gpu, t.exact, l.m.exact, 2, l, i, w)?
+            for p in parts_of(1, l.tokens.len(), l.m.x) { layer(gpu, t, l.m, l.m.exact, p, i, w)? }
+            gpu.checkpoint()?
+        }
+    }
+    let w = witness.speech.t3.weights_of(gpu, t.exact, HEAD)?
+    for l in mut open {
+        witness.speech.t3.prefill_head(gpu, t.exact, l.m.exact, w)?
+        draw_steps(gpu, t, l.m.exact, 0, 1, l.m.logits)?
+        for p in parts_of(1, l.tokens.len(), l.m.x) { decide(gpu, t, l.m, l.m.exact, p, w, 1)? }
+        l.checked = l.tokens.len()
+        gpu.checkpoint()?
+    }
+    for l in mut open {
+        if !compare(gpu, t, pack, mut l)? { speak(gpu, t, pack, mut l)? }
+    }
+    open
+}
+
+priv fn reopened(
+    gpu: witness.device.Device,
+    t: DraftAndExact,
+    room: witness.device.DevPtr,
+    voice: witness.speech.t3.Voice,
+    l: FinishedLine,
+    how: witness.speech.settings.Settings,
+) -> Draft
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    witness.speech.t3.fits(t.exact, voice, l.ids)?
+    if l.told.is_empty()
+        || l.told.len() > witness.speech.t3.MAX_TOKENS
+        || !witness.speech.t3.inside(l.told.view_of(), witness.speech.t3.VOCAB)
+    {
+        fail witness.device.Error {
+            op: "t3.review",
+            code: -1,
+            msg: "Internal error: ${l.told.len()} tokens are not those of a line. Please report this",
+        }
+    }
+    let m = memory(
+        room,
+        witness.device.DevPtr.null(),
+        l.ids.len(),
+        voice.prompt.len(),
+        l.seed,
+        how.knobs(),
+        true,
+    )
+    tell(gpu, m.exact, voice, l.ids)?
+    gpu.upload_i32(m.draft.tokens, l.told.view_of())?
+    Draft {
+        m: m,
+        prompt: voice.prompt.len(),
+        emotion: how.exaggeration.to_f32(),
+        tokens: l.told.clone(),
+        launched: l.told.len(),
+        ended: true,
+        looks: 1,
+    }
+}

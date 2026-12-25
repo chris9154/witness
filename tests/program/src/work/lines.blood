@@ -1,0 +1,93 @@
+namespace program_tests.work
+
+fn looked(l: program_tests.tape.Launch, heads: u64) -> Work {
+    let all = Work {}
+    for (queries, keys) in l.looks {
+        all = all.plus(attention(queries * heads, keys, 1, 2 * keys * heads))
+    }
+    all
+}
+
+fn looked_half(l: program_tests.tape.Launch, heads: u64) -> Work {
+    let (all, stored) = (looked(l, heads), 0u64)
+    for (_, keys) in l.looks { stored = stored + 2 * keys * heads * 64 }
+    Work {
+        adds: all.adds,
+        read: all.read - stored * 2,
+        written: if l.kernel == "batch_attention" { all.written / 2 } else { all.written },
+        exps: all.exps,
+    }
+}
+
+fn from_half(rows: u64, w: u64, inputs: u64, outputs: u64, written: u64) -> Work {
+    Work {
+        adds: rows * inputs * outputs,
+        read: rows * inputs * 2 + inputs * outputs * w / 2,
+        written: rows * written,
+    }
+}
+
+fn many(l: program_tests.tape.Launch, w: u64) -> Option<Work> {
+    let (x, y, rows) = (l.x, l.y, l.x * 8)
+
+    let (sums, ready, norm) = (rows * 32 * F, 1024 * 2 + 32 * F, 1024 * 2u64)
+    match l.kernel {
+        "many_norm" => .Some(moved(x * 1024 * F + norm, x * ready)),
+        "many_qkv" => .Some(from_half(rows, w, 1024, 3072, 1024 * F + 2048 * 2).plus(moved(
+            sums,
+            0,
+        ))),
+        "many_project" => .Some(from_half(rows, w, 1024, 1024, 1024 * F + ready).plus(moved(
+            rows * 1024 * F + norm,
+            0,
+        ))),
+        "many_expand" => .Some(from_half(rows, w, 1024, 8192, 4096 * 2).plus(moved(sums, 0))),
+        "many_contract" => .Some(from_half(rows, w, 4096, 1024, 1024 * F + ready).plus(moved(
+            rows * 1024 * F + norm,
+            0,
+        ))),
+        "many_head" => .Some(from_half(rows, w, 1024, VOCAB, VOCAB * F)),
+        "batch_norm" => .Some(moved(l.looks.len() * 1024 * F, l.looks.len() * 1024 * F)),
+        "batch_qkv" => .Some(product(rows, 1024, 3072, w)),
+        "batch_project" => .Some(product(rows, 1024, 1024, w)),
+        "batch_expand" => .Some(product(rows, 1024, 8192, w)),
+        "batch_contract" => .Some(product(rows, 4096, 1024, w)),
+        "batch_head" => .Some(product(rows, 1024, VOCAB, w)),
+        "batch_attention" | "batch_pre_attention" => .Some(
+            if l.module == "many" { looked_half(l, y) } else { looked(l, y) }
+        ),
+        "batch_sample" | "batch_draft_sample" => .Some(moved(x * VOCAB * 2 * F, x * F)),
+        "batch_begin" => .Some(moved(0, x * 256 * F)),
+        "batch_rope" => .Some(moved(32 * F, x * 256 * 2 * F)),
+        "batch_embed" => .Some(moved(x * 2 * 1024 * (w + F), x * 2 * 1024 * F)),
+        "batch_pre_embed" => .Some(moved(x * 1024 * (w + F), x * 1024 * F)),
+        "batch_pre_qkv" => .Some(product(x * 16, 1024, 3072, w)),
+        "batch_pre_head" => .Some(product(2 * y, 1024, VOCAB, w)),
+        "batch_copy" => {
+            let bytes = x * 4096 * (if l.module == "many" { 2 } else { F })
+            .Some(moved(bytes, bytes))
+        },
+        _ => .None,
+    }
+}
+
+fn small(l: program_tests.tape.Launch, dim: u64) -> Option<Work> {
+    let (x, rows) = (l.x, l.x * 16)
+    match l.kernel {
+        "speaker" => .Some(product(1, 256, x * 128, 8)),
+        "embed" => .Some(moved(x * dim * 2 * F, x * dim * F)),
+        "norm" => .Some(moved(x * 8 * dim * F, x * 8 * dim * F)),
+        "qkv" => .Some(product(rows, dim, 3 * dim, 8)),
+        "up" | "up_step" => .Some(product(rows, dim, 4 * dim, 8)),
+        "out" | "out_step" => .Some(product(rows, dim, dim, 8).plus(moved(rows * dim * F, 0))),
+        "down" | "down_step" => .Some(product(rows, 4 * dim, dim, 8).plus(moved(
+            rows * dim * F,
+            0,
+        ))),
+        "attention16" | "attention8" | "attention_step" | "attention_long" => .Some(looked(l, l.y)),
+        "head" => .Some(product(rows, dim, 6563, 8)),
+        "sample" => .Some(moved(x * 6563 * F, x * F)),
+        "seat" => .Some(moved(x * dim * F, x * dim * F)),
+        _ => .None,
+    }
+}

@@ -1,0 +1,47 @@
+namespace witness.metal
+
+pub fn gpu_cores() -> u64 needs { witness.os.Lib, Lib } {
+    if std.os.target() is .MacOs {
+        let io = witness.os.Lib.dlopen(
+            c"/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY
+        )
+        if io == 0 { return 0 }
+        defer { let _ = witness.os.Lib.dlclose(io) }
+        let cf = witness.os.Lib.dlopen(
+            c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY
+        )
+        if cf == 0 { return 0 }
+        defer { let _ = witness.os.Lib.dlclose(cf) }
+        let (matching, find) = (
+            witness.os.Lib.dlsym(io, c"IOServiceMatching"),
+            witness.os.Lib.dlsym(io, c"IOServiceGetMatchingService"),
+        )
+        let (property, drop) = (
+            witness.os.Lib.dlsym(io, c"IORegistryEntryCreateCFProperty"),
+            witness.os.Lib.dlsym(io, c"IOObjectRelease"),
+        )
+        let (text, release, number) = (
+            witness.os.Lib.dlsym(cf, c"CFStringCreateWithCString"),
+            witness.os.Lib.dlsym(cf, c"CFRelease"),
+            witness.os.Lib.dlsym(cf, c"CFNumberGetValue"),
+        )
+        for f in [matching, find, property, drop, text, release, number] {
+            if f == 0 { return 0 }
+        }
+        let gpu = Lib.call(find, 0, Lib.named(matching, c"AGXAccelerator"), 0, 0) & 0xFFFFFFFF
+        if gpu == 0 { return 0 }
+        let name = Lib.text(text, 0, c"gpu-core-count", 134217984)
+        if name == 0 {
+            let _ = Lib.call(drop, gpu, 0, 0, 0)
+            return 0
+        }
+        let v = Lib.call(property, gpu, name, 0, 0)
+        let n: [i64; 1] = [0]
+        let got = v != 0 && Lib.number(number, v, 4, mut n) != 0
+        if v != 0 { let _ = Lib.call(release, v, 0, 0, 0) }
+        let _ = Lib.call(release, name, 0, 0, 0)
+        let _ = Lib.call(drop, gpu, 0, 0, 0)
+        return if got && n[0] > 0 { n[0].to_u64() } else { 0 }
+    }
+    0
+}

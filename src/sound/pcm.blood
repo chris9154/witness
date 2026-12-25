@@ -1,0 +1,505 @@
+namespace witness.sound.pcm
+
+@derive(Copy)
+pub enum Coding { Whole { bits: u64 }, UnsignedByte, Float { bits: u64 }, ALaw, MuLaw }
+
+fn Coding.bytes(c: Coding) -> u64 {
+    match c {
+        .Whole { bits } => (bits + 7) / 8,
+        .Float { bits } => bits / 8,
+        .UnsignedByte | .ALaw | .MuLaw => 1,
+    }
+}
+
+fn a_law(byte: u64) -> i64 {
+    let v = byte ^ 85
+    let step = v >> 4 & 7
+    let size = (v & 15) << 4
+    let y = if step == 0 { size + 8 } else { (size + 264) << (step - 1) }
+    if v & 128 != 0 { y.to_i64() } else { -y.to_i64() }
+}
+
+fn mu_law(byte: u64) -> i64 {
+    let v = 255 - byte
+    let y = ((((v & 15) << 3) + 132) << (v >> 4 & 7)) - 132
+    if v & 128 != 0 { -y.to_i64() } else { y.to_i64() }
+}
+
+@inline
+fn raw(d: [u8], at: u64, size: u64, little: bool) -> u64 {
+    match size {
+        1 => d[at].to_u64(),
+        2 => (if little {
+            std.bytes.load_u16_le(d, at)
+        } else {
+            std.bytes.load_u16_be(d, at)
+        }).to_u64(),
+        4 => (if little {
+            std.bytes.load_u32_le(d, at)
+        } else {
+            std.bytes.load_u32_be(d, at)
+        }).to_u64(),
+        _ => if little { witness.sound.le(d, at, size) } else { witness.sound.be(d, at, size) },
+    }
+}
+
+const TWO_TO_MINUS_31: f32 = 4.656612873077393e-10
+const TWO_TO_MINUS_7: f32 = 0.0078125
+
+@inline
+fn sample(d: [u8], at: u64, coding: Coding, little: bool) -> f32 {
+    let v = raw(d, at, coding.bytes(), little)
+    match coding {
+        .Whole { .. } => {
+            let filled_from_top = v << (32 - 8 * coding.bytes())
+            witness.sound.sign_extended(filled_from_top, 32).to_f32() * TWO_TO_MINUS_31
+        },
+        .UnsignedByte => (v.to_i64() - 128).to_f32() * TWO_TO_MINUS_7,
+        .Float { bits } => if bits == 32 {
+            std.f32.from_bits(v.to_u32())
+        } else {
+            std.f64.from_bits(v).to_f32()
+        },
+        .ALaw => a_law(v).to_f32() / 32768.0,
+        .MuLaw => mu_law(v).to_f32() / 32768.0,
+    }
+}
+
+pub fn mono(d: [u8], coding: Coding, little: bool, channels: u64) -> Vec<f32> {
+    let size = coding.bytes()
+    let frames = d.len() / (size * channels)
+    if channels == 1 { return [sample(d, i * size, coding, little) for i in 0..frames] }
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    let frame = [0.0f32; 8]
+    for i in 0..frames {
+        for c in 0..channels { frame[c] = sample(d, (i * channels + c) * size, coding, little) }
+        out.push(numpy_mean(frame, channels))
+    }
+    out
+}
+
+fn recording(
+    d: [u8],
+    coding: Coding,
+    little: bool,
+    channels: u64,
+    rate: u64,
+    limit: witness.sound.Limit,
+) -> witness.sound.recording.Recording
+    fails { witness.sound.Refused }
+{
+    if channels == 0 || channels > 8 {
+        fail witness.sound.unsupported("a recording with ${channels} channels")
+    }
+    if rate == 0 { fail witness.sound.damaged("a recording without a sample rate") }
+    limit.check_length(d.len() / (coding.bytes() * channels), rate)?
+    witness.sound.recording.Recording { rate: rate, samples: mono(d, coding, little, channels) }
+}
+
+const EXTENDED_BIAS: u64 = 16383
+
+fn rounded_extended_float(b: [u8], at: u64) -> u64 {
+    let exponent = witness.sound.be(b, at, 2)
+    if exponent < EXTENDED_BIAS || exponent > EXTENDED_BIAS + 40 { return 0 }
+    let mantissa = witness.sound.be(b, at + 2, 8)
+    let shift = 63 - (exponent - EXTENDED_BIAS)
+    (mantissa >> shift) + (mantissa >> (shift - 1) & 1)
+}
+
+fn aiff_coding(kind: str, bits: u64) -> Coding fails { witness.sound.Refused } {
+    match kind {
+        "NONE" | "twos" | "sowt" => if bits > 0 && bits <= 32 {
+            .Whole { bits: bits }
+        } else {
+            fail witness.sound.unsupported("an AIFF file with ${bits} bits")
+        },
+        "in24" | "42ni" => .Whole { bits: 24 },
+        "in32" | "23ni" => .Whole { bits: 32 },
+        "raw?" => .UnsignedByte,
+        "fl32" | "FL32" => .Float { bits: 32 },
+        "fl64" | "FL64" => .Float { bits: 64 },
+        "alaw" | "ALAW" => .ALaw,
+        "ulaw" | "ULAW" => .MuLaw,
+        _ => fail witness.sound.unsupported("an AIFF file with sound of the kind \"${kind}\""),
+    }
+}
+
+pub fn read_aiff(b: [u8], limit: witness.sound.Limit) -> witness.sound.recording.Recording
+    fails { witness.sound.Refused }
+{
+    let common = 0u64
+    let from = 0u64
+    let to = 0u64
+    let at = 12u64
+    while at + 8 <= b.len() {
+        let size = witness.sound.be(b, at + 4, 4)
+        let body = at + 8
+        let end = std.num.min(body + size, b.len())
+        if witness.sound.has(b, at, "COMM") && size >= 18 && end == body + size { common = body }
+        if witness.sound.has(b, at, "SSND") && size >= 8 {
+            from = std.num.min(body + 8 + witness.sound.be(b, body, 4), end)
+            to = end
+        }
+        at = body + size + size % 2
+    }
+    if common == 0 || to == 0 { fail witness.sound.damaged("a damaged AIFF file") }
+    let compressed = witness.sound.has(b, 8, "AIFC") && common + 22 <= b.len()
+    let kind = if compressed { witness.sound.four_letters(b, common + 18) } else { "NONE" }
+    recording(
+        b[from..to],
+        aiff_coding(kind, witness.sound.be(b, common + 6, 2))?,
+        kind == "sowt" || kind == "42ni" || kind == "23ni",
+        witness.sound.be(b, common, 2),
+        rounded_extended_float(b, common + 8),
+        limit,
+    )?
+}
+
+const CAF_FLOAT: u64 = 1
+const CAF_LITTLE_ENDIAN: u64 = 2
+
+fn caf_coding(kind: str, flags: u64, bits: u64) -> Coding fails { witness.sound.Refused } {
+    let float = flags & CAF_FLOAT != 0
+    match kind {
+        "lpcm" => if float && (bits == 32 || bits == 64) {
+            .Float { bits: bits }
+        } else if !float && bits > 0 && bits <= 32 {
+            .Whole { bits: bits }
+        } else {
+            fail witness.sound.unsupported("a CAF file with ${bits} bits")
+        },
+        "alaw" => .ALaw,
+        "ulaw" => .MuLaw,
+        _ => fail witness.sound.unsupported("a CAF file with sound of the kind \"${kind}\""),
+    }
+}
+
+pub fn read_caf(b: [u8], limit: witness.sound.Limit) -> witness.sound.recording.Recording
+    fails { witness.sound.Refused }
+{
+    let description = 0u64
+    let from = 0u64
+    let to = 0u64
+    let packet_table: Vec<u8> = []
+    let cookie: Vec<u8> = []
+    let at = 8u64
+    while at + 12 <= b.len() {
+        let size = witness.sound.be(b, at + 4, 8)
+        let body = at + 12
+        let end = if size > b.len() - body { b.len() } else { body + size }
+        if witness.sound.has(b, at, "desc") && body + 32 <= end { description = body }
+        if witness.sound.has(b, at, "kuki") { cookie = b[body..end].to_vec() }
+        if witness.sound.has(b, at, "pakt") && body + PACKET_TABLE_HEADER <= end {
+            packet_table = b[body..end].to_vec()
+        }
+        if witness.sound.has(b, at, "data") && body + 4 <= end {
+            from = body + 4
+            to = end
+        }
+        at = end
+    }
+    if description == 0 || to == 0 { fail witness.sound.damaged("a damaged CAF file") }
+    let kind = witness.sound.four_letters(b, description + 8)
+    if kind == "alac" && !packet_table.is_empty() {
+        return read_lossless(b, cookie, packet_table, from, to, limit)?
+    }
+    let hz = std.f64.from_bits(witness.sound.be(b, description, 8))
+    let flags = witness.sound.be(b, description + 12, 4)
+    recording(
+        b[from..to],
+        caf_coding(kind, flags, witness.sound.be(b, description + 28, 4))?,
+        flags & CAF_LITTLE_ENDIAN != 0,
+        witness.sound.be(b, description + 24, 4),
+        if hz >= 1.0 && hz < 1e9 { (hz + 0.5).to_u64() } else { 0 },
+        limit,
+    )?
+}
+
+const PACKET_TABLE_HEADER: u64 = 24
+
+fn packet_places(table: [u8], data_size: u64, data_start: u64) -> Vec<witness.sound.Packet> {
+    let packets: Vec<witness.sound.Packet> = []
+    let at = PACKET_TABLE_HEADER
+    let place = 0u64
+    for _ in 0..std.num.min(witness.sound.be(table, 0, 8), table.len()) {
+        let size = 0u64
+        let complete = false
+        for _ in 0..5 {
+            if at >= table.len() { break }
+            let v = table[at].to_u64()
+            at += 1
+            size = size << 7 | v & 127
+            complete = v < 128
+            if complete { break }
+        }
+        if !complete || size == 0 || size > data_size - place { break }
+        packets.push(witness.sound.Packet { at: data_start + place, size: size })
+        place += size
+    }
+    packets
+}
+
+fn read_lossless(
+    b: [u8],
+    cookie: [u8],
+    table: [u8],
+    from: u64,
+    to: u64,
+    limit: witness.sound.Limit,
+) -> witness.sound.recording.Recording
+    fails { witness.sound.Refused }
+{
+    let s = witness.sound.alac.decode(b, cookie, packet_places(table, to - from, from), limit)?
+    let filled_from_top = 1i64 << (32 - s.bits).to_i64()
+    let x = [(v.to_i64() * filled_from_top).to_f32() * TWO_TO_MINUS_31 for v in s.samples]
+    let frames = x.len() / s.channels
+    let priming = witness.sound.be(table, 16, 4)
+    let valid = witness.sound.be(table, 8, 8)
+    let first = std.num.min(priming, frames)
+    let last = std.num.min(first.saturating_add(valid), frames)
+    witness.sound.keep_only(mut x, first * s.channels, last * s.channels)
+    witness.sound.recording.Recording { rate: s.rate, samples: mixed(move x, s.channels) }
+}
+
+pub fn read_au(b: [u8], limit: witness.sound.Limit) -> witness.sound.recording.Recording
+    fails { witness.sound.Refused }
+{
+    if b.len() < 24 { fail witness.sound.damaged("a damaged AU file") }
+    let little = witness.sound.has(b, 0, "dns.")
+    let field = [raw(b, 4 * i, 4, little) for i in 0..6]
+    let from = std.num.min(field[1], b.len())
+    let size = std.num.min(field[2], b.len() - from)
+    let coding = match field[3] {
+        1 => Coding.MuLaw,
+        2 => Coding.Whole { bits: 8 },
+        3 => Coding.Whole { bits: 16 },
+        4 => Coding.Whole { bits: 24 },
+        5 => Coding.Whole { bits: 32 },
+        6 => Coding.Float { bits: 32 },
+        7 => Coding.Float { bits: 64 },
+        27 => Coding.ALaw,
+        _ => fail witness.sound.unsupported("an AU file of format ${field[3]}"),
+    }
+    recording(b[from..from + size], coding, little, field[5], field[4], limit)?
+}
+
+const FORMAT_PCM: u64 = 1
+const FORMAT_FLOAT: u64 = 3
+const FORMAT_A_LAW: u64 = 6
+const FORMAT_MU_LAW: u64 = 7
+const FORMAT_IMA_ADPCM: u64 = 17
+const FORMAT_EXTENSIBLE: u64 = 65534
+const SIZE_IS_ELSEWHERE: u64 = 4294967295
+
+@derive(Copy)
+struct Wave {
+    format: u64,
+    channels: u64,
+    rate: u64,
+    block: u64,
+    bits: u64,
+    from: u64,
+    to: u64,
+}
+
+const NO_WAVE: Wave = Wave { format: 0, channels: 0, rate: 0, block: 0, bits: 0, from: 0, to: 0 }
+
+fn Wave.describe(mut f: Wave, chunk: [u8]) {
+    if chunk.len() < 16 { return () }
+    f.format = witness.sound.le(chunk, 0, 2)
+    f.channels = witness.sound.le(chunk, 2, 2)
+    f.rate = witness.sound.le(chunk, 4, 4)
+    f.block = witness.sound.le(chunk, 12, 2)
+    f.bits = witness.sound.le(chunk, 14, 2)
+    if f.format == FORMAT_EXTENSIBLE && has_microsoft_subtype(chunk) {
+        f.format = witness.sound.le(chunk, 24, 2)
+    }
+}
+
+const EXTENSION_BYTES: u64 = 22
+const END_OF_MICROSOFT_SUBTYPE: [u8; 14] = [0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]
+
+fn has_microsoft_subtype(chunk: [u8]) -> bool {
+    chunk.len() >= 18 + EXTENSION_BYTES
+        && witness.sound.le(chunk, 16, 2) >= EXTENSION_BYTES
+        && std.bytes.starts_with(chunk[26..], END_OF_MICROSOFT_SUBTYPE)
+}
+
+pub fn read_wav(b: [u8], limit: witness.sound.Limit) -> witness.sound.recording.Recording
+    fails { witness.sound.Refused }
+{
+    if !witness.sound.has(b, 8, "WAVE") { fail witness.sound.unsupported("not a WAV file") }
+    let f = NO_WAVE
+    let long_size = 0u64
+    let at = 12u64
+    while at + 8 <= b.len() {
+        let size = witness.sound.le(b, at + 4, 4)
+        let body = at + 8
+        let is_complete = size <= b.len() - body
+        if witness.sound.has(b, at, "ds64") && size >= 16 && is_complete {
+            long_size = witness.sound.le(b, at + 16, 8)
+        }
+        if witness.sound.has(b, at, "fmt ") {
+            if size < 16 || !is_complete {
+                fail witness.sound.damaged("a WAV file with a damaged header")
+            }
+            f.describe(b[body..body + size])
+        }
+        if witness.sound.has(b, at, "data") {
+            if size == SIZE_IS_ELSEWHERE && long_size > 0 { size = long_size }
+            if size == 0 && body < b.len() {
+                fail witness.sound.unsupported("a WAV file that gives no size for its samples")
+            }
+            f.from = body
+            f.to = body + std.num.min(size, b.len() - body)
+            return read_wave(b, f, "a WAV file", limit)?
+        }
+        at = body + size + size % 2
+    }
+    fail witness.sound.damaged("a WAV file without samples")
+}
+
+const WAVE64_CHUNK_HEADER: u64 = 24
+
+pub fn read_wave64(b: [u8], limit: witness.sound.Limit) -> witness.sound.recording.Recording
+    fails { witness.sound.Refused }
+{
+    let f = NO_WAVE
+    let at = 40u64
+    while at + WAVE64_CHUNK_HEADER <= b.len() {
+        let size = witness.sound.le(b, at + 16, 8)
+        let is_whole = size >= WAVE64_CHUNK_HEADER && size <= b.len() - at
+        let end = if is_whole { at + size } else { b.len() }
+        let body = b[at + WAVE64_CHUNK_HEADER..end]
+        if witness.sound.has(b, at, "fmt ") { f.describe(body) }
+        if witness.sound.has(b, at, "data") {
+            f.from = at + WAVE64_CHUNK_HEADER
+            f.to = end
+            return read_wave(b, f, "a W64 file", limit)?
+        }
+        if !is_whole { break }
+        at += (size + 7) / 8 * 8
+    }
+    fail witness.sound.damaged("a W64 file without samples")
+}
+
+fn read_wave(
+    b: [u8],
+    f: Wave,
+    what: str,
+    limit: witness.sound.Limit,
+) -> witness.sound.recording.Recording
+    fails { witness.sound.Refused }
+{
+    if f.format == 0 { fail witness.sound.damaged("${what} without samples") }
+    if f.format == FORMAT_IMA_ADPCM { return read_ima_adpcm(b[f.from..f.to], f, limit)? }
+    let whole = f.format == FORMAT_PCM && f.bits >= 8 && f.bits <= 32 && f.bits % 8 == 0
+    let float = f.format == FORMAT_FLOAT && (f.bits == 32 || f.bits == 64)
+    let coding = if whole && f.bits == 8 {
+        Coding.UnsignedByte
+    } else if whole {
+        Coding.Whole { bits: f.bits }
+    } else if float {
+        Coding.Float { bits: f.bits }
+    } else if f.format == FORMAT_A_LAW {
+        Coding.ALaw
+    } else if f.format == FORMAT_MU_LAW {
+        Coding.MuLaw
+    } else {
+        fail witness.sound.unsupported("${what} of format ${f.format} with ${f.bits} bits")
+    }
+    if f.block != coding.bytes() * f.channels {
+        fail witness.sound.unsupported(
+            "${what} with ${f.bits} bits in ${f.block} bytes for ${f.channels} channels"
+        )
+    }
+    recording(b[f.from..f.to], coding, true, f.channels, f.rate, limit)?
+}
+
+const STEPS: [i64; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73,
+    80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494,
+    544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499,
+    2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442,
+    11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]
+
+const MOST_STEP: i64 = 88
+const BLOCK_HEADER: u64 = 4
+const SAMPLES_PER_GROUP: u64 = 8
+
+@derive(Copy)
+struct Adpcm { value: i64, step: i64 }
+
+fn Adpcm.next(mut a: Adpcm, code: u8) -> i64 {
+    let step = STEPS[a.step.to_u64()]
+    let change = step / 8
+        + (if code & 1 != 0 { step / 4 } else { 0 })
+        + (if code & 2 != 0 { step / 2 } else { 0 })
+        + (if code & 4 != 0 { step } else { 0 })
+    let moved = if code & 8 != 0 { a.value - change } else { a.value + change }
+    a.value = std.num.clamp(moved, -32768, 32767)
+    let size = (code & 7).to_i64()
+    a.step = std.num.clamp(a.step + (if size < 4 { -1 } else { (size - 3) * 2 }), 0, MOST_STEP)
+    a.value
+}
+
+fn read_ima_adpcm(d: [u8], f: Wave, limit: witness.sound.Limit) -> witness.sound.recording.Recording
+    fails { witness.sound.Refused }
+{
+    let channels = f.channels
+    let usable = channels > 0
+        && channels <= 8
+        && f.rate > 0
+        && f.bits == 4
+        && f.block >= 2 * BLOCK_HEADER * channels
+        && f.block % (BLOCK_HEADER * channels) == 0
+    if !usable { fail witness.sound.damaged("a damaged WAV file with IMA-ADPCM") }
+    let codes = (f.block - BLOCK_HEADER * channels) * 2 / channels
+    let frames = codes + 1
+    let blocks = d.len() / f.block
+    limit.check_length(blocks * frames, f.rate)?
+    let x = Vec.filled(blocks * frames * channels, 0.0f32)
+    for i in 0..blocks {
+        let block = d[i * f.block..(i + 1) * f.block]
+        let out = i * frames * channels
+        for c in 0..channels {
+            let header = BLOCK_HEADER * c
+            let a = Adpcm {
+                value: witness.sound.sign_extended(witness.sound.le(block, header, 2), 16),
+                step: std.num.min(block[header + 2].to_i64(), MOST_STEP),
+            }
+            x[out + c] = a.value.to_f32() / 32768.0
+            for n in 0..codes {
+                let group = BLOCK_HEADER * channels * (1 + n / SAMPLES_PER_GROUP)
+                let byte = block[group + header + n % SAMPLES_PER_GROUP / 2]
+                let code = if n % 2 == 0 { byte & 15 } else { byte >> 4 }
+                x[out + (n + 1) * channels + c] = a.next(code).to_f32() / 32768.0
+            }
+        }
+    }
+    witness.sound.recording.Recording { rate: f.rate, samples: mixed(move x, channels) }
+}
+
+pub fn mixed(move x: Vec<f32>, channels: u64) -> Vec<f32> {
+    if channels == 1 { return x }
+    let frames = x.len() / channels
+    let frame = [0.0f32; 8]
+    for i in 0..frames {
+        for c in 0..channels { frame[c] = x[i * channels + c] }
+        x[i] = numpy_mean(frame, channels)
+    }
+    x.truncate(frames)
+    x
+}
+
+@inline
+pub fn numpy_mean(v: [f32; 8], channels: u64) -> f32 {
+    let sum = 0.0f32
+    if channels == 8 {
+        sum = sum + (((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7])))
+    } else {
+        for c in 0..channels { sum = sum + v[c] }
+    }
+    sum / channels.to_f32()
+}

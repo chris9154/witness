@@ -1,0 +1,48 @@
+namespace witness.kernels
+
+fn Msl.way(mut m: Msl, at: u32) -> () {
+    let id = if m.size(at) > 1 { m.word(at, 1) } else { 0 }
+    let last = m.blocks.len()
+    match m.op(at) {
+        OP_LOOP_MERGE => {
+            m.line("_Pragma(\"clang loop unroll(disable)\") for (;;) {")
+            m.blocks.push(MslBlock { round: true, after: id, other: 0 })
+        },
+        OP_SELECTION_MERGE => {
+            let fork = at + m.size(at)
+            let no = m.word(fork, 3)
+            m.line("if (${m.v(m.word(fork, 1))}) {")
+            m.blocks.push(MslBlock {
+                round: false,
+                after: id,
+                other: if no == id { 0 } else { no },
+            })
+            m.skip[fork.to_u64()] = true
+        },
+        OP_BRANCH_IF => m.line("if (!${m.v(id)}) break;"),
+        OP_LABEL => {
+            if last == 0 { return () }
+            let b = m.blocks[last - 1]
+            if id == b.after {
+                let _ = m.blocks.pop() ?? b
+                m.line("}")
+            } else if id == b.other {
+                let _ = m.blocks.pop() ?? b
+                m.line("} else {")
+                m.blocks.push(b)
+            }
+        },
+        OP_BRANCH => {
+            if last > 0 && !m.blocks[last - 1].round && m.blocks[last - 1].after == id { return () }
+            let i = last
+            while i > 0 {
+                i = i - 1
+                if m.blocks[i].round {
+                    if m.blocks[i].after == id { m.line("break;") }
+                    return ()
+                }
+            }
+        },
+        _ => m.line("return;"),
+    }
+}

@@ -1,0 +1,145 @@
+namespace witness.speech.long
+
+priv const AHEAD: u64 = 64
+priv const PLENTY: u64 = 48
+
+struct Schedule {
+    lines: u64,
+    seed: u64,
+    trims_end: bool,
+    base: u64,
+    room: u64,
+    sound: Sound,
+    helper: Option<Helper> = .None,
+    voice: Option<witness.speech.flow.Voice> = .None,
+    ready: Vec<witness.speech.t3.Finished> = [],
+    done: Vec<(u64, Vec<f32>)> = [],
+    next: u64 = 0,
+    begun: Vec<bool>,
+    announced: u64 = 0,
+    confirmed: Vec<bool>,
+    takes_drafts: bool = true,
+}
+
+@derive(Copy)
+pub struct Closed {}
+
+fn Schedule.of(gpu: witness.device.Device, lines: Lines, room: u64, confirmed: bool) -> Schedule {
+    let count = lines.ids.len()
+    Schedule {
+        lines: count,
+        seed: lines.seed,
+        trims_end: lines.trims_end,
+        base: gpu.mark(),
+        room: room,
+        sound: Sound { lane: gpu.default_lane(), wave: witness.speech.sound.Wave.none() },
+        begun: Vec.filled(count, false),
+        confirmed: Vec.filled(count, confirmed),
+    }
+}
+
+fn Schedule.workspace(s: Schedule) -> u64 { s.base + s.room }
+
+fn Schedule.first(s: Schedule) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..s.ready.len() {
+        let waits = !s.takes_drafts && !s.confirmed[s.ready[i].index]
+        if waits || s.ready[i].speech.tokens.is_empty() { continue }
+        let earlier = match best {
+            .Some(b) => s.ready[i].index < s.ready[b].index,
+            .None => s.ready[i].index < s.next + AHEAD,
+        }
+        if earlier { best = .Some(i) }
+    }
+    best
+}
+
+fn Schedule.reads_on(s: Schedule, reading: bool) -> bool {
+    if !s.sound.mels.is_empty() {
+        false
+    } else if s.first() is .None {
+        true
+    } else {
+        reading && s.ready.len() < PLENTY
+    }
+}
+
+fn Schedule.batch(
+    mut s: Schedule,
+    flow: witness.speech.flow.Flow,
+    voice: witness.speech.flow.Voice,
+) -> Vec<witness.speech.t3.Finished> {
+    let most = if s.helper is .Some(_) { 1 } else { witness.speech.flow.MOST }
+    let bytes = sound_workspace(flow.way.pace)
+    let batch: Vec<witness.speech.t3.Finished> = []
+    while batch.len() < most {
+        let .Some(k) = s.first() else { break }
+        if !batch.is_empty() {
+            let first = batch[0].index
+            if first == 0 || !s.confirmed[s.ready[k].index] || !s.confirmed[first] { break }
+            let tokens = [line.speech.tokens.len() for line in batch]
+            tokens.push(s.ready[k].speech.tokens.len())
+            if flow.together(voice, tokens, bytes) < tokens.len()
+                || room_after(flow, voice, tokens) > bytes
+            {
+                break
+            }
+        }
+        batch.push(s.ready.swap_remove(k) ?? break)
+    }
+    batch
+}
+
+fn Schedule.finish_silent(mut s: Schedule) -> bool {
+    let found = false
+    let i = 0u64
+    while i < s.ready.len() {
+        let line = s.ready[i].index
+        if !s.confirmed[line] || !s.ready[i].speech.tokens.is_empty() {
+            i = i + 1
+            continue
+        }
+        let _ = s.ready.swap_remove(i) ?? break
+        s.begun[line] = true
+        s.done.push((line, []))
+        found = true
+    }
+    found
+}
+
+fn Schedule.forget(mut s: Schedule, line: u64) -> () {
+    if s.sound.line == line { s.sound.busy = false }
+    for i in 0..s.done.len() {
+        if s.done[i].0 == line {
+            let _ = s.done.swap_remove(i) ?? break
+            break
+        }
+    }
+    for i in 0..s.ready.len() {
+        if s.ready[i].index == line {
+            let _ = s.ready.swap_remove(i) ?? break
+            break
+        }
+    }
+}
+
+fn Schedule.deliver(mut s: Schedule, sounds: std.sync.Channel<Vec<f32>>) -> () fails { Closed } {
+    let k: u64 = 0
+    while k < s.done.len() {
+        if s.done[k].0 != s.next || !s.confirmed[s.next] {
+            k = k + 1
+            continue
+        }
+        let (_, samples) = s.done.swap_remove(k) ?? break
+        if sounds.send(move samples) is .Err(_) { fail Closed {} }
+        s.next = s.next + 1
+        k = 0
+    }
+}
+
+fn Schedule.announce_next(mut s: Schedule, announce: (u64) -> ()) -> () {
+    while s.announced < s.lines && (s.announced == 0 || s.begun[s.announced - 1]) {
+        announce(s.announced)
+        s.announced = s.announced + 1
+    }
+}

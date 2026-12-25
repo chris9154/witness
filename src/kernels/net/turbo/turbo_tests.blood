@@ -1,0 +1,44 @@
+namespace witness.kernels
+
+priv const TURBO_NAMES: [str; 21] = [
+    "cut", "draft_sample", "look", "settle", "norm", "qkv", "attention16", "attention8",
+    "attention_step", "attention_long", "out", "up", "down", "out_step", "up_step", "down_step",
+    "head", "speaker", "embed", "seat", "sample",
+]
+
+test "turbo: every kernel builds" {
+    for module in ["turbo", "nano"] {
+        for can in [Can.least(), Can.most()] {
+            for name in TURBO_NAMES {
+                let .Some(p) = kernel(module, name, can, 0) else {
+                    assert false
+                    return ()
+                }
+                if !p.wrong.is_empty() {
+                    dbg(
+                        "${module} ${name}: ${p.wrong}, ${p.argument_bytes} bytes, ${p.shared_bytes} shared",
+                    )
+                }
+                let args = match name {
+                    "norm" | "head" => 40,
+                    "qkv" => 80,
+                    "attention16" | "attention8" | "attention_step" | "attention_long" => 60,
+                    "out" | "up" | "down" | "speaker" => 32,
+                    "out_step" | "up_step" | "down_step" => 40,
+                    "cut" => 20,
+                    "look" => 76,
+                    "settle" => 80,
+                    "embed" => 48,
+                    "seat" => 56,
+                    _ => 112,
+                }
+                assert p.wrong.is_empty()
+                if p.argument_bytes != args {
+                    dbg("${name}: ${p.argument_bytes} bytes of arguments")
+                }
+                assert p.argument_bytes == args
+                assert p.shared_bytes <= 32768 && p.threads <= 512
+            }
+        }
+    }
+}

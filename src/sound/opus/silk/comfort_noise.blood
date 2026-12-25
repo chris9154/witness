@@ -1,0 +1,109 @@
+namespace witness.sound.opus.silk
+
+const FIRST_SEED: i32 = 3176576
+const SPECTRUM_SMOOTHING: i32 = 16348
+const GAIN_SMOOTHING: i32 = 4634
+const MOST_GAIN_RATIO: i32 = 46396
+
+struct ComfortNoise {
+    excitation: Vec<i32>,
+    spectrum: [i32; 16],
+    filter_state: [i32; 16],
+    gain: i32,
+    seed: i32,
+    khz: u64,
+}
+
+fn ComfortNoise.new() -> ComfortNoise {
+    ComfortNoise {
+        excitation: Vec.filled(MOST_BLOCK_SAMPLES, 0),
+        spectrum: [0; 16],
+        filter_state: [0; 16],
+        gain: 0,
+        seed: FIRST_SEED,
+        khz: 0,
+    }
+}
+
+fn Channel.add_comfort_noise(mut c: Channel, p: Parameters, mut out: Vec<i32>) {
+    if c.khz != c.comfort_noise.khz { c.reset_comfort_noise() }
+    if c.lost == 0 {
+        if c.signal == SILENT { c.learn_comfort_noise(p) }
+        for i in 0..c.order { c.comfort_noise.filter_state[i] = 0 }
+        return
+    }
+    let gain = c.comfort_noise_gain() >> 6
+    let mask = 255u64
+    while mask > out.len() { mask = mask >> 1 }
+    let predictor = predictor_of_spectrum(c.comfort_noise.spectrum, c.order)
+    let x = Vec.filled(FILTER_MEMORY + out.len(), 0i32)
+    for i in 0..FILTER_MEMORY { x[i] = c.comfort_noise.filter_state[i] }
+    for i in 0..out.len() {
+        let v = c.next_noise_sample(mask)
+        let noise = pcm(filter_sample(mut x, FILTER_MEMORY + i, predictor, c.order, v), gain)
+        out[i] = witness.sound.opus.fixed.saturate_16(out[i] + noise)
+    }
+    for i in 0..FILTER_MEMORY { c.comfort_noise.filter_state[i] = x[out.len() + i] }
+}
+
+@overflow(wrap)
+fn Channel.next_noise_sample(mut c: Channel, mask: u64) -> i32 {
+    c.comfort_noise.seed = witness.sound.opus.fixed.next_random(c.comfort_noise.seed)
+    c.comfort_noise.excitation[(c.comfort_noise.seed >> 24).to_u64() & mask]
+}
+
+@overflow(wrap)
+fn Channel.reset_comfort_noise(mut c: Channel) {
+    for i in 0..c.order {
+        c.comfort_noise.spectrum[i] = (i.to_i32() + 1) * (32767 / (c.order.to_i32() + 1))
+    }
+    c.comfort_noise.gain = 0
+    c.comfort_noise.seed = FIRST_SEED
+    c.comfort_noise.khz = c.khz
+}
+
+@overflow(wrap)
+fn Channel.learn_comfort_noise(mut c: Channel, p: Parameters) {
+    for i in 0..c.order {
+        let change = c.spectrum[i] - c.comfort_noise.spectrum[i]
+        c.comfort_noise.spectrum[i] += witness.sound.opus.fixed.times_low_q16(
+            change, SPECTRUM_SMOOTHING
+        )
+    }
+    let loudest = 0u64
+    for i in 1..c.quarters {
+        if p.gains[i] > p.gains[loudest] { loudest = i }
+    }
+    let older = c.comfort_noise.excitation.slice(0, (c.quarters - 1) * c.quarter)
+    for i in 0..older.len() { c.comfort_noise.excitation[c.quarter + i] = older[i] }
+    for i in 0..c.quarter { c.comfort_noise.excitation[i] = c.excitation[loudest * c.quarter + i] }
+    for i in 0..c.quarters {
+        let gain = p.gains[i]
+        c.comfort_noise.gain += witness.sound.opus.fixed.times_low_q16(
+            gain - c.comfort_noise.gain, GAIN_SMOOTHING
+        )
+        if witness.sound.opus.fixed.times_q16(c.comfort_noise.gain, MOST_GAIN_RATIO) > gain {
+            c.comfort_noise.gain = gain
+        }
+    }
+}
+
+@overflow(wrap)
+fn Channel.comfort_noise_gain(c: Channel) -> i32 {
+    let concealed = witness.sound.opus.fixed.times_q16(
+        c.concealment.noise_gain, c.concealment.gains[1]
+    )
+    let own = c.comfort_noise.gain
+    if concealed >= 2097152 || own > 8388608 {
+        let high = concealed >> 16
+        return witness.sound.opus.fixed.square_root(
+            (own >> 16) * (own >> 16) - ((high * high) << 5)
+        )
+            << 16
+    }
+    witness.sound.opus.fixed.square_root(
+        witness.sound.opus.fixed.times_q16(own, own)
+            - (witness.sound.opus.fixed.times_q16(concealed, concealed) << 5),
+    )
+        << 8
+}

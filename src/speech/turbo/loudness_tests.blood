@@ -1,0 +1,34 @@
+namespace witness.speech.turbo.loudness
+
+test "loudness: gain of the original" {
+    for (n, kind, want) in [
+        (120001u64, 0u64, 0x3de6ebceu32),
+        (120001, 3, 0x3e47602a),
+        (131071, 1, 0x3e00b6b6),
+        (153600, 0, 0x3de6ea5d),
+        (222333, 3, 0x3e44200e),
+        (337777, 1, 0x3e028863),
+        (500000, 3, 0x3e3f9ae2),
+        (480000, 0, 0x3de6ea41),
+        (960003, 1, 0x3e02dc65),
+        (130000, 2, 0),
+        (130000, 4, 0),
+    ] {
+        let x: Vec<f32> = Vec.with_capacity(n)
+        for i in 0..n {
+            let v = ((i * i * 31 + i * 17) % 2003).to_f32() / 2003.0 - 0.5
+            x.push(match kind {
+                1 => if i / 24000 % 3 == 0 { v } else { v * 0.0009765625 },
+                2 => v * 0.0,
+                3 => v * ((i % 48000).to_f32() / 48000.0),
+                4 => v * 0.0000152587890625,
+                _ => v,
+            })
+        }
+        let got = match gain(x) {
+            .Some(g) => std.f32.to_bits(g),
+            .None => 0,
+        }
+        assert got == want
+    }
+}

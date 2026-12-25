@@ -1,0 +1,262 @@
+namespace witness.cli
+
+priv const MOST_LINES_AT_ONCE: u64 = 8
+priv const UNCHECKED_LINES_AT_ONCE: u64 = 4
+priv const BYTES_FOR_EACH_LINE: u64 = 209715200
+
+@derive(Copy)
+pub struct TokenCost { whole_mb: u64, drafted_mb: u64 }
+
+priv const COST_IN_16_BITS: TokenCost = TokenCost { whole_mb: 1110, drafted_mb: 476 }
+priv const COST_IN_FLOAT32: TokenCost = TokenCost { whole_mb: 2017, drafted_mb: 552 }
+priv const COST_IN_FLOAT16: TokenCost = TokenCost { whole_mb: 1009, drafted_mb: 500 }
+
+pub fn TokenCost.is_lower_without_draft(c: TokenCost, lines: u64) -> bool {
+    lines > 0 && c.whole_mb / lines < c.drafted_mb
+}
+
+priv fn token_cost(t3: str) -> Option<TokenCost> needs { witness.os.Io } {
+    try {
+        let p = witness.pack.open(t3)?
+        defer p.close()
+        .Some(if witness.speech.t3.unit(p)? == 4 { COST_IN_FLOAT32 } else { COST_IN_FLOAT16 })
+    } catch { witness.pack.PackError { .. } => .None }
+}
+
+priv fn plan_processor(job: Job, mut p: Plan, lines: u64) -> ()
+    needs { witness.device.Drivers, witness.os.Io, std.sys.Fs }
+    fails { Stop }
+{
+    let r = job.request
+    let is_quiet = job.goal is .RetrySentence
+    if !is_quiet { say_missing_small_weights(r, p) }
+    if !r.is_small() {
+        if p.is_checked_by_sixteen_bits() && p.draft == .ForLarger {
+            batch_without_draft(r, mut p, lines, COST_IN_16_BITS)
+        } else if p.draft == .ForExact && lines > 1 {
+            if token_cost(p.exact_t3()) is .Some(cost) {
+                batch_without_draft(r, mut p, lines, cost)
+            }
+        }
+    }
+    if r.chooses_way_itself() && uses_small_files(p) {
+        if unfit_small_file(r, p) is .Some(why) {
+            p.t3 = [exact_pack(r)]
+            p.draft = .Off
+            p.lines_at_once = 0
+            p.lines_after_first = 0
+            if !is_quiet {
+                witness.os.Notices.say(
+                    "This speaks from the full weights, because ${why}. This makes it again: ${processor_command(r)}",
+                )
+            }
+        }
+    }
+    require_exact_pack(r, p)?
+    speak_unchecked_if_needed(r, mut p, lines, is_quiet)
+    drop_draft_if_needed(r, mut p, lines)
+    if p.speaks_unchecked() && !r.is_small() { p.lines_at_once = UNCHECKED_LINES_AT_ONCE }
+    if r.is_small() { p.lines_at_once = 0 }
+    require_memory(r, p, lines)?
+}
+
+priv fn exact_pack(r: Request) -> str { r.models.pack(r.packs().t3) }
+
+priv fn processor_command(r: Request) -> str needs { std.sys.Fs } {
+    "${r.models.command_for(witness.get.list.short(r.model))} --device cpu"
+}
+
+priv fn uses_small_files(p: Plan) -> bool {
+    (p.draft == .ForLarger || p.draft == .Alone)
+        && (p.t3.len() == 2 || is_sixteen_bit_pack(p.t3[0]))
+}
+
+priv fn say_missing_small_weights(r: Request, p: Plan) -> ()
+    needs { witness.os.Notices, std.sys.Fs }
+{
+    if p.draft != .ForLarger && p.draft != .Alone { return () }
+    let missing = if p.t3.len() == 1 {
+        if r.mode.is_exact() { return () }
+        r.small_pack()
+    } else if !r.is_small() && p.draft == .ForLarger && !p.is_checked_by_sixteen_bits() {
+        sixteen_bits_of(r.packs().t3)
+    } else {
+        return ()
+    }
+    if advice_for_missing(r.models, missing) is .Some(advice) { witness.os.Notices.say(advice) }
+}
+
+priv fn advice_for_missing(models: Models, small: str) -> Option<str> needs { std.sys.Fs } {
+    if small.is_empty() { return .None }
+    let owners = witness.get.list.models_with("${small}.cbw")
+    if owners.is_empty() { return .None }
+    .Some(
+        "This speaks from the full weights. The fast way is faster on a processor with ${small}.cbw, which is not there yet: ${models.command_for(owners[0])} --device cpu",
+    )
+}
+
+priv fn batch_without_draft(r: Request, mut p: Plan, lines: u64, cost: TokenCost) -> ()
+    needs { witness.os.Machine, witness.os.Io }
+{
+    let has_draft = p.t3.len() == 2
+    if r.wants_first_soon && has_draft {
+        let after_first = std.num.min(lines_with_room(r, p.t3, lines), lines.saturating_sub(1))
+        if cost.is_lower_without_draft(after_first) { p.lines_after_first = after_first }
+        return ()
+    }
+    let last: Vec<str> = [p.exact_t3()]
+    let at_once = lines_with_room(r, last, lines)
+    let whole = TokenCost { whole_mb: cost.whole_mb, drafted_mb: cost.whole_mb }
+    if (if has_draft { cost } else { whole }).is_lower_without_draft(at_once) {
+        p.t3 = last
+        p.lines_at_once = at_once
+    }
+}
+
+priv fn lines_with_room(r: Request, t3: Vec<str>, lines: u64) -> u64
+    needs { witness.os.Machine, witness.os.Io }
+{
+    let most = std.num.min(lines, MOST_LINES_AT_ONCE)
+    match witness.device.memory.free() {
+        .Some(free) => std.num.min(
+            most, free.saturating_sub(memory_with(r, t3, lines)) / BYTES_FOR_EACH_LINE
+        ),
+        .None => most,
+    }
+}
+
+priv fn unfit_small_file(r: Request, p: Plan) -> Option<str> needs { witness.os.Io } {
+    try {
+        let small = witness.pack.open(r.models.pack(r.small_pack()))?
+        defer small.close()
+        if witness.speech.turbo.t3.size(r.model) is .Some(size) {
+            witness.device.expect.turbo_small(small, size)?
+        } else {
+            witness.device.expect.t3(small, .Cpu)?
+        }
+        if is_sixteen_bit_pack(p.exact_t3()) {
+            let sixteen = witness.pack.open(p.exact_t3())?
+            defer sixteen.close()
+            witness.device.expect.t3(sixteen, .Cpu)?
+        }
+        .None
+    } catch { witness.pack.PackError { path, msg } => .Some("${path} is not right (${msg})") }
+}
+
+priv fn require_exact_pack(r: Request, p: Plan) -> () needs { std.sys.Fs } fails { Stop } {
+    let split = model_files(r.model).split
+    let exact = exact_pack(r)
+    if split.is_empty() || !p.t3.contains(exact) || exists(exact) || !exists(r.models.pack(split)) {
+        return ()
+    }
+    fail Stop {
+        msg: "The processor needs ${exact}, and that is not there. ${split}.cbw is for a graphics card. This makes the other one: ${processor_command(r)}",
+    }
+}
+
+priv fn larger_t3(r: Request, p: Plan) -> str {
+    p.t3[if r.is_small() { 0 } else { p.t3.len() - 1 }].clone()
+}
+
+priv fn free_said(free: u64) -> str {
+    "Only ${witness.device.memory.gigabytes(free.saturating_sub(HALF_A_TENTH_GB))} of memory are free"
+}
+
+priv const HALF_A_TENTH_GB: u64 = 50000000
+
+priv fn speak_unchecked_if_needed(r: Request, mut p: Plan, lines: u64, is_quiet: bool) -> ()
+    needs { witness.os.Notices, witness.os.Machine, witness.os.Io }
+{
+    let .Some(free) = witness.device.memory.free() else { return () }
+    if r.mode.is_exact()
+        || p.t3.len() != 2
+        || p.draft != .ForLarger
+        || free >= memory_with(r, [larger_t3(r, p)], lines)
+    {
+        return ()
+    }
+    p.draft = .Alone
+    p.lines_after_first = 0
+    if is_quiet || free < memory_with(r, often_read(r, p), lines) { return () }
+    witness.os.Notices.say(
+        "${free_said(free)}, too little to check every word, so this is another reading than the original's: the same text in the same voice",
+    )
+}
+
+priv fn drop_draft_if_needed(r: Request, mut p: Plan, lines: u64) -> ()
+    needs { witness.os.Notices, witness.os.Machine, witness.os.Io }
+{
+    let .Some(free) = witness.device.memory.free() else { return () }
+    let need = memory_with(r, p.t3, lines)
+    if p.t3.len() != 2 || p.speaks_unchecked() || free >= need { return () }
+    p.t3 = [larger_t3(r, p)]
+    p.lines_after_first = 0
+    p.lines_at_once = if is_sixteen_bit_pack(p.t3[0]) { 1 } else { 0 }
+    if free < memory_with(r, p.t3, lines) { return () }
+    witness.os.Notices.say(
+        "${free_said(free)}. With a draft it needs ${witness.device.memory.gigabytes(need + HALF_A_TENTH_GB - 1)}, so this one takes longer. The sound is the same",
+    )
+}
+
+priv fn often_read(r: Request, p: Plan) -> Vec<str> {
+    if r.converts() {
+        [r.models.pack("voice")]
+    } else if p.speaks_unchecked() {
+        [r.models.pack(r.small_pack())]
+    } else {
+        p.t3.clone()
+    }
+}
+
+priv fn memory_with(r: Request, t3: Vec<str>, lines: u64) -> u64 needs { witness.os.Io } {
+    let words = 0
+    for path in t3 { words = words + witness.pack.bytes_of(path) }
+    let packs = r.packs()
+    let sound = witness.pack.bytes_of(r.models.pack(packs.flow))
+        + witness.pack.bytes_of(r.models.pack(packs.vocoder))
+    let several = if lines > 1 && !r.is_small() { witness.device.memory.TOGETHER } else { 0 }
+    witness.device.memory.needed(words, sound) + several
+}
+
+priv fn require_memory(r: Request, p: Plan, lines: u64) -> ()
+    needs { witness.os.Machine, witness.os.Io, std.sys.Fs }
+    fails { Stop }
+{
+    let .Some(free) = witness.device.memory.free() else { return () }
+    let need = memory_with(r, often_read(r, p), lines)
+    if free >= need { return () }
+    let others = if r.converts() { [] } else { what_would_fit(r, p, lines, free) }
+    let ways = if others.is_empty() { "" } else { ", or take ${std.text.join(others, " or ")}" }
+    let windows = if witness.device.memory.in_windows() {
+        ". Windows gives Linux half of its memory, and more with a line like memory=6GB under [wsl2] in the file .wslconfig"
+    } else {
+        ""
+    }
+    fail Stop {
+        msg: "${if r.converts() { "This" } else { r.model.clone() }} needs ${witness.device.memory.gigabytes(need + HALF_A_TENTH_GB - 1)} of free memory on the processor, and ${witness.device.memory.gigabytes(free.saturating_sub(HALF_A_TENTH_GB))} are free. With less the weights would come from the disk again and again, for many minutes. Close other programs${ways}${windows}",
+    }
+}
+
+priv fn what_would_fit(r: Request, p: Plan, lines: u64, free: u64) -> Vec<str>
+    needs { witness.os.Io, std.sys.Fs }
+{
+    let is_english = r.language.is_empty() || witness.speech.mode.usually_fast(r.language)
+    let small = r.models.pack(r.small_pack())
+    let fits: Vec<str> = []
+    if is_english
+        && !(r.chooses_way_itself() && !r.mode.is_exact())
+        && !p.speaks_unchecked()
+        && witness.get.list.small_speaks(r.small_pack())
+        && exists(small)
+        && memory_with(r, [small], lines) <= free
+    {
+        fits.push("the fast way (--fast)")
+    }
+    if !is_english { return fits }
+    for m in ["english", "turbo", "nano"] {
+        if m == r.model || !r.models.has(m) { continue }
+        let other = Request { model: m.clone(), models: r.models.clone() }
+        if memory_with(other, [exact_pack(other)], lines) <= free { fits.push("--model ${m}") }
+    }
+    fits
+}

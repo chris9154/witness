@@ -1,0 +1,452 @@
+namespace witness.cpu
+
+pub shareable extern service Memory {
+    fn bytes(to: u64, from: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn put(to: u64, @ptr from: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn put_f32(to: u64, @ptr from: [f32], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn put_i32(to: u64, @ptr from: [i32], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn put_u64(to: u64, @ptr from: [u64], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn get_u64(@ptr mut to: [u64], from: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn get(@ptr mut to: [u8], from: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn get_f32(@ptr mut to: [f32], from: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn get_i32(@ptr mut to: [i32], from: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn set(to: u64, value: i32, n: std.ffi.CSize) -> u64 = "memset"
+    @target(os: "linux", os: "macos") fn sched_yield() -> i32 = "sched_yield"
+    @target(os: "linux") fn setpriority(which: i32, who: u32, nice: i32) -> i32 = "setpriority"
+    @target(os: "linux", os: "macos")
+    fn mmap(at: u64, n: std.ffi.CSize, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    @target(os: "macos") fn qos(class: u32, relative: i32) -> i32 = "pthread_set_qos_class_self_np"
+    @target(os: "linux", os: "macos")
+    fn madvise(at: u64, n: std.ffi.CSize, advice: i32) -> i32 = "madvise"
+    @target(os: "macos") fn core(@ptr mut number: [u64]) -> i32 = "pthread_cpu_number_np"
+    @target(os: "macos") fn this_thread() -> u64 = "pthread_self"
+    @target(os: "macos") fn port(thread: u64) -> u32 = "pthread_mach_thread_np"
+    @target(os: "macos") fn give_core_to(port: u32, option: i32, ms: u32) -> i32 = "thread_switch"
+    @target(os: "macos")
+    fn sysctl(
+        @ptr name: [u8],
+        @ptr mut value: [i32],
+        @ptr mut n: [u64],
+        new: u64,
+        new_n: std.ffi.CSize,
+    ) -> i32 = "sysctlbyname"
+    @target(os: "windows")
+    fn win_section(
+        file: u64,
+        safety: u64,
+        rights: u32,
+        high: u32,
+        low: u32,
+        name: u64,
+    ) -> u64 = "CreateFileMappingW"
+    @target(os: "windows")
+    fn win_view(section: u64, rights: u32, high: u32, low: u32, n: u64) -> u64 = "MapViewOfFile"
+    @target(os: "windows") fn win_unview(at: u64) -> i32 = "UnmapViewOfFile"
+    @target(os: "linux", os: "macos") fn munmap(at: u64, n: std.ffi.CSize) -> i32 = "munmap"
+    @target(os: "windows") fn win_close(handle: u64) -> i32 = "CloseHandle"
+    @target(os: "windows") fn win_switch() -> i32 = "SwitchToThread"
+    @target(os: "windows") fn win_class(process: u64, class: u32) -> i32 = "SetPriorityClass"
+    @target(os: "windows")
+    fn win_mask(
+        process: u64,
+        @ptr mut mine: [u64],
+        @ptr mut all: [u64],
+    ) -> i32 = "GetProcessAffinityMask"
+    @target(os: "windows")
+    fn win_processors(
+        @ptr mut list: [u64],
+        @ptr mut bytes: [u32],
+    ) -> i32 = "GetLogicalProcessorInformation"
+    @indirect fn call(f: u64, a: u64, b: u64, c: u64, d: u64) -> u64
+}
+
+pub struct Cpu {
+    pub arena: witness.device.Arena,
+    priv held: witness.os.Held,
+    priv threads: u64,
+    priv slow_threads: u64,
+    priv launch_at: u64,
+    priv turn: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    priv units_done: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    priv sleepers: std.sync.Atomic<u64>,
+    priv wake_up: std.sync.Semaphore,
+    priv list_number: std.sync.Atomic<u64>,
+    priv slow_sleepers: std.sync.Atomic<u64>,
+    priv slow_wake_up: std.sync.Semaphore,
+    priv file_spans: Vec<std.sync.Atomic<u64>>,
+    priv file_count: std.sync.Atomic<u64>,
+    priv touching: std.sync.Atomic<bool>,
+    priv workers_stopped: std.sync.Atomic<bool>,
+    priv beside_gpu: bool,
+    priv thread_lines: Vec<std.sync.Atomic<u64>>,
+    priv first_lent_thread: std.sync.Atomic<u64>,
+    priv next_side: std.sync.Atomic<u64>,
+    priv cancelled: std.sync.Atomic<bool>,
+    priv stopped: std.sync.Atomic<bool>,
+    priv looked_at: std.sync.Atomic<u64>,
+    pub silence: witness.device.guard.Silence,
+    pub joined: witness.cpu.launch_list.Joined,
+    pub chains: witness.cpu.vocoder.conv_chains.Chains,
+}
+
+priv const JOB_BYTES: u64 = 4096
+priv const HEAD_BYTES: u64 = 40
+priv const LIST_BYTES: u64 =
+    witness.cpu.launch_list.MOST_LAUNCHES * witness.cpu.launch_list.LAUNCH_BYTES
+priv const WHOLE_LIST: u64 = 4294967295
+priv const WHOLE_LIST_OF_CONVOLUTIONS: u64 = 4294967294
+priv const CACHE_LINE_WORDS: u64 = 16
+priv const WAKE_WORD_BYTES: u64 = 4096
+priv const CANCELLED: i32 = -1
+pub const NEVER: u64 = std.u64.MAX
+
+priv fn made(
+    held: witness.os.Held,
+    base: u64,
+    bytes: u64,
+    job: u64,
+    threads: u64,
+    slow: u64,
+    beside: bool,
+) -> Cpu {
+    Cpu {
+        arena: witness.device.Arena.over(base, bytes),
+        held: held,
+        threads: threads,
+        slow_threads: slow,
+        launch_at: job,
+        turn: std.sync.CachePadded.new(std.sync.Atomic.new(0)),
+        units_done: std.sync.CachePadded.new(std.sync.Atomic.new(0)),
+        sleepers: std.sync.Atomic.new(0),
+        wake_up: std.sync.Semaphore.new(0),
+        list_number: std.sync.Atomic.new(NEVER),
+        slow_sleepers: std.sync.Atomic.new(0),
+        slow_wake_up: std.sync.Semaphore.new(0),
+        file_spans: std.Vec.zeroed_atomic_u64(2 * MOST_FILES),
+        file_count: std.sync.Atomic.new(0),
+        touching: std.sync.Atomic.new(false),
+        workers_stopped: std.sync.Atomic.new(false),
+        beside_gpu: beside,
+        thread_lines: idle_thread_lines(threads + slow + 1),
+        first_lent_thread: std.sync.Atomic.new(NEVER),
+        next_side: std.sync.Atomic.new(0),
+        cancelled: std.sync.Atomic.new(false),
+        stopped: std.sync.Atomic.new(false),
+        looked_at: std.sync.Atomic.new(0),
+        silence: witness.device.guard.silence(),
+        joined: witness.cpu.launch_list.new(),
+        chains: witness.cpu.vocoder.conv_chains.new(),
+    }
+}
+
+priv fn idle_thread_lines(threads: u64) -> Vec<std.sync.Atomic<u64>> {
+    let v = std.Vec.zeroed_atomic_u64(threads * CACHE_LINE_WORDS)
+    for i in 0..threads { set_word(v[i * CACHE_LINE_WORDS], NEVER) }
+    v
+}
+
+pub fn open(held: witness.os.Held, arena_bytes: u64, asked_threads: u64) -> Cpu
+    needs { witness.device.Processor }
+    fails { witness.device.Error }
+{
+    let (threads, slow) = cores(asked_threads, 1)
+    give_way()
+    with(held, arena_bytes, threads, slow, false)?
+}
+
+pub fn open_beside(held: witness.os.Held, asked_threads: u64) -> Cpu
+    needs { witness.device.Processor }
+    fails { witness.device.Error }
+{
+    with(held, 16384, beside(asked_threads)?, 0, true)?
+}
+
+pub fn beside(asked_threads: u64) -> u64
+    needs { witness.os.Machine, Memory, witness.cpu.arm.mac.Chip }
+    fails { witness.device.Error }
+{
+    if !has_matrix_unit() {
+        fail witness.device.refused("The processor has no matrix unit", witness.os.BAD_SETTING)
+    }
+    let (threads, _) = cores(asked_threads, 2)
+    if threads < 4 {
+        fail witness.device.refused(
+            "${threads} threads are too few, it takes 4", witness.os.BAD_SETTING
+        )
+    }
+    threads
+}
+
+priv fn with(held: witness.os.Held, arena_bytes: u64, threads: u64, slow: u64, beside: bool) -> Cpu
+    needs { witness.device.Processor }
+    fails { witness.device.Error }
+{
+    if !witness.cpu.x86.ready() {
+        let refusal = "This system refused to make the processor's code executable (mprotect)"
+        let advice = "A service that starts the program needs MemoryDenyWriteExecute=no"
+        fail witness.device.refused("${refusal}. ${advice}", witness.os.BAD_SETTING)
+    }
+    let own = JOB_BYTES
+        + LIST_BYTES
+        + (threads + slow) * witness.cpu.kernels.ROOM_BYTES
+        + WAKE_WORD_BYTES
+    let total = arena_bytes + own
+    let at = witness.os.map(total)
+    if at == 0 {
+        fail witness.device.refused(
+            "No memory: ${(total + 1048575) / 1048576} MiB are needed", witness.os.NO_ROOM
+        )
+    }
+    made(held, at + own, arena_bytes, at, threads, slow, beside)
+}
+
+pub fn Cpu.end(move c: Cpu) -> witness.device.End needs { witness.device.Processor } {
+    for i in 0..c.file_count.load(IN_ORDER) {
+        unmap_file(word(c.file_spans[2 * i]), word(c.file_spans[2 * i + 1]))
+    }
+    if c.launch_at != 0 { witness.os.unmap(c.launch_at, c.arena.base - c.launch_at + c.arena.cap) }
+    .Clean
+}
+
+priv const IN_ORDER: std.sync.Ordering = std.sync.Ordering.SeqCst
+
+priv fn word(a: std.sync.Atomic<u64>) -> u64 { a.load(IN_ORDER) }
+
+priv fn set_word(a: std.sync.Atomic<u64>, v: u64) -> () { a.store(v, IN_ORDER) }
+
+pub fn Cpu.room(c: Cpu, thread: u64) -> u64 {
+    c.launch_at + JOB_BYTES + LIST_BYTES + thread * witness.cpu.kernels.ROOM_BYTES
+}
+
+pub fn job_at(at: u64) -> witness.cpu.kernels.Job needs { Memory } {
+    let head: [u64; 5] = [0; 5]
+    let _ = Memory.get_u64(mut head, at, size(HEAD_BYTES))
+    witness.cpu.kernels.Job {
+        kernel: head[0] % QUICK,
+        quick: head[0] >= QUICK,
+        x: head[1],
+        y: head[2],
+        z: head[3],
+        threads: head[4],
+        args: at + HEAD_BYTES,
+    }
+}
+
+priv fn size(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
+
+pub fn Cpu.move_bytes(c: Cpu, to: u64, from: u64, bytes: u64) -> ()
+    needs { witness.device.Processor }
+{
+    c.finish()
+    let _ = Memory.bytes(to, from, size(bytes))
+}
+
+pub fn Cpu.zero(c: Cpu, to: witness.device.DevPtr, bytes: u64) -> ()
+    needs { witness.device.Processor }
+{
+    c.finish()
+    let _ = Memory.set(to.raw, 0, size(bytes))
+}
+
+pub fn Cpu.upload(c: Cpu, to: witness.device.DevPtr, from: [u8]) -> ()
+    needs { witness.device.Processor }
+{
+    c.finish()
+    let _ = Memory.put(to.raw, from, size(from.len()))
+}
+
+pub fn Cpu.upload_f32(c: Cpu, to: witness.device.DevPtr, from: [f32]) -> ()
+    needs { witness.device.Processor }
+{
+    c.finish()
+    let _ = Memory.put_f32(to.raw, from, size(from.len() * 4))
+}
+
+pub fn Cpu.upload_i32(c: Cpu, to: witness.device.DevPtr, from: [i32]) -> ()
+    needs { witness.device.Processor }
+{
+    c.finish()
+    let _ = Memory.put_i32(to.raw, from, size(from.len() * 4))
+}
+
+pub fn Cpu.download(c: Cpu, mut to: [u8], from: witness.device.DevPtr) -> ()
+    needs { witness.device.Processor }
+{
+    c.finish()
+    let n = to.len()
+    let _ = Memory.get(mut to, from.raw, size(n))
+}
+
+pub fn Cpu.download_f32(c: Cpu, mut to: [f32], from: witness.device.DevPtr) -> ()
+    needs { witness.device.Processor }
+{
+    c.finish()
+    let n = to.len() * 4
+    let _ = Memory.get_f32(mut to, from.raw, size(n))
+}
+
+pub fn Cpu.download_i32(c: Cpu, mut to: [i32], from: witness.device.DevPtr) -> ()
+    needs { witness.device.Processor }
+{
+    c.finish()
+    let n = to.len() * 4
+    let _ = Memory.get_i32(mut to, from.raw, size(n))
+}
+
+pub fn load_kernels(name: str) -> witness.device.Module fails { witness.device.Error } {
+    let .Some(raw) = witness.cpu.kernels.module(name) else {
+        fail witness.device.refused("No processor kernels named ${name}", witness.os.WRONG_KERNELS)
+    }
+    witness.device.Module { raw: raw }
+}
+
+pub fn Cpu.function(c: Cpu, m: witness.device.Module, name: str) -> witness.device.Function
+    fails { witness.device.Error }
+{
+    let .Some(raw) = witness.cpu.kernels.find(m.raw % QUICK, name) else {
+        fail witness.device.refused("No processor kernel named ${name}", witness.os.WRONG_KERNELS)
+    }
+    witness.device.Function {
+        raw: if m.raw >= QUICK { QUICK + witness.cpu.vocoder.kernel_in_blocks(raw) } else { raw },
+    }
+}
+
+priv const QUICK: u64 = 4294967296
+
+pub fn quick(m: witness.device.Module) -> witness.device.Module {
+    witness.device.Module { raw: m.raw % QUICK + QUICK }
+}
+
+pub fn Cpu.cancel(c: Cpu) -> () { c.cancelled.store(true, IN_ORDER) }
+
+pub fn Cpu.launch(
+    c: Cpu,
+    f: witness.device.Function,
+    groups: witness.device.Dim3,
+    group_size: witness.device.Dim3,
+    args: [u8],
+) -> ()
+    needs { witness.device.Processor }
+    fails { witness.device.Error }
+{
+    witness.device.go_on(c.held)?
+    if c.cancelled.load(IN_ORDER) {
+        fail witness.device.refused("The processor was told to stop", CANCELLED)
+    }
+    assert args.len() + HEAD_BYTES <= JOB_BYTES
+    let head = [
+        f.raw,
+        groups.x.to_u64(),
+        groups.y.to_u64(),
+        groups.z.to_u64(),
+        group_size.x.to_u64(),
+    ]
+    let joins = witness.cpu.kernels.joins(f.raw % QUICK, c.beside_gpu)
+        && args.len() + HEAD_BYTES <= witness.cpu.launch_list.LAUNCH_BYTES
+    if c.beside_gpu {
+        if !joins || c.joined.count.load(IN_ORDER) == witness.cpu.launch_list.MOST_LAUNCHES {
+            fail witness.device.refused(
+                "Beside a GPU the processor does only launches that can run together",
+                witness.os.WRONG_KERNELS,
+            )
+        }
+        assert !c.busy()
+    } else if joins
+        && (
+            c.joined.count.load(IN_ORDER) == witness.cpu.launch_list.MOST_LAUNCHES
+                || c.chains.count.load(IN_ORDER) > 0
+        )
+    {
+        c.finish()
+    }
+    if joins {
+        let i = c.joined.count.fetch_add(1, IN_ORDER)
+        c.joined.set_side(i, c.next_side.load(IN_ORDER))
+        c.write_down(i, head, args)
+        return
+    }
+    if c.joins_a_chain(f.raw % QUICK, head, args) { return }
+    c.finish()
+    let _ = Memory.put_u64(c.launch_at, head, size(HEAD_BYTES))
+    let _ = Memory.put(c.launch_at + HEAD_BYTES, args, size(args.len()))
+    c.run_units(witness.cpu.kernels.units(job_at(c.launch_at)))
+}
+
+priv fn Cpu.joins_a_chain(c: Cpu, kernel: u64, head: [u64], args: [u8]) -> bool
+    needs { witness.device.Processor }
+{
+    if !witness.cpu.kernels.convolves(kernel)
+        || args.len() + HEAD_BYTES > witness.cpu.launch_list.LAUNCH_BYTES
+    {
+        return false
+    }
+    let _ = Memory.put(c.launch_at + HEAD_BYTES, args, size(args.len()))
+    let a = witness.cpu.raw.words(c.launch_at + HEAD_BYTES)
+    if witness.cpu.vocoder.is_in_a_residual_block(a)
+        && witness.cpu.vocoder.conv_chains.fits(kernel, a)
+    {
+        let n = c.chains.count.load(IN_ORDER)
+        if c.joined.count.load(IN_ORDER) > 0 || n == witness.cpu.vocoder.conv_chains.MOST_LAUNCHES {
+            c.finish()
+        }
+        c.write_down(c.chains.count.fetch_add(1, IN_ORDER), head, args)
+        return true
+    }
+    false
+}
+
+pub fn Cpu.on_side(c: Cpu, side: u64) -> () { c.next_side.store(side, IN_ORDER) }
+
+priv fn Cpu.write_down(c: Cpu, i: u64, head: [u64], args: [u8]) -> () needs { Memory } {
+    let at = c.launch_at + JOB_BYTES + i * witness.cpu.launch_list.LAUNCH_BYTES
+    let _ = Memory.put_u64(at, head, size(HEAD_BYTES))
+    let _ = Memory.put(at + HEAD_BYTES, args, size(args.len()))
+}
+
+pub fn Cpu.finish_whole(c: Cpu) -> ()
+    needs { witness.device.Processor }
+    fails { witness.device.Error }
+{
+    c.finish()
+    if c.stopped.load(IN_ORDER) {
+        witness.device.go_on(c.held)?
+        fail witness.device.refused("The processor was told to stop", CANCELLED)
+    }
+}
+
+pub fn Cpu.finish(c: Cpu) -> () needs { witness.device.Processor } {
+    if c.beside_gpu {
+        assert !c.busy() && c.joined.count.load(IN_ORDER) == 0
+        return
+    }
+    if c.chains.count.load(IN_ORDER) > 0 {
+        c.chains.arrange(c.launch_at + JOB_BYTES)
+        let _ = Memory.put_u64(
+            c.launch_at, [WHOLE_LIST_OF_CONVOLUTIONS, 0, 0, 0, 0], size(HEAD_BYTES)
+        )
+        c.run_units(c.threads)
+        c.chains.count.store(0, IN_ORDER)
+    }
+    if c.joined.count.load(IN_ORDER) == 0 { return }
+    c.put_list()
+    c.list_number.store(c.next_launch_number(), IN_ORDER)
+    c.run_units(c.threads + c.slow_threads)
+    c.list_number.store(NEVER, IN_ORDER)
+    c.joined.count.store(0, IN_ORDER)
+}
+
+priv fn Cpu.put_list(c: Cpu) -> () needs { witness.cpu.kernels.Kernels, Memory } {
+    c.joined.arrange(c.launch_at + JOB_BYTES)
+    let _ = Memory.put_u64(c.launch_at, [WHOLE_LIST, 0, 0, 0, 0], size(HEAD_BYTES))
+}
+
+pub fn Cpu.start_pending(c: Cpu) -> () needs { witness.cpu.kernels.Kernels, Memory } {
+    assert c.beside_gpu && !c.busy()
+    if c.joined.count.load(IN_ORDER) == 0 { return }
+    c.put_list()
+    c.joined.count.store(0, IN_ORDER)
+    c.publish_units(c.threads)
+    c.wake_sleepers()
+}
+
+pub fn Cpu.drop_pending(c: Cpu) -> () { c.joined.count.store(0, IN_ORDER) }

@@ -1,0 +1,44 @@
+namespace witness.speech.text.sentences
+
+pub fn split(words: str, english: bool = false, pauses: bool = false) -> Vec<str> {
+    let out: Vec<str> = []
+    let characters = witness.speech.lang.unicode.points(words)
+    let t = characters.view_of()
+    let at = 0u64
+    while at < t.len() {
+        let end = at
+        while end < t.len() && !ends_line(t[end]) { end = end + 1 }
+        let line = witness.speech.lang.unicode.stripped(t[at..end])
+        split_line(line, english, pauses, mut out)
+        at = end + 1
+    }
+    out
+}
+
+fn split_line(t: [u32], english: bool, pauses: bool, mut out: Vec<str>) -> () {
+    let from = 0u64
+    let at = 0u64
+    while at < t.len() {
+        if !witness.speech.lang.unicode.is_space(t[at]) {
+            at = at + 1
+            continue
+        }
+        let next = at + 1
+        while next < t.len() && witness.speech.lang.unicode.is_space(t[next]) { next = next + 1 }
+        if at > from && ends_sentence(t[at - 1]) {
+            let is_abbreviation = english
+                && t[at - 1] == FULL_STOP
+                && continues_after_stop(t[from..at - 1], t[next..])
+            if !is_abbreviation {
+                split_sentence(t[from..at], pauses, mut out)
+                from = next
+            }
+        }
+        at = next
+    }
+    split_sentence(t[from..], pauses, mut out)
+}
+
+fn split_sentence(sentence: [u32], pauses: bool, mut out: Vec<str>) -> () {
+    if pauses { cut_at_pauses(sentence, mut out) } else { wrap(sentence, mut out) }
+}

@@ -1,0 +1,35 @@
+namespace witness.kernels
+
+pub fn voice_kernel(name: str, can: Can, threads: u32) -> Option<Program> {
+    match name {
+        "frames" => .Some(voice_frames(can, name)),
+        "kaldi_frames" => .Some(voice_kaldi(can, name)),
+        "fft1920" => .Some(voice_fft(can, name, 96, 960, [16, 10, 6, 1])),
+        "fft512" => .Some(voice_fft(can, name, 64, 256, [4, 4, 4, 4])),
+        "fft400" => .Some(voice_fft(can, name, 32, 200, [10, 10, 2, 1])),
+        "fft_tables" => .Some(voice_tables(can, name)),
+        "spectrum" => .Some(voice_spectrum(can, name)),
+        "product" => .Some(voice_product(can, name)),
+        "conv" => .Some(voice_conv(can, name)),
+        "fsmn" => .Some(voice_fsmn(can, name)),
+        "mean_rows" => .Some(voice_rows(can, name, threads, .Mean)),
+        "norm_rows" => .Some(voice_rows(can, name, threads, .Norm)),
+        "std_rows" => .Some(voice_rows(can, name, threads, .Std)),
+        "center_columns" => .Some(voice_center(can, name)),
+        "maximum" => .Some(voice_maximum(can, name)),
+        "map" => .Some(voice_map(can, name)),
+        "add" => .Some(voice_add(can, name)),
+        "batch_norm" => .Some(voice_batch_norm(can, name)),
+        "context" => .Some(voice_context(can, name)),
+        "gate" => .Some(voice_gate(can, name)),
+        "divide_rows" => .Some(voice_divide(can, name)),
+        "layer_norm" => .Some(voice_layer_norm(can, name)),
+        "rotary" => .Some(voice_rotary(can, name)),
+        "scale" => .Some(voice_scale(can, name)),
+        "softmax" => .Some(voice_softmax(can, name)),
+        "quantize" => .Some(voice_quantize(can, name)),
+        "lstm" => .Some(voice_lstm(can, name)),
+        "transpose" => .Some(voice_transpose(can, name)),
+        _ => .None,
+    }
+}

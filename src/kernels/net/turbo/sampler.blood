@@ -1,0 +1,385 @@
+namespace witness.kernels
+
+priv const TURBO_VALUES_WITH_PADDING: i32 = 6568
+
+const TURBO_MOST_TOKENS: i32 = 1001
+const TURBO_STOP: i32 = 6562
+const TURBO_VALUES_OF_THREAD: i32 = 13
+
+@derive(Copy)
+struct TurboDraw {
+    m: Ptr,
+    s: Ptr,
+    sums: Ptr,
+}
+
+fn Kernel.turbo_all_if(mut k: Kernel, q: V, body: (mut Kernel) -> ()) -> () {
+    k.loop_to(k.i(0), k.pick(q, k.i(1), k.i(0)), 1) { k, _ => body(mut k) }
+}
+
+fn Kernel.turbo_group_max(mut k: Kernel, d: TurboDraw, v: V) -> V {
+    let w = k.max32(v)
+    k.wait()
+    k.when(k.eq(k.lane(), k.i(0))) { k => k.put(d.s, k.team(), w) }
+    k.wait()
+    let top = k.at(d.s, k.i(0))
+    for i in 1i32..16 { top = k.max(top, k.at(d.s, k.i(i))) }
+    top
+}
+
+fn Kernel.turbo_group_sum(mut k: Kernel, d: TurboDraw, v: V) -> V {
+    let w = k.sum32(v)
+    k.wait()
+    k.when(k.eq(k.lane(), k.i(0))) { k => k.put(d.s, k.team(), w) }
+    k.wait()
+    let me = k.me()
+    let first = k.pick(k.lt(me, k.i(16)), k.at(d.s, k.and(me, k.i(15))), k.f(0.0))
+    let all = k.sum32(first)
+    k.wait()
+    k.when(k.eq(me, k.i(0))) { k => k.put(d.s, k.i(0), all) }
+    k.wait()
+    k.at(d.s, k.i(0))
+}
+
+priv fn Kernel.turbo_group_count(mut k: Kernel, to: Ptr, n: V) -> V {
+    let w = k.sum32(k.to(F32, n))
+    k.wait()
+    k.when(k.eq(k.lane(), k.i(0))) { k => k.put(to, k.team(), w) }
+    k.wait()
+    let all = k.at(to, k.i(0))
+    for i in 1i32..16 { all = k.add(all, k.at(to, k.i(i))) }
+    k.to(I32, all)
+}
+
+fn Kernel.turbo_ordered(mut k: Kernel, x: V) -> V {
+    let i = k.same_bits(I32, x)
+    let turned = k.xor(i, k.and(k.shr(i, k.i(31)), k.i(2147483647)))
+    k.xor(k.same_bits(U32, turned), k.u(0x80000000))
+}
+
+fn Kernel.turbo_place(mut k: Kernel, l: V, i: i32) -> V {
+    if i < 12 { k.plus(k.times(l, 4), i / 4 * 2048 + i % 4) } else { k.plus(l, 6144) }
+}
+
+fn Kernel.turbo_known(mut k: Kernel, id: V) -> V { k.lt(id, k.i(TURBO_VOCAB)) }
+
+priv fn Kernel.turbo_mark(mut k: Kernel, marks: Ptr, tokens: Ptr, count: V) -> () {
+    k.loop_to(k.i(0), count, 4) { k, i =>
+        let four = k.at_many(tokens, i, 4)
+        let first = k.part(four, 0)
+        for j in 0u32..4 {
+            let id = k.pick(k.lt(k.plus(i, j.to_i32()), count), k.part(four, j), first)
+            k.put(marks, k.max(k.min(id, k.i(TURBO_VOCAB - 1)), k.i(0)), k.f(1.0))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TurboSampling { Exact, LookAhead, Draft }
+
+fn turbo_sample(can: Can, name: str, size: TurboSize, kind: TurboSampling) -> Program {
+    let look = kind == .LookAhead
+    let rough = kind == .Draft
+    let k = Kernel.new(can, name, 512)
+    let z = k.table(F32)
+    let (tables, own): (Vec<Ptr>, Vec<Ptr>) = ([], [])
+    if look {
+        for _ in 0i32..4 { tables.push(k.table(I32)) }
+        own.push(k.arg(I32))
+    } else {
+        for _ in 0i32..2 { tables.push(k.table(F32)) }
+        own.push(k.arg(F32))
+        for _ in 0i32..3 { own.push(k.seen_by_all(k.arg(I32))) }
+        for _ in 0i32..2 { own.push(k.arg(I32)) }
+    }
+    let mask = k.arg_u32()
+    let by_temperature = k.arg_f32()
+    let top_k = k.arg_i32()
+    let cut = k.arg_f32()
+    let use_cut = k.arg_i32()
+    let penalty = k.arg_f32()
+    let by_penalty = k.arg_f32()
+    let probs: Vec<Ptr> = []
+    if !look { probs.push(k.arg(F32)) }
+    let d = TurboDraw {
+        m: k.shared(F32, TURBO_VALUES_WITH_PADDING.to_u32()),
+        s: k.shared(F32, 512),
+        sums: k.shared(F32, 512),
+    }
+
+    let (l, t) = (k.me(), k.group_x())
+    let (place, state) = if look { (tables[0], tables[3]) } else { (own[1], own[2]) }
+    let who = k.at(place, k.times(t, 2))
+    let sits = if look { k.max(who, k.i(0)) } else { t }
+    let mine = k.times(sits, 4)
+    let count = if look { k.at(tables[1], t) } else { k.at(state, mine) }
+    let stopped = if look { k.i(0) } else { k.at(state, k.plus(mine, 1)) }
+    let seed = k.at(k.seen_as(state, U64), k.plus(k.times(sits, 2), 1))
+    let offset = k.to(U64, k.times(count, 4))
+    let pos = k.at(place, k.plus(k.times(t, 2), 1))
+    let idle = if look {
+        k.no()
+    } else {
+        k.eq(k.and(k.shr(mask, k.same_bits(U32, t)), k.u(1)), k.u(0))
+    }
+    k.leave_if(k.either(idle, k.either(k.eq(who, k.i(TURBO_NONE)), k.ne(stopped, k.i(0)))))
+    let line = k.times(t, 32 * TURBO_STRIPS)
+    let logits = k.skip(z, line)
+    let none = k.turbo_none()
+
+    let ids = [k.plus(k.times(l, TURBO_VALUES_OF_THREAD), i) for i in 0..TURBO_VALUES_OF_THREAD]
+    let known = [k.turbo_known(id) for id in ids]
+    let v: Vec<Var> = []
+    for i in 0..TURBO_VALUES_OF_THREAD.to_u64() {
+        let from = k.at(logits, k.pick(known[i], ids[i], k.i(0)))
+        v.push(k.var(k.pick(known[i], k.mul(from, by_temperature), none)))
+    }
+    let level = [k.turbo_ordered(k.get(x)) for x in v]
+    let least = k.var(k.u(0))
+    let some = k.both(k.gt(top_k, k.i(0)), k.lt(top_k, k.i(TURBO_VOCAB)))
+    if rough { k.turbo_far_top(d, level, known, top_k, some, least) }
+    k.turbo_top_k(d, level, known, top_k, if rough { k.no() } else { some }, least)
+    let bound = k.get(least)
+    let stays = [
+        k.both(known[i], k.ge(level[i], bound))
+        for i in 0..TURBO_VALUES_OF_THREAD.to_u64()
+    ]
+    if rough { k.turbo_far_nucleus(d, level, stays, v, cut, use_cut) }
+    k.turbo_top_p(d, stays, v, cut, if rough { k.no() } else { k.ne(use_cut, k.i(0)) })
+    let said = if look {
+        k.turbo_marked(d, ids, known, k.skip(tables[2], k.times(sits, 1024)), count)
+    } else {
+        k.turbo_seen(k.skip(own[3], line), ids, known)
+    }
+    turbo_put_penalized(mut k, d, v, ids, stays, known, said, penalty, by_penalty)
+    let chances = turbo_softmax(mut k, d)
+    if !look {
+        let to = k.skip(probs[0], line)
+        let wanted = k.is_there(probs[0])
+        for i in 0..TURBO_VALUES_OF_THREAD.to_u64() {
+            let place = k.turbo_place(l, i.to_i32())
+            k.when(k.both(wanted, k.turbo_known(place))) { k => k.put(to, place, chances[i]) }
+        }
+    }
+    let (lost, token) = turbo_draw(mut k, d, chances, seed, offset)
+    if look {
+        k.when(k.eq(l, k.i(0))) { k => k.put(own[0], t, k.pick(lost, k.i(-1), token)) }
+        return k.done()
+    }
+    let ends = k.either(
+        lost,
+        k.either(
+            k.both(k.gt(count, k.i(0)), k.eq(token, k.i(TURBO_STOP))),
+            k.eq(k.plus(count, 1), k.i(TURBO_MOST_TOKENS)),
+        ),
+    )
+    k.when(k.both(k.lt(l, k.i(size.units())), k.isnt(ends))) { k =>
+        let l4 = k.times(l, 4)
+        let next = k.times(k.plus(pos, 1), size.dim)
+        let a = k.at_many(k.skip(tables[0], k.times(token, size.dim)), l4, 4)
+        let b = k.at_many(k.skip(tables[1], next), l4, 4)
+        k.put(k.skip(own[0], k.times(t, size.dim)), l4, k.add(a, b))
+    }
+    k.wait_all()
+    let to = TurboLine {
+        place: place,
+        state: state,
+        seen: k.skip(own[3], line),
+        tokens: own[4],
+        live: own[5],
+    }
+    k.when(k.eq(l, k.i(0))) { k => k.turbo_write_token(to, t, count, pos, token, lost, ends) }
+    k.done()
+}
+
+@derive(Copy)
+priv struct TurboLine { place: Ptr, state: Ptr, seen: Ptr, tokens: Ptr, live: Ptr }
+
+priv const TURBO_GOES_ON: i32 = 0
+priv const TURBO_HAS_ENDED: i32 = 1
+priv const TURBO_HAS_FAILED: i32 = 2
+
+priv fn Kernel.turbo_write_token(
+    mut k: Kernel,
+    to: TurboLine,
+    t: V,
+    count: V,
+    pos: V,
+    token: V,
+    lost: V,
+    ends: V,
+) -> () {
+    let mine = k.times(t, 4)
+    k.put(to.tokens, k.add(k.times(t, 1024), count), token)
+    k.when(k.eq(count, k.i(0))) { k => k.put(to.seen, k.i(TURBO_START), k.i(0)) }
+    k.put(to.seen, token, k.i(1))
+    k.put(to.state, mine, k.plus(count, 1))
+    let ended = k.pick(ends, k.i(TURBO_HAS_ENDED), k.i(TURBO_GOES_ON))
+    k.put(to.state, k.plus(mine, 1), k.pick(lost, k.i(TURBO_HAS_FAILED), ended))
+    k.when_else(ends, { k =>
+        k.put(to.place, k.times(t, 2), k.i(TURBO_NONE))
+        k.add_to(to.live, k.i(0), k.i(-1))
+        if k.can.is_metal {
+            let bit = k.shl(k.i(1), t)
+            k.add_to(to.live, k.i(1), k.neg(bit))
+        }
+    }) { k => k.put(to.place, k.plus(k.times(t, 2), 1), k.plus(pos, 1)) }
+}
+
+priv fn Kernel.turbo_top_k(
+    mut k: Kernel,
+    d: TurboDraw,
+    level: Vec<V>,
+    known: Vec<V>,
+    top_k: V,
+    asked: V,
+    least: Var,
+) -> () {
+    k.loop_to(k.pick(asked, k.i(31), k.i(-1)), k.i(-1), -1) { k, bit =>
+        let next = k.or(k.get(least), k.shl(k.u(1), k.same_bits(U32, bit)))
+        let n = k.i(0)
+        for i in 0..TURBO_VALUES_OF_THREAD.to_u64() {
+            n = k.add(n, k.pick(k.both(known[i], k.ge(level[i], next)), k.i(1), k.i(0)))
+        }
+        let all = k.turbo_group_count(d.s, n)
+        k.set(least, k.pick(k.ge(all, top_k), next, k.get(least)))
+    }
+}
+
+priv fn Kernel.turbo_top_p(
+    mut k: Kernel,
+    d: TurboDraw,
+    stays: Vec<V>,
+    v: Vec<Var>,
+    cut: V,
+    asked: V,
+) -> () {
+    let zero = k.f(0.0)
+    k.turbo_all_if(asked) { k =>
+        let n = k.i(0)
+        for q in stays { n = k.add(n, k.pick(q, k.i(1), k.i(0))) }
+        let all = k.turbo_group_count(d.sums, n)
+        let l = k.me()
+        k.put(d.s, l, k.to(F32, n))
+        k.wait()
+        let before = zero
+        let near = k.sub(l, k.lane())
+        for j in 0i32..32 {
+            before = k.add(before, k.pick(k.lt(k.i(j), k.lane()), k.at(d.s, k.plus(near, j)), zero))
+        }
+        for w in 0i32..16 {
+            before = k.add(before, k.pick(k.lt(k.i(w), k.team()), k.at(d.sums, k.i(w)), zero))
+        }
+        let next = k.to(I32, before)
+        let at: Vec<V> = []
+        for i in 0..TURBO_VALUES_OF_THREAD.to_u64() {
+            let to = next
+            at.push(to)
+            next = k.add(next, k.pick(stays[i], k.i(1), k.i(0)))
+            let x = k.get(v[i])
+            let ranked = k.pick(t3_is_number(mut k, x), x, k.turbo_infinity())
+            k.when(stays[i]) { k => k.put(d.m, to, ranked) }
+        }
+        k.when(k.lt(l, k.i(4))) { k => k.put(d.m, k.add(all, l), k.turbo_infinity()) }
+        k.wait()
+        k.turbo_nucleus(d, all, cut)
+        for i in 0..TURBO_VALUES_OF_THREAD.to_u64() {
+            k.set(v[i], k.turbo_from(d.m, at[i], stays[i], k.get(v[i])))
+        }
+    }
+}
+
+priv fn Kernel.turbo_marked(
+    mut k: Kernel,
+    d: TurboDraw,
+    ids: Vec<V>,
+    known: Vec<V>,
+    tokens: Ptr,
+    count: V,
+) -> Vec<V> {
+    let zero = k.f(0.0)
+    k.wait()
+    for i in 0..ids.len() { k.when(known[i]) { k => k.put(d.m, ids[i], zero) } }
+    k.wait()
+    k.when(k.eq(k.me(), k.i(0))) { k => k.turbo_mark(d.m, tokens, count) }
+    k.wait()
+    let out: Vec<V> = []
+    for i in 0..ids.len() {
+        let mark = k.at(d.m, k.pick(known[i], ids[i], k.i(0)))
+        out.push(k.both(known[i], k.ne(mark, zero)))
+    }
+    out
+}
+
+priv fn Kernel.turbo_seen(mut k: Kernel, seen: Ptr, ids: Vec<V>, known: Vec<V>) -> Vec<V> {
+    let out: Vec<V> = []
+    for i in 0..ids.len() {
+        let times = k.at(seen, k.pick(known[i], ids[i], k.i(0)))
+        out.push(k.both(known[i], k.ne(times, k.i(0))))
+    }
+    out
+}
+
+priv fn turbo_put_penalized(
+    mut k: Kernel,
+    d: TurboDraw,
+    v: Vec<Var>,
+    ids: Vec<V>,
+    stays: Vec<V>,
+    known: Vec<V>,
+    said: Vec<V>,
+    penalty: V,
+    by_penalty: V,
+) -> () {
+    let ready: Vec<V> = []
+    for i in 0..v.len() {
+        let y = k.pick(stays[i], k.get(v[i]), k.turbo_none())
+        let is_negative = k.lt(y, k.f(0.0))
+        let less = k.pick(is_negative, k.mul(y, penalty), k.mul(y, by_penalty))
+        ready.push(k.pick(said[i], less, y))
+    }
+    k.wait()
+    for i in 0..v.len() { k.when(known[i]) { k => k.put(d.m, ids[i], ready[i]) } }
+    k.wait()
+}
+
+priv fn turbo_softmax(mut k: Kernel, d: TurboDraw) -> Vec<V> {
+    let (l, zero, none) = (k.me(), k.f(0.0), k.turbo_none())
+    let places = [k.turbo_place(l, i) for i in 0..TURBO_VALUES_OF_THREAD]
+    let there = [k.turbo_known(p) for p in places]
+    let y = [k.turbo_from(d.m, places[i], there[i], none) for i in 0..places.len()]
+    let high = none
+    for a in y { high = k.max(high, a) }
+    let top = k.turbo_group_max(d, high)
+    let sum = zero
+    let e: Vec<V> = []
+    for i in 0..places.len() {
+        let a = k.pick(there[i], k.exp_native(k.sub(y[i], top)), zero)
+        e.push(a)
+        sum = k.add(sum, a)
+    }
+    let inverse = k.div(k.f(1.0), k.turbo_group_sum(d, sum))
+    [k.mul(a, inverse) for a in e]
+}
+
+priv fn turbo_draw(mut k: Kernel, d: TurboDraw, chances: Vec<V>, seed: V, offset: V) -> (V, V) {
+    let zero = k.f(0.0)
+    let best = k.var(k.f(-1.0))
+    let best_token = k.var(k.i(0))
+    for i in 0..chances.len() {
+        k.when(k.gt(chances[i], zero)) { k =>
+            let id = k.turbo_place(k.me(), i.to_i32())
+            let score = k.div(chances[i], k.exponential(seed, offset, k.same_bits(U32, id)))
+            let better = k.gt(score, k.get(best))
+            k.set(best_token, k.pick(better, id, k.get(best_token)))
+            k.set(best, k.pick(better, score, k.get(best)))
+        }
+    }
+    let win = k.turbo_group_max(d, k.get(best))
+    let wins = k.eq(k.get(best), win)
+    let negated = k.pick(wins, k.neg(k.to(F32, k.get(best_token))), k.f(-1.0e9))
+    let first = k.turbo_group_max(d, negated)
+    let lost = k.isnt(k.gt(win, zero))
+    let drawn = k.min(k.max(k.neg(k.to(I32, first)), k.i(0)), k.i(TURBO_VOCAB - 1))
+    (lost, k.pick(lost, k.i(0), drawn))
+}

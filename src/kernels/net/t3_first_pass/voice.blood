@@ -1,0 +1,182 @@
+namespace witness.kernels
+
+priv fn t3b_nth(mut k: Kernel, o: ProductOrder, i: V) -> V {
+    let n = k.add(o.start, i)
+    k.pick(k.ge(i, o.main), i, k.pick(k.lt(n, o.main), n, k.sub(n, o.main)))
+}
+
+fn t3b_cond_small(can: Can, name: str, weight: Type) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (cond, speaker, emotion, w, bias, emotion_w, unroll) = (
+        k.arg(F32),
+        k.table(F32),
+        k.arg_f32(),
+        k.table(weight),
+        k.table(weight),
+        k.table(weight),
+        k.arg_i32(),
+    )
+    let o = k.add(k.times(k.group_x(), 256), k.me())
+    let order = product_order(mut k, k.i(256), o, unroll)
+    let s = k.var(k.f(0.0))
+    let row = t3m_line(mut k, w, o, 256)
+    k.loop_to(k.i(0), k.i(256), 4) { k, i =>
+        let n = t3b_nth(mut k, order, i)
+        let (v, x) = (k.to(F32.by(4), k.at_many(row, n, 4)), k.at_many(speaker, n, 4))
+        for j in 0i32..4 { k.set(s, k.fma(k.part(v, j.to_u32()), k.part(x, j.to_u32()), k.get(s))) }
+    }
+    k.put(cond, o, k.add(k.get(s), k.to(F32, k.at(bias, o))))
+    k.put(cond, k.plus(o, 33 * 1024), k.mul(k.to(F32, k.at(emotion_w, o)), emotion))
+    k.done()
+}
+
+fn t3b_cond_embed(can: Can, name: str, weight: Type) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (x, ids, emb, pos, n) =
+        (k.arg(F32), k.table(I32), k.table(weight), k.table(weight), k.arg_i32())
+    let token = k.group_x()
+    let v = k.var(k.constant(F32.by(4), 0.0))
+    k.when(k.lt(token, n)) { k =>
+        let id = k.at_or(ids, token, k.seen_as(emb, I32), token)
+        let e = t3b_four(mut k, emb, id)
+        k.when_else(k.is_there(ids), { k =>
+            k.set(v, k.add(e, t3b_four(mut k, pos, token)))
+        }) { k => k.set(v, e) }
+    }
+    k.put(x, k.times(k.add(k.times(token, 256), k.me()), 4), k.get(v))
+    k.done()
+}
+
+priv fn t3b_paired(mut k: Kernel, a: Moments, b: Moments, count: f32) -> Moments {
+    let half = k.f(0.5)
+    let d = k.sub(b.mean, a.mean)
+    Moments {
+        mean: k.add(k.mul(half, a.mean), k.mul(half, b.mean)),
+        squares: k.fma(k.mul(d, d), k.f(count * 0.5), k.add(a.squares, b.squares)),
+    }
+}
+
+fn t3b_cond_norm(can: Can, name: str, weight: Type) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (out, x, w, bias) = (k.arg(F32), k.table(F32), k.table(weight), k.table(weight))
+    let (token, me) = (k.group_x(), k.me())
+    let zero = k.i(0)
+    let (v, scale, more) =
+        (t3b_four(mut k, x, token), t3b_four(mut k, w, zero), t3b_four(mut k, bias, zero))
+    let all = [k.part(v, i) for i in 0u32..4]
+    let m = moments_of_four(mut k, all.view_of())
+    let count = 4.0f32
+    for bit in [16i32, 8, 4, 2, 1] {
+        let other = Moments {
+            mean: k.other32(m.mean, bit.to_u32()),
+            squares: k.other32(m.squares, bit.to_u32()),
+        }
+        m = t3b_paired(mut k, m, other, count)
+        count = count * 2.0
+    }
+    let box = k.shared(F32, 16)
+    let team = k.team()
+    k.when(k.eq(k.lane(), k.i(0))) { k => k.put(box, k.times(team, 2), k.vec([m.mean, m.squares])) }
+    k.wait()
+    let all = [
+        Moments { mean: k.at(box, k.i(2 * i)), squares: k.at(box, k.i(2 * i + 1)) }
+        for i in 0i32..8
+    ]
+    for half in [4u64, 2, 1] {
+        all = [t3b_paired(mut k, all[i], all[i + half], count) for i in 0..half]
+        count = count * 2.0
+    }
+    let r = k.rsqrt(k.add(k.mul(all[0].squares, k.f(0.0009765625)), k.f(0.00001)))
+    let to = k.add(
+        k.add(k.times(k.shr(token, k.i(4)), 16384), k.times(me, 64)), k.and(token, k.i(15))
+    )
+    for j in 0i32..4 {
+        let y = k.mul(r, k.sub(k.part(v, j.to_u32()), all[0].mean))
+        k.put(
+            out, k.plus(to, 16 * j), k.fma(k.part(scale, j.to_u32()), y, k.part(more, j.to_u32()))
+        )
+    }
+    k.done()
+}
+
+fn t3b_cond_linear(can: Can, name: str, weight: Type) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let (w, bias, x, out) = (k.table(weight), k.table(weight), k.table(F32), k.arg(F32))
+    let (add, unroll) = (k.arg(F32), k.arg_i32())
+    let b = k.group_x()
+    let strip = k.add(k.times(k.group_y(), 4), k.team())
+    let order = product_order(mut k, k.i(1024), k.times(strip, 128), unroll)
+    let mine = k.skip(
+        w, k.add(k.times(k.shr(strip, k.i(1)), 262144), k.times(k.and(strip, k.i(1)), 128))
+    )
+    let a = t3b_chain(mut k, weight, 1024, 4, 256, t3m_line(mut k, x, b, 16384), { k, i =>
+        t3b_nth(mut k, order, i)
+    }) { k, n => t3m_line(mut k, mine, n, 256) }
+    let o = k.add(k.times(strip, 128), k.times(k.lane(), 4))
+    let c = k.to(F32.by(4), k.at_many(bias, o, 4))
+    let there = k.is_there(add)
+    for t in 0i32..16 {
+        let i = k.add(k.times(k.plus(k.times(b, 16), t), 1024), o)
+        let four = [k.get(a[(4 * t + j).to_u64()]) for j in 0i32..4]
+        let s = k.add(k.vec(four), c)
+        let more = k.at_or(add, i, x, k.constant(F32.by(4), 0.0))
+        k.put(out, i, k.pick(there, k.add(more, s), s))
+    }
+    k.done()
+}
+
+fn t3b_cond_attention(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (out, q, keys, values, n) =
+        (k.arg(F32), k.table(F32), k.table(F32), k.table(F32), k.arg_i32())
+    let box = k.shared(F32, 256)
+    let small = k.shared(F32, 8)
+    let (token, head, me, lane) = (k.group_x(), k.group_y(), k.me(), k.lane())
+    let across = k.times(head, 256)
+    let (query, key) = (
+        k.skip(q, k.add(k.times(token, 1024), across)),
+        k.skip(keys, k.add(k.times(me, 1024), across)),
+    )
+    let order = product_order(mut k, k.i(256), me, k.i(12))
+    let here = k.lt(me, n)
+    let s = k.var(k.f(0.0))
+    let quarter = k.constant(F32.by(4), 0.25)
+    k.loop_to(k.i(0), k.pick(here, k.i(256), k.i(0)), 4) { k, i =>
+        let d = t3b_nth(mut k, order, i)
+        let (a, b) = (k.mul(k.at_many(query, d, 4), quarter), k.mul(k.at_many(key, d, 4), quarter))
+        for j in 0i32..4 { k.set(s, k.fma(k.part(a, j.to_u32()), k.part(b, j.to_u32()), k.get(s))) }
+    }
+    let score = k.pick(here, k.get(s), t3_least(mut k))
+    let m = k.max32(score)
+    k.when(k.eq(lane, k.i(0))) { k => k.put(small, k.team(), m) }
+    k.wait()
+    let top = k.at(small, k.i(0))
+    for i in 1i32..8 { top = k.max(top, k.at(small, k.i(i))) }
+    let e = k.exp(k.sub(score, top))
+    k.put(box, me, e)
+    k.wait()
+    let part = k.f(0.0)
+    for i in 0i32..8 { part = k.add(part, k.at(box, k.plus(lane, 32 * i))) }
+    let sum = k.sum32(part)
+    k.wait()
+    k.put(box, me, k.div(e, sum))
+    k.wait()
+    let along = product_order(mut k, n, me, k.i(8))
+    let a = k.var(k.f(0.0))
+    k.loop_to(k.i(0), n, 1) { k, i =>
+        let p = t3b_nth(mut k, along, i)
+        k.set(
+            a,
+            k.fma(k.at(box, p), k.at(values, k.add(k.times(p, 1024), k.add(across, me))), k.get(a)),
+        )
+    }
+    k.put(
+        out,
+        k.add(
+            k.times(k.add(k.times(k.shr(token, k.i(4)), 1024), k.add(across, me)), 16),
+            k.and(token, k.i(15)),
+        ),
+        k.get(a),
+    )
+    k.done()
+}

@@ -1,0 +1,87 @@
+namespace metal_standin
+
+const HEX: [u8; 16] = b"0123456789abcdef"
+
+fn digits(mut to: std.bytes.Bytes, from: u64, n: u64) -> () needs { Host } {
+    for b in bytes_at(from, n) {
+        to.push_byte(HEX[(b >> 4).to_u64()])
+        to.push_byte(HEX[(b & 15).to_u64()])
+    }
+    to.push_byte(10)
+}
+
+const MOST_TABLES: u64 = 16
+
+fn table(at: u64, n: u64) -> () needs { Host } {
+    let k = 0u64
+    while k < MOST_TABLES && get(TABLES + 3 * k) != 0 && get(TABLES + 3 * k) != at { k = k + 1 }
+    if k == MOST_TABLES {
+        unknown("more than ${MOST_TABLES} tables of a launch")
+        return ()
+    }
+    let t = TABLES + 3 * k
+    if get(t) == at && n <= get(t + 1) && Sys.same(get(t + 2), at, size(n)) == 0 { return () }
+    set(t, at)
+    set(t + 1, n)
+    set(t + 2, Sys.realloc(get(t + 2), size(n)))
+    let _ = Sys.copy(get(t + 2), at, size(n))
+    let out = std.bytes.Bytes.new()
+    out.push_str("data ${at} ")
+    digits(mut out, at, n)
+    tape(out.view_of())
+}
+
+fn triple(at: u64) -> str needs { Host } { "${r64(at)} ${r64(at + 8)} ${r64(at + 16)}" }
+
+fn launch(e: u64, groups: u64, each: u64) -> () needs { Host } {
+    let (kernel, a) = (r64(e + AT), r64(e + BYTES))
+    let name = text_at(kernel + NAME)
+    let n = r64(groups)
+    if taped() {
+        match name {
+            "batch_norm" | "batch_attention" => table(r64(a + 40), 8 * n),
+            "batch_pre_embed" => table(r64(a + 8), 12 * n),
+            "batch_pre_attention" => table(r64(a + 168), 192 * n),
+            "batch_sample" | "batch_draft_sample" => table(r64(a + 48), 16 * n),
+            _ => {},
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("launch ${kernel} ${triple(groups)} ${triple(each)} ")
+        digits(mut out, a, r64(e + COUNT))
+        tape(out.view_of())
+    }
+    let filled = get(OPEN_COMMANDS)
+    if filled != 0 { w64(filled + COUNT, r64(filled + COUNT) + 1) }
+    answer(name, n, a)
+}
+
+fn commit(c: u64) -> () needs { Host } {
+    let n = r64(c + COUNT)
+    if add(COMMITTED) == get(FAILING_COMMIT) { w64(c + FAILS, 1) }
+    line("commit ${n}")
+    let began = std.num.max(get(BUSY_UNTIL), now())
+    let ended = began + n * get(LAUNCH_US) * 1000
+    w64(c + BEGAN, began)
+    w64(c + ENDED, ended)
+    set(BUSY_UNTIL, ended)
+    if get(OPEN_COMMANDS) == c { set(OPEN_COMMANDS, 0) }
+}
+
+const MOST_ARGUMENT_BYTES: u64 = 512
+const READ_WRITE: i32 = 3
+const PRIVATE_ANONYMOUS: i32 = 4162
+
+const SCHEDULED: u64 = 3
+const COMPLETED: u64 = 4
+const FAILED: u64 = 5
+
+fn status(c: u64) -> u64 needs { Host } {
+    if now() >= r64(c + ENDED) {
+        return if r64(c + FAILS) == 0 { COMPLETED } else { FAILED }
+    }
+    if add(NOT_YET) == 10 && text_at(Sys.getenv(c"STANDIN_ASLEEP")) == "card" {
+        let f = Sys.dlsym(std.u64.MAX - 1, c"standin_sleeps")
+        if f != 0 { Sys.sleeps(f, 300) }
+    }
+    SCHEDULED
+}

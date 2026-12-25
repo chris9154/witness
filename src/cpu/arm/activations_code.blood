@@ -1,0 +1,202 @@
+namespace witness.cpu.arm.exponentials
+
+fn gelu_of(mut c: witness.cpu.arm.Code, bias: bool) -> () {
+    c.begin()
+    for i in 0u32..9 { number(mut c, 20 + i, 10 + i) }
+    let (root, half, one, x, z, t, e, g, add, beyond) =
+        (20u32, 21u32, 22u32, 0u32, 1u32, 2u32, 3u32, 4u32, 30u32, 31u32)
+    let more = c.here()
+    for j in 0u32..16 {
+        if bias && j % 8 == 0 { c.put(witness.cpu.arm.Op.SpreadOn, add, SUBTRACTED_AT) }
+        c.put(witness.cpu.arm.Op.LdrQ, x, NUMBERS_AT, j * 16)
+        if bias { c.put(witness.cpu.arm.Op.AddF, x, x, add) }
+        c.put(witness.cpu.arm.Op.Mul4, z, x, root)
+        c.put(witness.cpu.arm.Op.Mul4, t, z, z)
+        add_product(mut c, e, 27, t, 28)
+        add_product(mut c, g, 26, t, e)
+        add_product(mut c, e, 25, t, g)
+        add_product(mut c, g, 24, t, e)
+        add_product(mut c, e, 23, t, g)
+        let m = if j % 2 == 0 { beyond } else { 29 }
+        c.put(witness.cpu.arm.Op.GeF, m, t, one)
+        if j > 0 {
+            c.put(witness.cpu.arm.Op.LeftIn, m, if j % 2 == 0 { 29 } else { beyond }, 1)
+        }
+        c.put(witness.cpu.arm.Op.Mul4, x, x, half)
+        c.put(witness.cpu.arm.Op.Fma, z, z, e)
+        c.put(witness.cpu.arm.Op.AddF, z, z, one)
+        c.put(witness.cpu.arm.Op.Mul4, x, x, z)
+        c.put(witness.cpu.arm.Op.StrQ, x, FIFTH_ARGUMENT, j * 16)
+    }
+    c.put(witness.cpu.arm.Op.Narrow, 29, 29)
+    c.put(witness.cpu.arm.Op.StrDOn, 29, WORKSPACE)
+    c.put(witness.cpu.arm.Op.AddN, NUMBERS_AT, NUMBERS_AT, 256)
+    c.put(witness.cpu.arm.Op.AddN, FIFTH_ARGUMENT, FIFTH_ARGUMENT, 256)
+    c.put(witness.cpu.arm.Op.Cmp, NUMBERS_AT, NUMBERS_END)
+    c.put(witness.cpu.arm.Op.Bne, more)
+    c.put(witness.cpu.arm.Op.Ret)
+}
+
+const LOG_CLOSE_TO_A_CHANGE: u64 = 1024
+
+fn logs_of(mut c: witness.cpu.arm.Code) -> () {
+    c.begin()
+    let (one, magic, minus, two, ln2, least) = (16u32, 17u32, 22u32, 23u32, 24u32, 25u32)
+    number(mut c, one, 12)
+    for i in 0u32..8 { number(mut c, magic + i, 19 + i) }
+    c.put(witness.cpu.arm.Op.GeU8, least, least, least)
+    let more = c.here()
+    for j in 0u32..2 {
+        c.put(witness.cpu.arm.Op.LdpQ, 0, 27, NUMBERS_AT, j * 32)
+        for k in 0u32..2 {
+            let (x, l) = (k * 27, 28 + 2 * k)
+            c.put(witness.cpu.arm.Op.AddF, 1, x, one)
+            c.put(witness.cpu.arm.Op.SubI, 1, 1, magic)
+            c.put(witness.cpu.arm.Op.Right23, 1, 1)
+            c.put(witness.cpu.arm.Op.Left, 2, 1, 23)
+            c.put(witness.cpu.arm.Op.SubI, 2, one, 2)
+            c.put(witness.cpu.arm.Op.RealU, 1, 1)
+            to_doubles(mut c, 3, 4, 2)
+            for h in 0u32..2 { c.put(witness.cpu.arm.Op.AddD, 5 + h, 3 + h, minus) }
+            to_doubles(mut c, 7, 26, x)
+            c.put(witness.cpu.arm.Op.FmaD, 5, 7, 3)
+            c.put(witness.cpu.arm.Op.FmaD, 6, 26, 4)
+            for h in 0u32..2 {
+                c.put(witness.cpu.arm.Op.AddD, 3 + h, 5 + h, two)
+                c.put(witness.cpu.arm.Op.DivD, 3 + h, 5 + h, 3 + h)
+            }
+            c.put(witness.cpu.arm.Op.Short, 5, 3)
+            c.put(witness.cpu.arm.Op.ShortHigh, 5, 4)
+            c.put(witness.cpu.arm.Op.Mul4, 6, 5, 5)
+            add_product(mut c, 7, 19, 6, 20)
+            add_product(mut c, 26, 18, 6, 7)
+            c.put(witness.cpu.arm.Op.Mul4, 5, 5, 6)
+            c.put(witness.cpu.arm.Op.Mul4, 5, 5, 26)
+            to_doubles(mut c, 6, 7, 5)
+            for h in 0u32..2 { c.put(witness.cpu.arm.Op.FmaD, 6 + h, 3 + h, two) }
+            to_doubles(mut c, 3, 4, 1)
+            for h in 0u32..2 { c.put(witness.cpu.arm.Op.FmaD, 6 + h, 3 + h, ln2) }
+            c.put(witness.cpu.arm.Op.Short, l, 6)
+            c.put(witness.cpu.arm.Op.ShortHigh, l, 7)
+            c.put(witness.cpu.arm.Op.AddF, l + 1, l, l)
+            c.put(witness.cpu.arm.Op.Uzp1, 6, 6, 7)
+            c.put(witness.cpu.arm.Op.Left, 6, 6, 3)
+            c.put(witness.cpu.arm.Op.SubI, 6, 6, 21)
+            c.put(witness.cpu.arm.Op.MinU, least, least, 6)
+        }
+        c.put(witness.cpu.arm.Op.StpQ, 28, 30, SUBTRACTED_AT, j * 32)
+        c.put(witness.cpu.arm.Op.StpQ, 29, 31, FIFTH_ARGUMENT, j * 32)
+    }
+    for r in [NUMBERS_AT, SUBTRACTED_AT, FIFTH_ARGUMENT] {
+        c.put(witness.cpu.arm.Op.AddN, r, r, 64)
+    }
+    c.put(witness.cpu.arm.Op.Cmp, NUMBERS_AT, NUMBERS_END)
+    c.put(witness.cpu.arm.Op.Bne, more)
+    c.put(witness.cpu.arm.Op.LeastU, least, least)
+    c.put(witness.cpu.arm.Op.ToW, NUMBERS_AT, least)
+    c.put(witness.cpu.arm.Op.Ret)
+}
+
+fn to_doubles(mut c: witness.cpu.arm.Code, low: u32, high: u32, from: u32) -> () {
+    c.put(witness.cpu.arm.Op.Long, low, from)
+    c.put(witness.cpu.arm.Op.LongHigh, high, from)
+}
+
+const RECIPROCAL_CLOSE_TO_A_CHANGE: u32 = 65363
+
+fn reciprocals_of(mut c: witness.cpu.arm.Code) -> () {
+    c.begin()
+    let (one, bit, quarters, window, power, ones, limit, row, most, v, r, h, near, t) = (
+        16u32, 17u32, 18u32, 19u32, 20u32, 21u32, 22u32, 23u32, 24u32, 25u32, 26u32, 27u32, 28u32,
+        29u32,
+    )
+    c.put(witness.cpu.arm.Op.AddN, ROW_0_AT, TABLE_AT, 4095)
+    c.put(witness.cpu.arm.Op.AddN, ROW_0_AT, ROW_0_AT, 1)
+    for (to, i) in [
+        (one, 12u32), (bit, 31), (quarters, 28), (window, 27), (power, 29), (ones, 30), (limit, 32),
+        (row, 33),
+    ] {
+        number(mut c, to, i)
+    }
+    let done = c.place()
+    let block = c.here()
+    c.put(witness.cpu.arm.Op.Zero, most)
+    c.put(witness.cpu.arm.Op.Move, READ_AT, WORKSPACE)
+    c.put(witness.cpu.arm.Op.AddN, BLOCK_END, WORKSPACE, 256)
+    c.put(witness.cpu.arm.Op.Move, WRITE_AT, NUMBERS_AT)
+    let more = c.here()
+    for j in 0u32..4 {
+        c.put(witness.cpu.arm.Op.LdrQ, v, WRITE_AT, j * 16)
+        c.put(witness.cpu.arm.Op.AddF, v, v, one)
+        c.put(witness.cpu.arm.Op.Right14, r, v)
+        c.put(witness.cpu.arm.Op.And, r, r, row)
+        c.put(witness.cpu.arm.Op.ToX, ROW_NUMBERS, r)
+        c.put(witness.cpu.arm.Op.ToXHigh, ROW_NUMBERS + 2, r)
+        for i in 0u32..2 {
+            c.put(witness.cpu.arm.Op.Half, ROW_NUMBERS + 1 + 2 * i, ROW_NUMBERS + 2 * i)
+        }
+        for i in 0u32..4 { c.put(witness.cpu.arm.Op.RowBytes, i, ROW_0_AT, ROW_NUMBERS + i) }
+        rows_to_columns(mut c)
+        c.put(witness.cpu.arm.Op.Left, r, v, 14)
+        c.put(witness.cpu.arm.Op.Right1, r, r)
+        c.put(witness.cpu.arm.Op.AndNot, h, r, bit)
+        c.put(witness.cpu.arm.Op.MulHigh, 1, 1, r)
+        c.put(witness.cpu.arm.Op.GtI, t, 1, quarters)
+        c.put(witness.cpu.arm.Op.AddI, t, 1, t)
+        c.put(witness.cpu.arm.Op.AddRound2, 0, t)
+        result_in_fixed_point(mut c, near, r, h, window)
+        c.put(witness.cpu.arm.Op.MaxU8, most, most, near)
+        c.put(witness.cpu.arm.Op.StrQ, near, READ_AT, j * 16)
+        c.put(witness.cpu.arm.Op.And, v, v, power)
+        c.put(witness.cpu.arm.Op.SubI, v, ones, v)
+        c.put(witness.cpu.arm.Op.AddRight5, v, 0)
+        c.put(witness.cpu.arm.Op.StrQ, v, FIFTH_ARGUMENT, j * 16)
+    }
+    c.put(witness.cpu.arm.Op.AddN, FIFTH_ARGUMENT, FIFTH_ARGUMENT, 64)
+    next_group(mut c, more, 64)
+    c.put(witness.cpu.arm.Op.GeU8, 0, most, limit)
+    c.put(witness.cpu.arm.Op.GreatestU, 0, 0)
+    c.put(witness.cpu.arm.Op.ToW, ROW_NUMBERS, 0)
+    c.put(witness.cpu.arm.Op.Cbnz, ROW_NUMBERS, done)
+    c.put(witness.cpu.arm.Op.Move, NUMBERS_AT, WRITE_AT)
+    c.put(witness.cpu.arm.Op.Cmp, NUMBERS_AT, NUMBERS_END)
+    c.put(witness.cpu.arm.Op.Bne, block)
+    c.put(witness.cpu.arm.Op.Here, done)
+    c.put(witness.cpu.arm.Op.Ret)
+}
+
+fn mish_of(mut c: witness.cpu.arm.Code, add: bool) -> () {
+    c.begin()
+    let (one, p, minus, less, twenty, more, x, l, t, s, g, far) =
+        (16u32, 17u32, 22u32, 23u32, 24u32, 25u32, 0u32, 1u32, 2u32, 3u32, 4u32, 5u32)
+    number(mut c, one, 12)
+    for i in 0u32..8 { number(mut c, p + i, 34 + i) }
+    let again = c.here()
+    if add { c.put(witness.cpu.arm.Op.SpreadOn, more, WORKSPACE) }
+    for j in 0u32..8 {
+        c.put(witness.cpu.arm.Op.LdrQ, l, SUBTRACTED_AT, j * 16)
+        c.put(witness.cpu.arm.Op.LdrQ, 6, FIFTH_ARGUMENT, j * 16)
+        c.put(witness.cpu.arm.Op.LdrQ, x, NUMBERS_AT, j * 16)
+        c.put(witness.cpu.arm.Op.Mul4, t, l, l)
+        add_product(mut c, s, p + 3, t, p + 4)
+        add_product(mut c, g, p + 2, t, s)
+        add_product(mut c, s, p + 1, t, g)
+        add_product(mut c, g, p, t, s)
+        add_product(mut c, far, one, 6, minus)
+        c.put(witness.cpu.arm.Op.Mul4, g, l, g)
+        c.put(witness.cpu.arm.Op.GtF, s, less, l)
+        c.put(witness.cpu.arm.Op.Fma, l, t, g)
+        c.put(witness.cpu.arm.Op.Pick, s, l, far)
+        c.put(witness.cpu.arm.Op.Mul4, s, x, s)
+        c.put(witness.cpu.arm.Op.GtF, g, x, twenty)
+        c.put(witness.cpu.arm.Op.Pick, g, x, s)
+        if add { c.put(witness.cpu.arm.Op.AddF, g, g, more) }
+        c.put(witness.cpu.arm.Op.StrQ, g, NUMBERS_AT, j * 16)
+    }
+    for r in [NUMBERS_AT, SUBTRACTED_AT, FIFTH_ARGUMENT] {
+        c.put(witness.cpu.arm.Op.AddN, r, r, 128)
+    }
+    c.put(witness.cpu.arm.Op.Cmp, NUMBERS_AT, NUMBERS_END)
+    c.put(witness.cpu.arm.Op.Bne, again)
+    c.put(witness.cpu.arm.Op.Ret)
+}

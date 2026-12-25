@@ -1,0 +1,226 @@
+namespace witness.kernels
+
+fn t3_least(mut k: Kernel) -> V { k.f(std.f32.from_bits(0xff800000)) }
+
+fn t3_team_rounds(mut k: Kernel, n: V, body: (mut Kernel, V) -> ()) -> () {
+    let team = k.team()
+    k.loop_to(k.i(0), k.shr(k.plus(n, 7), k.i(3)), 1) { k, round =>
+        let mine = k.add(k.times(round, 8), team)
+        k.when(k.lt(mine, n)) { k => body(mut k, mine) }
+        k.wait()
+    }
+}
+
+fn t3_number(mut k: Kernel, triple: V, j: u32) -> V {
+    let n = t3b_twelve(mut k, triple, j.cast_signed())
+    k.to(F32, n)
+}
+
+fn t3_scales(mut k: Kernel, s: V) -> Vec<V> {
+    let all = k.to(F32.by(s.t.n), s)
+    [k.mul(k.part(all, i), k.f(0.00048828125)) for i in 0..s.t.n]
+}
+
+fn t3_zeros(mut k: Kernel, n: u64) -> Vec<Var> { [k.var(k.f(0.0)) for _ in 0..n] }
+
+fn t3_input(mut k: Kernel, team: V, run: V) -> V { k.add(k.times(run, 64), k.times(team, 4)) }
+
+const T3_POOL: u32 = 8192
+
+fn t3_norm(
+    mut k: Kernel,
+    c: T3,
+    pool: Ptr,
+    spare: i32,
+    weight: Ptr,
+    then: (mut Kernel) -> (),
+) -> () {
+    let me = k.me()
+    let v = k.at_many(c.x, k.times(me, 4), 4)
+    let w = k.to(F32.by(4), k.at_many(weight, k.times(k.and(me, k.i(255)), 4), 4))
+    then(mut k)
+    let spots = k.skip(pool, k.i(spare))
+    k.lend(k.seen_as(k.skip(pool, k.i(spare + 512)), U32))
+    let q = k.mul(v, v)
+    k.put(spots, me, k.add(k.add(k.add(k.part(q, 0), k.part(q, 1)), k.part(q, 2)), k.part(q, 3)))
+    k.wait()
+    let mine = k.skip(spots, k.add(k.and(me, k.i(256)), k.lane()))
+    let p = [k.at(mine, k.i(i * 32)) for i in 0i32..8]
+    let far = [k.add(p[i], p[i + 4]) for i in 0..4]
+    let sum = k.add(k.add(far[0], far[2]), k.add(far[1], far[3]))
+    for bit in [1u32, 2, 4, 8, 16] {
+        let o = k.other32(sum, bit)
+        sum = k.add(sum, o)
+    }
+    let s = k.rsqrt_near(k.add(k.mul(sum, k.f(0.0009765625)), k.f(0.00001)))
+    let to = k.add(k.times(k.and(me, k.i(255)), 8), k.shr(me, k.i(8)))
+    for j in 0u32..4 {
+        let y = k.mul(k.part(w, j), k.mul(k.part(v, j), s))
+        k.put(pool, k.plus(to, j.to_i32() * 2), y)
+    }
+    k.wait()
+}
+
+fn t3_on(mut k: Kernel, p: Ptr, bytes: V) -> Ptr {
+    let b = k.skip(k.seen_as(p, U8), k.same_bits(U32, bytes))
+    k.seen_as(b, p.t)
+}
+
+fn t3_sum16(mut k: Kernel, p: Ptr, apart: i32) -> V {
+    let s = k.at(p, k.i(0))
+    for i in 1i32..16 {
+        let v = k.at(p, k.i(i * apart))
+        s = k.add(s, v)
+    }
+    s
+}
+
+priv struct T3Tiles {
+    words: bool,
+    kept: Type,
+    first: Ptr,
+    scales: Ptr,
+    c: V,
+    ahead: Vec<Var>,
+    a: Vec<Var>,
+    b: Vec<Var>,
+}
+
+fn t3_tiles(mut k: Kernel, w: Weights, first: Ptr, scales: Ptr) -> T3Tiles {
+    let team = k.team()
+    let tile = k.add(k.times(k.group_x(), 2), k.shr(team, k.i(3)))
+    let c = k.and(team, k.i(7))
+    let kept = w.kept(k.can)
+    let words = w is .Words
+    let none = k.fill(
+        if words { U32.by(3) } else { kept.by(8) },
+        if words { k.u(0) } else { k.constant(kept, 0.0) },
+    )
+    T3Tiles {
+        words: words,
+        kept: kept,
+        first: k.skip(first, k.times(tile, if words { 98304 } else { 262144 })),
+        scales: k.skip(scales, k.times(k.add(k.times(tile, 16), c), 256)),
+        c: c,
+        ahead: [k.var(none) for _ in 0..8],
+        a: t3_zeros(mut k, 16),
+        b: t3_zeros(mut k, 16),
+    }
+}
+
+fn t3_tiles_load(mut k: Kernel, t: T3Tiles, j: V) -> () {
+    let own = k.times(k.lane(), if t.words { 3 } else { 8 })
+    let line = if t.words { 96 } else { 256 }
+    for four in 0i32..2 {
+        let p = t3_on(
+            mut k,
+            t.first,
+            k.times(k.plus(t3_input(mut k, t.c, j), four * 32), line * t.first.t.bytes().to_i32()),
+        )
+        for u in 0i32..4 {
+            let v = k.at_many(p, k.plus(own, u * line), if t.words { 3 } else { 8 })
+            k.set(t.ahead[(four * 4 + u).to_u64()], if t.words { v } else { k.to(t.kept.by(8), v) })
+        }
+    }
+}
+
+fn t3_tiles_run(mut k: Kernel, t: T3Tiles, xs: Ptr) -> () {
+    let scales: Vec<V> = []
+    if t.words {
+        for h in 0i32..2 {
+            let v = k.at_many(t.scales, k.plus(k.times(k.lane(), 8), h * 2048), 8)
+            for x in t3_scales(mut k, v) { scales.push(x) }
+        }
+    }
+    k.loop_to(k.i(0), k.i(16), 1) { k, j =>
+        let now = [k.get(x) for x in t.ahead]
+        k.when(k.lt(j, k.i(15))) { k => t3_tiles_load(mut k, t, k.plus(j, 1)) }
+        for u in 0..8 {
+            let input = k.plus(t3_input(mut k, t.c, j), ((u & 3) + (u >> 2) * 32).to_i32())
+            let s = k.at_many(xs, k.times(input, 2), 2)
+            for i in 0u32..8 {
+                let w = if t.words {
+                    t3_number(mut k, now[u], i)
+                } else {
+                    k.to(F32, k.part(now[u], i))
+                }
+                let at = (u >> 2) * 8 + i.to_u64()
+                k.set(t.a[at], k.fma(w, k.part(s, 0), k.get(t.a[at])))
+                k.set(t.b[at], k.fma(w, k.part(s, 1), k.get(t.b[at])))
+            }
+        }
+    }
+    if t.words {
+        for i in 0..16 {
+            k.set(t.a[i], k.mul(k.get(t.a[i]), scales[i]))
+            k.set(t.b[i], k.mul(k.get(t.b[i]), scales[i]))
+        }
+    }
+}
+
+fn t3_tiles_sum(
+    mut k: Kernel,
+    t: T3Tiles,
+    box: Ptr,
+    tile: V,
+    lane: V,
+    first: V,
+    second: V,
+) -> (V, V) {
+    let sums: Vec<V> = []
+    for half in 0..2 {
+        for (rows, at) in [(t.a.view_of(), 0i32), (t.b.view_of(), 8)] {
+            let v = [k.get(rows[half * 8 + i]) for i in 0..8]
+            k.put(box, k.plus(k.times(k.me(), 16), at), k.vec(v))
+        }
+        k.wait()
+        let given = k.skip(box, k.times(k.add(k.times(tile, 256), lane), 16))
+        for n in 0i32..8 {
+            let (v, w) = (k.at(given, k.plus(first, n * 512)), k.at(given, k.plus(second, n * 512)))
+            if sums.is_empty() {
+                sums = [v, w]
+            } else {
+                sums = [k.add(sums[0], v), k.add(sums[1], w)]
+            }
+        }
+        k.wait()
+    }
+    (sums[0], sums[1])
+}
+
+fn t3_x_and_b(mut k: Kernel) -> (Ptr, Ptr) {
+    if k.can.shared_bytes >= 40960 {
+        let p = k.shared(F32, T3_POOL + 2048)
+        (p, k.skip(p, k.i(2048)))
+    } else {
+        let p = k.shared(F32, T3_POOL)
+        (p, p)
+    }
+}
+
+fn t3_expand(can: Can, name: str, w: Weights) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let c = t3_job(mut k, w)
+    let layer = t3_layer(mut k, c, w, k.arg_i32())
+    let (xs, box) = t3_x_and_b(mut k)
+    let (first, scales) = if w is .Words {
+        (
+            k.skip_bytes(k.seen_as(layer, U32), T3_PLAIN + 2 * T3_SCALES + 12 * 524288),
+            k.skip_bytes(k.seen_as(layer, F16), T3_PLAIN + 2 * 65536),
+        )
+    } else {
+        (k.skip(layer, k.i(T3_NORMS + T3_QKV + T3_OUT)), layer)
+    }
+    let t = t3_tiles(mut k, w, first, scales)
+    t3_norm(mut k, c, xs, 2048, k.skip(layer, k.i(T3_DIM))) { k => t3_tiles_load(mut k, t, k.i(0)) }
+    t3_tiles_run(mut k, t, xs)
+    if can.shared_bytes < 40960 { k.wait() }
+    let (r, n) = (k.shr(k.me(), k.i(8)), k.and(k.me(), k.i(255)))
+    let at = k.add(k.times(r, 8), k.and(n, k.i(3)))
+    let (gate, up) = t3_tiles_sum(
+        mut k, t, box, k.shr(n, k.i(7)), k.shr(k.and(n, k.i(127)), k.i(2)), at, k.plus(at, 4)
+    )
+    let to = k.add(k.times(k.add(k.times(k.group_x(), 256), n), 2), r)
+    k.put(c.hidden, to, k.mul(k.silu(gate), up))
+    k.done()
+}

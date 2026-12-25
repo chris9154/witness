@@ -1,0 +1,489 @@
+namespace witness.cpu.turbo
+
+pub const MATRICES: u64 = 6
+pub const MOST_TOKENS_AHEAD: u64 = 32
+
+priv const ARG_WEIGHTS: u64 = 28
+priv const ARG_PAST: u64 = 30
+priv const ARG_DESKS: u64 = 32
+priv const ARG_MOST_POSITIONS: u64 = 34
+priv const ARG_EXACT_LOGITS: u64 = 28
+priv const ARG_CHECKS: u64 = 30
+priv const ARG_MAP: u64 = 36
+priv const HEAD_STRIPS: u64 = 103
+priv const HEAD_UNITS: u64 = 26
+pub const POSITION_BYTES: u64 = 136
+pub const DESK_BYTES: u64 = 24576
+priv const HIDDEN_AT: u64 = 4352
+priv const STRIP_RESULTS_AT: u64 = 1048576
+priv const INPUTS_AT: u64 = 3145728
+priv const FOURS_AT: u64 = 32768
+
+fn strip_bytes(k: u64, bits: u64) -> u64 { witness.cpu.t3.strip_bytes(k, bits) }
+
+pub fn small_layer(n: u64, b: [u64]) -> u64 {
+    small_places(n, b)[4] + n / 64 * strip_bytes(4 * n, b[5])
+}
+
+pub fn small_tail(n: u64) -> u64 { 8 * n + LOGITS * 4 + HEAD_STRIPS * strip_bytes(n, 8) }
+
+fn small_places(n: u64, b: [u64]) -> [u64; 5] {
+    let h = n / 64
+    let r = [0, 80 * n, 0, 0, 0]
+    r[2] = r[1] + h * (strip_bytes(n, b[0]) + strip_bytes(n, b[1]) + strip_bytes(n, b[2]))
+    r[3] = r[2] + h * strip_bytes(n, b[3])
+    r[4] = r[3] + 4 * h * strip_bytes(n, b[4])
+    r
+}
+
+pub fn small_map(n: u64, bits: [u64], at: [u64]) -> Vec<u32> {
+    let map: Vec<u32> = []
+    for l in 0..bits.len() / MATRICES {
+        let b = bits[l * MATRICES..l * MATRICES + MATRICES]
+        for p in small_places(n, b) { map.push((at[l] + p).to_u32()) }
+        let all = 0u64
+        for m in 0..MATRICES { all = all | b[m] << (4 * m) }
+        for v in [all, 0, 0] { map.push(v.to_u32()) }
+    }
+    map.push(at[bits.len() / MATRICES].to_u32())
+    for _ in 0..7 { map.push(0) }
+    map
+}
+
+fn layer_units(n: u64) -> u64 { 5 * n / 64 }
+
+fn small_units(j: witness.cpu.kernels.Job) -> u64 {
+    let n = dim(j)
+    match kernel_of(j) {
+        .SmallSettle => j.x + 1,
+        .SmallKeep => j.x * n / 64 * j.y,
+        _ => j.x * layer_units(n) + HEAD_UNITS + j.y + 1,
+    }
+}
+
+fn small_after(j: witness.cpu.kernels.Job, unit: u64) -> u64 {
+    let (h, one) = (dim(j) / 64, layer_units(dim(j)))
+    let head = j.x * one
+    if unit >= head {
+        return if unit < head + HEAD_UNITS {
+            head
+        } else if unit < head + HEAD_UNITS + j.y {
+            head + HEAD_UNITS
+        } else {
+            head + HEAD_UNITS + j.y
+        }
+    }
+    let u = unit % one
+    unit - u + if u < h {
+        0
+    } else if u < 2 * h {
+        h
+    } else if u < 4 * h {
+        2 * h
+    } else {
+        4 * h
+    }
+}
+
+struct Pairs { place: [u64; 16], n: u64, odd: bool }
+
+fn pairs(where_: u64, places: u64) -> Pairs needs { witness.cpu.raw.Raw } {
+    let r = Pairs { place: [0; 16], n: 0, odd: false }
+    let k = 0u64
+    for p in 0..places {
+        if witness.cpu.raw.read_u32(where_ + p * 8) != NO_ROW {
+            r.place[k] = p
+            k = k + 1
+        }
+    }
+    r.odd = k % 2 == 1
+    r.n = (k + 1) / 2
+    r
+}
+
+fn Pairs.rows(p: Pairs, i: u64) -> u64 {
+    if p.odd && i + 1 == p.n { 1 } else { 2 }
+}
+
+fn Small.fours(s: Small, i: u64, at: u64, k: u64, to: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    if s.p.rows(i) == 1 { witness.cpu.raw.clear(at + k * 4, k) }
+    witness.cpu.t3.small_fours(at, k, to)
+}
+
+fn Small.row(s: Small, i: u64, x: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let v = witness.cpu.t3.plain_inputs(x)
+    witness.cpu.t3.row(s.room, i, if s.p.rows(i) == 1 { v.alone() } else { v })
+}
+
+struct Small {
+    a: witness.cpu.raw.Words,
+    map: u64,
+    w: u64,
+    past: u64,
+    desks: u64,
+    cap: u64,
+    n: u64,
+    layers: u64,
+    p: Pairs,
+    room: u64,
+}
+
+fn Small.on_map(s: Small, layer: u64, i: u64) -> u64 needs { witness.cpu.raw.Raw } {
+    witness.cpu.raw.read_u32(s.map + (layer * 8 + i) * 4).to_u64()
+}
+
+fn Small.part(s: Small, layer: u64, i: u64) -> u64 needs { witness.cpu.raw.Raw } {
+    s.w + s.on_map(layer, i)
+}
+
+fn Small.bits(s: Small, layer: u64, matrix: u64) -> u64 needs { witness.cpu.raw.Raw } {
+    (s.on_map(layer, 5) >> (4 * matrix)) & 15
+}
+
+fn Small.x(s: Small, pair: u64, r: u64) -> u64 needs { witness.cpu.raw.Raw } {
+    s.a.ptr(ARG_INPUT) + s.p.place[2 * pair + r] * s.n * 4
+}
+
+fn Small.desk(s: Small, pair: u64) -> u64 { s.desks + pair * DESK_BYTES }
+
+fn Small.seat(s: Small, pair: u64, r: u64) -> (u64, u64) needs { witness.cpu.raw.Raw } {
+    let at = s.a.ptr(ARG_SEATS) + s.p.place[2 * pair + r] * 8
+    (witness.cpu.raw.read_u32(at).to_u64(), witness.cpu.raw.read_u32(at + 4).to_u64())
+}
+
+fn remembered(past: u64, cap: u64, n: u64, layers: u64, row: u64, layer: u64, h: u64) -> u64 {
+    past + ((row * layers + layer) * (n / 64) + h) * cap * POSITION_BYTES
+}
+
+fn small_run(j: witness.cpu.kernels.Job, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let a = witness.cpu.raw.words(j.args)
+    let n = dim(j)
+    if kernel_of(j) is .SmallKeep { return small_keep(a, j.args + 64, j.x, unit, room, n) }
+    if kernel_of(j) is .SmallSettle {
+        return if unit == j.x {
+            count_live(a.ptr(ARG_LIVE), a.ptr(ARG_SEATS), j.x)
+        } else {
+            accept_drafted_tokens(a, unit, room, n)
+        }
+    }
+    let (h, one) = (n / 64, layer_units(n))
+    let head = j.x * one
+    if unit == head + HEAD_UNITS + j.y { return count_live(a.ptr(ARG_LIVE), a.ptr(ARG_SEATS), j.y) }
+    if unit >= head + HEAD_UNITS {
+        let t = unit - head - HEAD_UNITS
+        return sample(a, t, room, n, a.ptr(ARG_LOGITS) + t * LOGITS * 4, true)
+    }
+    let s = Small {
+        a: a,
+        map: j.args + ARG_MAP * 4,
+        w: a.ptr(ARG_WEIGHTS),
+        past: a.ptr(ARG_PAST),
+        desks: a.ptr(ARG_DESKS),
+        cap: a.int(ARG_MOST_POSITIONS),
+        n: n,
+        layers: j.x,
+        p: pairs(a.ptr(ARG_SEATS), j.y),
+        room: room,
+    }
+    if s.p.n == 0 { return }
+    if unit >= head { return small_head(s, unit - head) }
+    let (layer, u) = (unit / one, unit % one)
+    let own = s.part(layer, 0)
+    if u < h {
+        small_attend(s, own, layer, u)
+    } else if u < 2 * h {
+        small_add(s, layer, 2, 3, n, own + 28 * n, u - h)
+    } else if u < 4 * h {
+        small_widen(s, own, layer, u - 2 * h)
+    } else {
+        small_add(s, layer, 4, 5, 4 * n, own + 48 * n, u - 4 * h)
+    }
+}
+
+fn small_norm_body(mut out: [f32], x: [f32], weight: [f32], bias: [f32], d: [f32], p: [u64]) -> () {
+    let k = x.len() / 32
+    let s = [c(0.0); 4]
+    for i in 0..k {
+        for l in 0..4 { s[l] = s[l] + at(x, i * 32 + l * 8) }
+    }
+    let mean = c(((s[0] + s[1]) + (s[2] + s[3])).reduce_add() / x.len().to_f32())
+    let t = [c(0.0); 4]
+    for i in 0..k {
+        for l in 0..4 {
+            let v = at(x, i * 32 + l * 8) - mean
+            t[l] = fma(v, v, t[l])
+        }
+    }
+    let by = c(
+        1.0
+            / std.f32.sqrt(
+                ((t[0] + t[1]) + (t[2] + t[3])).reduce_add() / x.len().to_f32() + 0.00001
+            ),
+    )
+    for i in 0..x.len() / 8 {
+        fma((at(x, i * 8) - mean) * by, at(weight, i * 8), at(bias, i * 8)).store_slice(
+            mut out, i * 8
+        )
+    }
+}
+
+fn small_normed(s: Small, norm: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    for i in 0..s.p.n {
+        let to = s.room + INPUTS_AT + i * 8192
+        for r in 0..s.p.rows(i) {
+            write(s.room + r * s.n * 4, s.n)
+                .read(s.x(i, r), s.n)
+                .read(norm, s.n)
+                .read(norm + 4 * s.n, s.n)
+                .run(witness.cpu.raw.Raw.entry(small_norm_body, b"\0", NOTHING), [])
+        }
+        s.fours(i, s.room, s.n, to)
+        s.row(i, to)
+    }
+}
+
+fn small_attend(s: Small, own: u64, layer: u64, h: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    small_normed(s, own)
+    let bits = [s.bits(layer, 0), s.bits(layer, 1), s.bits(layer, 2)]
+    let w = s.part(layer, 1)
+        + h * (strip_bytes(s.n, bits[0]) + strip_bytes(s.n, bits[1]) + strip_bytes(s.n, bits[2]))
+    for m in 0..3 {
+        witness.cpu.t3.rows(
+            s.room + STRIP_RESULTS_AT + m * 512, 1536, w, s.n, bits[m], s.room, s.p.n
+        )
+        w = w + strip_bytes(s.n, bits[m])
+    }
+    for i in 0..s.p.n {
+        for r in 0..s.p.rows(i) {
+            let made = s.room + STRIP_RESULTS_AT + i * 1536 + r * 256
+            for m in 0..3 {
+                write(made + m * 512, 64)
+                    .read(own + (4 * s.n + m * s.n + h * 64) * 4, 64)
+                    .run(witness.cpu.raw.Raw.entry(small_moved_body, b"\0", NOTHING), [
+                        if m < 2 { 1 } else { 0 },
+                    ])
+            }
+            let (row, pos) = s.seat(i, r)
+            witness.cpu.t3.keep(
+                remembered(s.past, s.cap, s.n, s.layers, row, layer, h),
+                s.cap,
+                pos,
+                made + 512,
+                1,
+                made + 1024,
+            )
+        }
+        s.fours(i, s.room + STRIP_RESULTS_AT + i * 1536, 64, s.room + FOURS_AT)
+        for r in 0..s.p.rows(i) {
+            let (row, pos) = s.seat(i, r)
+            witness.cpu.t3.small_hear(
+                remembered(s.past, s.cap, s.n, s.layers, row, layer, h), s.cap, pos, r, s.room
+            )
+        }
+        s.fours(i, s.room, 64, s.desk(i) + h * 272)
+    }
+}
+
+fn small_moved_body(mut x: [f32], bias: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let is_scaled = p[0]
+    let by = c(if is_scaled == 1 { ROOT_OF_ATTENTION_SCALE } else { 1.0 })
+    for i in 0..8 { ((at(x, i * 8) + at(bias, i * 8)) * by).store_slice(mut x, i * 8) }
+}
+
+fn small_add(s: Small, layer: u64, part: u64, matrix: u64, k: u64, bias: u64, unit: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    for i in 0..s.p.n {
+        s.row(i, s.desk(i) + if part == 2 { 0 } else { HIDDEN_AT })
+    }
+    let bits = s.bits(layer, matrix)
+    witness.cpu.t3.rows(
+        s.room + STRIP_RESULTS_AT,
+        512,
+        s.part(layer, part) + unit * strip_bytes(k, bits),
+        k,
+        bits,
+        s.room,
+        s.p.n,
+    )
+    for i in 0..s.p.n {
+        for r in 0..s.p.rows(i) {
+            write(s.x(i, r) + unit * 256, 64)
+                .read(s.room + STRIP_RESULTS_AT + i * 512 + r * 256, 64)
+                .read(bias + unit * 256, 64)
+                .run(witness.cpu.raw.Raw.entry(small_add_body, b"\0", NOTHING), [])
+        }
+    }
+}
+
+fn small_add_body(mut x: [f32], made: [f32], bias: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..8 { (at(x, i * 8) + (at(made, i * 8) + at(bias, i * 8))).store_slice(mut x, i * 8) }
+}
+
+fn small_widen(s: Small, own: u64, layer: u64, unit: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    small_normed(s, own + 8 * s.n)
+    let bits = s.bits(layer, 4)
+    for m in 0..2 {
+        witness.cpu.t3.rows(
+            s.room + STRIP_RESULTS_AT + m * 512,
+            1024,
+            s.part(layer, 3) + (2 * unit + m) * strip_bytes(s.n, bits),
+            s.n,
+            bits,
+            s.room,
+            s.p.n,
+        )
+    }
+    for i in 0..s.p.n {
+        for r in 0..s.p.rows(i) {
+            for m in 0..2 {
+                write(s.room + (r * 128 + m * 64) * 4, 64)
+                    .read(s.room + STRIP_RESULTS_AT + i * 1024 + m * 512 + r * 256, 64)
+                    .read(own + (8 * s.n + (2 * unit + m) * 64) * 4, 64)
+                    .read(own + (13 * s.n + (2 * unit + m) * 64) * 4, 64)
+                    .run(witness.cpu.raw.Raw.entry(small_gelu_body, b"\0", NOTHING), [])
+            }
+        }
+        s.fours(i, s.room, 128, s.desk(i) + HIDDEN_AT + unit * 544)
+    }
+}
+
+fn small_gelu_body(
+    mut out: [f32],
+    made: [f32],
+    bias: [f32],
+    mean: [f32],
+    d: [f32],
+    p: [u64],
+) -> () {
+    for i in 0..8 {
+        let v = at(made, i * 8) + at(bias, i * 8)
+        (
+            v
+                * c(0.5)
+                * (witness.cpu.math.tanh(c(0.7978846) * (v + c(0.044715) * (v * v * v))) + c(1.0))
+                - at(mean, i * 8)
+        ).store_slice(mut out, i * 8)
+    }
+}
+
+fn small_head(s: Small, unit: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let w = s.part(s.layers, 0)
+    small_normed(s, w)
+    for m in 4 * unit..std.num.min(4 * unit + 4, HEAD_STRIPS) {
+        witness.cpu.t3.rows(
+            s.room + STRIP_RESULTS_AT,
+            512,
+            w + 8 * s.n + LOGITS * 4 + m * strip_bytes(s.n, 8),
+            s.n,
+            8,
+            s.room,
+            s.p.n,
+        )
+        for i in 0..s.p.n {
+            for r in 0..s.p.rows(i) {
+                write(s.a.ptr(ARG_LOGITS) + (s.p.place[2 * i + r] * LOGITS + m * 64) * 4, 64)
+                    .read(s.room + STRIP_RESULTS_AT + i * 512 + r * 256, 64)
+                    .read(w + 8 * s.n + m * 256, 64)
+                    .run(witness.cpu.raw.Raw.entry(small_logits_body, b"\0", NOTHING), [])
+            }
+        }
+    }
+}
+
+fn small_logits_body(
+    mut out: [f32],
+    made: [f32],
+    bias: [f32],
+    c0: [f32],
+    d: [f32],
+    p: [u64],
+) -> () {
+    for i in 0..8 { (at(made, i * 8) + at(bias, i * 8)).store_slice(mut out, i * 8) }
+}
+
+fn small_keep(a: witness.cpu.raw.Words, map: u64, layers: u64, unit: u64, room: u64, n: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let voice_cache = a.ptr(0)
+    let cache = a.ptr(2)
+    let pasts = a.ptr(4)
+    let sentences = a.ptr(6)
+    let shared = a.int(10)
+    let weights = a.ptr(14)
+    let heads = n / 64
+    let (who, layer, h) =
+        (sentences + unit / (layers * heads) * 12, unit / heads % layers, unit % heads)
+    let (row, many, from) = (
+        witness.cpu.raw.read_u32(who),
+        witness.cpu.raw.read_u32(who + 4).to_u64(),
+        witness.cpu.raw.read_u32(who + 8).to_u64(),
+    )
+    let (voice_cap, cap, all, most) = (a.int(8), a.int(9), a.int(11), a.int(12))
+    let k = Cache {
+        voice: voice_cache + layer * heads * voice_cap * 512,
+        kv: cache + layer * all * heads * cap * 512,
+        voice_cap: voice_cap,
+        cap: cap,
+        shared: shared,
+        heads: heads,
+    }
+    let to = remembered(pasts, most, n, layers, row.to_u64(), layer, h)
+    let even = weights + witness.cpu.raw.read_u32(map + layer * 32).to_u64() + (17 * n + h * 64) * 4
+    for pos in from..many {
+        write(room, 64)
+            .read(k.keys(row, h, pos / 32) + pos % 32 * 4, 2017)
+            .read(even, 64)
+            .run(witness.cpu.raw.Raw.entry(small_even_body, b"\0", NOTHING), [])
+        witness.cpu.t3.keep(to, most, pos, room, 1, k.values(row, h, pos / 32) + pos % 32 * 256)
+    }
+}
+
+fn small_even_body(mut out: [f32], k: [f32], even: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..64 { out[i] = k[i * 32] / even[i] }
+}
+
+fn accept_drafted_tokens(a: witness.cpu.raw.Words, t: u64, room: u64, n: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let mine = a.ptr(ARG_CHECKS) + t * 16
+    let (first, count, right) = (
+        witness.cpu.raw.read_u32(mine).to_u64(),
+        witness.cpu.raw.read_u32(mine + 4).to_u64(),
+        witness.cpu.raw.read_u32(mine + 8).to_u64(),
+    )
+    if count == 0 { return }
+    let (place, state, seen, tokens) = (
+        a.ptr(ARG_SEATS) + t * 8,
+        a.ptr(ARG_STATES) + t * 16,
+        a.ptr(ARG_SAID) + t * LOGITS * 4,
+        a.ptr(ARG_TOKENS) + t * 4096,
+    )
+    let drawn = witness.cpu.raw.read_u32(state).to_u64()
+    let draft: [u32; 33] = [NO_ROW; 33]
+    for i in right..drawn { draft[i - right] = witness.cpu.raw.read_u32(tokens + i * 4) }
+    witness.cpu.raw.clear(seen, LOGITS)
+    for i in 0..right {
+        witness.cpu.raw.write_u32(seen + witness.cpu.raw.read_u32(tokens + i * 4).to_u64() * 4, 1)
+    }
+    witness.cpu.raw.write_u32(state, right.to_u32())
+    witness.cpu.raw.write_u32(state + 4, 0)
+    witness.cpu.raw.write_u32(place, t.to_u32())
+    witness.cpu.raw.write_u32(place + 4, witness.cpu.raw.read_u32(mine + 12))
+    for i in 0..count {
+        sample(a, t, room, n, a.ptr(ARG_EXACT_LOGITS) + (first + i) * LOGITS * 4)
+        if witness.cpu.raw.read_u32(state + 4) != 0
+            || witness.cpu.raw.read_u32(tokens + (right + i) * 4) != draft[i]
+        {
+            return
+        }
+    }
+}

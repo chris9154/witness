@@ -1,0 +1,167 @@
+namespace witness.kernels
+
+fn t3m_process(mut k: Kernel, knobs: T3mKnobs, cond: V, uncond: V, seen: V) -> V {
+    let z = k.add(cond, k.mul(knobs.cfg, k.sub(cond, uncond)))
+    let less = k.pick(k.lt(z, k.f(0.0)), k.mul(z, knobs.penalty), k.mul(z, knobs.per_penalty))
+    k.mul(k.pick(k.ne(seen, k.i(0)), less, z), knobs.per_temperature)
+}
+
+priv const T3M_TOKENS_OF_THREAD: u64 = 17
+
+priv struct T3mCandidates {
+    tokens: Vec<V>,
+    exist: Vec<V>,
+    logits: Vec<V>,
+}
+
+priv struct T3mChances {
+    softmax: T3Softmax,
+    kept: Vec<V>,
+    per_kept_sum: V,
+}
+
+fn t3m_sample(can: Can, name: str, form: T3mForm, counts_close: bool) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let c = t3m_batch(mut k, form, [.X, .Seen, .Tokens, .State])
+    let tick = k.arg_i32()
+    let close = if counts_close { k.arg_f32() } else { k.f(0.0) }
+    let box = k.shared(F32, 16)
+    let (which, me) = (k.group_x(), k.me())
+    let slot = k.at_many(c.slots, k.times(which, 4), 4)
+    let (step, row) = (k.add(k.part(slot, 2), tick), k.part(slot, 3))
+    let seed = k.same_bits(U64, k.vec([k.part(slot, 0), k.part(slot, 1)]))
+    let (states, all_seen) = (k.seen_by_all(c.state), k.seen_by_all(c.seen))
+    let state = t3m_line(mut k, states, which, 128)
+    k.leave_if(k.either(
+        k.lt(row, k.i(0)),
+        k.either(k.ne(k.at(state, k.i(T3_STOPPED)), k.i(0)), k.ge(step, k.i(T3M_TOKENS))),
+    ))
+    k.leave_if(k.gt(c.knobs.tail, k.f(0.0)))
+    let logits = t3m_line(mut k, c.logits, row, T3_VOCAB)
+    let seen = t3m_line(mut k, all_seen, which, T3_VOCAB)
+    let candidates = t3m_candidates(mut k, c.knobs, logits, seen)
+    let chances = t3m_chances(mut k, box, candidates, c.knobs.min_p)
+    let best = t3m_best_of_thread(mut k, candidates, chances, seed, step, close, counts_close)
+    let winning_score = t3_group_max(mut k, box, best.score)
+    let token = t3_first_winner(mut k, box, best, winning_score)
+    let is_close = if counts_close {
+        t3_is_close(mut k, box, best, winning_score, token, close)
+    } else {
+        k.no()
+    }
+    k.when(k.lt(me, k.i(256))) { k => t3m_next_input(mut k, c, token, k.plus(step, 1), row, me) }
+    k.wait_all()
+    k.when(k.eq(me, k.i(0))) { k =>
+        let tokens = t3m_line(mut k, c.tokens, which, T3M_TOKENS)
+        k.put(tokens, step, token)
+        k.put(seen, token, k.i(1))
+        k.put(state, k.i(T3_NEXT_STEP), k.plus(step, 1))
+        let stopped = k.pick(k.eq(token, k.i(T3_EOS)), k.i(1), k.i(0))
+        let could_draw = t3_can_be_drawn(mut k, chances.per_kept_sum)
+        k.put(state, k.i(T3_STOPPED), k.pick(could_draw, stopped, k.i(T3_HAS_FAILED)))
+        if counts_close { k.when(is_close) { k => t3_note_close(mut k, state, step) } }
+    }
+    k.done()
+}
+
+priv fn t3m_candidates(mut k: Kernel, knobs: T3mKnobs, logits: Ptr, seen: Ptr) -> T3mCandidates {
+    let me = k.me()
+    let has_last = k.lt(me, k.i(2))
+    let c = T3mCandidates { tokens: [], exist: [], logits: [] }
+    let yes = k.yes()
+    for m in 0i32..4 {
+        let first = k.times(k.plus(me, m * 512), 4)
+        let (cond, uncond, said) = (
+            k.at_many(logits, first, 4),
+            k.at_many(logits, k.plus(first, T3_VOCAB), 4),
+            k.at_many(seen, first, 4),
+        )
+        for j in 0i32..4 {
+            c.tokens.push(k.plus(first, j))
+            c.exist.push(yes)
+            c.logits.push(t3m_process(
+                mut k,
+                knobs,
+                k.part(cond, j.to_u32()),
+                k.part(uncond, j.to_u32()),
+                k.part(said, j.to_u32()),
+            ))
+        }
+    }
+    let end = k.plus(k.pick(has_last, me, k.i(0)), 8192)
+    let (cond, uncond, said) =
+        (k.at(logits, end), k.at(logits, k.plus(end, T3_VOCAB)), k.at(seen, end))
+    let last = t3m_process(mut k, knobs, cond, uncond, said)
+    c.tokens.push(end)
+    c.exist.push(has_last)
+    c.logits.push(k.pick(has_last, last, k.f(-std.f32.INFINITY)))
+    c
+}
+
+priv fn t3m_chances(mut k: Kernel, box: Ptr, c: T3mCandidates, min_p: V) -> T3mChances {
+    let p = t3_softmax(mut k, box, c.logits.view_of(), c.exist.view_of(), min_p)
+    let kept = [
+        k.both(c.exist[i], k.isnt(k.lt(p.chances[i], p.cut)))
+        for i in 0..T3M_TOKENS_OF_THREAD
+    ]
+    let per_kept_sum = t3_inverse(mut k, box, p.exponentials.view_of(), kept.view_of())
+    T3mChances { softmax: p, kept: kept, per_kept_sum: per_kept_sum }
+}
+
+priv fn t3m_best_of_thread(
+    mut k: Kernel,
+    c: T3mCandidates,
+    p: T3mChances,
+    seed: V,
+    step: V,
+    close: V,
+    counts_close: bool,
+) -> T3Best {
+    let offset = k.to(U64, k.times(k.same_bits(U32, step), 4))
+    let cut = p.softmax.cut
+    let (best, token) = (k.var(k.f(-1.0)), k.var(k.i(0)))
+    let (second, near_cut) = (k.var(k.f(-1.0)), k.var(k.i(0)))
+    for i in 0..T3M_TOKENS_OF_THREAD {
+        let (chance, kept) = (p.softmax.chances[i], p.kept[i])
+        let asked = if counts_close {
+            let just_below = k.both(k.lt(chance, cut), k.ge(chance, k.mul(cut, close)))
+            k.either(kept, k.both(c.exist[i], just_below))
+        } else {
+            kept
+        }
+        k.when(asked) { k =>
+            let noise = k.exponential(seed, offset, k.same_bits(U32, c.tokens[i]))
+            let score = k.div(k.mul(p.softmax.exponentials[i], p.per_kept_sum), noise)
+            let wins = k.gt(score, k.get(best))
+            if counts_close {
+                wins = k.both(kept, wins)
+                let loser = k.pick(wins, k.get(best), score)
+                k.set(second, k.max(k.get(second), loser))
+            }
+            k.when(wins) { k =>
+                k.set(best, score)
+                k.set(token, c.tokens[i])
+                if counts_close {
+                    let just_above = k.both(k.ge(chance, cut), k.lt(k.mul(chance, close), cut))
+                    k.set(near_cut, k.pick(just_above, k.i(1), k.i(0)))
+                }
+            }
+        }
+    }
+    T3Best {
+        score: k.get(best),
+        token: k.get(token),
+        second_score: k.get(second),
+        near_cut: k.ne(k.get(near_cut), k.i(0)),
+    }
+}
+
+fn t3m_next_input(mut k: Kernel, c: T3mBatch, token: V, step: V, row: V, me: V) -> () {
+    let four = k.times(me, 4)
+    let a = k.at_many(t3m_line(mut k, c.speech_emb, token, T3_DIM), four, 4)
+    let b = k.at_many(t3m_line(mut k, c.speech_pos, step, T3_DIM), four, 4)
+    let v = k.add(k.to(F32.by(4), a), k.to(F32.by(4), b))
+    let x = t3m_line(mut k, c.x, row, T3_DIM)
+    k.put(x, four, v)
+    k.put(x, k.plus(four, T3_DIM), v)
+}

@@ -1,0 +1,400 @@
+namespace program_tests.work_cases
+
+pub struct Case {
+    pub id: str,
+    args: Vec<str>,
+    env: Vec<(str, str)> = [],
+    split: bool = false,
+    tokens: u64 = 126,
+    metal: bool = false,
+    warm: bool = false,
+    has_pace: bool = true,
+}
+
+priv const ONE: str = "The morning ferry leaves at seven, and it never waits for anyone."
+pub const SIX: str = "This is the first line here. And this is the second one. The third is a bit longer than that. Four is short. The fifth line comes now. Six is the last of them."
+
+priv fn v3(text: str, more: Vec<str>) -> Vec<str> {
+    let a: Vec<str> = ["--model", "v3", "--language", "en", "--seed", "1"]
+    for m in more { a.push(m.clone()) }
+    a.push(text.clone())
+    a
+}
+
+priv const CHECKED_AT_ONCE: u64 = 384
+priv const LONG_LINE: u64 = 800
+priv const WARM_LINE: u64 = 250
+
+priv fn v3_case(id: str, text: str, sound: str, way: (str, str)) -> Case {
+    let more: Vec<str> = if sound.is_empty() { [] } else { ["--sound", sound.clone()] }
+    Case { id: id.clone(), args: v3(text, more), env: [way.clone()], split: true }
+}
+
+priv fn english_case(id: str, text: str, way: (str, str)) -> Case {
+    Case {
+        id: id.clone(),
+        args: ["--model", "english", "--seed", "1", text.clone()],
+        env: [way.clone()],
+    }
+}
+
+priv fn on_every_card() -> Vec<Case> {
+    let (exact, fast) = (("WITNESS_EXACT", "1"), ("WITNESS_EXACT", "0"))
+    let long = v3_case("v3-long", ONE, "", exact)
+    long.tokens = LONG_LINE
+    [
+        v3_case("v3-exact", ONE, "", exact),
+        v3_case("v3-exact-six", SIX, "", exact),
+        v3_case("v3-fast", ONE, "", fast),
+        v3_case("v3-fast-six", SIX, "", fast),
+        v3_case("v3-12bit", ONE, "original", fast),
+        v3_case("v3-12bit-six", SIX, "original", fast),
+        english_case("english", ONE, exact),
+        english_case("english-six", SIX, exact),
+        long,
+    ]
+}
+
+priv const VOICE_RECORDING: str = "fixed-voice.wav"
+priv const SPEECH_RECORDING: str = "fixed-speech.wav"
+priv const RECORDINGS: [(str, u64, u64); 2] = [(VOICE_RECORDING, 408000, 7002), (
+    SPEECH_RECORDING,
+    120000,
+    7001,
+)]
+
+priv fn small_case(id: str, model: str, text: str) -> Case {
+    Case { id: id.clone(), args: ["--model", model.clone(), "--seed", "1", text.clone()] }
+}
+
+priv fn on_vulkan_only() -> Vec<Case> {
+    [
+        Case {
+            id: "english-voice",
+            args: ["--model", "english", "--seed", "1", "--voice", VOICE_RECORDING.clone(), ONE],
+        },
+        small_case("turbo", "turbo", ONE),
+        small_case("turbo-six", "turbo", SIX),
+        small_case("nano", "nano", ONE),
+        small_case("nano-six", "nano", SIX),
+        Case {
+            id: "convert",
+            args: ["convert", SPEECH_RECORDING.clone(), "--seed", "1"],
+            has_pace: false,
+        },
+    ]
+}
+
+priv fn on_metal(c: Case) -> Case {
+    let out = c.clone()
+    out.id = "metal-${c.id}"
+    out.metal = true
+    if ["v3-fast-six", "v3-12bit-six"].to_vec().contains(c.id) {
+        out.env.push(("STANDIN_UNSURE_SEEDS", "2,5"))
+    }
+    out
+}
+
+pub fn cases() -> Vec<Case> {
+    let out = on_every_card()
+    for c in on_vulkan_only() { out.push(c.clone()) }
+    for c in on_every_card() { out.push(on_metal(c)) }
+    let warm = v3_case("v3-warm", ONE, "", ("WITNESS_EXACT", "1"))
+    warm.env.push(("STANDIN_WARM_START_MS", "300"))
+    warm.tokens = WARM_LINE
+    warm.warm = true
+    out.push(on_metal(warm))
+    out
+}
+
+priv fn counted() -> Vec<Case> needs { program_tests.stage.Machine } {
+    let metal = program_tests.stage.has_metal()
+    [c.clone() for c in cases() if metal || !c.metal]
+}
+
+pub fn here(then: Vec<Row>) -> Vec<Row> needs { program_tests.stage.Machine } {
+    let metal = program_tests.stage.has_metal()
+    [r.clone() for r in then if metal || !r.id.starts_with("metal-")]
+}
+
+pub struct Row {
+    pub id: str,
+    pub part: str,
+    pub work: program_tests.work.Work,
+    pub kernels: str,
+    pub each: Vec<program_tests.tape.Kernel> = [],
+    pub varies: bool = false,
+}
+
+priv fn word(p: program_tests.work.Part) -> str {
+    match p {
+        .Weights => "weights",
+        .Recording => "recording",
+        .Tokens => "tokens",
+        .Sound => "sound",
+        .Vocoder => "vocoder",
+    }
+}
+
+priv fn stop(why: str) -> program_tests.proc.Failed {
+    program_tests.proc.Failed { why: why.clone() }
+}
+
+pub fn count(s: str) -> Vec<Row>
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    for (models, form) in [("${s}/fixed-v3", program_tests.packs.FORM), (
+        "${s}/fixed-v3-metal",
+        program_tests.packs.FORM_METAL,
+    )] {
+        std.sys.Fs.make_dir_all(models)?
+        for f in ["flow.cbw", "flow_turbo.cbw", "vocoder.cbw", "watermark.cbw", "voices"] {
+            if !program_tests.stage.exists("${models}/${f}") {
+                try {
+                    std.os.symlink("${s}/models/${f}", "${models}/${f}")?
+                } catch {
+                    std.os.Errno { code } => fail stop("Cannot link ${f} (error ${code})"),
+                }
+            }
+        }
+        program_tests.packs.write_pack(
+            "${models}/t3-v3-split.cbw", program_tests.packs.split_pack(form)
+        )?
+    }
+    for (name, frames, seed) in RECORDINGS {
+        std.sys.Fs.write(
+            "${s}/${name}", program_tests.stage.recording(frames, seed).view_of().to_vec()
+        )?
+    }
+    let all = counted()
+    let out: Vec<Row> = []
+    let at = 0u64
+    while at < all.len() {
+        let these = [all[i].clone() for i in at..std.num.min(at + 4, all.len())]
+        let running: Vec<program_tests.proc.Child> = [start(s, c)? for c in these]
+        for i in 0..these.len() {
+            running[i].end(240000)?
+            let id = these[i].id.clone()
+            if running[i].code() != 0 {
+                fail stop(
+                    "${id}, on the stand-in for a card: ${program_tests.proc.text(running[i].err).trim()}",
+                )
+            }
+            for r in rows(these[i], program_tests.proc.text("${s}/fixed-${id}.tape"))? {
+                out.push(r.clone())
+            }
+        }
+        at = at + 4
+    }
+    out
+}
+
+priv fn start(s: str, c: Case) -> program_tests.proc.Child
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed, std.sys.IoError }
+{
+    let own = "${s}/run-fixed-${c.id}"
+    std.sys.Fs.make_dir_all(own)?
+    let log = "${s}/fixed-${c.id}.log"
+    let env = if c.metal {
+        program_tests.stage.around_metal(s, own, log)
+    } else {
+        program_tests.stage.around(s, own, log)
+    }
+    for (k, v) in c.env { env = program_tests.stage.with(env, k, v) }
+    if c.split {
+        env = program_tests.stage.with(
+            env, "WITNESS_MODELS", "${s}/fixed-v3${if c.metal { "-metal" } else { "" }}"
+        )
+    }
+    env.push(("STANDIN_TOKENS", "${c.tokens}"))
+    env.push(("STANDIN_TAPE", "${s}/fixed-${c.id}.tape"))
+    if c.metal {
+        program_tests.stage.vouch_metal(env)?
+    } else {
+        env = program_tests.stage.with_known_answers(env)?
+        program_tests.stage.vouch_vulkan(env)?
+    }
+    let to = "${s}/fixed-${c.id}.out.wav"
+    program_tests.proc.remove(to)
+    let argv: Vec<str> = ["${s}/bin/witness"]
+    for a in c.args { argv.push(a.clone()) }
+    if c.has_pace {
+        argv.push("--pace")
+        argv.push("1")
+    }
+    argv.push("--device")
+    argv.push(if c.metal { "metal" } else { "vulkan" })
+    argv.push("-o")
+    argv.push(to)
+    program_tests.proc.start(program_tests.proc.Start {
+        argv: argv,
+        env: env,
+        dir: s.clone(),
+        out: "${s}/fixed-${c.id}.out",
+        err: "${s}/fixed-${c.id}.err",
+    })?
+}
+
+priv fn rows(c: Case, tape: str) -> Vec<Row> fails { program_tests.proc.Failed } {
+    let id = c.id.clone()
+    let sum = program_tests.tape.read(tape, if c.split { 8 } else { 4 }, c.args[1])
+    let missing: Vec<str> = []
+    sum.unknown.for_each { (k: str, n: u64) -> () => missing.push("${k} (${n})") }
+    if !missing.is_empty() {
+        fail stop(
+            "${id}: tests/program/src/work does not know what these launches do: ${std.text.join(missing, ", ")}. A new kernel needs a line there",
+        )
+    }
+    let out: Vec<Row> = []
+    for (p, w) in sum.parts {
+        let depends_on_the_disk = p == program_tests.work.Part.Weights && !c.warm
+        if depends_on_the_disk { continue }
+        let is_checked_in_parts = c.metal && !c.warm && c.tokens > CHECKED_AT_ONCE
+        let varies = p == program_tests.work.Part.Tokens && is_checked_in_parts
+        out.push(Row {
+            id: id.clone(),
+            part: word(p),
+            work: w,
+            kernels: std.text.join(
+                ["${k.name} ${k.work.launches}" for k in sum.kernels if k.part == p], ", "
+            ),
+            each: [k.clone() for k in sum.kernels if k.part == p],
+            varies,
+        })
+    }
+    out
+}
+
+pub fn written(rows: Vec<Row>) -> str {
+    let out = ""
+    for r in rows {
+        if r.varies { continue }
+        let w = r.work
+        out.push(
+            "${r.id} ${r.part} ${w.launches} ${w.adds} ${w.read} ${w.written} ${w.exps}\n    ${r.kernels}\n",
+        )
+    }
+    out
+}
+
+priv fn number(s: str) -> u64 fails { program_tests.proc.Failed } {
+    try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fail stop("tests/program/work.txt: ${s} is no number"),
+        std.Overflow { .. } => fail stop("tests/program/work.txt: ${s} is too large"),
+    }
+}
+
+pub fn parse(text: str) -> Vec<Row> fails { program_tests.proc.Failed } {
+    let out: Vec<Row> = []
+    for l in text.lines() {
+        if l.starts_with("#") || l.trim().is_empty() { continue }
+        if l.starts_with(" ") {
+            let n = out.len()
+            if n > 0 { out[n - 1].kernels = l.trim().clone() }
+            continue
+        }
+        let f = l.split(" ")
+        if f.len() != 7 { fail stop("tests/program/work.txt: this is no line of it: ${l}") }
+        out.push(Row {
+            id: f[0].clone(),
+            part: f[1].clone(),
+            work: program_tests.work.Work {
+                launches: number(f[2])?,
+                adds: number(f[3])?,
+                read: number(f[4])?,
+                written: number(f[5])?,
+                exps: number(f[6])?,
+            },
+            kernels: "",
+        })
+    }
+    out
+}
+
+pub struct Difference { pub more: Vec<str>, pub less: Vec<str> }
+
+pub fn Difference.is_none(d: Difference) -> bool { d.more.is_empty() && d.less.is_empty() }
+
+pub fn compare(now: Vec<Row>, then: Vec<Row>) -> Difference {
+    let v = Difference { more: [], less: [] }
+    for r in now {
+        if r.varies { continue }
+        let old = [o.clone() for o in then if o.id == r.id && o.part == r.part]
+        if old.is_empty() {
+            v.more.push("${r.id}, ${r.part}: is not in tests/program/work.txt")
+            continue
+        }
+        let (a, b) = (r.work, old[0].work)
+        let said: Vec<str> = []
+        let more = false
+        for (name, x, y) in [
+            ("multiply-adds", a.adds, b.adds),
+            ("bytes in", a.read, b.read),
+            ("bytes out", a.written, b.written),
+            ("launches", a.launches, b.launches),
+            ("exponentials", a.exps, b.exps),
+        ] {
+            if x == y { continue }
+            more = more || x > y
+            said.push("${name} ${change(x, y)}")
+        }
+        if said.is_empty() { continue }
+        let line = "${r.id}, ${r.part}: ${std.text.join(said, ", ")}. ${kernels(r.kernels, old[0].kernels)}"
+        if more { v.more.push(line) } else { v.less.push(line) }
+    }
+    for o in then {
+        if [r.id.clone() for r in now if r.id == o.id && r.part == o.part].is_empty() {
+            v.less.push("${o.id}, ${o.part}: is not there any more")
+        }
+    }
+    v
+}
+
+priv fn change(now: u64, then: u64) -> str {
+    let (sign, by) = if now > then { ("+", now - then) } else { ("-", then - now) }
+    let percent = if then == 0 {
+        ""
+    } else {
+        "${sign}${std.text.fmt_f64_fixed_ties_even(by.to_f64() * 100.0 / then.to_f64(), 3)} %, "
+    }
+    "${sign}${by} (${percent}now ${now})"
+}
+
+priv fn kernels(now: str, then: str) -> str {
+    let (a, b) = (each(now), each(then))
+    let out: Vec<str> = []
+    for (k, n) in a {
+        let old = 0u64
+        for (q, m) in b {
+            if q == k { old = m }
+        }
+        if n != old { out.push("${k} ${old} -> ${n}") }
+    }
+    for (k, n) in b {
+        if [q.clone() for (q, _) in a if q == k].is_empty() { out.push("${k} ${n} -> 0") }
+    }
+    if out.is_empty() {
+        "The same launches, but of another size"
+    } else {
+        "Launches: ${std.text.join(out, ", ")}"
+    }
+}
+
+priv fn each(list: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for x in list.split(", ") {
+        let f = x.split(" ")
+        if f.len() == 2 {
+            out.push((
+                f[0].clone(),
+                try { std.num.parse_u64(f[1])? } catch {
+                    std.Malformed { .. } => 0,
+                    std.Overflow { .. } => 0,
+                },
+            ))
+        }
+    }
+    out
+}

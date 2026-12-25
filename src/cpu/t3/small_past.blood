@@ -1,0 +1,157 @@
+namespace witness.cpu.t3
+
+priv const EIGHT_POSITIONS_BYTES: u64 = 544
+pub const POSITION_BYTES: u64 = 960 * 136
+
+fn past_of(all: u64, cap: u64, layer: u64, h: u64, r: u64) -> u64 {
+    all + ((layer * 16 + h) * 2 + r) * cap * 136
+}
+
+fn keep(past: u64, cap: u64, pos: u64, k: u64, apart: u64, v: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    write(past + pos / 8 * EIGHT_POSITIONS_BYTES, 136)
+        .read(k, 63 * apart + 1)
+        .run(witness.cpu.raw.Raw.entry(keep_body, b"\0", NOTHING), [pos % 8, apart, 8 + pos % 8, 8])
+    write(past + cap / 8 * EIGHT_POSITIONS_BYTES + pos / 8 * EIGHT_POSITIONS_BYTES, 136)
+        .read(v, 64)
+        .run(witness.cpu.raw.Raw.entry(keep_body, b"\0", NOTHING), [
+            pos % 8,
+            1,
+            8 + pos % 8 * 16,
+            1,
+        ])
+}
+
+@overflow(wrap)
+fn keep_body(mut out: [f32], x: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let (scale_at, distance, first_place, place_distance) = (p[0], p[1], p[2], p[3])
+    let v: [f32; 64] = [0.0; 64]
+    for i in 0..64 { v[i] = x[i * distance] }
+    let top = c(0.0)
+    for i in 0..8 { top = witness.cpu.math.larger(witness.cpu.math.magnitude(at(v, i * 8)), top) }
+    let most = std.f32.max(top.reduce_max(), 0.000000000000000000000000000001)
+    out[scale_at] = most / 127.0
+    let by = c(127.0 / most)
+    for i in 0..8 {
+        let n = witness.cpu.math.bits(fma(at(v, i * 8), by, c(12582912.0))).to_array()
+        for q in 0..2 {
+            out[first_place + (i * 2 + q) * place_distance] = std.f32.from_bits(
+                n[q * 4] & 255
+                    | (n[q * 4 + 1] & 255) << 8
+                    | (n[q * 4 + 2] & 255) << 16
+                    | (n[q * 4 + 3] & 255) << 24,
+            )
+        }
+    }
+}
+
+fn small_keep(a: witness.cpu.raw.Words, unit: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let cap = a.int(ARG_CAP)
+    let (layer, h) = (unit / 16, unit % 16)
+    let kv = a.ptr(ARG_CACHE) + layer * cap * 16384
+    for r in 0..2 {
+        for pos in 0..a.int(ARG_KEPT_COUNT) {
+            keep(
+                past_of(a.ptr(ARG_PAST), cap, layer, h, r),
+                cap,
+                pos,
+                cache_k(kv, cap, h, r) + (pos / 32 * 2048 + pos % 32) * 4,
+                32,
+                cache_v(kv, cap, h, r) + pos * 256,
+            )
+        }
+    }
+}
+
+@overflow(wrap)
+fn near_body(mut e: [f32], keys: [u8], x: [f32], s: [f16], d: [f32], p: [u64]) -> () {
+    let (row, positions) = (p[0], p[1])
+    let q: [u8; 1024] = [0; 1024]
+    for g in 0..2 {
+        if witness.cpu.native.is_arm() {
+            for i in 0..8 {
+                std.simd.f32x4.splat(x[g * WORDS_OF_A_GROUP + i * 2 + row]).store(
+                    mut q, (g * 8 + i) * 16
+                )
+            }
+        } else {
+            for i in 0..8 {
+                let four: [u8; 32] = [0; 32]
+                c(x[g * WORDS_OF_A_GROUP + i * 2 + row]).store(mut four, 0)
+                let v = std.simd.i16x16.load(four, 0)
+                (v << 8 >> 8).store(mut q, (g * 8 + i) * 64)
+                (v >> 8).store(mut q, (g * 8 + i) * 64 + 32)
+            }
+        }
+    }
+    let (first, second) = (c(x[32 + row]), c(x[WORDS_OF_A_GROUP + 32 + row]))
+    let most = c(std.f32.NEG_INFINITY)
+    for b in 0..e.len() / 8 {
+        let line = keys[b * 544..b * 544 + 544]
+        let one = if witness.cpu.native.is_arm() {
+            both_rows(keys_by_fours(line, 0, 0, q), keys_by_fours(line, 16, 0, q))
+        } else {
+            keys_by_pairs(line, 0, q)
+        }
+        let two = if witness.cpu.native.is_arm() {
+            both_rows(keys_by_fours(line, 0, 8, q), keys_by_fours(line, 16, 8, q))
+        } else {
+            keys_by_pairs(line, 8, q)
+        }
+        let v = fma(witness.cpu.math.floats(two), second, witness.cpu.math.floats(one) * first)
+            * std.simd.f32x8.load(line, 0)
+        v.store_slice(mut e, b * 8)
+        if b + 1 < e.len() / 8 { most = witness.cpu.math.larger(v, most) }
+    }
+    for i in positions..e.len() { e[i] = std.f32.NEG_INFINITY }
+    let top = c(witness.cpu.math.larger(most, at(e, e.len() - 8)).reduce_max())
+    let sum = c(0.0)
+    for b in 0..e.len() / 8 {
+        let v = witness.cpu.math.exp_native(witness.cpu.math.larger(at(e, b * 8) - top, c(-80.0)))
+        v.store_slice(mut e, b * 8)
+        sum = sum + v
+    }
+    let share = c(1.0 / sum.reduce_add())
+    for b in 0..e.len() / 8 { (at(e, b * 8) * share).store_slice(mut e, b * 8) }
+}
+
+@inline(always) @overflow(wrap)
+fn keys_by_pairs(line: [u8], first: u64, q: [u8]) -> simd<i32, 8> {
+    let a = std.simd.i32x8.splat(0)
+    for h in first..first + 8 {
+        let v = std.simd.i16x16.load(line, 32 + h * 32)
+        a = a
+            + std.simd.i16x16.madd(v << 8 >> 8, std.simd.i16x16.load(q, h * 64))
+            + std.simd.i16x16.madd(v >> 8, std.simd.i16x16.load(q, h * 64 + 32))
+    }
+    a
+}
+
+@inline(always) @overflow(wrap)
+fn keys_by_fours(line: [u8], half: u64, first: u64, q: [u8]) -> [i32; 4] {
+    let a = std.simd.i32x4.from_array([0; 4])
+    for h in first..first + 8 {
+        a = std.simd.i8x16.sdot(
+            a, std.simd.i8x16.load(line, 32 + half + h * 32), std.simd.i8x16.load(q, h * 16)
+        )
+    }
+    a.to_array()
+}
+
+@overflow(wrap)
+fn heard_body(mut out: [f32], values: [u8], e: [f32], s0: [f16], d: [f32], p: [u64]) -> () {
+    let s: [simd<f32, 8>; 8] = [c(0.0); 8]
+    for k in 0..e.len() {
+        if e[k] < 0.00001 { continue }
+        let line = values[k / 8 * 544..k / 8 * 544 + 544]
+        let by = std.simd.f32x8.load(line, 0).lane(k % 8) * e[k]
+        let from = 32 + k % 8 * 64
+        for l in 0..4 {
+            let v = std.simd.i8x16.load(line, from + l * 16)
+            s[2 * l] = fma(witness.cpu.math.low_bytes(v), c(by), s[2 * l])
+            s[2 * l + 1] = fma(witness.cpu.math.high_bytes(v), c(by), s[2 * l + 1])
+        }
+    }
+    for l in 0..8 { s[l].store_slice(mut out, l * 8) }
+}

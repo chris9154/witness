@@ -1,0 +1,69 @@
+namespace witness.cpu.flow
+
+@overflow(wrap)
+priv fn gelu_input() -> Vec<f32> {
+    let special: [u32; 8] = [
+        0, 2147483648, 1068827890, 1068827891, 1068827892, 3216311539, 1, 1900671690
+    ]
+    let seed = 7u32
+    let x: Vec<f32> = Vec.filled(8 * 256 * 32, 0.0)
+    for i in 0..x.len() {
+        seed = seed * 1664525 + 1013904223
+        let sign = seed & 2147483648
+        let tile = i / 8192
+        x[i] = std.f32.from_bits(
+            if tile % 2 == 0 {
+                sign | (830472192 + (seed >> 4) % 238000000)
+            } else if seed >> 8 & 15 == 0 {
+                special[(seed >> 12 & 7).to_u64()]
+            } else {
+                sign | (1040187392 + (seed >> 4) % 58720256)
+            },
+        )
+    }
+    x
+}
+
+test "the flow's gelu is the plain one" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Processor, witness.os.Io, std.tasks.PoolTasks } {
+            let c = witness.cpu.open(witness.device.hold()?, 67108864, 0)?
+            defer { let _ = c.end() }
+            let m = witness.cpu.load_kernels("flow")?
+            let (px, py, pw, pb) = (
+                c.arena.alloc(262144)?,
+                c.arena.alloc(1048576)?,
+                c.arena.alloc(1048576)?,
+                c.arena.alloc(4096)?,
+            )
+            let x = gelu_input()
+            let w: Vec<f32> = Vec.filled(262144, 0.0)
+            for o in 0..1024 { w[o / 16 * 4096 + o % 256 * 16 + o % 16] = 1.0 }
+            let bias = [if o < 256 { 0.0 } else { (o.to_f32() - 640.0) * 0.003 } for o in 0..1024]
+            c.upload_f32(px, x.view_of())
+            c.upload_f32(pw, w.view_of())
+            c.upload_f32(pb, bias.view_of())
+            witness.cpu.small_launch(c, m, "linear_gelu", 64, 8, 1, [py, px, pw, pb], [256], true)?
+            let y: Vec<f32> = Vec.filled(262144, 0.0)
+            c.download_f32(mut y.items.slice_mut(0, y.len()), py)
+            let (wrong, first) = (0u64, "")
+            for tile in 0..8 {
+                for o in 0..1024 {
+                    let (row, want) = ([0.0f32; 32], [0.0f32; 32])
+                    for l in 0..32 { row[l] = x[(tile * 256 + o % 256) * 32 + l] + 0.0 }
+                    witness.cpu.math.gelus(mut want, row, [bias[o]])
+                    for l in 0..32 {
+                        let got = y[(tile * 1024 + o) * 32 + l]
+                        if got.to_bits() != want[l].to_bits() {
+                            wrong = wrong + 1
+                            if first == "" {
+                                first = "gelu(${row[l]} + ${bias[o]}) is ${got}, not ${want[l]}"
+                            }
+                        }
+                    }
+                }
+            }
+            assert "${wrong} ${first}" == "0 "
+        }
+    }
+}

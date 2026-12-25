@@ -1,0 +1,132 @@
+namespace witness.get.fit
+
+const SMALLEST_SCALE: f32 = 1e-30
+const ROUNDS_TO_WHOLE: f32 = 12582912.0
+
+pub fn strip_bytes(k: u64, bits: u64) -> u64 { 256 + k / 32 * (64 + bits * 256) }
+
+@inline(always)
+fn whole(x: simd<f32, 8>) -> simd<f32, 8> { (x + c(ROUNDS_TO_WHOLE)) - c(ROUNDS_TO_WHOLE) }
+
+@inline(always)
+fn whole_one(x: f32) -> f32 { (x + ROUNDS_TO_WHOLE) - ROUNDS_TO_WHOLE }
+
+@inline(always)
+fn within(x: simd<f32, 8>, low: f32, high: f32) -> simd<f32, 8> {
+    witness.cpu.math.smaller(witness.cpu.math.larger(x, c(low)), c(high))
+}
+
+@overflow(wrap)
+fn scale_of(x: [f32], low: f32, high: f32) -> f32 {
+    let (far, top) = (-1.0f32, 0.0f32)
+    for i in 0..32 {
+        if x[i].abs() > far {
+            far = x[i].abs()
+            top = x[i]
+        }
+    }
+    top = top / low
+    let v = [at(x, 0), at(x, 8), at(x, 16), at(x, 24)]
+    let (best, found) = (-1.0f32, top)
+    for t in SEARCH {
+        let by = c(top * t + SMALLEST_SCALE)
+        let (a, b) = (c(0.0), c(0.0))
+        for i in 0..4 {
+            let q = within(whole(v[i] / by), low, high)
+            a = fma(q, v[i], a)
+            b = fma(q, q, b)
+        }
+        let (one, two) = (a.reduce_add(), b.reduce_add() + SMALLEST_SCALE)
+        if one * one / two > best {
+            best = one * one / two
+            found = one / two
+        }
+    }
+    found
+}
+
+const SEARCH: [f32; 12] = [
+    0.5, 0.55454546, 0.6090909, 0.6636364, 0.7181818, 0.77272725, 0.8272727, 0.8818182, 0.93636364,
+    0.9909091, 1.0454545, 1.1,
+]
+
+fn strip(mut out: [u8], w: [f32], k: u64, up: [f32], bits: u64) -> () {
+    let low = 0.0 - (1u32 << (bits.to_u32() - 1)).to_f32()
+    let high = 0.0 - low - 1.0
+    let base = [0.0f32; 64]
+    for o in 0..64 {
+        let top = c(0.0)
+        for i in 0..k / 8 {
+            top = witness.cpu.math.larger(witness.cpu.math.magnitude(at(w, o * k + i * 8)), top)
+        }
+        base[o] = std.f32.max(top.reduce_max() / (0.0 - low) * 1.15 / 127.0, SMALLEST_SCALE)
+        let b = std.f32.to_bits(base[o])
+        for i in 0..4 { out[o * 4 + i] = (b >> (8 * i.to_u32()) & 255).to_u8() }
+    }
+    let wrong: Vec<f32> = std.Vec.filled(k * 64, 0.0)
+    for g in 0..k / 32 {
+        let a = [0.0f32; 2048]
+        for o in 0..64 {
+            for i in 0..32 { a[o * 32 + i] = w[o * k + g * 32 + i] }
+        }
+        tile(mut a, up[g * k * 32..(g + 1) * k * 32], wrong.view_of(), g * 32, 32)
+        let line = 256 + g * (64 + bits * 256)
+        let by = [0.0f32; 64]
+        for o in 0..64 {
+            let best = [0.0f32; 32]
+            for i in 0..32 { best[i] = a[o * 32 + i] }
+            for i in 0..31 {
+                let moved = w[o * k + g * 32 + i] - best[i]
+                for j in i + 1..32 {
+                    best[j] = std.f32.fma(moved, up[(g * k + g * 32 + i) * 32 + j], best[j])
+                }
+            }
+            let n = whole_one(scale_of(best, low, high) / base[o])
+            n = if n == 0.0 { 1.0 } else { std.f32.min(std.f32.max(n, -127.0), 127.0) }
+            out[line + o] = (n.to_i32() & 255).to_u8()
+            by[o] = n * base[o]
+        }
+        for i in 0..32 {
+            let q = [0.0f32; 64]
+            for o in 0..64 {
+                q[o] = std.f32.min(std.f32.max(whole_one(a[o * 32 + i] / by[o]), low), high)
+                wrong[(g * 32 + i) * 64 + o] = w[o * k + g * 32 + i] - q[o] * by[o]
+            }
+            for o in 0..64 {
+                let e = wrong[(g * 32 + i) * 64 + o]
+                for j in i + 1..32 {
+                    a[o * 32 + j] = std.f32.fma(e, up[(g * k + g * 32 + i) * 32 + j], a[o * 32 + j])
+                }
+                code(mut out[line..line + 64 + bits * 256], o, i, q[o].to_i32(), bits)
+            }
+        }
+    }
+}
+
+@inline(always)
+fn code(mut line: [u8], o: u64, i: u64, q: i32, bits: u64) -> () {
+    let from = 64 + o / 8 * bits * 32
+    let (four, b) = (i / 4, i % 4 + o % 8 * 4)
+    if bits == 8 {
+        line[from + four * 32 + b] = (q & 255).to_u8()
+        return
+    }
+    let v = (if bits == 5 { q + 16 } else { q }) & 31
+    line[from + four / 2 * 32 + b] =
+        line[from + four / 2 * 32 + b] | ((v & 15) << (four % 2 * 4).to_i32()).to_u8()
+    if bits == 5 {
+        line[from + 128 + b] = line[from + 128 + b] | ((v >> 4) << four.to_i32()).to_u8()
+    }
+}
+
+pub fn strips(w: [f32], k: u64, up: [f32], bits: u64) -> Vec<u8>
+    needs { std.tasks.Tasks }
+    requires w.len() % (k * 64) == 0 && up.len() == k * k && (bits == 4 || bits == 5 || bits == 8)
+{
+    let bytes = strip_bytes(k, bits)
+    let out: Vec<u8> = std.Vec.filled(w.len() / (k * 64) * bytes, 0)
+    std.tasks.par_for_chunks_mut(mut out, bytes) { s, mut one =>
+        strip(mut one, w[s * k * 64..(s + 1) * k * 64], k, up, bits)
+    }
+    out
+}

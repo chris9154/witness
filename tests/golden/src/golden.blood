@@ -1,0 +1,221 @@
+namespace golden
+
+@derive(std.Json)
+pub struct Case {
+    id: str,
+    args: Vec<str>,
+    text: str,
+    sha256: str,
+    sha256_processor: Option<str> = .None,
+    least_frames: Option<u64> = .None,
+    speech: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Copy)
+pub enum Device { Processor, GraphicsCard }
+
+priv const PROGRAM: str = "build/witness"
+priv const LIMIT_NS: u64 = 1800000000000
+priv const WAV_HEAD: u64 = 44
+priv const BYTES_OF_A_FRAME: u64 = 960
+
+pub struct Failed { pub why: str }
+
+pub fn Device.option(d: Device) -> str {
+    match d {
+        .Processor => "cpu",
+        .GraphicsCard => if std.os.macos() { "metal" } else { "vulkan" },
+    }
+}
+
+pub fn repo() -> str needs { std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let dir = std.sys.Fs.resolve(".")?
+    while !std.sys.Fs.exists("${dir}/workspace.blood")? {
+        dir = std.path.parent(dir) ?? fail Failed { why: "These tests run inside the repository" }
+    }
+    dir
+}
+
+pub fn read(repo: str, file: str) -> Vec<Case>
+    needs { std.sys.Fs }
+    fails { Failed, std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let cases = std.json.decode<Vec<Case>>(std.sys.Fs.read_text(
+        "${repo}/tests/golden/cases/${file}.json",
+    )?)?
+    if cases.is_empty() { fail Failed { why: "${file}.json has no cases" } }
+    let unfinished = [c.id.clone() for c in cases if !c.is_finished()]
+    if !unfinished.is_empty() {
+        fail Failed {
+            why: "${file}.json is unfinished, these cases have no checksum: ${std.text.join(unfinished, ", ")}",
+        }
+    }
+    cases
+}
+
+pub fn Case.is_finished(c: Case) -> bool {
+    !c.sha256.is_empty() && !(c.sha256_processor ?? "without").is_empty()
+}
+
+pub fn Case.expected(c: Case, device: Device) -> str {
+    if device == Device.Processor {
+        c.sha256_processor.clone() ?? c.sha256.clone()
+    } else {
+        c.sha256.clone()
+    }
+}
+
+pub fn Case.command(c: Case, device: Device, input: str, out: str) -> Vec<str> {
+    let args = c.args.clone()
+    for a in ["--device", device.option(), "-o", out.clone(), "--", input.clone()] {
+        args.push(a.clone())
+    }
+    args
+}
+
+priv fn environment(c: Case) -> Vec<str> needs { std.sys.Env } {
+    let out = [
+        "${name}=${value}"
+        for (name, value) in std.sys.Env.vars()
+        if !name.starts_with("WITNESS_") || name == "WITNESS_MODELS"
+    ]
+    out.push("WITNESS_EXACT=1")
+    if !c.args.contains("--whole") { out.push("WITNESS_WHOLE=0") }
+    out
+}
+
+pub fn lines_spoken(err: str) -> u64 {
+    for line in err.lines() {
+        if !line.starts_with("Speaking ") { continue }
+        let count = line.split(" ")[1].split("/")
+        return std.num.parse_u64(count[count.len() - 1]) ?? 0
+    }
+    0
+}
+
+pub fn Case.fault(c: Case, device: Device, wav: [u8], err: str) -> str {
+    let sum = std.enc.hex_32(std.crypto.sha256(wav))
+    if sum != c.expected(device) { return "SHA-256 ${sum}, not ${c.expected(device)}" }
+    let .Some(least) = c.least_frames else { return "" }
+    let (lines, frames) = (lines_spoken(err), wav.len().saturating_sub(WAV_HEAD) / BYTES_OF_A_FRAME)
+    if lines == 1 && frames >= least { return "" }
+    "${lines} lines with ${frames} frames, not one line of at least ${least}"
+}
+
+priv fn input_of(repo: str, c: Case, device: Device) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { Failed, std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let .Some(speech) = c.speech else { return c.text.clone() }
+    for spoken in read(repo, "english")? {
+        if spoken.id != speech { continue }
+        let place = "${repo}/build/golden/${device.option()}-speech-of-${c.id}.wav"
+        let fault = speak(repo, spoken, device, spoken.text, place)?
+        if !fault.is_empty() { fail Failed { why: "${speech}: ${fault}" } }
+        return place
+    }
+    fail Failed { why: "${c.id} converts ${speech}, which english.json does not have" }
+}
+
+priv fn speak(repo: str, c: Case, device: Device, input: str, out: str) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    if std.sys.Fs.exists(out)? { std.sys.Fs.remove(out)? }
+    let run = std.sys.Process.run_status(std.sys.Command {
+        program: "${repo}/${PROGRAM}",
+        args: c.command(device, input, out),
+        cwd: repo.clone(),
+        env: .Some(environment(c)),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: LIMIT_NS,
+    })?
+    let err = run.stderr
+    if !(run.status is .Code(0)) { return "it ended with ${run.status}: ${err.trim()}" }
+    let fault = c.fault(device, std.sys.Fs.read(out)?.view_of(), err)
+    if fault.is_empty() { "" } else { "${fault}. Kept as ${out}" }
+}
+
+pub fn differing(file: str, device: Device) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { Failed, std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    if device == .GraphicsCard && (std.sys.Env.var("WITNESS_TEST_GPU") ?? "") != "1" {
+        std.sys.Stdio.eprintln(
+            "SKIPPED: this test needs a graphics card. WITNESS_TEST_GPU=1 runs it"
+        )
+        return []
+    }
+    let repo = repo()?
+    if !std.sys.Fs.exists("${repo}/${PROGRAM}")? {
+        fail Failed { why: "There is no ${PROGRAM}: tools/build.sh makes it" }
+    }
+    std.sys.Fs.make_dir_all("${repo}/build/golden")?
+    let turn = std.sys.Fs.open("${repo}/build/golden/turn", .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move turn)
+    std.sys.Fs.lock(turn, .Exclusive)?
+    let out: Vec<str> = []
+    for c in read(repo, file)? {
+        let input = input_of(repo, c, device)?
+        let place = "${repo}/build/golden/${device.option()}-${c.id}.wav"
+        let fault = speak(repo, c, device, input, place)?
+        if fault.is_empty() {
+            std.sys.Fs.remove(place)?
+        } else {
+            std.sys.Stdio.eprintln("${c.id}: ${fault}")
+            out.push(c.id.clone())
+        }
+    }
+    out
+}
+
+priv const SEVERAL_LINES: str = "The kettle is on the stove. The boat comes back at noon. There is bread on the table. The door to the garden is open."
+
+pub fn starts_with_empty_notes(folder: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { Failed, std.sys.IoError }
+{
+    let models = std.sys.Env.var("WITNESS_MODELS") ?? fail Failed {
+        why: "WITNESS_MODELS names no folder with the models",
+    }
+    let links: Vec<str> = ["-s"]
+    for entry in std.sys.Fs.list(models)? {
+        if entry.name != ".known" { links.push("${models}/${entry.name}") }
+    }
+    links.push(folder.clone())
+    let linked = std.sys.Process.run_status(std.sys.Command {
+        program: "ln",
+        args: links,
+        cwd: folder.clone(),
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: LIMIT_NS,
+    })?
+    if !(linked.status is .Code(0)) { fail Failed { why: "Cannot link the models" } }
+    let env = [
+        "${name}=${value}"
+        for (name, value) in std.sys.Env.vars()
+        if !name.starts_with("WITNESS_")
+    ]
+    env.push("WITNESS_MODELS=${folder}")
+    let said: Vec<str> = []
+    for i in 0..2 {
+        let run = std.sys.Process.run_status(std.sys.Command {
+            program: "${repo()?}/${PROGRAM}",
+            args: [
+                "--fast", "--seed", "1", "--device", Device.GraphicsCard.option(), "-o",
+                "${folder}/${i}.wav", SEVERAL_LINES,
+            ],
+            cwd: folder.clone(),
+            env: .Some(env.clone()),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: LIMIT_NS,
+        })?
+        if !(run.status is .Code(0)) { fail Failed { why: run.stderr.clone() } }
+        said.push(run.stderr.clone())
+    }
+    said
+}

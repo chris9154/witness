@@ -1,0 +1,173 @@
+namespace witness.speech.voice.conds
+
+const PROTOCOL: u8 = 2
+const VERSION_NEEDED: u16 = 20
+const FIRST_OF_JANUARY_1980: u16 = 33
+const DATA_ALIGNMENT: u64 = 64
+const PADDING_HEAD_BYTES: u64 = 4
+
+struct Writer { pickle: std.bytes.Bytes, parts: Vec<std.bytes.Bytes> }
+
+fn Writer.text(mut w: Writer, s: str) -> () {
+    w.pickle.push_byte(BINUNICODE)
+    w.pickle.push_u32_le(s.len().to_u32())
+    w.pickle.push_str(s)
+}
+
+fn Writer.int(mut w: Writer, n: u64) -> () {
+    w.pickle.push_byte(BININT)
+    w.pickle.push_u32_le(n.to_u32())
+}
+
+fn Writer.int_tuple(mut w: Writer, xs: [u64]) -> () {
+    w.pickle.push_byte(MARK)
+    for x in xs { w.int(x) }
+    w.pickle.push_byte(TUPLE)
+}
+
+fn row_major_strides(size: [u64]) -> Vec<u64> {
+    let stride: Vec<u64> = Vec.filled(size.len(), 1)
+    for back in 1..size.len() {
+        let d = size.len() - 1 - back
+        stride[d] = stride[d + 1] * size[d + 1]
+    }
+    stride
+}
+
+fn Writer.tensor(
+    mut w: Writer,
+    name: str,
+    storage: str,
+    size: [u64],
+    move data: std.bytes.Bytes,
+) -> () {
+    let count = 1u64
+    for n in size { count = count * n }
+    w.text(name)
+    w.pickle.push_str("ctorch._utils\n_rebuild_tensor_v2\n((")
+    w.text("storage")
+    w.pickle.push_str("ctorch\n${storage}\n")
+    w.text("${w.parts.len()}")
+    w.text("cpu")
+    w.int(count)
+    w.pickle.push_byte(TUPLE)
+    w.pickle.push_byte(BINPERSID)
+    w.int(0)
+    w.int_tuple(size)
+    w.int_tuple(row_major_strides(size))
+    w.pickle.push_byte(NEWFALSE)
+    w.pickle.push_str("ccollections\nOrderedDict\n")
+    for op in [EMPTY_TUPLE, REDUCE, TUPLE, REDUCE] { w.pickle.push_byte(op) }
+    w.parts.push(move data)
+}
+
+fn Writer.floats(mut w: Writer, name: str, size: [u64], xs: [f32]) -> () {
+    let b = std.bytes.Bytes.with_capacity(4 * xs.len())
+    for x in xs { b.push_u32_le(std.f32.to_bits(x)) }
+    w.tensor(name, "FloatStorage", size, move b)
+}
+
+fn Writer.whole_numbers(mut w: Writer, name: str, size: [u64], xs: [i32]) -> () {
+    let b = std.bytes.Bytes.with_capacity(8 * xs.len())
+    for x in xs { b.push_u64_le(x.to_u64()) }
+    w.tensor(name, "LongStorage", size, move b)
+}
+
+fn Writer.none(mut w: Writer, name: str) -> () {
+    w.text(name)
+    w.pickle.push_byte(NONE)
+}
+
+fn Writer.begin_dict(mut w: Writer) -> () {
+    w.pickle.push_byte(EMPTY_DICT)
+    w.pickle.push_byte(MARK)
+}
+
+struct Archive { files: std.bytes.Bytes, directory: std.bytes.Bytes, count: u16 }
+
+fn shared_head(data: [u8], name_bytes: u64) -> std.bytes.Bytes {
+    let (flags, time) = (0u16, 0u16)
+    let head = std.bytes.Bytes.new()
+    for v in [VERSION_NEEDED, flags, STORED.to_u16(), time, FIRST_OF_JANUARY_1980] {
+        head.push_u16_le(v)
+    }
+    head.push_u32_le(std.hash.crc32(data))
+    head.push_u32_le(data.len().to_u32())
+    head.push_u32_le(data.len().to_u32())
+    head.push_u16_le(name_bytes.to_u16())
+    head
+}
+
+fn Archive.put(mut a: Archive, name: str, data: [u8]) -> () {
+    let local = a.files.len()
+    let path = "voice/${name}"
+    let unpadded = local + LOCAL_ENTRY_BYTES + path.len() + PADDING_HEAD_BYTES
+    let padding = (DATA_ALIGNMENT - unpadded % DATA_ALIGNMENT) % DATA_ALIGNMENT
+    let head = shared_head(data, path.len())
+    a.files.push_u32_le(LOCAL_ENTRY.to_u32())
+    a.files.push_bytes(head)
+    a.files.push_u16_le((padding + PADDING_HEAD_BYTES).to_u16())
+    a.files.push_str(path)
+    a.files.push_str("FB")
+    a.files.push_u16_le(padding.to_u16())
+    for _ in 0..padding { a.files.push_byte('Z') }
+    a.files.push_bytes(data)
+    a.directory.push_u32_le(DIRECTORY_ENTRY.to_u32())
+    a.directory.push_u16_le(VERSION_NEEDED)
+    a.directory.push_bytes(head)
+    let (extra, comment, disk, internal_attributes) = (0u16, 0u16, 0u16, 0u16)
+    for v in [extra, comment, disk, internal_attributes] { a.directory.push_u16_le(v) }
+    let external_attributes = 0u32
+    a.directory.push_u32_le(external_attributes)
+    a.directory.push_u32_le(local.to_u32())
+    a.directory.push_str(path)
+    a.count = a.count + 1
+}
+
+fn Archive.finish(move a: Archive) -> std.bytes.Bytes {
+    let Archive { files, directory, count } = move a
+    let from = files.len()
+    let (disk, comment_bytes) = (0u16, 0u16)
+    files.push_bytes(directory)
+    files.push_u32_le(DIRECTORY_END.to_u32())
+    for v in [disk, disk, count, count] { files.push_u16_le(v) }
+    files.push_u32_le(directory.len().to_u32())
+    files.push_u32_le(from.to_u32())
+    files.push_u16_le(comment_bytes)
+    files
+}
+
+fn pickled(v: witness.speech.voice.Conditioning, exaggeration: f32) -> Writer {
+    let w = Writer { pickle: std.bytes.Bytes.new(), parts: [] }
+    let prompt = v.prompt_tokens.len()
+    w.pickle.push_byte(PROTO)
+    w.pickle.push_byte(PROTOCOL)
+    w.begin_dict()
+    w.text("t3")
+    w.begin_dict()
+    w.floats("speaker_emb", [1, 256], v.speaker)
+    w.none("clap_emb")
+    w.whole_numbers("cond_prompt_speech_tokens", [1, v.speech_tokens.len()], v.speech_tokens)
+    w.none("cond_prompt_speech_emb")
+    w.floats("emotion_adv", [1, 1, 1], [exaggeration])
+    w.pickle.push_byte(SETITEMS)
+    w.text("gen")
+    w.begin_dict()
+    w.whole_numbers("prompt_token", [1, prompt], v.prompt_tokens)
+    w.whole_numbers("prompt_token_len", [1], [prompt.to_i32()])
+    w.floats("prompt_feat", [1, v.mel.len() / MEL_CHANNELS, MEL_CHANNELS], v.mel)
+    w.none("prompt_feat_len")
+    w.floats("embedding", [1, 192], v.embedding)
+    for op in [SETITEMS, SETITEMS, STOP] { w.pickle.push_byte(op) }
+    w
+}
+
+pub fn write(v: witness.speech.voice.Conditioning, exaggeration: f32) -> std.bytes.Bytes {
+    let w = pickled(v, exaggeration)
+    let a = Archive { files: std.bytes.Bytes.new(), directory: std.bytes.Bytes.new(), count: 0 }
+    a.put("data.pkl", w.pickle)
+    a.put("byteorder", b"little")
+    for i in 0..w.parts.len() { a.put("data/${i}", w.parts[i]) }
+    a.put("version", b"3\n")
+    a.finish()
+}

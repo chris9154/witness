@@ -1,0 +1,155 @@
+namespace witness.vulkan
+
+@derive(Eq)
+struct Division { arena: u64, parts: Vec<witness.device.Part>, spare: Vec<u64> }
+
+const BLOCK_STEP: u64 = 65536
+priv const MOST_TENSORS_IN_PART: u64 = 64
+
+fn divide_memory(
+    least: u64,
+    all: u64,
+    parts: Vec<witness.device.Part>,
+    early: bool,
+    largest: u64,
+) -> Option<Division> {
+    let (arena, more) = (least, all - least)
+    let blocks: Vec<witness.device.Part> = []
+    if early || least > largest {
+        for p in parts {
+            if p.bytes == 0 { continue }
+            let bytes = p.bytes + MOST_TENSORS_IN_PART * witness.device.ARENA_ALIGN
+            if bytes > largest { return .None }
+            arena = arena.saturating_sub(p.bytes)
+            append_part(mut blocks, witness.device.Part { of: p.of, bytes: bytes }, largest)
+        }
+    }
+    if arena > largest { return .None }
+    if arena + more <= largest {
+        return .Some(Division { arena: arena + more, parts: move blocks, spare: [more] })
+    }
+    let spare: Vec<u64> = []
+    while more > 0 {
+        let n = std.num.min(more, largest)
+        spare.push(n)
+        blocks.push(witness.device.Part { of: witness.device.OF_MORE, bytes: n })
+        more = more - n
+    }
+    .Some(Division { arena: arena, parts: move blocks, spare: move spare })
+}
+
+priv fn append_part(
+    mut blocks: Vec<witness.device.Part>,
+    part: witness.device.Part,
+    largest: u64,
+) -> () {
+    if !blocks.is_empty() {
+        let last = blocks.len() - 1
+        if blocks[last].of == part.of && blocks[last].bytes + part.bytes <= largest {
+            blocks[last].bytes = blocks[last].bytes + part.bytes
+            return ()
+        }
+    }
+    blocks.push(part)
+}
+
+const FREED: u64 = 0xffff_ffff_ffff_ffff
+priv const IN_USE: u64 = 0
+priv const IN_ARENA: u64 = 0
+
+struct ExtraBlock {
+    of: u64,
+    block: Block,
+    arena: witness.device.Arena,
+    handles: (u64, u64),
+    freed_after: std.sync.Atomic<u64>,
+}
+
+priv fn ExtraBlock.is_in_use(b: ExtraBlock) -> bool { get(b.freed_after) == IN_USE }
+
+priv fn ExtraBlock.alloc(b: ExtraBlock, bytes: u64) -> Option<witness.device.DevPtr> {
+    try { .Some(b.arena.alloc(bytes)?) } catch { witness.device.Error { .. } => .None }
+}
+
+fn Gpu.extra_block_of(g: Gpu, address: u64, bytes: u64) -> Option<u64> {
+    for i in 0..g.extra_blocks.len() {
+        let b = g.extra_blocks[i].block
+        if address >= b.address
+            && bytes <= b.bytes
+            && address - b.address <= b.bytes - bytes
+            && g.extra_blocks[i].is_in_use()
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Gpu.alloc(g: Gpu, bytes: u64) -> witness.device.DevPtr fails { witness.device.Error } {
+    let from = get(g.allocating_from)
+    if from == IN_ARENA { return g.arena.alloc(bytes)? }
+    let from_last = from == witness.device.OF_PLACES
+    let of = if from_last { witness.device.OF_MORE } else { from }
+    let n = g.extra_blocks.len()
+    for i in 0..n {
+        let k = if from_last { n - 1 - i } else { i }
+        if g.extra_blocks[k].of != of || !g.extra_blocks[k].is_in_use() { continue }
+        if g.extra_blocks[k].alloc(bytes) is .Some(p) { return p }
+    }
+    fail witness.device.Error {
+        op: "arena.alloc",
+        code: VK_OUT_OF_DEVICE_MEMORY,
+        msg: "no block for ${of} has ${bytes} bytes left",
+    }
+}
+
+pub fn Gpu.spare_bytes(g: Gpu) -> Vec<u64> { g.spare.clone() }
+
+pub fn Gpu.allocate_from(g: Gpu, now: u64) -> () {
+    let from = match now {
+        witness.device.OF_PLACES => witness.device.OF_MORE,
+        witness.device.OF_VOICE => if g.frees_early { witness.device.OF_FLOW } else { IN_ARENA },
+        _ => now,
+    }
+    let taken = if !g.has_extra_block(from) {
+        IN_ARENA
+    } else if now == witness.device.OF_PLACES {
+        now
+    } else {
+        from
+    }
+    put(g.allocating_from, taken)
+}
+
+priv fn Gpu.has_extra_block(g: Gpu, of: u64) -> bool {
+    if of == IN_ARENA { return false }
+    for i in 0..g.extra_blocks.len() {
+        if g.extra_blocks[i].of == of && g.extra_blocks[i].is_in_use() { return true }
+    }
+    false
+}
+
+pub fn Gpu.release(g: Gpu, of: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if !g.frees_early || !g.has_extra_block(of) { return () }
+    g.usable()?
+    g.submit()?
+    if get(g.allocating_from) == of { put(g.allocating_from, IN_ARENA) }
+    let last_use = std.num.max(get(g.submitted), 1)
+    for i in 0..g.extra_blocks.len() {
+        if g.extra_blocks[i].of == of { put(g.extra_blocks[i].freed_after, last_use) }
+    }
+    let _ = g.reached(get(g.submitted))?
+    g.free_extra_blocks()
+}
+
+fn Gpu.free_extra_blocks(g: Gpu) -> () needs { witness.device.Drivers } {
+    for i in 0..g.extra_blocks.len() {
+        let last_use = get(g.extra_blocks[i].freed_after)
+        if last_use == IN_USE || last_use == FREED || get(g.completed) < last_use { continue }
+        put(g.extra_blocks[i].freed_after, FREED)
+        g.destroy_handles(g.extra_blocks[i].handles)
+    }
+}

@@ -1,0 +1,149 @@
+namespace witness.kernels
+
+priv struct T3Add {
+    words: bool,
+    kept: Type,
+    weights: Ptr,
+    scales: Ptr,
+    given: Ptr,
+    tile: V,
+    outputs_of_line: i32,
+    weights_ahead: Vec<Var>,
+    inputs_ahead: Vec<Var>,
+}
+
+fn t3_add(
+    can: Can,
+    name: str,
+    w: Weights,
+    blocks: i32,
+    outputs_of_line: i32,
+    down: bool,
+) -> Program {
+    let k = Kernel.new(can, name, 512)
+    let c = t3_job(mut k, w)
+    let layer = t3_layer(mut k, c, w, k.arg_i32())
+    let m = t3_add_matrix(mut k, c, w, layer, outputs_of_line, down)
+    for batch in 0..2 { t3_add_load(mut k, m, batch, k.i(4 * batch.to_i32())) }
+    let chains = t3_zeros(mut k, 4)
+    let sums = t3_zeros(mut k, 4)
+    k.loop_to(k.i(0), k.i(blocks), 8) { k, j =>
+        for batch in 0..2 {
+            t3_add_batch(mut k, m, batch, chains.view_of())
+            k.when(k.lt(k.plus(j, 8), k.i(blocks))) { k =>
+                t3_add_load(mut k, m, batch, k.plus(j, 8 + batch.to_i32() * 4))
+            }
+        }
+        if m.words {
+            k.when(k.eq(k.and(k.plus(j, 8), k.i(15)), k.i(0))) { k =>
+                t3_add_scaled(mut k, m.scales, j, chains.view_of(), sums.view_of())
+            }
+        }
+    }
+    let box = k.shared(F32, 2048)
+    let all = if m.words { sums.view_of() } else { chains.view_of() }
+    let four = [k.get(all[i]) for i in 0..4]
+    k.put(box, k.times(k.me(), 4), k.vec(four))
+    k.wait()
+    k.when(k.lt(k.me(), k.i(128))) { k =>
+        let (o, r) = (k.and(k.me(), k.i(63)), k.shr(k.me(), k.i(6)))
+        let of_thread = k.times(k.shr(o, k.i(1)), 4)
+        let of_output = k.times(k.and(o, k.i(1)), 2)
+        let s = t3_sum16(mut k, k.skip(box, k.add(k.add(of_thread, of_output), r)), 128)
+        let to = k.add(k.add(k.times(r, T3_DIM), k.times(k.group_x(), 64)), o)
+        k.put(c.x, to, k.add(k.at(c.x, to), s))
+    }
+    k.done()
+}
+
+priv fn t3_add_matrix(
+    mut k: Kernel,
+    c: T3,
+    w: Weights,
+    layer: Ptr,
+    outputs_of_line: i32,
+    down: bool,
+) -> T3Add {
+    let (group, words, kept) = (k.group_x(), w is .Words, w.kept(k.can))
+    let part = k.and(group, k.i(3))
+    let scales = k.skip_bytes(k.seen_as(layer, F16), T3_PLAIN + if down { 393216 } else { 98304 })
+    let weights = if words {
+        let before = T3_PLAIN + 2 * T3_SCALES + 12 * if down { 1572864 } else { 393216 }
+        k.skip(k.skip_bytes(k.seen_as(layer, U32), before), k.times(part, 96))
+    } else {
+        let before = T3_NORMS + T3_QKV + if down { T3_OUT + T3_GATE_UP } else { 0 }
+        k.skip(layer, k.add(k.i(before), k.times(part, 64)))
+    }
+    let nothing = k.fill(
+        if words { U32.by(3) } else { kept.by(8) },
+        if words { k.u(0) } else { k.constant(kept, 0.0) },
+    )
+    let weights_ahead: Vec<Var> = []
+    let inputs_ahead: Vec<Var> = []
+    for _ in 0..8 {
+        weights_ahead.push(k.var(nothing))
+        inputs_ahead.push(k.var(k.fill(F32.by(8), k.f(0.0))))
+    }
+    T3Add {
+        words: words,
+        kept: kept,
+        weights: weights,
+        scales: scales,
+        given: k.only_read(if down { c.hidden } else { c.att }),
+        tile: k.shr(group, k.i(2)),
+        outputs_of_line: outputs_of_line,
+        weights_ahead: weights_ahead,
+        inputs_ahead: inputs_ahead,
+    }
+}
+
+priv fn t3_add_batch(mut k: Kernel, m: T3Add, batch: u64, chains: [Var]) -> () {
+    for b in batch * 4..batch * 4 + 4 {
+        let (v, s) = (k.get(m.weights_ahead[b]), k.get(m.inputs_ahead[b]))
+        for i in 0u32..8 {
+            let x = if m.words { t3_number(mut k, v, i) } else { k.to(F32, k.part(v, i)) }
+            for r in 0u32..2 {
+                let a = chains[((i & 1) * 2 + r).to_u64()]
+                k.set(a, k.fma(x, k.part(s, (i >> 1) * 2 + r), k.get(a)))
+            }
+        }
+    }
+}
+
+priv fn t3_add_scaled(mut k: Kernel, scales: Ptr, block: V, chains: [Var], sums: [Var]) -> () {
+    let part = k.times(k.add(k.and(block, k.i(-16)), k.team()), 1024)
+    let line = k.add(part, k.times(k.group_x(), 64))
+    let f = k.at_many(k.skip(scales, line), k.times(k.lane(), 2), 2)
+    let scale = t3_scales(mut k, f)
+    for i in 0..4 {
+        k.set(sums[i], k.add(k.get(sums[i]), k.mul(k.get(chains[i]), scale[i >> 1])))
+        k.set(chains[i], k.f(0.0))
+    }
+}
+
+priv fn t3_add_load(mut k: Kernel, m: T3Add, batch: u64, block: V) -> () {
+    let outputs = m.outputs_of_line
+    let shift = if outputs == 64 { 4 } else { 5 }
+    let runs = outputs / 4
+    let own = k.times(k.lane(), if m.words { 3 } else { 2 })
+    let line_bytes = if m.words { 1536 } else { 1024 * m.weights.t.bytes().to_i32() }
+    for b in 0..4 {
+        let slot = batch * 4 + b
+        let run = k.add(k.times(k.plus(block, b.to_i32()), 16), k.team())
+        let tile = k.add(k.times(k.shr(run, k.i(shift)), 4), m.tile)
+        let line = k.add(k.times(tile, runs), k.and(run, k.i(runs - 1)))
+        k.set(m.inputs_ahead[slot], k.at_many(m.given, k.times(run, 8), 8))
+        let p = t3_on(mut k, m.weights, k.times(line, line_bytes))
+        if m.words {
+            k.set(m.weights_ahead[slot], k.at_many(p, own, 3))
+            continue
+        }
+        let v: Vec<V> = []
+        for u in 0i32..4 {
+            let two = k.to(m.kept.by(2), k.at_many(p, k.plus(own, u * 256), 2))
+            v.push(k.part(two, 0))
+            v.push(k.part(two, 1))
+        }
+        k.set(m.weights_ahead[slot], k.vec(v))
+    }
+}

@@ -1,0 +1,386 @@
+namespace witness.speech.voice.cpu
+
+pub const MELS: u64 = 40
+pub const FRAMES: u64 = 160
+pub const STEP: u64 = 77
+const BINS: u64 = 201
+const LEAST_FILLED: f64 = 0.8
+
+fn squares(x: [f32]) -> f32 {
+    let n = x.len()
+    if n > 128 { return squares(x[0..n / 2]) + squares(x[n / 2..n]) }
+    let r = [0.0f32; 8]
+    for i in 0..n / 8 {
+        for j in 0..8 {
+            let v = x[i * 8 + j]
+            r[j] = r[j] + v * v
+        }
+    }
+    ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]))
+}
+
+fn decibels(power: f32) -> f32 {
+    let p = if power < 1e-10 { 1e-10 } else { power.to_f64() }
+    10.0 * std.f64.log10(p).to_f32()
+}
+
+const TRIM_WINDOW: u64 = 2048
+const TRIM_HOP: u64 = 512
+
+pub fn trim(x: [f32]) -> (u64, u64) {
+    let padded = Vec.filled(x.len() + TRIM_WINDOW, 0.0f32)
+    for i in 0..x.len() { padded[TRIM_WINDOW / 2 + i] = x[i] }
+    let frames = 1 + x.len() / TRIM_HOP
+    let rms: Vec<f32> = Vec.with_capacity(frames)
+    let top = 0.0f32
+    for t in 0..frames {
+        let v = std.f32.sqrt(squares(padded[t * TRIM_HOP..t * TRIM_HOP + TRIM_WINDOW]) / 2048.0)
+        rms.push(v)
+        if v > top { top = v }
+    }
+    let p = top * top
+    let reference = (10.0 * std.f64.log10(if p < 1e-10 { 1e-10 } else { p.to_f64() })).to_f32()
+    let first = frames
+    let last = 0u64
+    for t in 0..frames {
+        if decibels(rms[t] * rms[t]) - reference > -20.0 {
+            if first == frames { first = t }
+            last = t
+        }
+    }
+    if first == frames { return (0, 0) }
+    let end = (last + 1) * TRIM_HOP
+    (first * TRIM_HOP, if end < x.len() { end } else { x.len() })
+}
+
+@inline(always)
+fn splat(x: f64) -> simd<f64, 4> { std.simd.f64x4.splat(x) }
+
+@inline(always)
+fn sum_and_difference(a: simd<f64, 4>, b: simd<f64, 4>) -> (simd<f64, 4>, simd<f64, 4>) {
+    (a + b, a - b)
+}
+
+@inline(always)
+fn conjugate_product(
+    c: f64,
+    d: f64,
+    e: simd<f64, 4>,
+    f: simd<f64, 4>,
+) -> (simd<f64, 4>, simd<f64, 4>) {
+    (splat(c) * e + splat(d) * f, splat(c) * f - splat(d) * e)
+}
+
+fn real_pass_4(n: u64, l1: u64, x: [simd<f64, 4>], mut y: [simd<f64, 4>], w: [f64]) {
+    let h = splat(0.7071067811865476)
+    for k in 0..l1 {
+        let c = n * k
+        let o = 4 * n * k
+        let s = n * l1
+        let (tr1, a) = sum_and_difference(x[c + 3 * s], x[c + s])
+        let (tr2, b) = sum_and_difference(x[c], x[c + 2 * s])
+        y[o + 2 * n] = a
+        y[o + 2 * n - 1] = b
+        y[o] = tr2 + tr1
+        y[o + 4 * n - 1] = tr2 - tr1
+        if n % 2 == 0 {
+            let e = c + n - 1
+            let ti1 = -h * (x[e + s] + x[e + 3 * s])
+            let tr1 = h * (x[e + s] - x[e + 3 * s])
+            y[o + n - 1] = x[e] + tr1
+            y[o + 3 * n - 1] = x[e] - tr1
+            y[o + 3 * n] = ti1 + x[e + 2 * s]
+            y[o + n] = ti1 - x[e + 2 * s]
+        }
+        let i = 2u64
+        while i < n {
+            let q = n - i
+            let (cr2, ci2) = conjugate_product(w[i - 2], w[i - 1], x[c + i - 1 + s], x[c + i + s])
+            let (cr3, ci3) = conjugate_product(
+                w[i - 2 + n - 1], w[i - 1 + n - 1], x[c + i - 1 + 2 * s], x[c + i + 2 * s]
+            )
+            let (cr4, ci4) = conjugate_product(
+                w[i - 2 + 2 * (n - 1)],
+                w[i - 1 + 2 * (n - 1)],
+                x[c + i - 1 + 3 * s],
+                x[c + i + 3 * s],
+            )
+            let (tr1, tr4) = sum_and_difference(cr4, cr2)
+            let (ti1, ti4) = sum_and_difference(ci2, ci4)
+            let (tr2, tr3) = sum_and_difference(x[c + i - 1], cr3)
+            let (ti2, ti3) = sum_and_difference(x[c + i], ci3)
+            y[o + i - 1] = tr2 + tr1
+            y[o + q - 1 + 3 * n] = tr2 - tr1
+            y[o + i] = ti1 + ti2
+            y[o + q + 3 * n] = ti1 - ti2
+            y[o + i - 1 + 2 * n] = tr3 + ti4
+            y[o + q - 1 + n] = tr3 - ti4
+            y[o + i + 2 * n] = tr4 + ti3
+            y[o + q + n] = tr4 - ti3
+            i = i + 2
+        }
+    }
+}
+
+fn real_pass_5(n: u64, l1: u64, x: [simd<f64, 4>], mut y: [simd<f64, 4>], w: [f64]) {
+    let tr11 = splat(0.30901699437494745)
+    let ti11 = splat(0.9510565162951535)
+    let tr12 = splat(-0.8090169943749475)
+    let ti12 = splat(0.5877852522924731)
+    let s = n * l1
+    for k in 0..l1 {
+        let c = n * k
+        let o = 5 * n * k
+        let (cr2, ci5) = sum_and_difference(x[c + 4 * s], x[c + s])
+        let (cr3, ci4) = sum_and_difference(x[c + 3 * s], x[c + 2 * s])
+        y[o] = x[c] + cr2 + cr3
+        y[o + 2 * n - 1] = x[c] + tr11 * cr2 + tr12 * cr3
+        y[o + 2 * n] = ti11 * ci5 + ti12 * ci4
+        y[o + 4 * n - 1] = x[c] + tr12 * cr2 + tr11 * cr3
+        y[o + 4 * n] = ti12 * ci5 - ti11 * ci4
+        let i = 2u64
+        while i < n {
+            let q = n - i
+            let m = n - 1
+            let (ar, ai) = conjugate_product(w[i - 2], w[i - 1], x[c + i - 1 + s], x[c + i + s])
+            let (br, bi) = conjugate_product(
+                w[i - 2 + m], w[i - 1 + m], x[c + i - 1 + 2 * s], x[c + i + 2 * s]
+            )
+            let (cr, ci) = conjugate_product(
+                w[i - 2 + 2 * m], w[i - 1 + 2 * m], x[c + i - 1 + 3 * s], x[c + i + 3 * s]
+            )
+            let (er, ei) = conjugate_product(
+                w[i - 2 + 3 * m], w[i - 1 + 3 * m], x[c + i - 1 + 4 * s], x[c + i + 4 * s]
+            )
+            let dr2 = ar + er
+            let di2 = ai + ei
+            let dr5 = ai - ei
+            let di5 = er - ar
+            let dr3 = br + cr
+            let di3 = bi + ci
+            let dr4 = bi - ci
+            let di4 = cr - br
+            let u = x[c + i - 1]
+            let v = x[c + i]
+            y[o + i - 1] = u + dr2 + dr3
+            y[o + i] = v + di2 + di3
+            let tr2 = u + tr11 * dr2 + tr12 * dr3
+            let ti2 = v + tr11 * di2 + tr12 * di3
+            let tr3 = u + tr12 * dr2 + tr11 * dr3
+            let ti3 = v + tr12 * di2 + tr11 * di3
+            let tr5 = ti11 * dr5 + ti12 * dr4
+            let ti5 = ti11 * di5 + ti12 * di4
+            let tr4 = ti12 * dr5 - ti11 * dr4
+            let ti4 = ti12 * di5 - ti11 * di4
+            y[o + i - 1 + 2 * n] = tr2 + tr5
+            y[o + q - 1 + n] = tr2 - tr5
+            y[o + i + 2 * n] = ti5 + ti2
+            y[o + q + n] = ti5 - ti2
+            y[o + i - 1 + 4 * n] = tr3 + tr4
+            y[o + q - 1 + 3 * n] = tr3 - tr4
+            y[o + i + 4 * n] = ti4 + ti3
+            y[o + q + 3 * n] = ti4 - ti3
+            i = i + 2
+        }
+    }
+}
+
+pub fn doubles(raw: [i32]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(raw.len() / 2)
+    for i in 0..raw.len() / 2 {
+        let lo = raw[2 * i].to_i64() & 0xFFFFFFFF
+        let hi = raw[2 * i + 1].to_i64() & 0xFFFFFFFF
+        out.push(std.f64.from_bits(lo.to_u64() | (hi.to_u64() << 32)))
+    }
+    out
+}
+
+@inline(always)
+fn numpy_power(re: f32, im: f32) -> f32 {
+    let r = std.f32.abs(re)
+    let i = std.f32.abs(im)
+    let larger = if r > i { r } else { i }
+    if larger == 0.0 { return 0.0 }
+    let ratio = (if r > i { i } else { r }) / larger
+    let m = std.f32.sqrt(std.f32.fma(ratio, ratio, 1.0)) * larger
+    m * m
+}
+
+pub fn spectrum(x: [f32], tables: [f64]) -> Vec<f32> {
+    let n = x.len()
+    let frames = 1 + n / 160
+    let out = Vec.filled(frames * BINS, 0.0f32)
+    let a = Vec.filled(400, splat(0.0))
+    let b = Vec.filled(400, splat(0.0))
+    let g = 0u64
+    while g < frames {
+        let lanes = if frames - g < 4 { frames - g } else { 4 }
+        for i in 0..400 {
+            let v = [0.0f64; 4]
+            for l in 0..lanes {
+                let p = (g + l) * 160 + i
+                let s = if p < 200 {
+                    x[200 - p]
+                } else if p - 200 < n {
+                    x[p - 200]
+                } else {
+                    x[2 * n - 2 - (p - 200)]
+                }
+                v[l] = tables[i] * s.to_f64()
+            }
+            a[i] = std.simd.f64x4.from_array(v)
+        }
+        real_pass_5(1, 80, a, mut b, tables)
+        real_pass_5(5, 16, b, mut a, tables[769..785])
+        real_pass_4(25, 4, a, mut b, tables[697..769])
+        real_pass_4(100, 1, b, mut a, tables[400..697])
+        for k in 0..BINS {
+            let re = std.simd.f64x4.to_array(a[if k == 0 { 0 } else { 2 * k - 1 }])
+            let im = if k == 0 || k == 200 {
+                [0.0f64; 4]
+            } else {
+                std.simd.f64x4.to_array(a[2 * k])
+            }
+            for l in 0..lanes {
+                out[(g + l) * BINS + k] = numpy_power(re[l].to_f32(), im[l].to_f32())
+            }
+        }
+        g = g + 4
+    }
+    out
+}
+
+const THREADED_FROM_FRAMES: u64 = 33
+const BANDS_PER_THREAD: u64 = 20
+const BANDS_PER_PACKED_PART: u64 = 10
+const FRAMES_PER_KERNEL: u64 = 8
+const MOST_FRAMES_PER_PASS: u64 = 320
+
+fn openblas_first_pass(rows: u64) -> u64 {
+    if rows >= 2 * MOST_FRAMES_PER_PASS {
+        MOST_FRAMES_PER_PASS
+    } else if rows > MOST_FRAMES_PER_PASS {
+        (rows / 2 + 7) / 8 * 8
+    } else {
+        rows
+    }
+}
+
+fn splits_with_two_threads(frame: u64, band: u64, frames: u64) -> bool {
+    let half = (frames + 1) / 2
+    let thread = frame / half
+    let row = frame - thread * half
+    let first = openblas_first_pass(if thread == 0 { half } else { frames - half })
+    band / BANDS_PER_THREAD == thread
+        && band % BANDS_PER_PACKED_PART < 8
+        && row < first / FRAMES_PER_KERNEL * FRAMES_PER_KERNEL
+}
+
+fn splits_with_one_thread(frame: u64, band: u64, frames: u64) -> bool {
+    let tiles = frames / FRAMES_PER_KERNEL
+    let tile = frame / FRAMES_PER_KERNEL
+    if tile >= tiles {
+        false
+    } else if band >= 36 {
+        true
+    } else if tiles < 2 {
+        false
+    } else if band % 12 < 6 {
+        tile == 0 || tile + 1 == tiles && tiles % 2 == 0
+    } else {
+        tile + 1 == tiles && tiles % 2 == 1
+    }
+}
+
+fn openblas_splits_even_and_odd_bins(frame: u64, band: u64, frames: u64) -> bool {
+    if frames >= THREADED_FROM_FRAMES {
+        splits_with_two_threads(frame, band, frames)
+    } else {
+        splits_with_one_thread(frame, band, frames)
+    }
+}
+
+pub fn mel(power: [f32], filters: [f32]) -> Vec<f32> {
+    let frames = power.len() / BINS
+    let w = Vec.filled(BINS * 5, std.simd.f32x8.splat(0.0))
+    for k in 0..BINS {
+        for g in 0..5 {
+            let v = [0.0f32; 8]
+            for l in 0..8 { v[l] = filters[(g * 8 + l) * BINS + k] }
+            w[k * 5 + g] = std.simd.f32x8.from_array(v)
+        }
+    }
+    let out = Vec.filled(frames * MELS, 0.0)
+    for t in 0..frames {
+        let chain = [std.simd.f32x8.splat(0.0); 5]
+        let even_and_odd = [std.simd.f32x8.splat(0.0); 10]
+        for k in 0..BINS {
+            let p = std.simd.f32x8.splat(power[t * BINS + k])
+            for g in 0..5 {
+                chain[g] = std.simd.f32x8.fma(p, w[k * 5 + g], chain[g])
+                even_and_odd[k % 2 * 5 + g] = std.simd.f32x8.fma(
+                    p, w[k * 5 + g], even_and_odd[k % 2 * 5 + g]
+                )
+            }
+        }
+        for g in 0..5 {
+            let a = std.simd.f32x8.to_array(chain[g])
+            let b = std.simd.f32x8.to_array(even_and_odd[g] + even_and_odd[5 + g])
+            for l in 0..8 {
+                out[t * MELS + g * 8 + l] = if openblas_splits_even_and_odd_bins(
+                    t, g * 8 + l, frames
+                ) {
+                    b[l]
+                } else {
+                    a[l]
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn partials(frames: u64) -> u64 {
+    let span = if frames + STEP > FRAMES { frames + STEP - FRAMES } else { 0 }
+    let n = span / STEP
+    if n == 0 || (span % STEP + FRAMES - STEP).to_f64() / FRAMES.to_f64() >= LEAST_FILLED {
+        n + 1
+    } else {
+        n
+    }
+}
+
+pub fn average(x: [f32], n: u64) -> Vec<f32> {
+    let bits = 0u64
+    while (1u64 << bits) < n { bits = bits + 1 }
+    let power = if bits / 4 > 4 { bits / 4 } else { 4 }
+    let step = 1u64 << power
+    let out: Vec<f32> = Vec.with_capacity(256)
+    for c in 0..256 {
+        let acc = [0.0f32; 4]
+        let i = 0u64
+        while i + step <= n {
+            for _ in 0..step {
+                acc[0] = acc[0] + x[i * 256 + c]
+                i = i + 1
+            }
+            for j in 1..4 {
+                acc[j] = acc[j] + acc[j - 1]
+                acc[j - 1] = 0.0
+                if i & ((step - 1) << (j * power)) != 0 { break }
+            }
+        }
+        while i < n {
+            acc[0] = acc[0] + x[i * 256 + c]
+            i = i + 1
+        }
+        out.push((acc[0] + acc[1] + acc[2] + acc[3]) / n.to_f32())
+    }
+    let r = [0.0f32; 8]
+    for c in 0..256 { r[c % 8] = r[c % 8] + out[c] * out[c] }
+    let sum = r[0]
+    for j in 1..8 { sum = sum + r[j] }
+    let norm = std.f32.sqrt(sum)
+    for c in 0..256 { out[c] = out[c] / norm }
+    out
+}

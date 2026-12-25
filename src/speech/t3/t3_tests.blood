@@ -1,0 +1,130 @@
+namespace witness.speech.t3
+
+@derive(std.Json)
+struct Line { name: str, text: str, voice: str, seed: u64, tokens: Vec<i32> }
+
+priv const ARENA: u64 = 1879048192
+
+fn models() -> str needs { std.sys.Env } { witness.os.places.models() }
+
+priv fn lines() -> Vec<Line>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    std.json.decode<Vec<Line>>(std.sys.Fs.read_text("tests/data/t3_tokens.json")?)?
+}
+
+priv fn same(got: Speech, want: Line) -> bool {
+    let w = spoken(want.tokens.view_of())
+    let equal = got.tokens.len() == w.len()
+        && got.sampled == want.tokens.len()
+        && got.offset == 4 * want.tokens.len()
+    for i in 0..w.len() { equal = equal && got.tokens[i] == w[i] }
+    equal
+}
+
+priv fn differ(name: str, part: u64) -> u64
+    needs {
+        std.Unsafe,
+        witness.device.Drivers,
+        witness.os.Io,
+        std.sys.Env,
+        std.sys.Fs,
+        std.sys.Stdio,
+    }
+    fails {
+        witness.device.Error,
+        witness.pack.PackError,
+        std.sys.IoError,
+        std.Malformed,
+        std.json.Bad,
+    }
+{
+    let all = lines()?
+    let gpu = witness.device.start(ARENA)?
+    defer gpu.deinit()
+    let pack = opened("t3")?
+    defer pack.close()
+    pack.place(gpu)?
+    let model = prepare(gpu, pack)?
+    pack.upload(gpu)?
+    let wrong: u64 = 0
+    let checked: u64 = 0
+    for i in 0..all.len() {
+        let l = all[i]
+        if if name.is_empty() { i % 3 != part } else { l.name != name } { continue }
+        checked = checked + 1
+        let v = voice_named(l.voice)?
+        let mark = gpu.mark()
+        let job = run(gpu, model, pack, v, l.text, l.seed, witness.speech.settings.Settings {})?
+        let used = gpu.mark() - mark
+        let got = finish(gpu, model, job)?
+        let fits = used == job.bytes && job.bytes <= workspace(job.row - 2)
+        let ok = same(got, l) && fits
+        if !ok { wrong = wrong + 1 }
+        std.sys.Stdio.eprintln(
+            "${l.name}: ${got.sampled} tokens ${if ok { "identical" } else if fits { "DIFFERENT" } else { "took ${used} bytes, not ${job.bytes}" }}",
+        )
+        gpu.reset(mark)
+    }
+    std.sys.Stdio.eprintln("${checked} of ${all.len()} lines, ${wrong} differ")
+    if checked == 0 { 1 } else { wrong }
+}
+
+@tag("models", "gpu")
+test "t3 says Hello" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["t3.cbw", "voices/default.cbv"]) { return () }
+            assert differ("dump/hello", 0)? == 0
+        }
+    }
+}
+
+@tag("models", "gpu")
+test "t3 says the reference's tokens, part 1 of 3" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["t3.cbw", "voices/default.cbv"]) { return () }
+            assert differ("", 0)? == 0
+        }
+    }
+}
+
+@tag("models", "gpu")
+test "t3 says the reference's tokens, part 2 of 3" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["t3.cbw", "voices/default.cbv"]) { return () }
+            assert differ("", 1)? == 0
+        }
+    }
+}
+
+@tag("models", "gpu")
+test "t3 says the reference's tokens, part 3 of 3" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights(["t3.cbw", "voices/default.cbv"]) { return () }
+            assert differ("", 2)? == 0
+        }
+    }
+}
+
+test "speech tokens: start and stop cut" {
+    assert spoken([5, 6, 6562]).len() == 2
+    assert spoken([5, 6561, 7, 8193, 9, 6562]).view_of()[1] == 9
+    assert spoken([6562]).is_empty()
+    assert spoken([1, 2]).len() == 2
+}
+
+test "token ids: outside the table" {
+    assert inside([0, 703], 704)
+    assert !inside([0, 704], 704)
+    assert !inside([-1], VOCAB)
+    assert inside([8193], VOCAB) && !inside([8194], VOCAB)
+}

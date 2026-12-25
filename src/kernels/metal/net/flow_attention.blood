@@ -1,0 +1,365 @@
+namespace witness.kernels
+
+priv const MAC_TILE: i32 = 2048
+
+@derive(Copy)
+priv struct MacPlaces { table: Ptr, u: Ptr, v: Ptr }
+
+@derive(Copy)
+priv struct MacLook {
+    out: Ptr,
+    q: Ptr,
+    k: Ptr,
+    v: Ptr,
+    frames: V,
+    tiles: V,
+    before: V,
+    places: Option<MacPlaces>,
+}
+
+priv fn mac_look(mut k: Kernel, placed: bool) -> MacLook {
+    let (out, q, keys, v) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (frames, tiles) = (k.arg_i32(), k.arg_i32())
+    let before = if placed { k.i(0) } else { k.arg_i32() }
+    let places: Option<MacPlaces> = if placed {
+        .Some(MacPlaces { table: k.table(F32), u: k.table(F32), v: k.table(F32) })
+    } else {
+        .None
+    }
+    MacLook {
+        out: out,
+        q: q,
+        k: keys,
+        v: v,
+        frames: frames,
+        tiles: tiles,
+        before: before,
+        places: places,
+    }
+}
+
+@derive(Copy)
+priv struct MacHead { q: Ptr, k: Ptr, v: Ptr, out: Ptr }
+
+priv fn mac_head(mut k: Kernel, l: MacLook, row: V) -> MacHead {
+    let (tile, from) = (k.shr(row, k.i(5)), k.and(row, k.i(31)))
+    let head = k.mul(k.add(k.times(k.group_z(), 8), k.group_y()), l.tiles)
+    let first = k.times(head, MAC_TILE)
+    let own = k.sub(l.tiles, l.before)
+    let out_tile = k.sub(k.add(k.mul(k.group_z(), own), tile), l.before)
+    let to = k.add(k.times(k.add(k.times(out_tile, 512), k.times(k.group_y(), 64)), 32), from)
+    MacHead {
+        q: k.skip(l.q, k.add(k.times(k.add(head, tile), MAC_TILE), from)),
+        k: k.skip(l.k, first),
+        v: k.skip(l.v, first),
+        out: k.skip(l.out, to),
+    }
+}
+
+priv fn mac_placed(mut k: Kernel, l: MacLook, p: MacPlaces, h: MacHead, row: V, t: V) -> Vec<V> {
+    let lane = k.lane()
+    let none = k.f(0.0)
+    let a = [k.var(none) for _ in 0u32..8]
+    let b = [k.var(none) for _ in 0u32..8]
+    let channels = k.times(k.group_y(), 64)
+    let table = k.skip(p.table, k.times(k.sub(channels, k.times(l.tiles, 512)), 32))
+    let far = k.add(k.sub(row, k.add(k.times(t, 32), lane)), k.times(l.tiles, 32))
+    let place = [
+        {
+            let d = k.plus(far, r)
+            k.add(k.times(k.shr(d, k.i(5)), 512 * 32), k.and(d, k.i(31)))
+        }
+        for r in 0i32..8
+    ]
+    let key = k.skip(h.k, k.times(t, MAC_TILE))
+    let (us, vs) = (k.skip(p.u, channels), k.skip(p.v, channels))
+    k.loop_to(k.i(0), k.i(64), 1) { k, c =>
+        let on = k.times(c, 32)
+        let (y, u, v) = (k.at(key, k.add(on, lane)), k.at(us, c), k.at(vs, c))
+        let x = k.at_many(h.q, on, 8)
+        for r in 0u32..8 {
+            let i = r.to_u64()
+            k.set(a[i], k.fma(k.add(k.part(x, r), u), y, k.get(a[i])))
+            k.set(
+                b[i], k.fma(k.add(k.part(x, r), v), k.at(table, k.add(place[i], on)), k.get(b[i]))
+            )
+        }
+    }
+    [k.mul(k.add(k.get(a[r]), k.get(b[r])), k.f(0.125)) for r in 0..8]
+}
+
+priv fn mac_softmax(mut k: Kernel, e: Ptr, frames: V, tiles: V) -> () {
+    let lane = k.lane()
+    let end = k.times(tiles, 32)
+    let (most, least, sum) =
+        (k.var(k.f(std.f32.NEG_INFINITY)), k.var(k.f(std.f32.INFINITY)), k.var(k.f(0.0)))
+    k.loop_to(lane, frames, 32) { k, t =>
+        let v = k.at(e, t)
+        k.set(most, k.max(k.get(most), v))
+        k.set(least, k.min(k.get(least), v))
+    }
+    let top = k.max32(k.get(most))
+    let bottom = k.neg(k.max32(k.neg(k.get(least))))
+    let last = k.add(k.plus(end, -32), lane)
+    k.when(k.ge(last, frames)) { k => k.put(e, last, k.f(std.f32.NEG_INFINITY)) }
+    k.loop_to(lane, k.plus(end, -32), 64) { k, t =>
+        let x = mac_exps(mut k, [k.sub(k.at(e, t), top), k.sub(k.at(e, k.plus(t, 32)), top)])
+        for i in 0..2 {
+            k.put(e, k.plus(t, i.to_i32() * 32), x[i])
+            k.set(sum, k.add(k.get(sum), x[i]))
+        }
+    }
+    k.when(k.ne(k.and(tiles, k.i(1)), k.i(0))) { k =>
+        let x = mac_exps(mut k, [k.sub(k.at(e, last), top)])
+        k.put(e, last, x[0])
+        k.set(sum, k.add(k.get(sum), x[0]))
+    }
+    let total = k.sum32(k.get(sum))
+    k.when_else(k.gt(k.sub(bottom, top), k.f(-69.0)), { k =>
+        let by = mac_by(mut k, total)
+        k.loop_to(lane, end, 32) { k, t => k.put(e, t, mac_quotient(mut k, k.at(e, t), by)) }
+    }) { k => k.loop_to(lane, end, 32) { k, t => k.put(e, t, k.own_div(k.at(e, t), total)) } }
+}
+
+priv const MAC_TEAMS: i32 = 8
+
+fn mac_attention_rows(can: Can, name: str, placed: bool) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let l = mac_look(mut k, placed)
+    let s = k.shared_by_launch(F32)
+    let first = k.add(k.times(l.before, 32), k.times(k.group_x(), 16))
+    let (team, lane, none) = (k.team(), k.lane(), k.i(0))
+    let stride = k.times(l.tiles, 32)
+    k.loop_to(none, k.i(16), 8) { k, pass =>
+        let row = k.add(first, pass)
+        let h = mac_head(mut k, l, row)
+        if l.places is .Some(p) {
+            k.loop_to(team, l.tiles, MAC_TEAMS) { k, t =>
+                let a = mac_placed(mut k, l, p, h, row, t)
+                let at = k.add(k.times(t, 32), lane)
+                for r in 0i32..8 { k.put(s, k.add(at, k.times(stride, r)), a[r.to_u64()]) }
+            }
+        } else {
+            let c32 = k.i(32)
+            k.loop_to(k.times(team, 16), stride, MAC_TEAMS * 16) { k, key =>
+                let a = [k.square_zeros(), k.square_zeros()]
+                let here = k.skip(
+                    h.k, k.add(k.times(k.shr(key, k.i(5)), MAC_TILE), k.and(key, k.i(31)))
+                )
+                for c in 0i32..8 {
+                    let x = k.square_at(k.skip_bytes(h.q, c.to_u64() * 1024), none, c32, true)
+                    let y = [
+                        k.square_at(k.skip_bytes(here, c.to_u64() * 1024 + i * 32), none, c32)
+                        for i in 0..2
+                    ]
+                    for i in 0..2 { k.square_add(a[i], x, y[i]) }
+                }
+                for i in 0i32..2 { k.square_store(a[i.to_u64()], s, k.plus(key, i * 8), stride) }
+            }
+        }
+        k.wait()
+        mac_softmax(mut k, k.skip(s, k.mul(team, stride)), l.frames, l.tiles)
+        k.wait()
+        let a = k.square_zeros()
+        let mine = k.skip(h.v, k.times(team, 8))
+        let c64 = k.i(64)
+        let pairs = k.and(l.tiles, k.i(-2))
+        k.loop_to(none, pairs, 2) { k, t => mac_weigh(mut k, a, s, mine, t, stride, c64, 8) }
+        k.when(k.lt(pairs, l.tiles)) { k => mac_weigh(mut k, a, s, mine, pairs, stride, c64, 4) }
+        k.square_store(a, h.out, k.times(team, 256), k.i(32), true)
+        k.wait()
+    }
+    k.done()
+}
+
+priv fn mac_weigh(mut k: Kernel, a: Square, s: Ptr, v: Ptr, t: V, stride: V, c64: V, n: i32) -> () {
+    let frame = k.times(t, 32)
+    let (from, none) = (k.skip(v, k.times(frame, 64)), k.i(0))
+    let w: Vec<Square> = []
+    let x: Vec<Square> = []
+    for u in 0..n {
+        w.push(k.square_at(s, k.plus(frame, u * 8), stride))
+        x.push(k.square_at(k.skip_bytes(from, u.to_u64() * 2048), none, c64))
+    }
+    for u in 0..n.to_u64() { k.square_add(a, w[u], x[u]) }
+}
+
+priv fn mac_thread_of(mut k: Kernel, j: V, frames: V, shift: V) -> V {
+    let none = k.i(0)
+    let even = k.eq(k.and(frames, k.i(3)), none)
+    let first = k.pick(k.ne(shift, none), k.sub(k.i(512), shift), none)
+    let main = k.add(first, k.times(k.div(k.sub(frames, first), k.i(2048)), 2048))
+    let four = k.shr(k.and(k.sub(j, first), k.i(2047)), k.i(2))
+    let odd = k.pick(
+        k.lt(j, first),
+        k.add(j, shift),
+        k.pick(k.lt(j, main), four, k.and(k.sub(j, main), k.i(511))),
+    )
+    k.pick(even, k.shr(k.and(j, k.i(2047)), k.i(2)), odd)
+}
+
+priv struct MacStream { l: MacLook, h: MacHead, row: V, got: Ptr, x: Vec<Square> }
+
+priv fn mac_stream_scores(mut k: Kernel, m: MacStream, t: V) -> () {
+    if m.l.places is .Some(p) {
+        let lane = k.lane()
+        let a = mac_placed(mut k, m.l, p, m.h, m.row, t)
+        let at = k.add(k.times(k.shr(lane, k.i(3)), 64), k.and(lane, k.i(7)))
+        for r in 0i32..8 { k.put(m.got, k.plus(at, r * 8), a[r.to_u64()]) }
+        k.wait_team()
+        return ()
+    }
+    let a = [k.square_zeros() for _ in 0u32..4]
+    let (here, c32, none) = (k.skip(m.h.k, k.times(t, MAC_TILE)), k.i(32), k.i(0))
+    for c in 0i32..8 {
+        let y = [
+            k.square_at(k.skip_bytes(here, c.to_u64() * 1024 + i * 32), none, c32)
+            for i in 0..4
+        ]
+        for i in 0..4 { k.square_add(a[i], m.x[c.to_u64()], y[i]) }
+    }
+    let c8 = k.i(8)
+    for i in 0i32..4 { k.square_store(a[i.to_u64()], m.got, k.i(i * 64), c8) }
+    k.wait_team()
+}
+
+priv fn mac_stream_mine(mut k: Kernel, m: MacStream, t: V) -> Vec<V> {
+    let lane = k.lane()
+    let key = k.add(k.times(t, 32), k.and(lane, k.i(7)))
+    let there = [k.lt(k.plus(key, i * 8), m.l.frames) for i in 0i32..4]
+    [
+        k.pick(
+            there[n % 4],
+            k.at(m.got, k.plus(lane, (n % 4 * 64 + n / 4 * 32).to_i32())),
+            k.f(std.f32.NEG_INFINITY),
+        )
+        for n in 0..8
+    ]
+}
+
+priv fn mac_stream_powers(mut k: Kernel, m: MacStream, top: [V; 2], long: bool, t: V) -> Vec<V> {
+    mac_stream_scores(mut k, m, t)
+    let v = mac_stream_mine(mut k, m, t)
+    let x = [k.sub(v[n], top[n / 4]) for n in 0..8]
+    if long { return [k.exp_native(a) for a in x] }
+    let out: Vec<V> = []
+    for n in 0..4 {
+        for y in mac_exps(mut k, [x[2 * n], x[2 * n + 1]]) { out.push(y) }
+    }
+    out
+}
+
+fn mac_attention_stream(can: Can, name: str, long: bool, placed: bool) -> Program {
+    let k = Kernel.new(can, name, 32)
+    let l = mac_look(mut k, placed)
+    let row = k.add(k.times(l.before, 32), k.times(k.group_x(), 8))
+    let h = mac_head(mut k, l, row)
+    let (none, lane, c32) = (k.i(0), k.lane(), k.i(32))
+    let got = k.shared(F32, 256)
+    let x = if placed {
+        Vec.new<Square>()
+    } else {
+        [k.square_at(h.q, k.i(c * 256), c32, true) for c in 0i32..8]
+    }
+    let m = MacStream { l: l, h: h, row: row, got: got, x: x }
+    let tops = [k.var(k.f(std.f32.NEG_INFINITY)) for _ in 0u32..8]
+    k.loop_to(none, l.tiles, 1) { k, t =>
+        mac_stream_scores(mut k, m, t)
+        let v = mac_stream_mine(mut k, m, t)
+        for n in 0..8 { k.set(tops[n], k.max(k.get(tops[n]), v[n])) }
+        k.wait_team()
+    }
+    let top: [V; 2] = [none; 2]
+    for side in 0..2 {
+        let a = [k.get(tops[side * 4 + i]) for i in 0..4]
+        let most = k.max(k.max(a[0], a[1]), k.max(a[2], a[3]))
+        for bit in [4u32, 2, 1] {
+            let o = k.other32(most, bit)
+            most = k.max(most, o)
+        }
+        top[side] = most
+    }
+    let total: Vec<Var> = [k.var(k.f(0.0)) for _ in 0u32..2]
+    if long {
+        mac_stream_long(mut k, m, top, total)
+    } else {
+        let sums = [k.var(k.f(0.0)) for _ in 0u32..8]
+        k.loop_to(none, l.tiles, 1) { k, t =>
+            let v = mac_stream_powers(mut k, m, top, false, t)
+            for n in 0..8 { k.set(sums[n], k.add(k.get(sums[n]), v[n])) }
+            k.wait_team()
+        }
+        for side in 0..2 {
+            let a = [k.get(sums[side * 4 + i]) for i in 0..4]
+            let s = k.add(k.add(a[0], a[2]), k.add(a[1], a[3]))
+            for bit in [4u32, 2, 1] {
+                let o = k.other32(s, bit)
+                s = k.add(s, o)
+            }
+            k.set(total[side], s)
+        }
+    }
+    let by = [k.get(v) for v in total]
+    let a = [k.square_zeros() for _ in 0u32..8]
+    let (c8, c64) = (k.i(8), k.i(64))
+    k.loop_to(none, l.tiles, 1) { k, t =>
+        let v = mac_stream_powers(mut k, m, top, long, t)
+        k.wait_team()
+        for n in 0..8 {
+            k.put(
+                got,
+                k.plus(lane, (n % 4 * 64 + n / 4 * 32).to_i32()),
+                if long { k.mul(v[n], by[n / 4]) } else { k.own_div(v[n], by[n / 4]) },
+            )
+        }
+        k.wait_team()
+        for i in 0i32..4 {
+            let frame = k.plus(k.times(t, 32), i * 8)
+            k.when(k.lt(frame, l.frames)) { k =>
+                let w = k.square_at(got, k.i(i * 64), c8)
+                let here = k.skip(h.v, k.times(frame, 64))
+                let y = [k.square_at(k.skip_bytes(here, c * 32), none, c64) for c in 0..8]
+                for c in 0..8 { k.square_add(a[c], w, y[c]) }
+            }
+        }
+        k.wait_team()
+    }
+    for c in 0i32..8 { k.square_store(a[c.to_u64()], h.out, k.i(c * 256), c32, true) }
+    k.done()
+}
+
+priv fn mac_stream_long(mut k: Kernel, m: MacStream, top: [V; 2], total: Vec<Var>) -> () {
+    let (lane, none, l) = (k.lane(), k.i(0), m.l)
+    let (r, at) = (k.shr(lane, k.i(3)), k.and(lane, k.i(7)))
+    let part = k.shared(F32, 2048)
+    let head = k.add(k.times(k.group_z(), 8), k.group_y())
+    let odd = k.ne(k.and(l.frames, k.i(3)), none)
+    let shift = k.pick(odd, k.and(k.mul(k.add(k.mul(head, l.frames), r), l.frames), k.i(3)), none)
+    for side in 0..2 {
+        k.loop_to(lane, k.i(2048), 32) { k, i => k.put(part, i, k.f(0.0)) }
+        k.loop_to(none, l.tiles, 1) { k, t =>
+            let v = mac_stream_powers(mut k, m, top, true, t)
+            k.wait_team()
+            for i in 0..4 { k.put(m.got, k.plus(lane, i.to_i32() * 64), v[side * 4 + i]) }
+            k.wait_team()
+            for u in 0i32..4 {
+                let key = k.and(k.sub(k.plus(k.times(at, 4), u), shift), k.i(31))
+                let j = k.add(k.times(t, 32), key)
+                k.when(k.lt(j, l.frames)) { k =>
+                    let to = k.add(k.times(r, 512), mac_thread_of(mut k, j, l.frames, shift))
+                    let from = k.add(
+                        k.add(k.times(k.shr(key, k.i(3)), 64), k.times(r, 8)), k.and(key, k.i(7))
+                    )
+                    k.put(part, to, k.add(k.at(part, to), k.at(m.got, from)))
+                }
+            }
+            k.wait_team()
+        }
+        for row in 0i32..4 {
+            let w = [k.sum32(k.at(part, k.plus(lane, row * 512 + i * 32))) for i in 0i32..16]
+            for o in [8u64, 4, 2, 1] { w = [k.add(w[i], w[i + o]) for i in 0..o] }
+            k.when(k.eq(r, k.i(row))) { k => k.set(total[side], k.own_div(k.f(1.0), w[0])) }
+        }
+        k.wait_team()
+    }
+}

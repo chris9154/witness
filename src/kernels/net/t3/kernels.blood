@@ -1,0 +1,14 @@
+namespace witness.kernels
+
+pub fn t3_kernel(name: str, can: Can, threads: u32, weights: Weights) -> Option<Program> {
+    match name {
+        "attend" | "draft_attend" => .Some(t3_attend(can, name, weights)),
+        "project" | "draft_project" => .Some(t3_add(can, name, weights, 16, 64, false)),
+        "expand" | "draft_expand" => .Some(t3_expand(can, name, weights)),
+        "contract" | "draft_contract" => .Some(t3_add(can, name, weights, 64, 128, true)),
+        "head" | "draft_head" => .Some(t3_head(can, name, weights, T3_LAYERS)),
+        "rank" => .Some(t3_rank(can, name, weights)),
+        "sample" | "draft_sample" => .Some(t3_sample(can, name, weights)),
+        _ => .None,
+    }
+}

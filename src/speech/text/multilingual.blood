@@ -1,0 +1,101 @@
+namespace witness.speech.text.multilingual
+
+const LINE_WIDTH: u64 = 235
+const IDEOGRAPH_WIDTH: u64 = 4
+const SYLLABLE_WIDTH: u64 = 3
+const LINE_FEED: u32 = 10
+const DANDA: u32 = 2404
+const DOUBLE_DANDA: u32 = 2405
+const ARABIC_COMMA: u32 = 1548
+const ARABIC_QUESTION_MARK: u32 = 1567
+const URDU_FULL_STOP: u32 = 1748
+
+fn is_ideograph(c: u32) -> bool {
+    c >= 13312 && c <= 40959 || c >= 63744 && c <= 64255 || c >= 131072 && c <= 205743
+}
+
+fn is_kana_or_hangul(c: u32) -> bool { c >= 12352 && c <= 12543 || c >= 44032 && c <= 55203 }
+
+pub fn width(c: u32) -> u64 {
+    if is_ideograph(c) {
+        IDEOGRAPH_WIDTH
+    } else if is_kana_or_hangul(c) {
+        SYLLABLE_WIDTH
+    } else {
+        1
+    }
+}
+
+fn ends_anywhere(c: u32) -> bool { witness.speech.lang.unicode.is_one_of("。！？｡．", c) }
+
+fn ends_before_space(c: u32) -> bool {
+    c == DANDA || c == DOUBLE_DANDA || c == ARABIC_QUESTION_MARK || c == URDU_FULL_STOP
+}
+
+fn closes(c: u32) -> bool { witness.speech.lang.unicode.is_one_of("」』）】〉》”’\"')", c) }
+
+fn pauses(c: u32) -> bool {
+    c == ARABIC_COMMA || witness.speech.lang.unicode.is_one_of("、，；：,;:", c)
+}
+
+fn with_line_ends(t: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(t.len())
+    let i = 0u64
+    while i < t.len() {
+        let c = t[i]
+        out.push(c)
+        i = i + 1
+        if !ends_anywhere(c) && !ends_before_space(c) { continue }
+        while i < t.len() && (ends_anywhere(t[i]) || closes(t[i])) {
+            out.push(t[i])
+            i = i + 1
+        }
+        if ends_anywhere(c) || i < t.len() && witness.speech.lang.unicode.is_space(t[i]) {
+            out.push(LINE_FEED)
+        }
+    }
+    out
+}
+
+pub fn split(words: str, english: bool = false) -> Vec<str> {
+    let marked = with_line_ends(witness.speech.lang.unicode.points(words))
+    let out: Vec<str> = []
+    for line in witness.speech.text.sentences.split(
+        witness.speech.lang.unicode.text(marked), english, english
+    ) {
+        narrow(witness.speech.lang.unicode.points(line), mut out)
+    }
+    out
+}
+
+fn end_of_line(t: [u32]) -> u64 {
+    let end = 0u64
+    let used = 0u64
+    let after_pause = 0u64
+    let after_space = 0u64
+    while end < t.len() && used + width(t[end]) <= LINE_WIDTH {
+        used = used + width(t[end])
+        end = end + 1
+        if pauses(t[end - 1]) { after_pause = end }
+        if witness.speech.lang.unicode.is_space(t[end - 1]) { after_space = end }
+    }
+    if end == t.len() {
+        end
+    } else if after_pause > 0 {
+        after_pause
+    } else if after_space > 0 {
+        after_space
+    } else {
+        end
+    }
+}
+
+pub fn narrow(line: [u32], mut out: Vec<str>) -> () {
+    let from = 0u64
+    while from < line.len() {
+        let end = from + end_of_line(line[from..])
+        let part = witness.speech.lang.unicode.stripped(line[from..end])
+        if !part.is_empty() { out.push(witness.speech.lang.unicode.text(part)) }
+        from = end
+    }
+}

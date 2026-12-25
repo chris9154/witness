@@ -1,0 +1,258 @@
+namespace program_tests.alone
+
+test "lock: the second program names the first one and waits for it" {
+    provide { program_tests.stage.Host } {
+        let a = program_tests.program.start("two-a", program_tests.program.Options {
+            args: ["--load-only"],
+            env: [("STANDIN_DEVICE_MS", "100")],
+            runtime_dir: "two",
+        })?
+        assert a.wait_for_call("CreateDevice", 1)
+        let b = program_tests.program.start("two-b", program_tests.program.Options {
+            args: ["--load-only"],
+            runtime_dir: "two",
+        })?
+        assert b.wait_for_message(
+            "The GPU is in use by witness (pid ${a.child.pid}). Waiting up to 120 s\n"
+        )
+        let a = program_tests.program.Run.end(move a)?
+        let b = program_tests.program.Run.end(move b)?
+        assert a.code == 0 && b.code == 0
+        assert a.fault() == ""
+        assert b.fault() == ""
+        assert a.span().1 < b.span().0
+    }
+}
+
+priv fn loading(how: str) -> Vec<str> {
+    let args: Vec<str> = ["--load-only"]
+    if how == "events" { args.push("--events") }
+    args
+}
+
+test "lock: a program that reports events waits at the same place" {
+    provide { program_tests.stage.Host } {
+        for (first, second) in [("plain", "events"), ("events", "plain")] {
+            let place = "same-place-${first}"
+            let a = hold_the_card(place, loading(first))?
+            let b = program_tests.program.Run.end(
+                program_tests.program.start("${place}-b", program_tests.program.Options {
+                    args: loading(second),
+                    env: [("WITNESS_LOCK_WAIT", "1")],
+                    runtime_dir: place,
+                })?,
+            )?
+            assert b.code == 1 && b.calls.is_empty()
+            assert b.err.contains("in use by witness (pid ${a.child.pid})")
+            assert let_go(move a)?.code == 0
+        }
+    }
+}
+
+test "lock: six programs take turns" {
+    provide { program_tests.stage.Host } {
+        let runs: Vec<program_tests.program.Run> = []
+        for i in 0..6 {
+            runs.push(program_tests.program.start("crowd-${i}", program_tests.program.Options {
+                args: ["Hello.", "-o", program_tests.stage.out("crowd-${i}")],
+                env: program_tests.program.short_speech(),
+                runtime_dir: "crowd",
+            })?)
+        }
+        let spans: Vec<(f64, f64)> = []
+        for r in move runs {
+            let r = program_tests.program.Run.end(move r)?
+            assert r.code == 0
+            spans.push(r.span())
+        }
+        assert program_tests.program.take_turns(spans)
+        for i in 0..6 { assert program_tests.stage.exists(program_tests.stage.out("crowd-${i}")) }
+    }
+}
+
+test "lock: a wait ends at its limit or with SIGINT" {
+    provide { program_tests.stage.Host } {
+        let a = hold_the_card("late", loading("plain"))?
+        let c = program_tests.program.start("late-c", program_tests.program.Options {
+            args: ["--load-only"],
+            runtime_dir: "late",
+        })?
+        let b = program_tests.program.Run.end(
+            program_tests.program.start("late-b", program_tests.program.Options {
+                args: ["--load-only"],
+                env: [("WITNESS_LOCK_WAIT", "1")],
+                runtime_dir: "late",
+            })?,
+        )?
+        assert c.wait_for_message("Waiting")
+        c.child.signal(program_tests.proc.INT)
+        let c = program_tests.program.Run.end(move c)?
+        assert b.code == 1
+            && b.calls.is_empty()
+            && b.last_line().contains(
+                "still in use by witness (pid ${a.child.pid}) after 1 s. Try again later"
+            )
+        assert c.code == 130
+            && c.calls.is_empty()
+            && c.last_line() == "stopped by SIGINT while waiting for the GPU"
+        assert let_go(move a)?.code == 0
+    }
+}
+
+test "lock: a killed program leaves it free" {
+    provide { program_tests.stage.Host } {
+        let a = program_tests.program.start("kill-a", program_tests.program.Options {
+            args: ["--load-only"],
+            env: [("STANDIN_DEVICE_MS", "500")],
+            runtime_dir: "kill",
+        })?
+        assert a.wait_for_call("CreateDevice", 1)
+        a.child.signal(program_tests.proc.KILL)
+        let _ = program_tests.program.Run.end(move a)?
+        let b = program_tests.program.Run.end(
+            program_tests.program.start("kill-b", program_tests.program.Options {
+                args: ["--load-only"],
+                runtime_dir: "kill",
+            })?,
+        )?
+        assert b.code == 0 && b.err.is_empty()
+    }
+}
+
+test "memory: a card that is too full is left alone" {
+    provide { program_tests.stage.Host } {
+        let r = program_tests.program.speak("too-full", "Hello.", [
+            program_tests.stage.card_with(1500),
+            ("WITNESS_DEVICE", "vulkan"),
+        ])?
+        assert r.code == 1
+            && r.started_no_device()
+            && !program_tests.stage.exists(program_tests.stage.out("too-full"))
+        assert r.last_line().contains(
+            "MiB of free video memory are needed, 1500 of 8176 are free. Close a program that uses the GPU and try again",
+        )
+    }
+}
+
+priv fn hold_the_card(name: str, args: Vec<str>) -> program_tests.program.Run
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, program_tests.proc.Failed }
+{
+    let holder = program_tests.program.start("${name}-holder", program_tests.program.Options {
+        args: args.clone(),
+        env: [("STANDIN_DEVICE_MS", "900")],
+        runtime_dir: name.clone(),
+    })?
+    assert holder.wait_for_call("CreateDevice", 1)
+    holder.child.signal(program_tests.proc.PAUSE)
+    holder
+}
+
+priv fn let_go(move holder: program_tests.program.Run) -> program_tests.program.Outcome
+    needs { program_tests.stage.Machine }
+    fails { program_tests.proc.Failed }
+{
+    holder.child.signal(program_tests.proc.GO_ON)
+    program_tests.program.Run.end(move holder)?
+}
+
+priv fn impatient() -> Vec<(str, str)> {
+    [("STANDIN_CARDS", "discrete:Acme Graphics 16:16368"), ("WITNESS_EXACT", ""), (
+        "WITNESS_LOCK_WAIT",
+        "1",
+    )]
+}
+
+priv fn missing(no_models: str) -> Vec<(str, Vec<str>, str, str)> {
+    [
+        ("model", ["Hello."].to_vec(), no_models.clone(), "witness get english"),
+        (
+            "voice",
+            ["Hello.", "--voice", "/nowhere/a.wav"].to_vec(),
+            "",
+            "There is no recording /nowhere/a.wav",
+        ),
+        ("convert", ["convert", "/nowhere/b.wav"].to_vec(), "", "Cannot read /nowhere/b.wav"),
+        ("keep", ["voice", "/nowhere/c.wav"].to_vec(), "", "There is no recording /nowhere/c.wav"),
+    ]
+}
+
+test "lock: only a program that uses the card waits" {
+    provide { program_tests.stage.Host } {
+        let holder = hold_the_card("turn-wait", loading("plain"))?
+        let env = impatient()
+        let waits: Vec<program_tests.program.Run> = []
+        let looks: Vec<program_tests.program.Run> = []
+        for (name, option) in [("chosen", ""), ("named", "--device=vulkan"), (
+            "card",
+            "--card=graphics",
+        )] {
+            let args: Vec<str> = ["--load-only"]
+            if !option.is_empty() { args.push(option.clone()) }
+            waits.push(program_tests.program.start("turn-${name}", program_tests.program.Options {
+                args: args,
+                env: env.clone(),
+                runtime_dir: "turn-wait",
+            })?)
+        }
+        for what in ["devices", "--check"] {
+            looks.push(program_tests.program.start("turn-${what}", program_tests.program.Options {
+                args: [what.clone()],
+                env: env.clone(),
+                runtime_dir: "turn-wait",
+            })?)
+        }
+        for r in move looks {
+            let r = program_tests.program.Run.end(move r)?
+            assert r.code == 0 && r.started_no_device() && !r.err.contains("in use")
+        }
+        for r in move waits {
+            let r = program_tests.program.Run.end(move r)?
+            assert r.code == 1
+                && r.started_no_device()
+                && r.last_line().contains(
+                    "still in use by witness (pid ${holder.child.pid}) after 1 s. Try again later"
+                )
+        }
+        assert let_go(move holder)?.code == 0
+    }
+}
+
+test "lock: what is missing is said without waiting for the card" {
+    provide { program_tests.stage.Host } {
+        let holder = hold_the_card("turn-missing", loading("plain"))?
+        let env = impatient()
+        let none = "${program_tests.stage.dir()}/turn-none"
+        std.sys.Fs.make_dir_all(none)?
+        let gone: Vec<(program_tests.program.Run, str)> = []
+        for (name, args, models, want) in missing(none) {
+            let argv = args.clone()
+            argv.push("-o")
+            argv.push(
+                if name == "keep" {
+                    "${program_tests.stage.dir()}/turn-keep.pt"
+                } else {
+                    program_tests.stage.out("turn-no-${name}")
+                },
+            )
+            let e = env.clone()
+            if !models.is_empty() { e.push(("WITNESS_MODELS", models.clone())) }
+            gone.push((
+                program_tests.program.start("turn-no-${name}", program_tests.program.Options {
+                    args: argv,
+                    env: e,
+                    runtime_dir: "turn-missing",
+                })?,
+                want.clone(),
+            ))
+        }
+        for (r, want) in move gone {
+            let r = program_tests.program.Run.end(move r)?
+            assert r.code == 1
+                && r.started_no_device()
+                && r.last_line().contains(want)
+                && !r.err.contains("in use")
+        }
+        assert let_go(move holder)?.code == 0
+    }
+}

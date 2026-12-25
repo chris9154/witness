@@ -1,0 +1,38 @@
+namespace witness.speech.vocoder
+
+pub const TENSOR: str = "vocoder"
+
+@derive(Copy)
+struct Layer { w: witness.device.DevPtr, b: witness.device.DevPtr }
+
+@derive(Copy)
+struct Snake { alpha: witness.device.DevPtr, inv: witness.device.DevPtr }
+
+@derive(Copy)
+struct Unit { a1: Snake, c1: Layer, a2: Snake, c2: Layer }
+
+struct Stage { up: Layer, down: Layer, source: Vec<Unit>, blocks: Vec<Unit> }
+
+struct Cursor { space: witness.device.Space }
+
+fn Cursor.take(mut c: Cursor, floats: u64) -> witness.device.DevPtr { c.space.take(4 * floats) }
+
+fn Cursor.layer(mut c: Cursor, m: u64, k: u64) -> Layer {
+    let w = c.take((m + 15) / 16 * 16 * k)
+    Layer { w: w, b: c.take(m) }
+}
+
+fn Cursor.snake(mut c: Cursor, m: u64) -> Snake {
+    let alpha = c.take(m)
+    Snake { alpha: alpha, inv: c.take(m) }
+}
+
+fn Cursor.block(mut c: Cursor, m: u64, width: u64, mut out: Vec<Unit>) -> () {
+    for _ in 0..3 {
+        let a1 = c.snake(m)
+        let c1 = c.layer(m, m * width)
+        let a2 = c.snake(m)
+        let c2 = c.layer(m, m * width)
+        out.push(Unit { a1: a1, c1: c1, a2: a2, c2: c2 })
+    }
+}

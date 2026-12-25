@@ -1,0 +1,225 @@
+namespace witness.speech.watermark
+
+priv const SAMPLES_A_TASK: u64 = 4096
+priv const THREADS: u64 = 8
+priv const NUMBERS_A_THREAD: u64 = 32768
+priv const KAISER_BETA: f64 = 5.0
+priv const BRANCH: u64 = 2328578
+pub const DETECTOR: u64 = 6985734
+pub const RATE: u64 = 32000
+pub const LEAST: u64 = 1025
+
+fn common(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { common(b, a % b) }
+}
+
+fn i0(x: f64) -> f64 {
+    let q = x * x / 4.0
+    let term = 1.0f64
+    let sum = 1.0f64
+    for k in 1..60 {
+        term = term * q / (k * k).to_f64()
+        sum += term
+    }
+    sum
+}
+
+fn low_pass(up: u64, down: u64) -> Vec<f32> {
+    let most = std.num.max(up, down)
+    let half = 10 * most
+    let h = Vec.filled(2 * half + 1, 0.0f64)
+    let sum = 0.0f64
+    for i in 0..h.len() {
+        let m = i.to_f64() - half.to_f64()
+        let y = 3.141592653589793 * (m / most.to_f64())
+        let r = m / half.to_f64()
+        h[i] = (if i == half { 1.0 } else { std.f64.sin(y) / y })
+            / most.to_f64()
+            * (i0(KAISER_BETA * std.f64.sqrt(1.0 - r * r)) / i0(KAISER_BETA))
+        sum += h[i]
+    }
+    h.map { v => (v / sum).to_f32() * up.to_f32() }
+}
+
+pub fn to_32k(x: [f32], rate: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    if rate == RATE { return x.to_vec() }
+    let g = common(rate, RATE)
+    let up = RATE / g
+    let down = rate / g
+    let h = low_pass(up, down)
+    let half = h.len() / 2
+    let pre = down - half % down
+    let skip = (half + pre) / down
+    let made = (x.len() * up + down - 1) / down
+    let y = Vec.filled(
+        std.f64.ceil(x.len().to_f64() * (RATE.to_f64() / rate.to_f64())).to_u64(), 0.0
+    )
+    std.tasks.par_for_chunks_mut(mut y, SAMPLES_A_TASK) { c, mut out =>
+        for i in 0..out.len() {
+            if c * SAMPLES_A_TASK + i >= made { break }
+            let at = (c * SAMPLES_A_TASK + i + skip) * down
+            if at < pre { continue }
+            let last = std.num.min((at - pre) / up + 1, x.len())
+            let reach = pre + h.len()
+            let first = if at < reach { 0 } else { (at - reach) / up + 1 }
+            let sum = 0.0f32
+            for j in first..last { sum += x[j] * h[at - pre - j * up] }
+            out[i] = sum
+        }
+    }
+    y
+}
+
+fn total(x: [f32]) -> f32 {
+    if x.len() < NUMBERS_A_THREAD { return share(x) }
+    let threads = std.num.min(THREADS, (x.len() + NUMBERS_A_THREAD - 1) / NUMBERS_A_THREAD)
+    let part = (x.len() + threads - 1) / threads
+    let sum = 0.0f32
+    for t in 0..threads { sum += share(x[t * part..std.num.min((t + 1) * part, x.len())]) }
+    sum
+}
+
+fn share(x: [f32]) -> f32 {
+    if x.len() < 8 {
+        let c = [0.0f32; 4]
+        let whole = x.len() / 4 * 4
+        for i in 0..x.len() {
+            c[if i < whole { i } else { 0 }] += x[i]
+        }
+        return ((c[0] + c[1]) + c[2]) + c[3]
+    }
+    let rows = x.len() / 32
+    let bits = 0u64
+    while (1u64 << bits) < rows { bits += 1 }
+    let power = std.num.max(4, bits / 4)
+    let step = 1u64 << power
+    let acc = [spl(0.0); 16]
+    let i = 0u64
+    while i + step <= rows {
+        for _ in 0..step {
+            for k in 0..4 { acc[k] = acc[k] + std.simd.f32x8.load_slice(x, i * 32 + k * 8) }
+            i += 1
+        }
+        for l in 1..4 {
+            for k in 0..4 {
+                acc[l * 4 + k] = acc[l * 4 + k] + acc[l * 4 - 4 + k]
+                acc[l * 4 - 4 + k] = spl(0.0)
+            }
+            if i & ((step - 1) << (l * power)) != 0 { break }
+        }
+    }
+    while i < rows {
+        for k in 0..4 { acc[k] = acc[k] + std.simd.f32x8.load_slice(x, i * 32 + k * 8) }
+        i += 1
+    }
+    for l in 1..4 {
+        for k in 0..4 { acc[k] = acc[k] + acc[l * 4 + k] }
+    }
+    for v in rows * 4..x.len() / 8 { acc[0] = acc[0] + std.simd.f32x8.load_slice(x, v * 8) }
+    let all = std.simd.f32x8.to_array(((acc[0] + acc[1]) + acc[2]) + acc[3])
+    let sum = 0.0f32
+    for k in x.len() / 8 * 8..x.len() { sum += x[k] }
+    for v in all { sum += v }
+    sum
+}
+
+@overflow(wrap)
+fn exp(x: simd<f32, 8>) -> simd<f32, 8> {
+    let n = std.simd.f32x8.to_array(x * spl(1.44269504))
+    for l in 0..8 { n[l] = std.f32.round_ties_even(n[l]) }
+    let q = std.simd.f32x8.from_array(n)
+    let s = fma(q, spl(-1.42860677e-06), fma(q, spl(-0.693145752), x))
+    let u = horner(s, [
+        0.000198527617612853646, 0.00139304355252534151, 0.00833336077630519867,
+        0.0416664853692054749, 0.166666671633720398, 0.5,
+    ])
+    let y = std.simd.f32x8.to_array(spl(1.0) + fma(s * s, u, s))
+    let d = std.simd.f32x8.to_array(x)
+    for l in 0..8 {
+        let e = n[l].to_i32()
+        let half = e >> 1
+        let two = [
+            std.f32.from_bits(((half + 127) << 23).to_u32()),
+            std.f32.from_bits(((e - half + 127) << 23).to_u32()),
+        ]
+        y[l] = if d[l] < -104.0 { 0.0 } else { y[l] * two[0] * two[1] }
+    }
+    std.simd.f32x8.from_array(y)
+}
+
+fn heads(h: [f32], w: [f32], frames: u64) -> (Vec<f32>, Vec<f32>) {
+    let rows = h.len() / CHANNELS
+    let out = (Vec.filled(frames, 0.0f32), Vec.filled(frames, 0.0f32))
+    let small = CHANNELS * frames <= SMALL_LAYER
+    for t in 0..frames {
+        for o in 0..2 {
+            let sum = [if small { 0.0 } else { w[2 * CHANNELS + o] }, 0.0]
+            for c in 0..CHANNELS {
+                let k = if small { 0 } else { c / 128 }
+                sum[k] = std.f32.fma(h[place(c, t, rows)], w[c * 2 + o], sum[k])
+            }
+            let v = if small { w[2 * CHANNELS + o] + sum[0] } else { sum[0] + sum[1] }
+            if o == 0 { out.0[t] = v } else { out.1[t] = v }
+        }
+    }
+    out
+}
+
+fn listen(spec: [simd<f32, 8>], loud: [bool], w: [f32], n: u64) -> (f32, f32)
+    needs { std.tasks.Tasks }
+{
+    let frames = loud.len()
+    let rows = rows_for(n)
+    let h = Vec.filled(rows * BAND, 0.0f32)
+    let scale = (frames - 1).to_f32() / (n - 1).to_f32()
+    for t in 0..n {
+        let real = t.to_f32() * scale
+        let lo = if n == frames { t } else { std.num.min(real.to_u64(), frames - 1) }
+        let hi = std.num.min(lo + 1, frames - 1)
+        let part = if n == frames { 0.0 } else { real - lo.to_f32() }
+        for c in 0..BAND {
+            let a = std.simd.f32x8.lane(spec[lo / LANES * SPECTRA + c], lo % LANES)
+            let b = std.simd.f32x8.lane(spec[hi / LANES * SPECTRA + c], hi % LANES)
+            h[place(c, t, rows)] = if n == frames {
+                a
+            } else {
+                std.f32.fma(a, 1.0 - part, b * part)
+            }
+        }
+    }
+    let at = 0u64
+    for i in 0..6 {
+        let k = if i == 0 { 1 } else { 7 }
+        let bias = at + h.len() / rows * k * CHANNELS
+        h = conv(h, w[at..bias], w[bias..bias + CHANNELS], n, k, 0.01)
+        at = bias + CHANNELS
+    }
+    let (attention, mark) = heads(h, w[at..at + 2 * CHANNELS + 2], n)
+    let shrink = frames.to_f32() / n.to_f32()
+    let count = 0.0f32
+    for t in 0..n {
+        let heard = loud[std.num.min((t.to_f32() * shrink).to_u64(), frames - 1)]
+        attention[t] = attention[t] * (if heard { 1.0 } else { 0.0 })
+        mark[t] = mark[t] * (if heard { 1.0 } else { 0.0 })
+        if heard { count += 1.0 }
+    }
+    (total(attention) / count, total(mark) / count)
+}
+
+pub fn find(x: [f32], tables: [f32], w: [f32]) -> f32 needs { std.tasks.Tasks } {
+    let frames = x.len() / HOP + 1
+    let spec = spectra(x, tables[0..TABLES], frames)
+    let loud = loud_frames(spec, frames)
+    let attention = [0.0f32; 8]
+    let marks = [0.0f32; 3]
+    for (b, n) in [(0u64, frames * 5 / 4), (1, frames), (2, frames * 3 / 4)] {
+        let (a, m) = listen(spec, loud, w[b * BRANCH..(b + 1) * BRANCH], n)
+        attention[b] = a
+        marks[b] = m
+    }
+    let most = std.num.max(std.num.max(attention[0], attention[1]), attention[2])
+    for b in 0..3 { attention[b] = attention[b] - most }
+    let e = std.simd.f32x8.to_array(exp(std.simd.f32x8.from_array(attention)))
+    let norm = 1.0 / ((e[0] + e[1]) + e[2])
+    (marks[0] * (e[0] * norm) + marks[1] * (e[1] * norm)) + marks[2] * (e[2] * norm)
+}

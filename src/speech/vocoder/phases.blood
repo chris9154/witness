@@ -1,0 +1,24 @@
+namespace witness.speech.vocoder
+
+@overflow(wrap)
+fn phases(seed: u64) -> [f32; 9] {
+    let mt: [u32; 624] = [0; 624]
+    mt[0] = (seed & 4294967295).to_u32()
+    for i in 1..624 {
+        let p = mt[i - 1]
+        mt[i] = 1812433253 * (p ^ (p >> 30)) + i.to_u32()
+    }
+    let out: [f32; 9] = [0.0; 9]
+    for i in 1..9 {
+        let y = (mt[i] & 2147483648) | (mt[i + 1] & 2147483647)
+        let v = mt[i + 397] ^ (y >> 1) ^ (if (y & 1) == 1 { 2567483615 } else { 0 })
+        v = v ^ (v >> 11)
+        v = v ^ ((v << 7) & 2636928640)
+        v = v ^ ((v << 15) & 4022730752)
+        v = v ^ (v >> 18)
+        let u = (v & 16777215).to_f32() * 0.000000059604644775390625
+        let w = u * 6.2831854820251465
+        out[i] = w + -3.1415927410125732
+    }
+    out
+}

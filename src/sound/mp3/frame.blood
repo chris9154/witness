@@ -1,0 +1,161 @@
+namespace witness.sound.mp3
+
+const JOINT_STEREO: u8 = 1
+const MONO: u8 = 3
+const HEADER_BYTES: u64 = 4
+const CHECKSUM_BYTES: u64 = 2
+const TAG_BYTES: u64 = 10
+const OLD_TAG_BYTES: u64 = 128
+const APE_FOOTER_BYTES: u64 = 32
+const FRAMES_THAT_CONFIRM: u64 = 10
+const SEARCHED_BYTES: u64 = 16384
+const LOW_RATE_KILOBITS: [u64; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+const MPEG1_KILOBITS: [u64; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+
+@derive(Copy)
+struct FrameHeader {
+    is_mpeg1: bool,
+    has_checksum: bool,
+    has_free_size: bool,
+    uses_mid_side: bool,
+    uses_intensity: bool,
+    layer: u64,
+    rate: u64,
+    rate_row: u64,
+    channels: u64,
+    samples: u64,
+    size: u64,
+}
+
+fn FrameHeader.side_info_at(h: FrameHeader, frame: u64) -> u64 {
+    frame + HEADER_BYTES + (if h.has_checksum { CHECKSUM_BYTES } else { 0 })
+}
+
+fn FrameHeader.side_info_bytes(h: FrameHeader) -> u64 {
+    if h.is_mpeg1 {
+        if h.channels == 1 { 17 } else { 32 }
+    } else if h.channels == 1 {
+        9
+    } else {
+        17
+    }
+}
+
+fn is_header(b: [u8], at: u64) -> bool {
+    at + HEADER_BYTES <= b.len()
+        && b[at] == 255
+        && (b[at + 1] & 0xf0 == 0xf0 || b[at + 1] & 0xfe == 0xe2)
+        && b[at + 1] & 6 != 0
+        && b[at + 2] >> 4 != 15
+        && b[at + 2] & 12 != 12
+}
+
+fn have_same_format(b: [u8], one: u64, other: u64) -> bool {
+    is_header(b, one)
+        && is_header(b, other)
+        && (b[one + 1] ^ b[other + 1]) & 0xfe == 0
+        && (b[one + 2] ^ b[other + 2]) & 12 == 0
+        && (b[one + 2] & 0xf0 == 0) == (b[other + 2] & 0xf0 == 0)
+}
+
+fn read_header(b: [u8], at: u64) -> FrameHeader {
+    let is_mpeg1 = b[at + 1] & 8 != 0
+    let is_mpeg25 = b[at + 1] & 16 == 0
+    let rate_code = (b[at + 2] >> 2 & 3).to_u64()
+    let halvings = (if is_mpeg1 { 0 } else { 1 }) + (if is_mpeg25 { 1 } else { 0 })
+    let rate = [44100u64, 48000, 32000][rate_code] >> halvings
+    let kilobits_code = (b[at + 2] >> 4).to_u64()
+    let kilobits = if is_mpeg1 {
+        MPEG1_KILOBITS[kilobits_code]
+    } else {
+        LOW_RATE_KILOBITS[kilobits_code]
+    }
+    let samples = if is_mpeg1 { 2 * GRANULE } else { GRANULE }
+    let padding = (b[at + 2] >> 1 & 1).to_u64()
+    let mode = b[at + 3] >> 6
+    FrameHeader {
+        is_mpeg1: is_mpeg1,
+        has_checksum: b[at + 1] & 1 == 0,
+        has_free_size: b[at + 2] & 0xf0 == 0,
+        uses_mid_side: mode == JOINT_STEREO && b[at + 3] & 0x20 != 0,
+        uses_intensity: mode == JOINT_STEREO && b[at + 3] & 0x10 != 0,
+        layer: 4 - (b[at + 1] >> 1 & 3).to_u64(),
+        rate: rate,
+        rate_row: rate_row(rate_code, is_mpeg1, is_mpeg25),
+        channels: if mode == MONO { 1 } else { 2 },
+        samples: samples,
+        size: samples * kilobits * 125 / rate + padding,
+    }
+}
+
+priv fn rate_row(rate_code: u64, is_mpeg1: bool, is_mpeg25: bool) -> u64 {
+    let row = rate_code + (if is_mpeg1 { 3 } else { 0 }) + (if is_mpeg25 { 0 } else { 3 })
+    row.saturating_sub(1)
+}
+
+fn sound_between_tags(b: [u8]) -> (u64, u64) {
+    let from = leading_tag_bytes(b)
+    let to = b.len()
+    if to - from >= OLD_TAG_BYTES && witness.sound.has(b, to - OLD_TAG_BYTES, "TAG") {
+        to -= OLD_TAG_BYTES
+    }
+    (from, to - trailing_ape_bytes(b[from..to]))
+}
+
+fn leading_tag_bytes(b: [u8]) -> u64 {
+    if b.len() < TAG_BYTES || !witness.sound.has(b, 0, "ID3") { return 0 }
+    if b[5] & 15 != 0 || (b[6] | b[7] | b[8] | b[9]) & 128 != 0 { return 0 }
+    let size = 0u64
+    for i in 6..10 { size = size << 7 | b[i].to_u64() }
+    let footer = if b[5] & 16 != 0 { TAG_BYTES } else { 0 }
+    std.num.min(TAG_BYTES + size + footer, b.len())
+}
+
+fn trailing_ape_bytes(b: [u8]) -> u64 {
+    if b.len() < APE_FOOTER_BYTES { return 0 }
+    let footer = b.len() - APE_FOOTER_BYTES
+    if !witness.sound.has(b, footer, "APETAGEX") { return 0 }
+    let header = if b[footer + 23] & 128 != 0 { APE_FOOTER_BYTES } else { 0 }
+    let size = witness.sound.le(b, footer + 12, 4) + header
+    if size >= APE_FOOTER_BYTES && size <= b.len() { size } else { APE_FOOTER_BYTES }
+}
+
+fn is_followed_by_frames(b: [u8], first: u64) -> bool {
+    let at = first
+    for confirmed in 0..FRAMES_THAT_CONFIRM {
+        at += read_header(b, at).size
+        if at + HEADER_BYTES > b.len() || (b[at] | b[at + 1] | b[at + 2] | b[at + 3]) == 0 {
+            return confirmed > 0
+        }
+        if !have_same_format(b, first, at) { return false }
+    }
+    true
+}
+
+fn find_frame(b: [u8], from: u64) -> Option<u64> {
+    for at in from..b.len() {
+        if !is_header(b, at) { continue }
+        let header = read_header(b, at)
+        if header.has_free_size { continue }
+        let end = at + header.size
+        let is_confirmed = end <= b.len() && is_followed_by_frames(b, at)
+        let is_last_frame = at == from && end == b.len()
+        if is_confirmed || is_last_frame { return .Some(at) }
+    }
+    .None
+}
+
+fn header_of_next_frame(b: [u8], at: u64, previous: Option<u64>) -> Option<FrameHeader> {
+    let last = previous?
+    if !have_same_format(b, last, at) { return .None }
+    let header = read_header(b, at)
+    if header.has_free_size || at + header.size > b.len() { return .None }
+    .Some(header)
+}
+
+pub fn is_mp3(file: [u8]) -> bool {
+    let (from, to) = sound_between_tags(file)
+    if from > 0 { return true }
+    let searched = std.num.min(to, SEARCHED_BYTES)
+    find_frame(file[0..searched], 0) is .Some(at) && at + HEADER_BYTES < searched
+}

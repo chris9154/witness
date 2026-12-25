@@ -1,0 +1,151 @@
+namespace witness.speech.flow
+
+pub struct Solver {
+    pub name: str,
+    pub pack: str,
+    pub floats: u64,
+    pub passes: u64,
+    pub mean: bool,
+    pub times: Vec<f32>,
+    pub sums: Vec<f32> = [],
+    pub keeps: bool = false,
+    pub tail: u64 = 0,
+    pub half: bool = false,
+    pub by_turns: bool = false,
+    pub quick: bool = false,
+    pub pace: f64 = 1.0,
+}
+
+const MOST_STEPS: u64 = 10
+
+pub fn Solver.steps(w: Solver) -> u64 {
+    if w.mean {
+        w.times.len() - 1
+    } else if w.tabled() {
+        w.times.len()
+    } else {
+        MOST_STEPS
+    }
+}
+
+fn Solver.tabled(w: Solver) -> bool { !w.sums.is_empty() }
+
+pub fn Solver.has_pairs(w: Solver) -> bool { w.tabled() && !w.by_turns }
+
+pub fn Solver.is_shared(w: Solver) -> bool { !w.mean && !w.tabled() }
+
+fn Solver.lets_take_in(w: Solver) -> bool { w.tabled() && w.keeps && !w.by_turns }
+
+fn Solver.in_pairs(w: Solver, gpu: witness.device.Device) -> bool {
+    w.tabled() && w.half && !w.by_turns && gpu.reads_halves()
+}
+
+fn Solver.asks(w: Solver) -> u64 {
+    if w.tabled() { 2 * w.steps() - 1 } else { w.steps() }
+}
+
+pub fn original() -> Solver {
+    Solver { name: "original", pack: "flow", floats: 115170944, passes: 2, mean: false, times: [] }
+}
+
+pub fn turbo() -> Solver {
+    Solver {
+        name: "turbo",
+        pack: "flow_turbo",
+        floats: 117268096,
+        passes: 1,
+        mean: true,
+        times: [0.0, 0.5, 1.0],
+    }
+}
+
+pub fn turbo_quick() -> Solver {
+    let w = turbo()
+    w.name = "turbo-quick"
+    w.quick = true
+    w
+}
+
+pub fn turbo_kept() -> Solver {
+    let w = turbo_quick()
+    w.name = "turbo-kept"
+    w.keeps = true
+    w.tail = 50
+    w
+}
+
+pub fn fast() -> Solver {
+    let w = original()
+    w.name = "fast"
+    w.passes = 1
+    w.times = [0.0, 0.05, 0.15, 0.35, 0.65]
+    w.sums = [x for x in NINE]
+    w.keeps = true
+    w.tail = 50
+    w.half = true
+    w.quick = true
+    w
+}
+
+pub fn two_steps() -> Solver {
+    let w = turbo()
+    w.name = "two-steps"
+    w.times = [0.0, 0.2, 1.0]
+    w.quick = true
+    w
+}
+
+pub fn two_steps_kept() -> Solver {
+    let w = two_steps()
+    w.name = "two-steps-kept"
+    w.keeps = true
+    w.tail = 50
+    w
+}
+
+const LINE: u64 = 12
+
+priv const NINE: [f32; 120] = [
+    1.0315745, -0.00013589967, 0.08136895, 0.0716755, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    1.0170187, 0.0, 0.074345104, 0.06803259, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0348649,
+    -0.008842979, 0.081700504, 0.020497192, 0.2253032, -0.06598842, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    1.0157868, 0.0, 0.06732461, 0.107916504, 0.11770904, -0.059038237, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    1.0334868, -0.008821275, 0.08321927, 0.047308385, 0.06479386, -0.056324832, 0.46442023,
+    -0.13927028, 0.0, 0.0, 0.0, 0.0, 1.0134013, 0.0, 0.06992029, 0.1559, -0.025958968, -0.052761707,
+    0.40105763, -0.11045819, 0.0, 0.0, 0.0, 0.0, 1.0344825, -0.009518937, 0.09648868, 0.024936114,
+    0.32032388, -0.06739304, -0.089012645, -0.09608373, 0.8297597, -0.24207883, 0.0, 0.0, 1.020336,
+    0.0, 0.06888392, 0.15872854, 0.01336951, -0.052809928, 0.23962058, -0.10682972, 0.59612817,
+    -0.18144488, 0.0, 0.0, 1.0212846, 0.010868032, 0.0580513, 0.048744917, 0.0147176, -0.05573129,
+    0.6645132, -0.118194856, -0.01811451, -0.18264514, 0.89354736, -0.23753509, 1.0602144, 0.0,
+    0.08336944, 0.18184967, -0.03783274, -0.05593532, 0.39147076, -0.10057094, 0.32121795,
+    -0.20594476, 0.7455194, -0.21651563,
+]
+
+fn Solver.shortened(w: Solver) -> Solver {
+    let (v, end) = (w.clone(), w.sums.len() - 2 * LINE)
+    v.times = [w.times[0], w.times[w.times.len() - 1]]
+    v.sums = [w.sums[i] for i in 0..2 * LINE]
+    for line in 0..2 {
+        for i in 0..LINE {
+            v.sums.push(
+                if i < 4 {
+                    w.sums[end + line * LINE + i]
+                } else if i < 6 {
+                    w.sums[end + line * LINE + i + LINE - 6]
+                } else {
+                    0.0
+                },
+            )
+        }
+    }
+    v
+}
+
+pub const WAYS: str = "original, fast, two-steps, two-steps-kept or turbo"
+
+pub fn way(name: str) -> Option<Solver> {
+    for w in [original(), fast(), two_steps(), two_steps_kept(), turbo()] {
+        if w.name == name { return .Some(w.clone()) }
+    }
+    .None
+}

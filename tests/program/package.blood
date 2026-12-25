@@ -1,0 +1,4 @@
+Package {
+    name: "program_tests",
+    ffi: Ffi { symbols: ["chmod", "getpid", "kill", "setenv", "truncate", "usleep"] },
+}

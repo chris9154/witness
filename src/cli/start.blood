@@ -1,0 +1,55 @@
+namespace witness.cli
+
+pub fn start() -> u8 needs { Computer, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let tl = witness.base.timeline.Timeline.new()
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--version" { return written(witness.cli.version.text()) }
+    if args.len() == 2 && args[0] == "--metal-text" { return metal_text(args[1]) }
+    if wants_events(args) {
+        provide { Report.AsEvents } {
+            provide { EventStdio, EventNotices } { exit_code(args, tl) }
+        }
+    } else {
+        provide { Report.ForPeople } { exit_code(args, tl) }
+    }
+}
+
+priv fn wants_events(args: Vec<str>) -> bool {
+    if command_of(args) == .Serve { return false }
+    let i = if command_of(args) == .Speak { 0 } else { 1 }
+    while i < args.len() {
+        if args[i] == "--" { return false }
+        if args[i] == "--events" { return true }
+        i = i + if has_word(VALUED, args[i]) { 2 } else { 1 }
+    }
+    false
+}
+
+priv fn exit_code(args: Vec<str>, tl: witness.base.timeline.Timeline) -> u8
+    needs { Commands, std.sys.Net, std.sys.Poll, std.sys.Random }
+{
+    let stop = try {
+        run(args, tl)?
+        return 0
+    } catch {
+        Stop { msg, code, reason, option } => Stop { msg, code, reason, option },
+        witness.device.Error { op, code, msg, kind } => device_stop(op, code, msg, kind),
+    }
+    if stop.code == 0 { return written(stop.msg) }
+    if !stop.msg.is_empty() { Report.stopped(stop) }
+    stop.code
+}
+
+priv fn written(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0
+    } catch { std.sys.IoError { .. } => 1 }
+}
+
+priv fn metal_text(module: str) -> u8 needs { std.sys.Stdio } {
+    let made = witness.kernels.metal_module(module)
+    if made.wrong.is_empty() { return written(made.text) }
+    std.sys.Stdio.eprintln(made.wrong)
+    1
+}

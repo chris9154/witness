@@ -1,0 +1,324 @@
+namespace witness.cpu.t3
+
+fn first_pass_units(j: witness.cpu.kernels.Job) -> u64 {
+    EMBED_UNITS + j.x * UNITS_OF_A_CHECKED_LAYER
+}
+
+@derive(Copy)
+struct Tokens { from: u64, to: u64, then: u64, count: u64 }
+
+fn Tokens.of(t: Tokens, lane: u64) -> u64 {
+    if t.from + lane < t.to { t.from + lane } else { t.then + (t.from + lane - t.to) }
+}
+
+fn Tokens.lane(t: Tokens, token: u64) -> u64 {
+    if token < t.to { token - t.from } else { t.to - t.from + token - t.then }
+}
+
+fn Tokens.blocks(t: Tokens) -> u64 { (t.count + 15) / 16 }
+
+fn Tokens.in_pair(t: Tokens, u: u64) -> u64 { std.num.min(32, t.count - u * 32) }
+
+fn all_tokens(a: witness.cpu.raw.Words) -> Tokens {
+    let token_count = a.int(15)
+    let row_len = a.int(16)
+    let known = a.int(17)
+    tokens_left(token_count, row_len, known)
+}
+
+fn tokens_left(n: u64, row: u64, known: u64) -> Tokens {
+    if known == 0 {
+        Tokens { from: 0, to: n, then: n, count: n }
+    } else {
+        Tokens { from: COND, to: COND + row, then: known + row, count: n - known }
+    }
+}
+
+fn tokens_after(a: witness.cpu.raw.Words, last: bool) -> Tokens {
+    let token_count = a.int(15)
+    let row_len = a.int(16)
+    let end = COND + row_len
+    if last {
+        Tokens { from: end - 1, to: end, then: token_count - 1, count: 2 }
+    } else {
+        all_tokens(a)
+    }
+}
+
+fn first_pass_run(
+    j: witness.cpu.kernels.Job,
+    a: witness.cpu.raw.Words,
+    unit: u64,
+    room: u64,
+    size: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    if unit < EMBED_UNITS {
+        first_norm(a, all_tokens(a), a.ptr(0), unit, room, size)
+        return
+    }
+    let layer = (unit - EMBED_UNITS) / UNITS_OF_A_CHECKED_LAYER
+    let u = (unit - EMBED_UNITS) % UNITS_OF_A_CHECKED_LAYER
+    let w = layer_at(a.ptr(0), layer, size)
+    let t = tokens_after(a, layer + 1 == j.x)
+    if u < OUT_PHASE {
+        first_attend(a, t, w, layer, u, room, size)
+    } else if u < HEARD_NORM_PHASE {
+        first_add(a, t, a.ptr(6), out_lines(w, u - OUT_PHASE, size), u - OUT_PHASE, DIM, room, size)
+    } else if u < GATE_PHASE {
+        first_norm(a, t, w + DIM * plain(size), u - HEARD_NORM_PHASE, room, size)
+    } else if u < DOWN_PHASE {
+        first_gate(a, t, w, u - GATE_PHASE, room, size)
+    } else if u < HIDDEN_NORM_PHASE {
+        first_add(
+            a, t, a.ptr(8), down_lines(w, u - DOWN_PHASE, size), u - DOWN_PHASE, 4096, room, size
+        )
+    } else if layer + 1 < j.x {
+        first_norm(a, t, layer_at(w, 1, size), u - HIDDEN_NORM_PHASE, room, size)
+    }
+}
+
+fn first_norm(
+    a: witness.cpu.raw.Words,
+    t: Tokens,
+    weight: u64,
+    unit: u64,
+    room: u64,
+    size: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let x = a.ptr(2)
+    let normed = a.ptr(4)
+    let pairs = half_up(t.blocks())
+    if unit >= pairs { return }
+    let w = floats(weight, DIM, room, size)
+    let u = unit
+    while u < pairs {
+        let n = lanes(t.blocks(), u)
+        for l in 0..n {
+            let to = span(pair(normed, u, DIM) + l * 4, DIM * n - n + 1)
+            if u * 32 + l < t.count {
+                write_span(to)
+                    .read(x + t.of(u * 32 + l) * 4096, DIM)
+                    .read(w, DIM)
+                    .run(witness.cpu.raw.Raw.entry(pre_norm_body, b"\0", NOTHING), [n])
+            } else {
+                write_span(to).run(witness.cpu.raw.Raw.entry(no_lane_body, b"\0", NOTHING), [n])
+            }
+        }
+        u = u + 16
+    }
+}
+
+fn no_lane_body(mut out: [f32], x: [f32], b: [f32], c: [f32], d: [f32], p: [u64]) -> () {
+    let lane_count = p[0]
+    let i = 0u64
+    while i < out.len() {
+        out[i] = 0.0
+        i = i + lane_count
+    }
+}
+
+fn first_attend(
+    a: witness.cpu.raw.Words,
+    after: Tokens,
+    w: u64,
+    layer: u64,
+    h: u64,
+    room: u64,
+    size: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let normed = a.ptr(4)
+    let cache = a.ptr(10)
+    let t = all_tokens(a)
+    let cap = a.int(14)
+    let kv = cache + layer * cap * 16384
+    multiply_text(normed, t.blocks(), qkv_lines(w, h, size), DIM, 12, h * 64, room, size)
+    take_known_positions(a, kv, layer, h)
+    write_keys_and_values(a, t, kv, h, room)
+    for u in 0..half_up(after.blocks()) { attend_pair(a, t, after, u, kv, h, room) }
+}
+
+fn take_known_positions(a: witness.cpu.raw.Words, kv: u64, layer: u64, h: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let known = a.int(17)
+    let voice_past = a.ptr(18)
+    let voice_room = a.int(20)
+    let cap = a.int(14)
+    if known == 0 { return }
+    let past = voice_past + (layer * 16 + h) * voice_room * 512
+    for r in 0..2 {
+        copy_positions(
+            cache_k(kv, cap, h, r),
+            cache_v(kv, cap, h, r),
+            past,
+            past + voice_room * 256,
+            if r == 0 { COND } else { known },
+        )
+    }
+}
+
+fn write_keys_and_values(a: witness.cpu.raw.Words, t: Tokens, kv: u64, h: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let rope = a.ptr(12)
+    let (cap, row_len) = (a.int(14), a.int(16))
+    for lane in 0..t.count {
+        let token = t.of(lane)
+        let here = place(token, row_len)
+        let sums = span(room + TEXT_SUMS_AT + lane / 32 * 24576, 6144)
+        for r in here.row..(if token < COND { 2 } else { here.row + 1 }) {
+            write(cache_k(kv, cap, h, r) + here.pos / 32 * 8192, 2048)
+                .read_span(sums)
+                .read(rope + here.pos * 256, 64)
+                .run(witness.cpu.raw.Raw.entry(pre_turn_body, b"\0", NOTHING), [
+                    2,
+                    32,
+                    here.pos % 32,
+                    lane % 32,
+                ])
+            write(cache_v(kv, cap, h, r) + here.pos * 256, 64)
+                .read_span(sums)
+                .run(witness.cpu.raw.Raw.entry(pre_value_body, b"\0", NOTHING), [lane % 32])
+        }
+    }
+}
+
+fn attend_pair(
+    a: witness.cpu.raw.Words,
+    t: Tokens,
+    after: Tokens,
+    u: u64,
+    kv: u64,
+    h: u64,
+    room: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let heard = a.ptr(6)
+    let rope = a.ptr(12)
+    let (cap, row_len) = (a.int(14), a.int(16))
+    let q = room + SCRATCH_AT
+    let n = lanes(after.blocks(), u)
+    let heard_at = pair(heard, u, DIM) + h * 256 * n
+    let ends: [[u64; 32]; 2] = [[0; 32]; 2]
+    let length = [0u64, 0]
+    for l in 0..32 {
+        if l >= after.in_pair(u) {
+            no_query(q, l)
+            continue
+        }
+        let token = after.of(u * 32 + l)
+        let lane = t.lane(token)
+        let here = place(token, row_len)
+        write(q, 2048)
+            .read(room + TEXT_SUMS_AT + lane / 32 * 24576, 6144)
+            .read(rope + here.pos * 256, 64)
+            .run(witness.cpu.raw.Raw.entry(pre_turn_body, b"\0", NOTHING), [0, 32, l, lane % 32])
+        ends[here.row][l] = here.pos + 1
+        length[here.row] = std.num.max(length[here.row], here.pos + 1)
+    }
+    for r in 0..2 {
+        if length[r] == 0 { continue }
+        hear_row(
+            heard_at, n, cache_k(kv, cap, h, r), cache_v(kv, cap, h, r), ends[r], length[r], room
+        )
+    }
+    for l in after.in_pair(u)..n { hear_nothing(heard_at, n, l) }
+}
+
+fn copy_positions(k: u64, v: u64, from_k: u64, from_v: u64, n: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let tiles = (n + 31) / 32
+    witness.cpu.raw.copy(k, from_k, tiles * 2048)
+    witness.cpu.raw.copy(v, from_v, n * 64)
+}
+
+fn keep_past(a: witness.cpu.raw.Words, unit: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let cache = a.ptr(0)
+    let voice_past = a.ptr(2)
+    let known = a.int(6)
+    let (cap, room) = (a.int(4), a.int(5))
+    let kv = cache + unit / 16 * cap * 16384
+    let past = voice_past + unit * room * 512
+    copy_positions(
+        past,
+        past + room * 256,
+        cache_k(kv, cap, unit % 16, 1),
+        cache_v(kv, cap, unit % 16, 1),
+        known,
+    )
+}
+
+fn qkv_lines(w: u64, h: u64, size: u64) -> Lines {
+    lines_in(w, QKV_AT + h * 196608, QKV_SCALES_AT + h * 3072, 192, DIM, 0, size)
+}
+
+fn gate_lines(w: u64, slice: u64, size: u64) -> Lines {
+    lines_in(w, GATE_UP_AT + slice * 262144, GATE_SCALES_AT + slice * 4096, 256, DIM, 0, size)
+}
+
+fn out_lines(w: u64, unit: u64, size: u64) -> Lines {
+    lines_in(
+        w,
+        OUT_AT + unit / 4 * 16384 + unit % 4 * 64,
+        OUT_SCALES_AT + unit / 4 * 4096 + unit % 4 * 64,
+        256,
+        64,
+        192,
+        size,
+    )
+}
+
+fn down_lines(w: u64, unit: u64, size: u64) -> Lines {
+    lines_in(
+        w,
+        DOWN_AT + unit / 4 * 32768 + unit % 4 * 64,
+        DOWN_SCALES_AT + unit / 4 * 16384 + unit % 4 * 64,
+        256,
+        128,
+        384,
+        size,
+    )
+}
+
+fn first_add(
+    a: witness.cpu.raw.Words,
+    t: Tokens,
+    in: u64,
+    w: Lines,
+    unit: u64,
+    k: u64,
+    room: u64,
+    size: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let x = a.ptr(2)
+    multiply_text(in, t.blocks(), w, k, 4, unit * 64, room, size)
+    for lane in 0..t.count {
+        write(x + (t.of(lane) * DIM + unit * 64) * 4, 64)
+            .read(room + TEXT_SUMS_AT + lane / 32 * 8192, 2048)
+            .run(witness.cpu.raw.Raw.entry(add_lane_body, b"\0", NOTHING), [lane % 32])
+    }
+}
+
+fn first_gate(a: witness.cpu.raw.Words, t: Tokens, w: u64, unit: u64, room: u64, size: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let normed = a.ptr(4)
+    let hidden = a.ptr(8)
+    multiply_text(normed, t.blocks(), gate_lines(w, unit, size), DIM, 16, unit * 128, room, size)
+    for u in 0..half_up(t.blocks()) {
+        let n = lanes(t.blocks(), u)
+        write(pair(hidden, u, 4096) + unit * 128 * n * 4, 128 * n)
+            .read(room + TEXT_SUMS_AT + u * 32768, 8192)
+            .run(witness.cpu.raw.Raw.entry(pre_gate_body, b"\0", NOTHING), [n])
+    }
+}

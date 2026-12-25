@@ -1,0 +1,174 @@
+namespace witness.kernels
+
+priv fn voice_relu(mut k: Kernel, x: V) -> V {
+    let o = k.f(0.0)
+    k.pick(k.le(x, o), o, x)
+}
+
+fn voice_sigmoid(mut k: Kernel, x: V) -> V {
+    let one = k.f(1.0)
+    k.div(one, k.add(one, k.exp(k.neg(x))))
+}
+
+fn voice_column(mut k: Kernel, x: Ptr, steps: V, columns: V, partial: i32) -> V {
+    let s: Vec<V> = []
+    for p in 0..partial {
+        let l = [k.var(k.f(0.0)) for _ in 0..4]
+        let next = k.var(k.i(p))
+        k.loop_to(k.i(p), k.plus(steps, -3 * partial), 4 * partial) { k, t =>
+            for v in 0i32..4 {
+                voice_step(mut k, l[v.to_u64()], x, k.plus(t, v * partial), columns)
+            }
+            k.set(next, k.plus(t, 4 * partial))
+        }
+        let t = k.get(next)
+        for v in 0i32..4 {
+            k.when(k.lt(k.plus(t, v * partial), steps)) { k =>
+                voice_step(mut k, l[v.to_u64()], x, k.plus(t, v * partial), columns)
+            }
+        }
+        s.push(k.add(k.add(k.add(k.get(l[0]), k.get(l[1])), k.get(l[2])), k.get(l[3])))
+    }
+    let o = partial.to_u64() / 2
+    while o > 0 {
+        for p in 0..o { s[p] = k.add(s[p], s[p + o]) }
+        o = o / 2
+    }
+    s[0]
+}
+
+priv fn voice_step(mut k: Kernel, sum: Var, x: Ptr, t: V, columns: V) -> () {
+    k.set(sum, k.add(k.get(sum), k.at(k.skip(x, k.mul(t, columns)), k.me())))
+}
+
+fn voice_maximum(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (out, x) = (k.arg(F32), k.table(F32))
+    let count = k.arg_i32()
+    let room = k.shared(F32, 256)
+    let m = k.var(k.constant(F32, -std.f32.INFINITY))
+    k.loop_to(k.me(), count, 256) { k, i => k.set(m, k.max(k.get(m), k.at(x, i))) }
+    k.put(room, k.me(), k.get(m))
+    k.wait()
+    k.leave_if(k.ne(k.me(), k.i(0)))
+    k.loop_to(k.i(1), k.i(256), 1) { k, i => k.set(m, k.max(k.get(m), k.at(room, i))) }
+    k.put(out, k.i(0), k.get(m))
+    k.done()
+}
+
+priv const VOICE_RELU: i32 = 0
+priv const VOICE_GELU: i32 = 1
+priv const VOICE_LOG: i32 = 2
+priv const VOICE_LOG10: i32 = 3
+priv const VOICE_WHISPER: i32 = 4
+
+fn voice_map(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (y, x) = (k.arg(F32), k.table(F32))
+    let (count, op, least) = (k.arg_i32(), k.arg_i32(), k.arg_f32())
+    let top = k.table(F32)
+    let i = voice_mine(mut k)
+    k.leave_if(k.ge(i, count))
+    let v = k.at(x, i)
+    k.when(k.eq(op, k.i(VOICE_RELU))) { k =>
+        let r = voice_relu(mut k, v)
+        k.put(y, i, r)
+    }
+    k.when(k.eq(op, k.i(VOICE_GELU))) { k =>
+        k.put(y, i, k.mul(k.mul(v, k.f(0.5)), k.add(k.f(1.0), k.erf(k.mul(v, k.f(0.70710677))))))
+    }
+    k.when(k.eq(op, k.i(VOICE_LOG))) { k => k.put(y, i, k.log(k.max(v, least))) }
+    k.when(k.eq(op, k.i(VOICE_LOG10))) { k => k.put(y, i, k.log10(k.max(v, least))) }
+    k.when(k.eq(op, k.i(VOICE_WHISPER))) { k =>
+        k.put(y, i, k.mul(k.add(k.max(v, k.sub(k.at(top, k.i(0)), k.f(8.0))), k.f(4.0)), k.f(0.25)))
+    }
+    k.done()
+}
+
+fn voice_add(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (y, a, b) = (k.arg(F32), k.arg(F32), k.arg(F32))
+    let (count, act) = (k.arg_i32(), k.arg_i32())
+    let i = voice_mine(mut k)
+    k.leave_if(k.ge(i, count))
+    let v = k.add(k.at(a, i), k.at(b, i))
+    k.put(y, i, k.pick(k.ne(act, k.i(0)), voice_relu(mut k, v), v))
+    k.done()
+}
+
+fn voice_batch_norm(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (y, x, mean, variance, gamma, beta) =
+        (k.arg(F32), k.table(F32), k.table(F32), k.table(F32), k.table(F32), k.table(F32))
+    let (_channels, n, act) = (k.arg_i32(), k.arg_i32(), k.arg_i32())
+    let (i, c) = (voice_mine(mut k), k.group_y())
+    k.leave_if(k.ge(i, n))
+    let g = k.at_or(gamma, c, mean, k.f(1.0))
+    let b = k.at_or(beta, c, mean, k.f(0.0))
+    let r = k.rsqrt(k.add(k.at(variance, c), k.f(0.00001)))
+    let row = k.mul(c, n)
+    let v = k.fma(r, k.mul(g, k.sub(k.at(k.skip(x, row), i), k.at(mean, c))), b)
+    k.put(k.skip(y, row), i, k.pick(k.ne(act, k.i(0)), voice_relu(mut k, v), v))
+    k.done()
+}
+
+fn voice_context(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 100)
+    let (out, x, mean) = (k.arg(F32), k.table(F32), k.table(F32))
+    let steps = k.arg_i32()
+    let first = k.times(k.group_x(), 100)
+    let end = k.min(k.plus(first, 100), steps)
+    let t = k.add(first, k.me())
+    k.leave_if(k.ge(t, end))
+    let row = k.mul(k.group_y(), steps)
+    let from = k.skip(x, row)
+    let s = k.var(k.f(0.0))
+    k.loop_to(first, end, 1) { k, i => k.set(s, k.add(k.get(s), k.at(from, i))) }
+    k.put(
+        k.skip(out, row),
+        t,
+        k.add(k.at(mean, k.group_y()), k.div(k.get(s), k.to(F32, k.sub(end, first)))),
+    )
+    k.done()
+}
+
+fn voice_gate(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (y, m) = (k.arg(F32), k.table(F32))
+    let count = k.arg_i32()
+    let i = voice_mine(mut k)
+    k.leave_if(k.ge(i, count))
+    let s = voice_sigmoid(mut k, k.at(m, i))
+    k.put(y, i, k.mul(k.at(y, i), s))
+    k.done()
+}
+
+fn voice_divide(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (y, x, by) = (k.arg(F32), k.table(F32), k.table(F32))
+    let width = k.arg_i32()
+    k.leave_if(k.ge(k.me(), width))
+    let i = k.add(k.mul(k.group_x(), width), k.me())
+    k.put(y, i, k.div(k.at(x, i), k.at(by, k.group_x())))
+    k.done()
+}
+
+fn voice_scale(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (y, x) = (k.arg(F32), k.table(F32))
+    let (count, by) = (k.arg_i32(), k.arg_f32())
+    let i = voice_mine(mut k)
+    k.leave_if(k.ge(i, count))
+    k.put(y, i, k.mul(k.at(x, i), by))
+    k.done()
+}
+
+fn voice_transpose(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (y, x) = (k.arg(F32), k.table(F32))
+    let (rows, cols) = (k.arg_i32(), k.arg_i32())
+    let (j, i) = (voice_mine(mut k), k.group_y())
+    k.leave_if(k.ge(j, cols))
+    k.put(y, k.add(k.mul(j, rows), i), k.at(k.skip(x, k.mul(i, cols)), j))
+    k.done()
+}

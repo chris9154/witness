@@ -1,0 +1,192 @@
+namespace witness.kernels
+
+@derive(Copy)
+struct VocC { x: V, y: V }
+
+@derive(Copy)
+priv struct VocW { x: f32, y: f32 }
+
+priv const VOC_W8: [VocW; 4] = [
+    VocW { x: 1.0, y: 0.0 },
+    VocW { x: 0.70710678118654752, y: -0.70710678118654752 },
+    VocW { x: 0.00000000000000006123233995736766, y: -1.0 },
+    VocW { x: -0.70710678118654752, y: -0.70710678118654752 },
+]
+
+priv const VOC_W16: [VocW; 4] = [
+    VocW { x: 1.0, y: 0.0 },
+    VocW { x: 0.92387953251128674, y: -0.38268343236508977 },
+    VocW { x: 0.70710678118654752, y: -0.70710678118654752 },
+    VocW { x: 0.38268343236508977, y: -0.92387953251128674 },
+]
+
+fn voc_plus(mut k: Kernel, a: VocC, b: VocC) -> VocC {
+    VocC { x: k.add(a.x, b.x), y: k.add(a.y, b.y) }
+}
+
+fn voc_less(mut k: Kernel, a: VocC, b: VocC) -> VocC {
+    VocC { x: k.sub(a.x, b.x), y: k.sub(a.y, b.y) }
+}
+
+fn voc_twice_less(mut k: Kernel, a: VocC, b: VocC) -> VocC {
+    VocC { x: k.sub(k.add(a.x, a.x), b.x), y: k.sub(k.add(a.y, a.y), b.y) }
+}
+
+priv fn voc_radix4(mut k: Kernel, v: [VocC; 4], forth: bool) -> [VocC; 4] {
+    let (a, c, b, d) = (v[0], v[1], v[2], v[3])
+    b = voc_less(mut k, a, b)
+    a = voc_twice_less(mut k, a, b)
+    d = voc_less(mut k, c, d)
+    c = voc_twice_less(mut k, c, d)
+    c = voc_less(mut k, a, c)
+    a = voc_twice_less(mut k, a, c)
+    let turned = if forth { VocC { x: k.neg(d.y), y: d.x } } else { VocC { x: d.y, y: k.neg(d.x) } }
+    d = voc_plus(mut k, b, turned)
+    b = voc_twice_less(mut k, b, d)
+    [a, b, c, d]
+}
+
+priv fn voc_pass8(mut k: Kernel, mut v: [VocC; 9], forth: bool) -> () {
+    let a = voc_radix4(mut k, [v[0], v[2], v[4], v[6]], forth)
+    let b = voc_radix4(mut k, [v[1], v[3], v[5], v[7]], forth)
+    for i in 0..4 {
+        let (wx, wy, r) = (k.f(VOC_W8[i].x), k.f(VOC_W8[i].y), b[i])
+        let t = if forth {
+            VocC { x: k.fma(wx, r.x, k.neg(k.mul(wy, r.y))), y: k.fma(wy, r.x, k.mul(wx, r.y)) }
+        } else {
+            VocC { x: k.fma(wx, r.x, k.mul(wy, r.y)), y: k.fma(wx, r.y, k.neg(k.mul(wy, r.x))) }
+        }
+        t = voc_less(mut k, a[i], t)
+        v[i + 4] = t
+        v[i] = voc_twice_less(mut k, a[i], t)
+    }
+}
+
+priv fn voc_real_post(mut k: Kernel, mut v: [VocC; 9]) -> () {
+    let p0 = v[0]
+    v[0] = VocC { x: k.add(p0.x, p0.y), y: k.f(0.0) }
+    v[8] = VocC { x: k.sub(p0.x, p0.y), y: k.f(0.0) }
+    v[4] = VocC { x: v[4].x, y: k.neg(v[4].y) }
+    let half = k.f(0.5)
+    for i in 1..4 {
+        let (p, q, wx, wy) = (v[i], v[8 - i], k.f(VOC_W16[i].x), k.f(VOC_W16[i].y))
+        let (u, d) = (voc_plus(mut k, p, q), voc_less(mut k, p, q))
+        let (uy, dx, dy) = (k.mul(half, u.y), k.mul(half, d.x), k.mul(half, d.y))
+        let r = k.mul(dx, wy)
+        v[i] = VocC {
+            x: k.fma(uy, wx, k.fma(half, u.x, r)),
+            y: k.fma(k.neg(dx), wx, k.fma(uy, wy, dy)),
+        }
+        v[8 - i] = VocC {
+            x: k.fma(k.neg(uy), wx, k.fma(half, u.x, k.neg(r))),
+            y: k.fma(k.neg(dx), wx, k.fma(uy, wy, k.neg(dy))),
+        }
+    }
+}
+
+priv fn voc_real_pre(mut k: Kernel, mut v: [VocC; 9]) -> () {
+    let (p0, q0) = (v[0], v[8])
+    v[0] = VocC { x: k.add(p0.x, q0.x), y: k.sub(p0.x, q0.x) }
+    v[4] = VocC { x: k.mul(k.f(2.0), v[4].x), y: k.mul(k.f(-2.0), v[4].y) }
+    for i in 1..4 {
+        let (p, q, wx, wy) = (v[i], v[8 - i], k.f(VOC_W16[i].x), k.f(VOC_W16[i].y))
+        let (u, d) = (voc_plus(mut k, p, q), voc_less(mut k, p, q))
+        v[i] = VocC {
+            x: k.fma(k.neg(u.y), wx, k.fma(d.x, wy, u.x)),
+            y: k.fma(d.x, wx, k.fma(u.y, wy, d.y)),
+        }
+        v[8 - i] = VocC {
+            x: k.fma(u.y, wx, k.fma(k.neg(d.x), wy, u.x)),
+            y: k.fma(d.x, wx, k.fma(u.y, wy, k.neg(d.y))),
+        }
+    }
+}
+
+fn voc_stft(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let out = k.arg(F32)
+    let s = k.table(F32)
+    let win = k.table(F32)
+    let n = k.arg_i32()
+    let t_all = k.arg_i32()
+    let os = k.arg_i32()
+    let t = k.add(k.times(k.group_x(), 256), k.me())
+    k.leave_if(k.ge(t, t_all))
+    let last = k.times(k.plus(n, -1), 2)
+    let r = [
+        {
+            let i = k.plus(k.times(t, 4), j - 8)
+            let inside = k.pick(k.lt(i, k.i(0)), k.neg(i), k.pick(k.ge(i, n), k.sub(last, i), i))
+            k.mul(k.at(s, inside), k.at(win, k.i(j)))
+        }
+        for j in 0i32..16
+    ]
+    let zero = k.f(0.0)
+    let v: [VocC; 9] = [VocC { x: zero, y: zero }; 9]
+    for j in 0..8 { v[j] = VocC { x: r[2 * j], y: r[2 * j + 1] } }
+    voc_pass8(mut k, mut v, true)
+    voc_real_post(mut k, mut v)
+    for f in 0i32..9 {
+        k.put(k.skip(out, k.times(os, f)), t, v[f.to_u64()].x)
+        k.put(k.skip(out, k.times(os, 9 + f)), t, v[f.to_u64()].y)
+    }
+    k.done()
+}
+
+fn voc_frames(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let out = k.arg(F32)
+    let y = k.table(F32)
+    let win = k.table(F32)
+    let t_all = k.arg_i32()
+    let xs = k.arg_i32()
+    let t = k.add(k.times(k.group_x(), 256), k.me())
+    k.leave_if(k.ge(t, t_all))
+    let zero = k.f(0.0)
+    let v: [VocC; 9] = [VocC { x: zero, y: zero }; 9]
+    for f in 0i32..9 {
+        let e = k.exp(k.at(k.skip(y, k.times(xs, f)), t))
+        let mag = k.pick(k.lt(e, k.f(100.0)), e, k.f(100.0))
+        let ph = k.sin(k.at(k.skip(y, k.times(xs, 9 + f)), t))
+        v[f.to_u64()] = VocC { x: k.mul(mag, k.cos(ph)), y: k.mul(mag, k.sin(ph)) }
+    }
+    voc_real_pre(mut k, mut v)
+    voc_pass8(mut k, mut v, false)
+    for j in 0i32..8 {
+        let z = v[j.to_u64()]
+        for (more, part) in [(0i32, z.x), (1, z.y)] {
+            k.put(
+                out,
+                k.plus(k.times(t, 16), 2 * j + more),
+                k.mul(k.mul(part, k.f(0.0625)), k.at(win, k.i(2 * j + more))),
+            )
+        }
+    }
+    k.done()
+}
+
+fn voc_overlap(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let wav = k.arg(F32)
+    let fr = k.table(F32)
+    let win = k.table(F32)
+    let fade = k.table(F32)
+    let n_all = k.arg_i32()
+    let t_all = k.arg_i32()
+    let n = k.add(k.times(k.group_x(), 256), k.me())
+    k.leave_if(k.ge(n, n_all))
+    let i = k.plus(n, 8)
+    let hi = k.min(k.shr(i, k.i(2)), k.plus(t_all, -1))
+    let lo = k.pick(k.lt(i, k.i(16)), k.i(0), k.shr(k.plus(i, -12), k.i(2)))
+    let (y, e) = (k.var(k.f(0.0)), k.var(k.f(0.0)))
+    k.loop_to(lo, k.plus(hi, 1), 1) { k, f =>
+        let j = k.sub(i, k.times(f, 4))
+        let a = k.at(win, j)
+        k.set(y, k.add(k.get(y), k.at(fr, k.add(k.times(f, 16), j))))
+        k.set(e, k.add(k.get(e), k.mul(a, a)))
+    }
+    let v = k.var(k.max(k.min(k.div(k.get(y), k.get(e)), k.f(0.99)), k.f(-0.99)))
+    k.when(k.lt(n, k.i(960))) { k => k.set(v, k.mul(k.get(v), k.at(fade, n))) }
+    k.put(wav, n, k.get(v))
+    k.done()
+}

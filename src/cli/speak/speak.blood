@@ -1,0 +1,277 @@
+namespace witness.cli
+
+priv const LEAVES_OUT_TEXT: str = "Like Chatterbox, this model takes ${witness.speech.turbo.text.MOST} tokens of a text in one piece and leaves out the rest, so the end is not spoken"
+priv const WAITING_LINES: u64 = 4
+
+priv fn speak_verified(
+    job: Job,
+    mut progress: Progress,
+    held: witness.os.Held,
+    tl: witness.base.timeline.Timeline,
+) -> Result<(), Stop>
+    needs { SpeakingOnDevice }
+    fails { Stop, witness.device.Error }
+{
+    let p = plan_of(job, progress, open_lines(job, progress), .Some(held))?
+    if p.kind() != .Cpu && !job.is_proof() && !job.loads_only() {
+        try {
+            let verdict = verdict_of(job, p, progress, held)?
+            progress.slowdown = verdict.slowdown
+            p.slowdown = verdict.slowdown
+            if verdict.one_at_a_time {
+                progress.one_at_a_time = true
+                p.takes_one_line_at_a_time()
+            }
+            if verdict.needs_exact_sound {
+                progress.sound = .Some(witness.speech.flow.original().name.clone())
+                p.way = flow_way_named(job.request, witness.speech.flow.original().name)
+            }
+        } catch {
+            Stop { msg, code, reason, option } => return .Err(Stop { msg, code, reason, option }),
+            witness.device.Error { op, code, msg, kind } => return .Err(device_stop(
+                op,
+                code,
+                msg,
+                kind,
+            )),
+        }
+    }
+    speak_planned(job, mut p, mut progress, held, tl)
+}
+
+priv fn speak_unverified(
+    job: Job,
+    mut progress: Progress,
+    held: witness.os.Held,
+    tl: witness.base.timeline.Timeline,
+) -> Result<(), Stop>
+    needs { SpeakingOnDevice }
+    fails { Stop, witness.device.Error }
+{
+    let p = plan_of(job, progress, open_lines(job, progress), .Some(held))?
+    speak_planned(job, mut p, mut progress, held, tl)
+}
+
+priv fn open_lines(job: Job, progress: Progress) -> Vec<str> {
+    let lines = job.reading.script.lines
+    lines[progress.written.lines..lines.len()].to_vec()
+}
+
+priv fn speak_planned(
+    job: Job,
+    mut p: Plan,
+    mut progress: Progress,
+    held: witness.os.Held,
+    tl: witness.base.timeline.Timeline,
+) -> Result<(), Stop>
+    needs { SpeakingOnDevice }
+{
+    let ahead = read_ahead(job.request, p, open_lines(job, progress).len())
+    scope {
+        let reading = fork { ahead.run(tl) }
+        let r: Result<(), Stop> = try {
+            speak(job, p, mut progress, held, ahead, tl)?
+            .Ok(())
+        } catch {
+            Stop { msg, code, reason, option } => .Err(Stop { msg, code, reason, option }),
+            witness.device.Error { op, code, msg, kind } => .Err(device_stop(op, code, msg, kind)),
+            witness.pack.PackError { path, msg } => .Err(missing_pack(job.request, path, msg)),
+        }
+        ahead.stop()
+        std.tasks.Task.join(move reading)
+        r
+    }
+}
+
+priv fn way_said(job: Job, p: Plan, f: Files) -> Option<witness.base.Event> {
+    if !job.request.chooses_way_itself() || !(job.goal is .WriteFile) { return .None }
+    let small_weights_speak =
+        f.last_word != .Exact || f.lines_at_once > 0 || f.is_small() && f.token_packs.len() == 2
+    let is_fast = !job.request.mode.is_exact() && (f.way.keeps || small_weights_speak)
+    let way = if is_fast {
+        "fast"
+    } else if f.way.pace == 1.0 {
+        "exact"
+    } else {
+        "exact, at pace ${f.way.pace}"
+    }
+    .Some(witness.base.Event {
+        event: "way",
+        text: if is_fast { "fast" } else { "exact" },
+        message: "${witness.speech.mode.NAMED}${way}. For Chatterbox's own result: --exact",
+    })
+}
+
+priv fn speak(
+    job: Job,
+    p: Plan,
+    mut progress: Progress,
+    held: witness.os.Held,
+    ahead: witness.pack.ahead.Ahead,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { SpeakingOnDevice }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    let at = tl.now()
+    let r = job.request
+    let first = progress.written.lines
+    let s = speaking_of(job, open_lines(job, progress), first)
+    let files = open_files(job, p, s.lines)?
+    defer files.close()
+    fit_flow(job, mut files, p, held, s.lines.len())?
+    if way_said(job, p, files) is .Some(e) { Report.tell(e) }
+    if files.is_small() && job.goal is .WriteFile && files.small_model[0].leaves_out_text {
+        Report.tell(notice(witness.base.CUT, LEAVES_OUT_TEXT))
+    }
+    tl.add(witness.base.timeline.FILES, at)
+    let pauses = [
+        witness.speech.text.pace.samples(q, r.speaking_pace())
+        for q in job.reading.script.quiet
+    ]
+    let out = Output {
+        parts: job.parts.clone(),
+        path: r.output.clone(),
+        pauses: pauses.clone(),
+        may_be_silent: r.converts() || r.is_raw(),
+        is_raw: r.is_raw(),
+        is_announced: job.goal is .WriteFile,
+    }
+    let left: Option<Written> = .None
+    let who: Option<witness.speech.voice.Conditioning> = .None
+    let written = speak_into_file(
+        held, job, p, s, files, out, progress.written, mut who, mut left, ahead, tl
+    )
+    progress.written = left ?? Written {}
+    let written = match move written {
+        .Ok(w) => w,
+        .Err(e) => fail e,
+    }
+    witness.device.go_on(held)?
+    if job.goal is .MatchSum { sha256 } { return require_sum(job.parts.sound, sha256)? }
+    if !(files.voice is .Ready { .. }) && who is .Some(v) { store_voice(v, r, files.voice_pack) }
+    if job.loads_only() { return () }
+    let samples = written.samples
+    let missing: Vec<MissingLine> = []
+    if !written.waiting.is_empty() {
+        let again = progress.clone()
+        again.is_unchecked = again.is_unchecked || p.speaks_unchecked()
+        if !r.is_small() { again.sound = .Some(files.way.name.clone()) }
+        samples = try { fill_silent_lines(job, again, held, pauses, written, mut missing)? } catch {
+            std.sys.IoError { .. } => fail no_room(r.output),
+            _ => ?,
+        }
+    }
+    if job.goal is .RetrySentence { return () }
+    witness.device.go_on(held)?
+    publish_speech(job, samples, tl)?
+    if !missing.is_empty() {
+        fail Stop { msg: missing_said(missing, job.reading.script.lines), code: SENTENCES_MISSING }
+    }
+}
+
+priv fn publish_speech(job: Job, samples: u64, tl: witness.base.timeline.Timeline) -> ()
+    needs { std.os.Libc, std.sys.Stdio, Report }
+    fails { Stop }
+{
+    let at = tl.now()
+    publish_part(job.parts.sound, job.request.output)?
+    tl.add(witness.base.timeline.WAV, at)
+    let seconds = witness.sound.wav.seconds(samples)
+    let took = tl.now()
+    Report.tell(witness.base.Event {
+        event: "finished",
+        text: fixed(seconds, 2),
+        took: fixed(took.to_f64() / 1e9, 1),
+        message: summary(seconds, took),
+    })
+    let _ = say_result(job.request.output)
+}
+
+priv fn require_sum(path: str, sha256: str) -> () needs { std.sys.Fs } fails { Stop } {
+    let sum = try {
+        witness.device.guard.sha256_hex(std.sys.Fs.read(path)?.view_of())
+    } catch {
+        std.sys.IoError { .. } => fail Stop { msg: "Cannot read ${path}" },
+    }
+    if sum != sha256 { fail other_bytes() }
+}
+
+priv fn store_voice(voice: witness.speech.voice.Conditioning, r: Request, pack: str) -> ()
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    try {
+        keep_voice(voice, r.models, pack)?
+    } catch {
+        Stop { msg, .. } => std.sys.Stdio.eprintln(msg),
+    }
+}
+
+priv fn speak_into_file(
+    held: witness.os.Held,
+    job: Job,
+    p: Plan,
+    s: Speaking,
+    f: Files,
+    out: Output,
+    before: Written,
+    mut who: Option<witness.speech.voice.Conditioning>,
+    mut left: Option<Written>,
+    ahead: witness.pack.ahead.Ahead,
+    tl: witness.base.timeline.Timeline,
+) -> Result<Written, Stop>
+    needs {
+        witness.device.Drivers,
+        witness.os.Io,
+        std.tasks.Tasks,
+        std.sys.Fs,
+        std.os.Libc,
+        Report,
+    }
+{
+    let expected = if job.request.converts() { 1 } else { out.pauses.len() }
+    let sounds: std.sync.Channel<Vec<f32>> = std.sync.Channel.new(WAITING_LINES)
+    defer std.sync.Channel.release(sounds)
+    scope {
+        let writing = fork { write_down(sounds, out, f.watermark, before, tl) }
+        let failure: Option<Stop> = try {
+            who = .Some(speak_with_voice(held, job, p, s, f, sounds, ahead, tl)?)
+            .None
+        } catch {
+            Stop { msg, code, reason, option } => .Some(Stop { msg, code, reason, option }),
+            witness.device.Error { op, code, msg, kind } => .Some(device_stop(op, code, msg, kind)),
+        }
+        std.sync.Channel.close(sounds)
+        let written = std.tasks.Task.join_ok(move writing)
+        outcome(written, failure, expected, !out.parts.sound.is_empty(), mut left)
+    }
+}
+
+priv fn outcome(
+    written: Result<Written, Stop>,
+    failure: Option<Stop>,
+    expected: u64,
+    makes_file: bool,
+    mut left: Option<Written>,
+) -> Result<Written, Stop> {
+    let .Some(e) = failure else {
+        return match written {
+            .Ok(w) if makes_file && w.lines != expected => .Err(Stop {
+                msg: "Only ${w.lines} of ${expected} sentences have arrived, so there is no file",
+            }),
+            _ => written.clone(),
+        }
+    }
+    match written {
+        .Err(w) if !e.leaves_text_open() => {
+            if e.reason is .ReceiverClosed { return .Err(Stop { code: e.code, ..w.clone() }) }
+            .Err(Stop { msg: "${w.msg}\n${e.msg}", code: e.code, reason: e.reason })
+        },
+        .Ok(w) if e.leaves_text_open() && w.lines > 0 => {
+            if w.lines == expected { return .Ok(w.clone()) }
+            left = .Some(w.clone())
+            .Err(e.clone())
+        },
+        _ => .Err(e.clone()),
+    }
+}

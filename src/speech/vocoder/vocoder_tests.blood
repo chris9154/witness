@@ -1,0 +1,10 @@
+namespace witness.speech.vocoder
+
+test "vocoder: phases of torch.manual_seed" {
+    let want: [u32; 9] = [
+        0, 1074453009, 1077117729, 3215172570, 1035049504, 1063792132, 1075869773, 3225642368,
+        1056727248,
+    ]
+    let got = phases(8)
+    for i in 0..9 { assert std.f32.to_bits(got[i]) == want[i] }
+}

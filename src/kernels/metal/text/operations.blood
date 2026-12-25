@@ -1,0 +1,290 @@
+namespace witness.kernels
+
+priv fn Msl.around(m: Msl, t: Type, op: str, a: u32, b: u32) -> str {
+    if !t.is_signed() { return "${m.v(a)} ${op} ${m.v(b)}" }
+    let u = msl_type(t.unsigned())
+    "${msl_type(t)}(${u}(${m.v(a)}) ${op} ${u}(${m.v(b)}))"
+}
+
+priv fn msl_between(op: u32) -> str {
+    match op {
+        OP_F_ADD => "+",
+        OP_F_SUB => "-",
+        OP_F_MUL => "*",
+        OP_F_DIV | OP_U_DIV | OP_S_DIV => "/",
+        OP_U_MOD | OP_S_REM => "%",
+        OP_BIT_AND => "&",
+        OP_BIT_OR => "|",
+        OP_BIT_XOR => "^",
+        OP_SHIFT_RIGHT | OP_SHIFT_RIGHT_SIGNED => ">>",
+        OP_LOGICAL_AND => "&&",
+        OP_LOGICAL_OR => "||",
+        OP_I_EQUAL | OP_F_EQUAL => "==",
+        OP_I_NOT_EQUAL | OP_F_NOT_EQUAL => "!=",
+        OP_U_GREATER | OP_S_GREATER | OP_F_GREATER => ">",
+        OP_U_GREATER_EQUAL | OP_S_GREATER_EQUAL | OP_F_GREATER_EQUAL => ">=",
+        OP_U_LESS | OP_S_LESS | OP_F_LESS => "<",
+        OP_U_LESS_EQUAL | OP_S_LESS_EQUAL | OP_F_LESS_EQUAL => "<=",
+        _ => "",
+    }
+}
+
+priv fn msl_function(number: u32) -> str {
+    match number {
+        F_ROUND_EVEN => "rint",
+        F_ABS => "fabs",
+        S_ABS => "abs",
+        F_FLOOR => "floor",
+        F_CEIL => "ceil",
+        F_EXP2 => "exp2",
+        F_SQRT => "sqrt",
+        F_INVERSE_SQRT => "rsqrt",
+        U_MIN | S_MIN => "min",
+        U_MAX | S_MAX => "max",
+        F_FMA => "fma",
+        F_LDEXP => "ldexp",
+        F_MIN => "fmin",
+        F_MAX => "fmax",
+        _ => "",
+    }
+}
+
+priv fn msl_wrapping(op: u32) -> str {
+    match op {
+        OP_I_ADD => "+",
+        OP_I_SUB => "-",
+        OP_I_MUL => "*",
+        _ => "<<",
+    }
+}
+
+priv fn Msl.arithmetic(m: Msl, at: u32, op: u32, between: str) -> str {
+    let (id, a, b) = (m.word(at, 2), m.word(at, 3), m.word(at, 4))
+    if op == OP_SHIFT_RIGHT_SIGNED && m.is_wave(id) {
+        "int(wave)"
+    } else if op == OP_BIT_AND
+        && m.is_builtin(a, BUILTIN_LOCAL_INVOCATION_INDEX)
+        && (m.known(b) ?? 0) == 31
+    {
+        "int(lane)"
+    } else {
+        "${m.v(a)} ${between} ${m.v(b)}"
+    }
+}
+
+fn Msl.operation(mut m: Msl, at: u32) -> () {
+    let op = m.op(at)
+    let n = m.size(at)
+    let between = msl_between(op)
+    if !between.is_empty() {
+        m.let_be(at, m.arithmetic(at, op, between))
+        return ()
+    }
+    match op {
+        OP_VARIABLE | OP_CONVERT_U_TO_PTR | OP_ACCESS_CHAIN | OP_FUNCTION | OP_FUNCTION_END => (),
+        OP_I_ADD | OP_I_SUB | OP_I_MUL | OP_SHIFT_LEFT => {
+            let t = m.type_of(m.word(at, 1))
+            m.let_be(at, m.around(t, msl_wrapping(op), m.word(at, 3), m.word(at, 4)))
+        },
+        OP_S_NEGATE => {
+            let t = m.type_of(m.word(at, 1))
+            let u = msl_type(t.unsigned())
+            m.let_be(at, "${msl_type(t)}(${u}(0) - ${u}(${m.v(m.word(at, 3))}))")
+        },
+        OP_F_NEGATE => m.let_be(at, "-(${m.v(m.word(at, 3))})"),
+        OP_BIT_NOT => m.let_be(at, "~${m.v(m.word(at, 3))}"),
+        OP_LOGICAL_NOT => m.let_be(at, "!${m.v(m.word(at, 3))}"),
+        OP_FIELD_SIGNED => m.let_be(
+            at, "extract_bits(${m.v(m.word(at, 3))}, ${m.v(m.word(at, 4))}, ${m.v(m.word(at, 5))})"
+        ),
+        OP_SELECT => {
+            let (q, a, b) = (m.v(m.word(at, 3)), m.v(m.word(at, 4)), m.v(m.word(at, 5)))
+            m.let_be(
+                at,
+                if m.type_of(m.word(at, 1)).n == 1 {
+                    "${q} ? ${a} : ${b}"
+                } else {
+                    "select(${b}, ${a}, ${q})"
+                },
+            )
+        },
+        OP_CONVERT_F_TO_U
+            | OP_CONVERT_F_TO_S
+            | OP_CONVERT_S_TO_F
+            | OP_CONVERT_U_TO_F
+            | OP_U_CONVERT
+            | OP_S_CONVERT
+            | OP_F_CONVERT => {
+            let t = m.type_of(m.word(at, 1))
+            m.let_be(at, "${msl_type(t)}(${m.v(m.word(at, 3))})")
+        },
+        OP_BITCAST => {
+            let t = m.type_of(m.word(at, 1))
+            m.let_be(at, "as_type<${msl_type(t)}>(${m.v(m.word(at, 3))})")
+        },
+        OP_COMPOSITE_EXTRACT => {
+            let v = m.word(at, 3)
+            if m.is_builtin(v, BUILTIN_NUM_WORKGROUPS) { m.groups = true }
+            m.let_be(at, "${m.v(v)}[${m.word(at, 4)}]")
+        },
+        OP_COMPOSITE_CONSTRUCT => m.composite(at),
+        OP_LOAD => m.load(at),
+        OP_COOPERATIVE_MATRIX_LOAD_KHR => m.load_square(at),
+        OP_COOPERATIVE_MATRIX_STORE_KHR => {
+            let to = m.place(m.word(at, 1))
+            m.line(
+                "simdgroup_store(${m.v(m.word(at, 2))}, &(${to}), ${m.v(m.word(at, 4))}, ulong2(0), ${(m.known(m.word(at, 3)) ?? 0) == 1});",
+            )
+        },
+        OP_COOPERATIVE_MATRIX_MUL_ADD_KHR => {
+            let id = m.word(at, 2)
+            m.line(
+                "${m.declared(m.word(at, 1))} v${id}; simdgroup_multiply_accumulate(v${id}, ${m.v(m.word(at, 3))}, ${m.v(m.word(at, 4))}, ${m.v(m.word(at, 5))});",
+                id,
+            )
+        },
+        OP_STORE => m.store(at),
+        OP_ATOMIC_ADD => {
+            let t = m.type_of(m.word(at, 1))
+            let to = m.place(m.word(at, 3))
+            m.line(
+                "atomic_fetch_add_explicit((device atomic_${msl_type(t)}*)&(${to}), ${m.v(m.word(at, 6))}, memory_order_relaxed);",
+            )
+        },
+        OP_BARRIER => m.line(
+            if (m.known(m.word(at, 1)) ?? 0) == SCOPE_SUBGROUP {
+                "simdgroup_barrier(mem_flags::mem_threadgroup);"
+            } else if (m.known(m.word(at, 3)) ?? 0) & UNIFORM_MEMORY != 0 {
+                "threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);"
+            } else {
+                "threadgroup_barrier(mem_flags::mem_threadgroup);"
+            },
+        ),
+        OP_EXT_INST => {
+            let name = msl_function(m.word(at, 4))
+            if m.word(at, 3) != m.glsl || name.is_empty() {
+                m.fail_with("function ${m.word(at, 4)}")
+                return ()
+            }
+            let parts = [m.v(m.word(at, j)) for j in 5..n]
+            m.let_be(at, "${name}(${std.text.join(parts, ", ")})")
+        },
+        OP_FMA_KHR => m.let_be(
+            at, "fma(${m.v(m.word(at, 3))}, ${m.v(m.word(at, 4))}, ${m.v(m.word(at, 5))})"
+        ),
+        OP_GROUP_NON_UNIFORM_BROADCAST_FIRST => {
+            let v = m.word(at, 4)
+            m.let_be(at, if m.is_wave(v) { m.v(v) } else { "simd_broadcast_first(${m.v(v)})" })
+        },
+        OP_GROUP_NON_UNIFORM_SHUFFLE => if m.known(m.word(at, 5)) is .Some(n) {
+            m.let_be(at, "simd_broadcast(${m.v(m.word(at, 4))}, ushort(${n}))")
+        } else {
+            m.let_be(at, "simd_shuffle(${m.v(m.word(at, 4))}, ushort(${m.v(m.word(at, 5))}))")
+        },
+        OP_GROUP_NON_UNIFORM_I_ADD | OP_GROUP_NON_UNIFORM_F_ADD => m.let_be(
+            at,
+            "${if m.word(at, 4) == 2 { "simd_prefix_exclusive_sum" } else { "simd_sum" }}(${m.v(m.word(at, 5))})",
+        ),
+        OP_GROUP_NON_UNIFORM_F_MAX => m.let_be(at, "simd_max(${m.v(m.word(at, 5))})"),
+        OP_LOOP_MERGE
+            | OP_SELECTION_MERGE
+            | OP_LABEL
+            | OP_BRANCH
+            | OP_BRANCH_IF
+            | OP_RETURN => m.way(at),
+        _ => m.fail_with("operation ${op}"),
+    }
+}
+
+priv fn Msl.load(mut m: Msl, at: u32) -> () {
+    let from = m.word(at, 3)
+    let id = m.word(at, 2)
+    if m.push[id.to_u64()] == 1 { return () }
+    if m.push[id.to_u64()] == 2 {
+        m.line("const ulong v${id} = reinterpret_cast<ulong>(known);", id)
+        return ()
+    }
+    match m.builtin[from.to_u64()] {
+        0 => {
+            let t = m.type_of(m.word(at, 1))
+            let place = m.place(from)
+            let words = msl_words(t)
+            let whole = if t.n > 1 && place.starts_with("*") {
+                "${msl_type(words)}(${place})"
+            } else {
+                place
+            }
+            m.let_be(
+                at,
+                if words == t || !place.starts_with("*") {
+                    whole
+                } else {
+                    "as_type<${msl_type(t)}>(${whole})"
+                },
+            )
+        },
+        b => m.let_be(
+            at,
+            if b == BUILTIN_LOCAL_INVOCATION_INDEX + 1 {
+                "uint(wave) * 32u + uint(lane)"
+            } else if b == BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID + 1 {
+                "uint(lane)"
+            } else if b == BUILTIN_NUM_WORKGROUPS + 1 {
+                m.groups = true
+                "groups"
+            } else {
+                "group"
+            },
+        ),
+    }
+}
+
+priv fn Msl.composite(mut m: Msl, at: u32) -> () {
+    let n = m.size(at)
+    if m.made_by(m.word(at, 1)) == OP_TYPE_COOPERATIVE_MATRIX_KHR {
+        m.let_be(at, "make_filled_simdgroup_matrix<float, 8, 8>(${m.v(m.word(at, 3))})")
+        return ()
+    }
+    let t = m.type_of(m.word(at, 1))
+    if m.neighbours(at, n - 3) is .Some(read) {
+        m.let_be(at, read)
+        return ()
+    }
+    let same = true
+    for j in 4..n {
+        if m.word(at, j) != m.word(at, 3) { same = false }
+    }
+    let parts = if same {
+        m.v(m.word(at, 3))
+    } else {
+        std.text.join([m.v(m.word(at, j)) for j in 3..n], ", ")
+    }
+    m.let_be(at, "${msl_type(t)}(${parts})")
+}
+
+priv fn Msl.store(mut m: Msl, at: u32) -> () {
+    if m.stores(at) is .Some(all) {
+        m.line("${all};")
+        return ()
+    }
+    let to = m.place(m.word(at, 1))
+    let v = m.word(at, 2)
+    if m.made_by(m.of(v, 1)) == OP_TYPE_COOPERATIVE_MATRIX_KHR {
+        m.line("${to} = ${m.v(v)};")
+        return ()
+    }
+    let t = m.type_at(v)
+    let packed = t.n > 1 && to.starts_with("*")
+    let words = msl_words(t)
+    let value = if words == t { m.v(v) } else { "as_type<${msl_type(words)}>(${m.v(v)})" }
+    m.line("${to} = ${if packed { "${msl_stored(words)}(${value})" } else { m.v(v) }};")
+}
+
+priv fn Msl.load_square(mut m: Msl, at: u32) -> () {
+    let id = m.word(at, 2)
+    let from = m.place(m.word(at, 3))
+    m.line(
+        "${m.declared(m.word(at, 1))} v${id}; simdgroup_load(v${id}, &(${from}), ${m.v(m.word(at, 5))}, ulong2(0), ${(m.known(m.word(at, 4)) ?? 0) == 1});",
+        id,
+    )
+}

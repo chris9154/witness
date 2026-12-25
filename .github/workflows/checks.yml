@@ -1,0 +1,167 @@
+name: checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      speaks:
+        description: Download the English model and compare its speech with Chatterbox's
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BLOOD_VERSION: 0.0.19
+jobs:
+  quick:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check the scripts
+        run: git ls-files -z '*.sh' | xargs -0 shellcheck --severity=warning
+      - name: Compare the generated files with their sources
+        run: |
+          tools/page.sh
+          tools/manual.sh
+          git diff --exit-code
+      - name: Install Blood
+        run: |
+          blood="https://github.com/anomalyco/blood/raw/v$BLOOD_VERSION"
+          curl -fsSL "$blood/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check
+        run: |
+          blood pkg fetch
+          blood check
+          blood lint
+  tests:
+    needs: quick
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          blood="https://github.com/anomalyco/blood/raw/v$BLOOD_VERSION"
+          curl -fsSL "$blood/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch the packages
+        run: blood pkg fetch
+      - name: Test
+        run: blood test --skip-tag models --skip-tag slow
+      - name: Test the stand-in for a graphics card
+        working-directory: tests/standins/vulkan
+        run: blood test
+      - name: Test the reader of the reference cases
+        working-directory: tests/golden
+        run: blood test --skip-tag models
+      - name: Test the installer
+        run: tests/install/test.sh
+      - name: Build the program
+        run: METAL_GPUS=none tools/build.sh
+      - name: Test the Python package
+        run: |
+          build/witness --version
+          python3 -m venv "$RUNNER_TEMP/python"
+          "$RUNNER_TEMP/python/bin/pip" install ./python
+          "$RUNNER_TEMP/python/bin/python" -m unittest discover -s python/tests
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/python/bin/python" -c "import witness.mtl_tts, witness.tts_turbo"
+      - name: Install the linkers
+        if: runner.os == 'Linux'
+        run: sudo apt-get install --yes lld
+      - name: Build the archives
+        run: tools/release.sh ${{ runner.os == 'macOS' && 'macos' || 'linux windows' }}
+      - name: Install from the archives
+        run: tests/install/test.sh build/release
+      - name: Start the program on the oldest supported Linux
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm --network none --volume "$PWD/build/release:/release:ro" almalinux:9 \
+            sh -c 'tar -xzf /release/*linux*.tar.gz -C /tmp
+              /tmp/witness-*/witness --version'
+      - name: Keep the archive for Windows
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows
+          path: |
+            build/release/*windows*.zip
+            build/release/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
+  windows:
+    needs: tests
+    runs-on: windows-2025
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows
+          path: archives
+      - name: Test the installer
+        shell: pwsh
+        run: tests/install/test.ps1 -Archives archives
+      - name: Test the installer with the PowerShell that Windows has
+        shell: powershell
+        run: tests/install/test.ps1 -Archives archives
+      - name: Unpack the archive
+        run: |
+          mkdir -p build
+          unzip -q archives/witness-*-windows-x86_64.zip -d build
+          mv build/witness-*-windows-x86_64 build/witness
+      - name: Start the program
+        working-directory: build/witness
+        run: |
+          ./witness.exe --version | tee version.txt
+          grep -F "commit ${GITHUB_SHA::12}" version.txt
+          ./witness.exe --help
+          ./witness.exe devices
+  speaks:
+    if: inputs.speaks
+    needs: quick
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          blood="https://github.com/anomalyco/blood/raw/v$BLOOD_VERSION"
+          curl -fsSL "$blood/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build the program
+        run: tools/build.sh
+      - name: Get the English model
+        run: build/witness get english --device cpu
+      - name: Speak a sentence and compare it with Chatterbox's
+        run: |
+          build/witness --model english --device cpu --exact --seed 42 "Hello." -o hello.wav
+          sum="$(jq -r '.[] | select(.id == "short1-default-42").sha256' tests/golden/cases/english.json)"
+          echo "$sum  hello.wav" | sha256sum --check
+      - name: Compare all English reference cases
+        working-directory: tests/golden
+        run: blood test "english on the processor"

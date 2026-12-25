@@ -1,0 +1,92 @@
+namespace witness.kernels
+
+pub fn Kernel.inverse(mut k: Kernel, b: V) -> V {
+    let one = k.constant(b.t, 1.0)
+    let r = k.own_div(one, b)
+    if k.can.is_metal { return r }
+    let e = k.fma(k.neg(b), r, one)
+    math_inverse_of_ones(mut k, b, k.fma(k.fma(e, e, e), r, r))
+}
+
+priv fn math_inverse_of_ones(mut k: Kernel, b: V, r: V) -> V {
+    let whole = U32.by(b.t.n)
+    let digits = k.whole(whole, 0x007fffff)
+    let all_ones = k.eq(k.and(k.same_bits(whole, b), digits), digits)
+    let upper = k.or(k.same_bits(whole, r), k.whole(whole, 1))
+    k.pick(all_ones, k.same_bits(b.t, upper), r)
+}
+
+pub fn Kernel.div_by(mut k: Kernel, a: V, b: V, r: V) -> V {
+    let c = k.neg(b)
+    let q = k.mul(a, r)
+    let p = k.fma(k.fma(c, q, a), r, q)
+    k.fma(k.fma(c, p, a), r, p)
+}
+
+pub fn Kernel.div_plain(mut k: Kernel, a: V, b: V) -> V {
+    if k.can.is_metal { return k.own_div(a, b) }
+    let r = k.inverse(b)
+    k.div_by(a, b, r)
+}
+
+fn Kernel.div_f32(mut k: Kernel, a: V, b: V) -> V {
+    if k.can.is_metal { return k.own_div(a, b) }
+    if a.t.n > 1 {
+        let all = [k.div_f32(k.part(a, i), k.part(b, i)) for i in 0..a.t.n]
+        return k.vec(all)
+    }
+    let y = k.var(k.div_plain(a, b))
+    k.when(k.either(math_far(mut k, a), math_far(mut k, b))) { k =>
+        let (p, q) = (math_bits(mut k, a), math_bits(mut k, b))
+        let (m, n) = (math_digits(mut k, p), math_digits(mut k, q))
+        let e = k.sub(math_exponent(mut k, p), math_exponent(mut k, q))
+        let half = k.shr(e, k.i(1))
+        let v = k.mul(
+            k.mul(k.div_plain(m, n), math_two_to(mut k, half)), math_two_to(mut k, k.sub(e, half))
+        )
+        let odd = k.either(math_special(mut k, p), math_special(mut k, q))
+        k.set(y, k.pick(odd, k.own_div(a, b), v))
+    }
+    k.get(y)
+}
+
+priv fn math_far(mut k: Kernel, x: V) -> V {
+    k.ge(k.sub(math_left(mut k, math_bits(mut k, x), 1), k.u(0x4300_0000)), k.u(0x7800_0000))
+}
+
+pub fn Kernel.sqrt(mut k: Kernel, x: V) -> V {
+    if k.can.is_metal { return k.own_sqrt(x) }
+    if x.t.n > 1 {
+        let all = [k.sqrt(k.part(x, i)) for i in 0..x.t.n]
+        return k.vec(all)
+    }
+    let y = k.var(math_root(mut k, x))
+    k.when(k.ge(k.sub(math_bits(mut k, x), k.u(0x1f80_0000)), k.u(0x6000_0000))) { k =>
+        let small = k.lt(x, k.f(TWO_TO_MINUS_64))
+        let v = k.mul(math_root(mut k, k.mul(x, k.f(TWO_TO_64))), k.f(TWO_TO_MINUS_32))
+        k.set(y, k.pick(k.both(small, k.gt(x, k.f(0.0))), v, k.own_sqrt(x)))
+    }
+    k.get(y)
+}
+
+priv fn math_root(mut k: Kernel, x: V) -> V {
+    let r = k.own_rsqrt(x)
+    let (s, h) = (k.mul(x, r), k.mul(r, k.f(0.5)))
+    let e = k.fma(k.neg(s), h, k.f(0.5))
+    let (t, g) = (k.fma(s, e, s), k.fma(h, e, h))
+    k.fma(k.fma(k.neg(t), t, x), g, t)
+}
+
+pub fn Kernel.rsqrt_near(mut k: Kernel, x: V) -> V {
+    let guess = k.own_rsqrt(x)
+    let half = k.constant(x.t, 0.5)
+    let r = k.fma(
+        k.mul(guess, half), k.fma(k.neg(k.mul(x, guess)), guess, k.constant(x.t, 1.0)), guess
+    )
+    let p = k.mul(x, r)
+    let e = k.fma(k.neg(k.fma(x, r, k.neg(p))), r, k.fma(k.neg(p), r, k.constant(x.t, 1.0)))
+    let y = k.fma(r, k.mul(e, k.fma(e, k.constant(x.t, 0.375), half)), r)
+    let b = k.same_bits(U32.by(x.t.n), x)
+    let odd = k.eq(k.and(b, k.whole(b.t, LOW_24_BITS.cast_signed())), k.whole(b.t, 0x3a_18e3))
+    k.pick(odd, k.same_bits(x.t, k.sub(k.whole(b.t, 0x5f33_2d0f), k.shr(b, k.whole(b.t, 1)))), y)
+}

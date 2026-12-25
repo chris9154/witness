@@ -1,0 +1,296 @@
+namespace witness.kernels
+
+pub enum Given {
+    In(Vec<u8>),
+    InOut(Vec<u8>),
+    Out(u64),
+    Ref(u64, u64),
+    Null,
+    I32(i32),
+    U32(u32),
+    U64(u64),
+    F32(f32),
+}
+
+pub fn floats(x: Vec<f32>) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(x.len() * 4)
+    for v in x { b.push_u32_le(v.to_bits()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn ints(x: Vec<i32>) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(x.len() * 4)
+    for v in x { b.push_u32_le(v.to_u32()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn as_floats(x: Vec<u8>) -> Vec<f32> {
+    [std.f32.from_bits(std.bytes.load_u32_le(x.view_of(), i * 4)) for i in 0..x.len() / 4]
+}
+
+pub fn as_ints(x: Vec<u8>) -> Vec<i32> {
+    [std.bytes.load_u32_le(x.view_of(), i * 4).to_i32() for i in 0..x.len() / 4]
+}
+
+priv const FENCE: u64 = 256
+priv const CHECK_ROOM: u64 = 1048576
+priv const FENCE_BYTE: u8 = 0x5a
+
+priv fn Given.bytes(g: Given) -> u64 {
+    match g {
+        .In(b) | .InOut(b) => b.len(),
+        .Out(n) => n,
+        _ => 0,
+    }
+}
+
+priv fn Given.contents(g: Given) -> Vec<u8> {
+    let b = match g {
+        .In(b) | .InOut(b) => b.clone(),
+        .Out(n) => Vec.filled(n, 0),
+        _ => [],
+    }
+    for _ in 0..FENCE { b.push(FENCE_BYTE) }
+    b
+}
+
+fn card_has_float16() -> bool
+    needs { std.sys.Stdio, witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let card = witness.vulkan.card_for_tests()?
+    if !card.can.float16 {
+        std.sys.Stdio.eprintln("SKIPPED: the ${card.name} does not calculate with 16 bits")
+    }
+    card.can.float16
+}
+
+pub fn may_launch() -> bool
+    needs { std.sys.Env, std.sys.Stdio, witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if !witness.device.may_use_graphics_card(.Some(.Vulkan)) { return false }
+    let why = witness.vulkan.why_not_exact()?
+    if !why.is_empty() { std.sys.Stdio.eprintln("SKIPPED: ${why}") }
+    why.is_empty()
+}
+
+pub fn launched(p: Program, groups: [u32; 3], given: Vec<Given>) -> Vec<Vec<u8>>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    assert p.wrong.is_empty()
+    let room = CHECK_ROOM
+    for g in given { room = room + g.bytes() + FENCE + witness.device.ARENA_ALIGN }
+    let card = witness.vulkan.card_for_tests()?.uuid
+    let gpu = witness.vulkan.open_between(witness.device.hold()?, room, room, [], false, card)?
+    let result: Result<Vec<Vec<u8>>, witness.device.Error> = try {
+        .Ok(launched_on(gpu, p, groups, given)?)
+    } catch {
+        witness.device.Error { op, code, msg, kind } => .Err(witness.device.Error {
+            op,
+            code,
+            msg,
+            kind,
+        }),
+    }
+    assert gpu.end() is .Clean
+    match result {
+        .Ok(written) => written.clone(),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn launched_on(
+    gpu: witness.vulkan.Gpu,
+    p: Program,
+    groups: [u32; 3],
+    given: Vec<Given>,
+) -> Vec<Vec<u8>>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let args = witness.device.Args.with_capacity(256)
+    let places: Vec<witness.device.DevPtr> = []
+    for g in given {
+        let place = witness.device.DevPtr.null()
+        match g {
+            .In(_) | .InOut(_) | .Out(_) => {
+                let bytes = g.contents()
+                place = gpu.alloc(bytes.len())?
+                gpu.upload(place, bytes.view_of())?
+                args.ptr(place)
+            },
+            .Ref(n, into) => {
+                place = places[n].add(into)
+                args.ptr(place)
+            },
+            .Null => args.ptr(place),
+            .I32(v) => args.i32(v),
+            .U32(v) => args.u32(v),
+            .U64(v) => args.u64(v),
+            .F32(v) => args.f32(v),
+        }
+        places.push(place)
+    }
+    assert p.argument_bytes.to_u64() <= args.bytes().len()
+    gpu.launch_program(p, witness.device.Dim3.d3(groups[0], groups[1], groups[2]), args.bytes())?
+    let written: Vec<Vec<u8>> = []
+    for i in 0..given.len() {
+        let bytes = given[i].bytes()
+        if places[i].raw == 0 || given[i] is .Ref(_, _) { continue }
+        let got: Vec<u8> = Vec.filled(bytes + FENCE, 0)
+        gpu.download(mut got.items.slice_mut(0, bytes + FENCE), places[i])?
+        for j in bytes..bytes + FENCE { assert got[j] == FENCE_BYTE }
+        if !(given[i] is .In(_)) { written.push(got.slice(0, bytes)) }
+    }
+    written
+}
+
+pub fn bench_fill(can: Can) -> Program {
+    let k = Kernel.new(can, "fill", 64)
+    let x = k.arg(F32)
+    let a = k.arg_f32()
+    let i = k.add(k.times(k.group_x(), 64), k.me())
+    k.put(x, i, a)
+    k.done()
+}
+
+pub fn bench_tables(can: Can) -> Program {
+    let k = Kernel.new(can, "tables", 64)
+    let y = k.arg(U32)
+    let t = k.known(U32, 0)
+    let i = k.add(k.times(k.group_x(), 64), k.me())
+    k.put(y, i, k.at(t, i))
+    k.done()
+}
+
+pub fn bench_example(can: Can) -> Program {
+    let k = Kernel.new(can, "example", 256)
+    let y = k.arg(F32)
+    let x = k.table(F32)
+    let scale = k.arg_f32()
+    let n = k.arg_i32()
+    let i = k.add(k.times(k.group_x(), 256), k.me())
+    let v = k.pick(k.lt(i, n), k.at(x, k.min(i, k.plus(n, -1))), k.f(0.0))
+    let near = k.sum32(v)
+    k.leave_if(k.ge(i, n))
+    k.put(y, i, k.fma(v, scale, near))
+    k.done()
+}
+
+@tag("gpu")
+test "launch: the example kernel" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let x = [(i % 7).to_f32() + 0.5 for i in 0..1000]
+            let out = launched(bench_example(witness.vulkan.abilities_for_tests()?), [4, 1, 1], [
+                Given.Out(4000),
+                Given.In(floats(x)),
+                Given.F32(2.0),
+                Given.I32(1000),
+            ])?
+            let y = as_floats(out[0])
+            for i in 0..1000 {
+                let near = 0.0f32
+                for j in i / 32 * 32..std.num.min(i / 32 * 32 + 32, 1000) { near = near + x[j] }
+                assert y[i] == x[i] * 2.0 + near
+            }
+        }
+    }
+}
+
+fn told(can: Can) -> Program {
+    let k = Kernel.new(can, "told", 64)
+    let y = k.arg(I32)
+    let x = k.seen_by_all(k.arg(I32))
+    k.put(x, k.me(), k.times(k.me(), 3))
+    k.wait_all()
+    let next = k.at(x, k.and(k.plus(k.me(), 1), k.i(63)))
+    k.wait_all()
+    k.put(x, k.and(k.plus(k.me(), 7), k.i(63)), k.i(-1))
+    k.put(y, k.me(), next)
+    k.done()
+}
+
+@tag("gpu")
+test "launch: wait_all orders buffer writes" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            for can in [Can.least(), Can.most()] {
+                let p = told(can)
+                assert p.wrong.is_empty()
+            }
+            let out = launched(told(witness.vulkan.abilities_for_tests()?), [1, 1, 1], [
+                Given.Out(256),
+                Given.Out(256),
+            ])?
+            let (y, x) = (as_ints(out[0]), as_ints(out[1]))
+            for i in 0..64 { assert y[i] == ((i + 1) % 64 * 3).to_i32() && x[i] == -1 }
+        }
+    }
+}
+
+priv const LOOKS: u64 = 32
+
+priv fn neighbours(can: Can) -> Program {
+    let k = Kernel.new(can, "neighbours", 256)
+    let y = k.arg(F32)
+    let x = k.table(F32)
+    let i = k.add(k.times(k.group_x(), 256), k.me())
+    let v = k.at(x, i)
+    let all = [k.sum32(v), k.max32(v), k.first32(v)].to_vec()
+    for bit in [1u32, 2, 4, 8, 16] { all.push(k.other32(v, bit)) }
+    for n in 0u32..8 { all.push(k.of8(v, n)) }
+    for n in 0u32..16 { all.push(k.of16(v, n)) }
+    for n in 0..all.len() { k.put(y, k.plus(k.times(i, 32), n.to_i32()), all[n]) }
+    k.done()
+}
+
+priv fn known_number(i: u64) -> f32 { (i * 37 % 1009).to_f32() }
+
+priv fn neighbours_right(y: Vec<f32>) -> bool needs { std.sys.Stdio } {
+    let bad: u64 = 0
+    for i in 0..512 {
+        let first = i / 32 * 32
+        let lane = i % 32
+        let sum = 0.0f32
+        let most = 0.0f32
+        for j in first..first + 32 {
+            sum = sum + known_number(j)
+            most = std.num.max(most, known_number(j))
+        }
+        let want: Vec<f32> = [sum, most, known_number(first)]
+        for bit in [1u64, 2, 4, 8, 16] { want.push(known_number(first + (lane ^ bit))) }
+        for n in 0..8 { want.push(known_number(first + (lane & 24) + n)) }
+        for n in 0..16 { want.push(known_number(first + (lane & 16) + n)) }
+        for n in 0..LOOKS {
+            if y[i * LOOKS + n] != want[n] {
+                if bad < 5 {
+                    std.sys.Stdio.eprintln(
+                        "thread ${i}, look ${n}: ${y[i * LOOKS + n]} and not ${want[n]}"
+                    )
+                }
+                bad = bad + 1
+            }
+        }
+    }
+    if bad > 0 { std.sys.Stdio.eprintln("${bad} of ${512 * LOOKS} numbers are wrong") }
+    bad == 0
+}
+
+@tag("gpu")
+test "launch: shuffle without subgroups of 32" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            let out = launched(neighbours(Can.least()), [2, 1, 1], [
+                Given.Out(512 * LOOKS * 4),
+                Given.In(floats([known_number(i) for i in 0..512])),
+            ])?
+            assert neighbours_right(as_floats(out[0]))
+        }
+    }
+}

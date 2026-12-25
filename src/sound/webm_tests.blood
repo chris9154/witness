@@ -1,0 +1,62 @@
+namespace witness.sound.webm
+
+fn bytes_of_element(id: [u8], body: [u8]) -> Vec<u8> {
+    let out = id.to_vec()
+    out.push((128 + body.len()).to_u8())
+    for v in body { out.push(v) }
+    out
+}
+
+fn group(track: u8, padding: [u8]) -> Vec<u8> {
+    let body = bytes_of_element([0xA1], [128 + track, 0, 0, 0, 7])
+    for v in bytes_of_element([0x75, 0xA2], padding) { body.push(v) }
+    bytes_of_element([0xA0], body)
+}
+
+test "padding belongs to its own group" {
+    let packets: Vec<witness.sound.Packet> = []
+    let paddings: Vec<Padding> = []
+    for (track, padding) in [(1u8, [0u8, 9]), (2, [0, 50]), (1, [0, 0]), (1, [255, 254])] {
+        let b = group(track, padding)
+        let whole = Element { id: BLOCK_GROUP, from: 2, to: b.len() }
+        add_block_group(b, whole, 1, mut packets, mut paddings)
+    }
+    assert packets.len() == 3 && paddings.len() == 2
+    assert paddings[0].first_packet == 0 && paddings[0].end_packet == 1 && paddings[0].ns == 9
+    assert paddings[1].first_packet == 2 && paddings[1].end_packet == 3 && paddings[1].ns == -2
+}
+
+test "padding has one to eight bytes" {
+    for (padding, ns) in [
+        ([9u8].to_vec(), 9i64),
+        ([255u8].to_vec(), -1),
+        ([0u8, 0, 0, 0, 0, 0x98, 0x96, 0x80].to_vec(), 10000000),
+        ([255u8, 255, 255, 255, 255, 0x67, 0x69, 0x80].to_vec(), -10000000),
+        ([128u8, 0, 0, 0, 0, 0, 0, 0].to_vec(), -witness.sound.LONGEST_SKIP_NS.to_i64()),
+        (Vec.filled(9, 1), 0),
+        (Vec.filled(0, 0), 0),
+    ] {
+        let whole = Element { id: DISCARD_PADDING, from: 0, to: padding.len() }
+        assert discarded_ns(padding, whole) == ns
+    }
+}
+
+test "padding is cut from both sides of its group" {
+    let samples: Vec<f32> = [i.to_f32() for i in 0..40]
+    let paddings = [
+        Padding { first_packet: 0, end_packet: 1, ns: -3000000 },
+        Padding { first_packet: 1, end_packet: 2, ns: 4000000 },
+        Padding { first_packet: 3, end_packet: 4, ns: 90000000 },
+    ]
+    let kept = witness.sound.without_paddings(samples, 1, 1000, [10, 20, 30, 40], paddings, 5)
+    let want: Vec<f32> = [i.to_f32() for i in 0..40 if i >= 5 && i < 16 || i >= 20 && i < 30]
+    assert kept == want
+}
+
+test "laced lengths beyond the block" {
+    let block_body: Vec<u8> = [129, 0, 0, 6, 2, 0x01, 127, 255, 255, 255, 255, 255, 255, 0xFE, 1]
+    let packets: Vec<witness.sound.Packet> = []
+    let whole = Element { id: SIMPLE_BLOCK, from: 0, to: block_body.len() }
+    add_packets(block_body, whole, mut packets)
+    assert is_block_of(block_body, whole, 1) && packets.is_empty()
+}

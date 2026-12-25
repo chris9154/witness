@@ -1,0 +1,59 @@
+namespace witness.speech.text.sentences
+
+const LINE_WIDTH: u64 = 235
+const HYPHEN: u32 = 45
+const FULL_STOP: u32 = 46
+const EM_DASH: u32 = 8212
+const EN_DASH: u32 = 8211
+const UNDERSCORE: u32 = 95
+
+fn is_word(c: u32) -> bool {
+    witness.speech.lang.unicode.within(witness.speech.text.pychars.WORD, c)
+}
+
+fn is_letter(c: u32) -> bool {
+    is_word(c) && !witness.speech.lang.unicode.within(witness.speech.text.pychars.DIGIT, c)
+}
+
+fn is_blank(c: u32) -> bool { c >= 9 && c <= 13 || c == 32 }
+
+fn ends_line(c: u32) -> bool {
+    (c >= 10 && c <= 13) || (c >= 28 && c <= 30) || c == 133 || c == 8232 || c == 8233
+}
+
+fn is_small(c: u32) -> bool { c >= 97 && c <= 122 }
+
+fn is_capital(c: u32) -> bool { c >= 65 && c <= 90 }
+
+fn is_figure(c: u32) -> bool { c >= 48 && c <= 57 }
+
+fn is_figure_or_fraction(c: u32) -> bool { is_figure(c) || c >= 188 && c <= 190 }
+
+fn is_word_punct(c: u32) -> bool {
+    is_word(c) || witness.speech.lang.unicode.is_one_of("!\"'&.,?", c)
+}
+
+fn opens(c: u32) -> bool { witness.speech.lang.unicode.is_one_of("\"'([“‘", c) }
+
+fn closes(c: u32) -> bool { witness.speech.lang.unicode.is_one_of("\"')]”’", c) }
+
+fn always_closes(c: u32) -> bool { witness.speech.lang.unicode.is_one_of(")]」』）】〉》", c) }
+
+fn always_opens(c: u32) -> bool { witness.speech.lang.unicode.is_one_of("([「『（【〈《¿¡„‚", c) }
+
+fn is_quote(c: u32) -> bool { witness.speech.lang.unicode.is_one_of("\"'“‘«”’»", c) }
+
+fn ends_sentence(c: u32) -> bool { witness.speech.lang.unicode.is_one_of(".!?", c) }
+
+fn is_dash(c: u32) -> bool { c == EM_DASH }
+
+fn is_any_dash(c: u32) -> bool { c == EM_DASH || c == EN_DASH || c == HYPHEN }
+
+fn has_no_spaces(c: u32) -> bool {
+    c >= 11904 && c <= 40959
+        || c >= 63744 && c <= 64255
+        || c >= 65280 && c <= 65376
+        || c >= 131072 && c <= 205743
+}
+
+fn trimmed(l: [u32]) -> Vec<u32> { witness.speech.lang.unicode.stripped(l).to_vec() }

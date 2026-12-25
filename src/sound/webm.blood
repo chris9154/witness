@@ -1,0 +1,280 @@
+namespace witness.sound.webm
+
+pub struct Track {
+    pub codec: str,
+    pub config: Vec<u8>,
+    pub packets: Vec<witness.sound.Packet>,
+    pub skipped_ns: u64,
+    pub paddings: Vec<Padding>,
+}
+
+@derive(Copy)
+pub struct Padding { pub first_packet: u64, pub end_packet: u64, pub ns: i64 }
+
+pub fn is_webm(b: [u8]) -> bool { std.bytes.starts_with(b, [26, 69, 223, 163]) }
+
+const SEGMENT: u64 = 0x18538067
+const TRACKS: u64 = 0x1654AE6B
+const TRACK_ENTRY: u64 = 0xAE
+const TRACK_NUMBER: u64 = 0xD7
+const TRACK_TYPE: u64 = 0x83
+const CODEC_ID: u64 = 0x86
+const CODEC_PRIVATE: u64 = 0x63A2
+const CODEC_DELAY: u64 = 0x56AA
+const CONTENT_ENCODINGS: u64 = 0x6D80
+const CLUSTER: u64 = 0x1F43B675
+const SIMPLE_BLOCK: u64 = 0xA3
+const BLOCK_GROUP: u64 = 0xA0
+const BLOCK: u64 = 0xA1
+const DISCARD_PADDING: u64 = 0x75A2
+const SOUND_TRACK: u64 = 2
+
+@derive(Copy)
+struct VariableInt { value: u64, bytes: u64 }
+
+const NOT_A_NUMBER: VariableInt = VariableInt { value: 0, bytes: 0 }
+
+fn with_marker(b: [u8], at: u64) -> VariableInt {
+    if at >= b.len() || b[at] == 0 { return NOT_A_NUMBER }
+    let bytes = b[at].leading_zeros().to_u64() + 1
+    if at + bytes > b.len() { return NOT_A_NUMBER }
+    VariableInt { value: witness.sound.be(b, at, bytes), bytes: bytes }
+}
+
+fn largest_in(bytes: u64) -> u64 { (1u64 << (7 * bytes)) - 1 }
+
+fn number(b: [u8], at: u64) -> VariableInt {
+    let v = with_marker(b, at)
+    if v.bytes > 0 { v.value = v.value & largest_in(v.bytes) }
+    v
+}
+
+@derive(Copy)
+struct Element { id: u64, from: u64, to: u64 }
+
+fn element(b: [u8], at: u64, end: u64) -> Option<Element> {
+    let id = with_marker(b, at)
+    let size = number(b, at + id.bytes)
+    let from = at + id.bytes + size.bytes
+    if id.bytes == 0 || id.bytes > 4 || size.bytes == 0 || from > end { return .None }
+    let is_unknown = size.value == largest_in(size.bytes)
+    let to = if is_unknown || size.value > end - from { end } else { from + size.value }
+    .Some(Element { id: id.value, from: from, to: to })
+}
+
+fn children(b: [u8], x: Element) -> Vec<Element> {
+    let out: Vec<Element> = []
+    let at = x.from
+    while at < x.to {
+        let p = element(b, at, x.to) ?? break
+        out.push(p)
+        at = p.to
+    }
+    out
+}
+
+fn Element.number(x: Element, b: [u8]) -> u64 {
+    let size = x.to - x.from
+    if size <= 8 { witness.sound.be(b, x.from, size) } else { 0 }
+}
+
+struct Entry { number: u64, is_sound: bool, is_encoded: bool, track: Track }
+
+fn Entry.is_known(e: Entry) -> bool {
+    let has_known_codec = e.track.codec == "A_OPUS" || e.track.codec == "A_AAC"
+    has_known_codec && !e.is_encoded && !e.track.config.is_empty()
+}
+
+const LONGEST_CODEC_NAME: u64 = 24
+
+fn entry(b: [u8], x: Element) -> Entry {
+    let e = Entry {
+        number: 0,
+        is_sound: false,
+        is_encoded: false,
+        track: Track { codec: "", config: [], packets: [], skipped_ns: 0, paddings: [] },
+    }
+    for p in children(b, x) {
+        match p.id {
+            TRACK_NUMBER => { e.number = p.number(b) },
+            TRACK_TYPE => { e.is_sound = p.number(b) == SOUND_TRACK },
+            CODEC_ID => {
+                let end = std.num.min(p.to, p.from + LONGEST_CODEC_NAME)
+                e.track.codec = witness.sound.printable(b[p.from..end])
+            },
+            CODEC_PRIVATE => { e.track.config = b[p.from..p.to].to_vec() },
+            CODEC_DELAY => { e.track.skipped_ns = p.number(b) },
+            CONTENT_ENCODINGS => { e.is_encoded = true },
+            _ => (),
+        }
+    }
+    e
+}
+
+const NO_LACING: u8 = 0
+const XIPH_LACING: u8 = 1
+const EQUAL_LACING: u8 = 2
+
+fn is_block_of(b: [u8], x: Element, track: u64) -> bool {
+    let number = number(b, x.from)
+    number.bytes > 0 && number.value == track
+}
+
+fn add_packets(b: [u8], x: Element, mut out: Vec<witness.sound.Packet>) {
+    let time_and_flags_bytes = 3u64
+    let flags_at = x.from + number(b, x.from).bytes + 2
+    let first = flags_at - 2 + time_and_flags_bytes
+    if first >= x.to { return () }
+    let lacing = b[flags_at] >> 1 & 3
+    if lacing == NO_LACING {
+        out.push(witness.sound.Packet { at: first, size: x.to - first })
+        return ()
+    }
+    let count = b[first].to_u64() + 1
+    let .Some(laced) = laced_sizes(b, first + 1, x.to, lacing, count) else { return () }
+    let at = laced.end
+    let sum = 0u64
+    for s in laced.sizes { sum = sum.saturating_add(s) }
+    if at > x.to || sum > x.to - at { return () }
+    laced.sizes.push(x.to - at - sum)
+    for s in laced.sizes {
+        if s > 0 { out.push(witness.sound.Packet { at: at, size: s }) }
+        at += s
+    }
+}
+
+struct Laced { sizes: Vec<u64>, end: u64 }
+
+fn laced_sizes(b: [u8], from: u64, to: u64, lacing: u8, count: u64) -> Option<Laced> {
+    let sizes_written = count - 1
+    match lacing {
+        EQUAL_LACING => if (to - from) % count == 0 {
+            .Some(Laced { sizes: Vec.filled(sizes_written, (to - from) / count), end: from })
+        } else {
+            .None
+        },
+        XIPH_LACING => .Some(xiph_sizes(b, from, to, sizes_written)),
+        _ => ebml_sizes(b, from, to, sizes_written),
+    }
+}
+
+fn xiph_sizes(b: [u8], from: u64, to: u64, count: u64) -> Laced {
+    let l = Laced { sizes: [], end: from }
+    for _ in 0..count {
+        let size = 0u64
+        while l.end < to {
+            let v = b[l.end].to_u64()
+            l.end += 1
+            size += v
+            if v < 255 { break }
+        }
+        l.sizes.push(size)
+    }
+    l
+}
+
+fn ebml_sizes(b: [u8], from: u64, to: u64, count: u64) -> Option<Laced> {
+    let l = Laced { sizes: [], end: from }
+    let size = 0i64
+    for i in 0..count {
+        let v = number(b, l.end)
+        if v.bytes == 0 || l.end + v.bytes > to { return .None }
+        l.end += v.bytes
+        let zero_change = if i == 0 { 0 } else { largest_in(v.bytes) / 2 }
+        let change = v.value.to_i64() - zero_change.to_i64()
+        size += change
+        if i > 0 && (size < 0 || size.to_u64() > to - l.end) { return .None }
+        l.sizes.push(size.to_u64())
+    }
+    .Some(l)
+}
+
+fn discarded_ns(b: [u8], x: Element) -> i64 {
+    let bytes = x.to - x.from
+    if bytes == 0 || bytes > 8 { return 0 }
+    let is_negative = b[x.from] >= 128
+    let largest = u64.MAX >> (64 - 8 * bytes)
+    let size = if is_negative { largest - x.number(b) + 1 } else { x.number(b) }
+    let ns = std.num.min(size, witness.sound.LONGEST_SKIP_NS).to_i64()
+    if is_negative { -ns } else { ns }
+}
+
+fn add_block_group(
+    b: [u8],
+    group: Element,
+    track: u64,
+    mut out: Vec<witness.sound.Packet>,
+    mut paddings: Vec<Padding>,
+) {
+    let first = out.len()
+    let ns = 0i64
+    for x in children(b, group) {
+        if x.id == BLOCK && is_block_of(b, x, track) { add_packets(b, x, mut out) }
+        if x.id == DISCARD_PADDING { ns = discarded_ns(b, x) }
+    }
+    if ns != 0 && out.len() > first {
+        paddings.push(Padding { first_packet: first, end_packet: out.len(), ns: ns })
+    }
+}
+
+struct Choice { entry: Option<Entry>, unknown_codec: str }
+
+fn choose_track(b: [u8], tracks: Element) -> Choice {
+    let c = Choice { entry: .None, unknown_codec: "" }
+    for x in children(b, tracks) {
+        if x.id != TRACK_ENTRY { continue }
+        let e = entry(b, x)
+        if !e.is_sound { continue }
+        if e.is_known() {
+            c.entry = .Some(move e)
+            break
+        }
+        if c.unknown_codec.is_empty() { c.unknown_codec = e.track.codec.clone() }
+    }
+    c
+}
+
+pub fn read(b: [u8]) -> Track fails { witness.sound.Refused } {
+    let chosen: Option<Entry> = .None
+    let unknown_codec = ""
+    let packets: Vec<witness.sound.Packet> = []
+    let paddings: Vec<Padding> = []
+    let number = 0u64
+    let at = 0u64
+    while at < b.len() {
+        let x = element(b, at, b.len()) ?? break
+        let has_blocks_and_maybe_no_length = x.id == SEGMENT || x.id == CLUSTER
+        at = if has_blocks_and_maybe_no_length { x.from } else { x.to }
+        if chosen is .None {
+            if x.id != TRACKS { continue }
+            let c = choose_track(b, x)
+            if unknown_codec.is_empty() { unknown_codec = c.unknown_codec.clone() }
+            if c.entry is .Some(e) {
+                number = e.number
+                chosen = .Some(e.clone())
+            }
+        } else if x.id == SIMPLE_BLOCK && is_block_of(b, x, number) {
+            add_packets(b, x, mut packets)
+        } else if x.id == BLOCK_GROUP {
+            add_block_group(b, x, number, mut packets, mut paddings)
+        }
+    }
+    let .Some(e) = move chosen else {
+        if unknown_codec.is_empty() {
+            fail witness.sound.damaged("a WebM or Matroska file without sound")
+        }
+        fail witness.sound.unsupported(
+            "a WebM or Matroska file with sound of the kind ${unknown_codec}"
+        )
+    }
+    if packets.is_empty() {
+        fail witness.sound.damaged("a WebM or Matroska file without sound in it")
+    }
+    Track {
+        codec: e.track.codec.clone(),
+        config: e.track.config.clone(),
+        packets: move packets,
+        skipped_ns: e.track.skipped_ns,
+        paddings: move paddings,
+    }
+}

@@ -1,0 +1,76 @@
+namespace witness.get.file
+
+pub struct Failed { pub msg: str }
+
+pub fn stop(msg: str) -> Failed { Failed { msg: msg.clone() } }
+
+priv const BYTES_PER_READ: u64 = 4194304
+
+pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Failed } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail stop("Cannot read ${path}"),
+    }
+}
+
+pub fn whole(path: str, content: [u8]) -> () needs { std.sys.Fs } fails { Failed } {
+    try {
+        std.sys.Fs.write_durable(path, content, .Ordered)?
+    } catch {
+        std.sys.IoError { .. } => fail stop("Cannot write ${path}. Is the disk full?"),
+    }
+}
+
+pub fn sum(path: str) -> (str, u64) needs { std.sys.Fs } fails { Failed } {
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let hash = std.crypto.Sha256.new()
+        let piece = std.bytes.Bytes.with_capacity(BYTES_PER_READ)
+        let offset = 0u64
+        loop {
+            piece.clear()
+            let count = std.sys.Fs.read_at(file, offset, BYTES_PER_READ, mut piece)?
+            if count == 0 { break }
+            hash.update(piece.view_of())
+            offset += count
+        }
+        (std.enc.hex_str(hash.finish()), offset)
+    } catch { std.sys.IoError { .. } => fail stop("Cannot read ${path}") }
+}
+
+pub fn is(path: str, bytes: u64, wanted: str) -> bool needs { std.sys.Fs } {
+    let (found, length) = sum(path) ?? return false
+    length == bytes && found == wanted
+}
+
+@inline(always)
+pub fn half(bits: u32) -> (u16, u32) {
+    let sign = (bits >> 16) & 32768
+    let magnitude = bits & 2147483647
+    let exponent = magnitude >> 23
+    if magnitude == 0 { return (sign.to_u16(), 0) }
+    if exponent > 142 || exponent < 103 { return (0, 1) }
+    if exponent >= 113 {
+        return ((sign | ((magnitude - 939524096) >> 13)).to_u16(), magnitude & 8191)
+    }
+    let mantissa = (magnitude & 8388607) | 8388608
+    let shift = 126 - exponent
+    ((sign | (mantissa >> shift)).to_u16(), mantissa & ((1u32 << shift) - 1))
+}
+
+pub fn table(runs: [u32], n: u64) -> Vec<f32> {
+    let out: Vec<f32> = std.Vec.filled(n, 0.0)
+    let run = 0u64
+    let at = 0u64
+    while run < runs.len() {
+        let zeros = runs[run].to_u64()
+        let values = runs[run + 1].to_u64()
+        at += zeros
+        for k in 0..values { out[at + k] = std.f32.from_bits(runs[run + 2 + k]) }
+        at += values
+        run += 2 + values
+    }
+    out
+}

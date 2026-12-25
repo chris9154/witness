@@ -1,0 +1,426 @@
+namespace witness.speech.t3
+
+priv fn many_error(msg: str) -> witness.device.Error {
+    witness.device.Error {
+        op: "t3.many",
+        code: -1,
+        msg: "Internal error: ${msg}. Please report this",
+    }
+}
+
+struct Batched {
+    rope: witness.device.Function,
+    begin: witness.device.Function,
+    embed: witness.device.Function,
+    copy: witness.device.Function,
+    pre_embed: witness.device.Function,
+    pre_qkv: witness.device.Function,
+    pre_attention: witness.device.Function,
+    pre_head: witness.device.Function,
+    norm: witness.device.Function,
+    attention: witness.device.Function,
+    sample: witness.device.Function,
+    products: Vec<Products>,
+    widths: Vec<Width>,
+}
+
+@derive(Copy)
+struct Products {
+    qkv: witness.device.Function,
+    project: witness.device.Function,
+    expand: witness.device.Function,
+    contract: witness.device.Function,
+    head: witness.device.Function,
+}
+
+pub struct Many {
+    priv k: Batched,
+    priv knobs: witness.speech.settings.Knobs,
+    priv limit: f32,
+    priv room: Room,
+    priv at: Places,
+    priv free: Vec<i32>,
+    priv table: Vec<i32>,
+    priv slots: Vec<Reading>,
+    priv waiting: Vec<Reading>,
+    priv held_back: Vec<Reading> = [],
+}
+
+pub struct Finished {
+    pub index: u64,
+    pub speech: Speech,
+    pub close: u64 = 0,
+    pub told: Vec<i32> = [],
+}
+
+pub const NEARLY_MANY: f32 = 0.995
+
+pub fn looks_at_many(kind: witness.device.Kind) -> bool { kind == .Metal }
+
+pub fn takes_many(how: witness.speech.settings.Settings) -> bool { how.knobs().tail == 0.0 }
+
+pub fn many(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    voice: Voice,
+    lines: Vec<Vec<i32>>,
+    seed: u64,
+    how: witness.speech.settings.Settings,
+    room: Room,
+    limit: f32 = 0.0,
+) -> Many
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    many_of(
+        gpu,
+        t,
+        pack,
+        voice,
+        [
+            Reading { index: i, seed: seed.wrapping_add(i), ids: lines[i].clone() }
+            for i in 0..lines.len()
+        ],
+        how,
+        room,
+        limit,
+    )?
+}
+
+priv fn many_of(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    voice: Voice,
+    move lines: Vec<Reading>,
+    how: witness.speech.settings.Settings,
+    room: Room,
+    limit: f32 = 0.0,
+) -> Many
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let longest = longest_of(gpu, t, voice, lines, how, room)?
+    let waiting = move lines
+    waiting.reverse()
+    let k = batched(gpu, room.shape, limit > 0.0)?
+    gpu.allocate_from(witness.device.OF_MORE)
+    defer { gpu.allocate_from(0) }
+    let at = laid_out(gpu.alloc(room.bytes)?, room.lines, room.pages, room.packed, room.shape)
+    let b = Many {
+        k: move k,
+        knobs: how.knobs(),
+        limit: limit,
+        room: room,
+        at: at,
+        free: [(room.pages - 1 - i).to_i32() for i in 0..room.pages],
+        table: Vec.filled((rows_of(room.lines, room.shape) + 1) * PAGES, 0),
+        slots: [nobody() for _ in 0..room.lines],
+        waiting: move waiting,
+    }
+    b.listen(gpu, t, pack, voice, how.exaggeration.to_f32(), longest)?
+    b
+}
+
+priv fn longest_of(
+    gpu: witness.device.Device,
+    t: T3,
+    voice: Voice,
+    lines: Vec<Reading>,
+    how: witness.speech.settings.Settings,
+    room: Room,
+) -> u64
+    fails { witness.device.Error }
+{
+    if room.shape.kind != gpu.kind || room.shape.unit != t.unit {
+        fail many_error("the memory is laid out for other kernels")
+    }
+    if t.layers.weights is .Restored { .. } { fail many_error("the weights are in parts") }
+    if how.knobs().tail != 0.0 { fail many_error("no kernel for top_p") }
+    let longest: u64 = 0
+    for l in lines {
+        fits(t, voice, l.ids)?
+        if witness.device.round_up(COND + l.ids.len(), 16) > room.packed {
+            fail many_error("no room for the ${l.ids.len()} text tokens of line ${l.index + 1}")
+        }
+        longest = std.num.max(longest, l.ids.len())
+    }
+    longest
+}
+
+priv fn batched(gpu: witness.device.Device, shape: Shape, drafts: bool) -> Batched
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let m = gpu.load_kernels(shape.file())?
+    let own = if shape.norms { "batch" } else { "many" }
+    let widths = widths_of(shape)
+    let products: Vec<Products> = []
+    for w in widths {
+        products.push(Products {
+            qkv: gpu.function(m, "${own}_qkv${w.name}")?,
+            project: gpu.function(m, "${own}_project${w.name}")?,
+            expand: gpu.function(m, "${own}_expand${w.name}")?,
+            contract: gpu.function(m, "${own}_contract${w.name}")?,
+            head: gpu.function(m, "${own}_head${w.name}")?,
+        })
+    }
+    Batched {
+        rope: gpu.function(m, "batch_rope")?,
+        begin: gpu.function(m, "batch_begin")?,
+        embed: gpu.function(m, "batch_embed")?,
+        copy: gpu.function(m, "batch_copy")?,
+        pre_embed: gpu.function(m, "batch_pre_embed")?,
+        pre_qkv: gpu.function(m, "batch_pre_qkv")?,
+        pre_attention: gpu.function(m, "batch_pre_attention")?,
+        pre_head: gpu.function(m, "batch_pre_head")?,
+        norm: gpu.function(m, "${own}_norm")?,
+        attention: gpu.function(m, "batch_attention")?,
+        sample: gpu.function(m, if drafts { "batch_draft_sample" } else { "batch_sample" })?,
+        products: move products,
+        widths: move widths,
+    }
+}
+
+fn Many.listen(
+    mut b: Many,
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    voice: Voice,
+    emotion: f32,
+    longest: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    gpu.upload_f32(b.at.speaker, voice.speaker.view_of())?
+    gpu.upload_i32(b.at.ids, voice.prompt.view_of())?
+    tables_there(gpu, t, pack)?
+    condition(
+        gpu,
+        t,
+        Job {
+            knobs: b.knobs,
+            speaker: b.at.speaker,
+            ids: b.at.ids,
+            cond: b.at.cond,
+            x: b.at.prefill_x,
+            normed: b.at.prefill_normed,
+            q: b.at.prefill_q,
+            a: b.at.prefill_a,
+            h: b.at.prefill_h,
+        },
+        voice.prompt.len(),
+        emotion,
+    )?
+    let a = witness.device.Args.new()
+    a.ptr(b.at.rope)
+    a.ptr(t.rope_freq)
+    gpu.launch_grid(b.k.rope, POSITIONS * 32 / 256, 1, 256, a)?
+    let voice_row = rows_of(b.room.lines, b.room.shape)
+    for block in 0..blocks_for(COND + longest) {
+        b.table[voice_row * PAGES + block] = b.new_page()?
+    }
+    let tokens: Vec<i32> = Vec.with_capacity(3 * b.room.packed)
+    for p in 0..COND + longest {
+        token(mut tokens, voice_row, p, if p < COND { VOICE } else { NOTHING })
+    }
+    gpu.upload_i32(b.at.pages, b.table.view_of())?
+    let n = tokens.len() / 3
+    b.pack(gpu, move tokens)?
+    b.pre_embed(gpu, t, n)?
+    for i in 0..LAYERS {
+        pack.wait_through(gpu, last_of(t, i))?
+        let _ = first_weights(gpu, t, pack, i)?
+        b.pre_layer(gpu, t, n, i, i < LAYERS - 1)?
+    }
+    gpu.checkpoint()?
+    pack.wait(gpu)?
+    let _ = first_weights(gpu, t, pack, LAYERS)?
+}
+
+fn Many.context(b: Many, t: T3, slots: witness.device.DevPtr, i: u64) -> witness.device.Args {
+    let a = witness.device.Args.with_capacity(224)
+    for p in [
+        t.layers.at[i].less(i * t.layers.stride),
+        t.speech_emb,
+        t.speech_pos,
+        b.at.pool,
+        b.at.pages,
+        b.at.rows,
+        slots,
+        b.at.x,
+        b.at.input,
+        b.at.q,
+        b.at.att,
+        b.at.hidden,
+        b.at.rope,
+        b.at.logits,
+        b.at.z,
+        b.at.seen,
+        b.at.tokens,
+        b.at.state,
+    ] {
+        a.ptr(p)
+    }
+    settle(mut a, b.knobs)
+    a
+}
+
+fn Many.speaking(b: Many) -> u64 {
+    let n: u64 = 0
+    for l in b.slots {
+        if l.here() { n = n + 1 }
+    }
+    n
+}
+
+pub fn Many.left(b: Many) -> u64 { b.speaking() + b.waiting.len() }
+
+pub fn Many.hold_back_all_but_first(mut b: Many) -> () {
+    let first = b.waiting.pop() ?? return
+    b.held_back = b.waiting.clone()
+    b.waiting.clear()
+    b.waiting.push(first)
+}
+
+pub fn Many.let_rest_follow(mut b: Many) -> () {
+    b.waiting = b.held_back.clone()
+    b.held_back.clear()
+}
+
+pub fn Many.together(b: Many) -> u64 { b.speaking() }
+
+pub fn Many.busy(b: Many) -> bool { b.left() > 0 }
+
+pub fn Many.start(mut b: Many, gpu: witness.device.Device, t: T3) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    b.grow()?
+    let new = b.admit(gpu)?
+    let moved = b.waiting.is_empty() && b.held_back.is_empty() && b.close_up()
+    let places = rows_of(b.slots.len(), b.room.shape)
+    let rows = std.bytes.Bytes.zeroed(8 * places)
+    for r in 0..places { rows.put_u32_le(8 * r, NOBODY.to_u32()) }
+    let (used, longest): (u64, u64) = (0, 0)
+    for i in 0..b.slots.len() {
+        let l = b.slots[i]
+        if !l.here() { continue }
+        for r in 2 * l.pair..2 * l.pair + 2 {
+            rows.put_u32_le(8 * r, (l.prompt() + l.step - 1).to_u32())
+            rows.put_u32_le(8 * r + 4, i.to_u32())
+        }
+        used = std.num.max(used, 2 * l.pair + 2)
+        longest = std.num.max(longest, l.prompt() + l.step - 1 + CHUNK)
+    }
+    if used == 0 { fail many_error("no line is left to speak") }
+    gpu.upload(b.at.rows, rows.view_of())?
+    gpu.upload(b.at.slots, b.slot_table(true).view_of())?
+    gpu.upload_i32(b.at.pages, b.table.view_of())?
+    b.begin(gpu, t, new)?
+    if moved { gpu.launch_grid(b.k.embed, b.slots.len(), 1, 256, b.context(t, b.at.slots, 0))? }
+    for tick in 0..CHUNK {
+        b.tick(gpu, t, tick, used, longest)?
+        gpu.checkpoint()?
+    }
+    for i in 0..b.slots.len() {
+        if b.slots[i].here() { b.slots[i].step = std.num.min(b.slots[i].step + CHUNK, MAX_TOKENS) }
+    }
+}
+
+fn Many.tick(b: Many, gpu: witness.device.Device, t: T3, tick: u64, rows: u64, positions: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let sets = witness.device.round_up(rows, b.room.shape.rows) / b.room.shape.rows
+    let width = narrowest(b.k.widths, rows)
+    let (k, parts, adds) = (b.k.products[width], b.k.widths[width].parts, b.k.widths[width].adds)
+    let norms = b.room.shape.norms
+    let threads: u32 = if norms { 512 } else { 256 }
+    if !norms { b.norm(gpu, t, t.layers.at[0], rows)? }
+    for i in 0..LAYERS {
+        let w = t.layers.at[i]
+        if norms { b.norm(gpu, t, w, rows)? }
+        let a = b.context(t, b.at.slots, i)
+        a.int(tick)
+        a.int(i)
+        gpu.launch_grid(k.qkv, sets, 16, threads, a)?
+        gpu.launch_with(
+            b.k.attention,
+            witness.device.Dim3.d2(rows.to_u32(), 16),
+            witness.device.Dim3.d1(64),
+            blocks_for(positions) * PAGE * 4,
+            a.bytes(),
+        )?
+        b.product(gpu, t, k.project, sets, 4 * adds, i)?
+        if norms { b.norm(gpu, t, w.add(1024 * t.unit), rows)? }
+        b.product(gpu, t, k.expand, sets, 32 * parts, i, threads)?
+        b.product(gpu, t, k.contract, sets, 4 * adds, i)?
+    }
+    if norms { b.norm(gpu, t, t.layers.at[LAYERS], rows)? }
+    gpu.launch_grid(k.head, sets, 32 * parts + 1, 512, b.context(t, b.at.slots, LAYERS))?
+    let a = b.context(t, b.at.slots, 0)
+    a.int(tick)
+    if b.limit > 0.0 { a.f32(b.limit) }
+    gpu.launch_grid(b.k.sample, b.slots.len(), 1, 512, a)?
+}
+
+fn Many.norm(
+    b: Many,
+    gpu: witness.device.Device,
+    t: T3,
+    weight: witness.device.DevPtr,
+    rows: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = b.context(t, b.at.slots, 0)
+    a.ptr(weight)
+    gpu.launch_grid(b.k.norm, rows, 1, 256, a)?
+}
+
+fn Many.product(
+    b: Many,
+    gpu: witness.device.Device,
+    t: T3,
+    f: witness.device.Function,
+    sets: u64,
+    tiles: u64,
+    layer: u64,
+    threads: u32 = 512,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = b.context(t, b.at.slots, layer)
+    a.int(layer)
+    gpu.launch_grid(f, sets, tiles, threads, a)?
+}
+
+pub fn Many.look(mut b: Many, gpu: witness.device.Device) -> Vec<Finished>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let state: Vec<i32> = Vec.filled(STATE_NUMBERS * b.slots.len(), 0)
+    gpu.download_i32(mut state.items.slice_mut(0, state.len()), b.at.state)?
+    let out: Vec<Finished> = []
+    for i in 0..b.slots.len() {
+        if !b.slots[i].here() { continue }
+        let own = state.view_of()[STATE_NUMBERS * i..STATE_NUMBERS * (i + 1)]
+        let p = whole_progress(own, b.slots[i].step)?
+        if p.end is .NoOdds { fail no_speech(p.drawn.to_i32()) }
+        if p.end is .Open && b.slots[i].step < MAX_TOKENS { continue }
+        let all = drawn_tokens(gpu, b.at.tokens.add(i * MAX_TOKENS * 4), p.drawn)?
+        out.push(Finished {
+            index: b.leave(i).index,
+            speech: speech_of(all),
+            close: if b.limit > 0.0 { p.close } else { 0 },
+            told: move all,
+        })
+    }
+    out
+}

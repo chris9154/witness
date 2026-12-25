@@ -1,0 +1,221 @@
+namespace witness.cpu
+
+pub fn Cpu.first_lent_thread(c: Cpu) -> u64 { c.first_lent_thread.load(IN_ORDER) }
+
+pub fn crowded() -> Cpu needs { witness.device.Processor } fails { witness.device.Error } {
+    let (threads, slow) = cores(asked_threads()?, 1)
+    with(witness.device.hold()?, 67108864, std.num.max(threads, 5), slow, false)?
+}
+
+priv fn some_of(c: Cpu) -> Vec<u64> {
+    if c.worker_count() > 4 { [0, 1, 4, c.worker_count()] } else { [0, 1, 4] }
+}
+
+priv fn rounds(
+    gpu: witness.device.Device,
+    kinds: [witness.device.Function; 2],
+    groups: [witness.device.Dim3; 2],
+    a: [u8],
+    b: [u8],
+    ys: [witness.device.DevPtr; 2],
+    wants: [Vec<f32>; 2],
+) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let wrong = 0u64
+    for round in 0..400 {
+        if round % 100 == 0 { witness.os.Machine.sleep_us(20000) }
+        let k = round % 2
+        let n = wants[k].len()
+        gpu.zero(ys[k], n * 4)?
+        gpu.launch(
+            kinds[k],
+            groups[k],
+            witness.device.Dim3 { x: 1, y: 1, z: 1 },
+            if k == 0 { a } else { b },
+        )?
+        let got: Vec<f32> = Vec.filled(n, 0.0)
+        gpu.download_f32(mut got.items.slice_mut(0, n), ys[k])?
+        for i in 0..n {
+            if std.f32.to_bits(got[i]) != std.f32.to_bits(wants[k][i]) { wrong = wrong + 1 }
+        }
+    }
+    wrong
+}
+
+test "each part of a launch is done once, also after a pause" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
+            let gpu = witness.device.open_processor(witness.device.hold()?, 16777216)?
+            defer gpu.deinit()
+            if gpu.helpers() == 0 {
+                std.sys.Stdio.eprintln(
+                    "SKIPPED: this process may use one core only, so no worker can share the work"
+                )
+                return ()
+            }
+            std.sys.Stdio.eprintln("WITH: ${gpu.helpers() + 1} threads on the processor")
+            let (k, panels, tiles) = (64u64, 32u64, 6u64)
+            let f = gpu.function(gpu.load_kernels("flow")?, "linear_act")?
+            let (x, w) = (numbers(k * 32 * tiles, 3), numbers(k * 16 * panels, 4))
+            let (px, pw, py) = (
+                gpu.alloc(x.len() * 4)?, gpu.alloc(w.len() * 4)?, gpu.alloc(panels * tiles * 2048)?
+            )
+            gpu.upload_f32(px, x.view_of())?
+            gpu.upload_f32(pw, w.view_of())?
+            let want: Vec<f32> = Vec.with_capacity(panels * tiles * 512)
+            for t in 0..tiles {
+                for c in 0..panels * 16 {
+                    for l in 0..32 {
+                        want.push(chain(
+                            x.view_of()[t * k * 32..(t + 1) * k * 32],
+                            l,
+                            w.view_of()[c / 16 * k * 16 + c % 16..],
+                            witness.cpu.product.order(k, c / 128 * 128, 12),
+                        ))
+                    }
+                }
+            }
+            let args = witness.device.Args.new()
+            args.ptr(py)
+            args.ptr(px)
+            args.ptr(pw)
+            args.u64(0)
+            args.i32(k.to_i32())
+            args.i32(0)
+            args.i32(0)
+            let size = witness.device.Dim3 { x: panels.to_u32(), y: tiles.to_u32(), z: 1 }
+            let mean = gpu.function(gpu.load_kernels("vocoder")?, "voc_join")?
+            let pm = gpu.alloc(x.len() * 4)?
+            let rows = witness.device.Args.new()
+            rows.ptr(pm)
+            rows.ptr(px)
+            rows.ptr(px)
+            rows.ptr(px)
+            rows.i32(64)
+            rows.i32((x.len() / 64).to_i32())
+            rows.i32((x.len() / 64).to_i32())
+            rows.f32(0.1)
+            let means = [
+                {
+                    let m = ((v + v) + v) * 0.33333334
+                    if m > 0.0 { m } else { m * 0.1 }
+                }
+                for v in x
+            ]
+            let wrong = scope {
+                let crew = fork {
+                    std.tasks.parallel_for(gpu.helpers(), { i =>
+                        gpu.worker_loop(i, witness.pack.ahead.none())
+                    })
+                }
+                let r: Option<u64> = try {
+                    .Some(
+                        rounds(
+                            gpu,
+                            [f, mean],
+                            [size, witness.device.Dim3.d1(64)],
+                            args.bytes(),
+                            rows.bytes(),
+                            [py, pm],
+                            [want, means],
+                        )?,
+                    )
+                } catch {
+                    witness.device.Error { .. } => .None,
+                }
+                gpu.stop_workers()
+                let _ = std.tasks.Task.join(move crew)
+                r
+            }
+            assert wrong == .Some(0)
+        }
+    }
+}
+
+test "lent workers do the launches of two threads" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Processor, witness.os.Io, std.tasks.PoolTasks } {
+            let held = witness.device.hold()?
+            let (c, d) = (with(held, 67108864, 4, 2, false)?, with(held, 67108864, 4, 2, false)?)
+            defer {
+                let _ = c.end()
+                let _ = d.end()
+            }
+            let m = load_kernels("flow")?
+            let (s, t) = (small(c)?, small(d)?)
+            let input = numbers(SMALL_INPUT, 6)
+            let want = small_run(c, m, s, input.view_of(), true)?
+            let (one, two) = scope {
+                let other = fork { again(d, m, t, input.view_of(), want, 60, { _ => () }) }
+                let crew = fork {
+                    std.tasks.parallel_for(c.worker_count(), { i => c.shared_worker_loop(d, i) })
+                }
+                let one = again(c, m, s, input.view_of(), want, 60, { i =>
+                    {
+                        c.lend_threads(d, i * 3 % 6)
+                        if i % 16 == 15 { witness.os.Machine.sleep_us(3000) }
+                    }
+                })
+                c.lend_threads(d, 1)
+                let two = std.tasks.Task.join_ok(move other)
+                c.stop_workers()
+                d.stop_workers()
+                let _ = std.tasks.Task.join(move crew)
+                (one, two)
+            }
+            assert one == ""
+            assert two == ""
+        }
+    }
+}
+
+priv fn beside_check(c: Cpu, want: Vec<u32>, input: [f32]) -> str
+    needs { witness.device.Processor, std.tasks.Tasks }
+    fails { witness.device.Error }
+{
+    let m = load_kernels("flow")?
+    let s = small(c)?
+    c.upload_f32(s.x, input)
+    small_flow(c, m, s, false)?
+    c.drop_pending()
+    c.start_pending()
+    if c.busy() { return "it does what should be forgotten" }
+    if try {
+        small_launch(c, m, "embed", 1, 1, 1, [s.x], [], false)?
+        true
+    } catch { witness.device.Error { .. } => false } {
+        return "it takes a launch that cannot run together with others"
+    }
+    small_flow(c, m, s, false)?
+    c.start_pending()
+    witness.os.Machine.sleep_us(2000)
+    if !c.busy() { return "it is done before anybody has come" }
+    scope {
+        let crew = fork { std.tasks.parallel_for(c.worker_count(), { i => c.worker_loop(i) }) }
+        while c.busy() { witness.os.Machine.sleep_us(50) }
+        c.stop_workers()
+        let _ = std.tasks.Task.join(move crew)
+    }
+    let got: Vec<f32> = Vec.filled(input.len(), 0.0)
+    c.download_f32(mut got.items.slice_mut(0, got.len()), s.y)
+    if [std.f32.to_bits(v) for v in got] != want { "other bytes" } else { "" }
+}
+
+test "beside a GPU a launch does not wait" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Processor, witness.os.Io, std.tasks.PoolTasks } {
+            let held = witness.device.hold()?
+            let input = numbers(SMALL_INPUT, 6)
+            let one = with(held, 67108864, 1, 0, false)?
+            let want = small_run(one, load_kernels("flow")?, small(one)?, input.view_of(), true)?
+            let _ = one.end()
+            let c = with(held, 67108864, 4, 0, true)?
+            defer { let _ = c.end() }
+            assert c.worker_count() == 4
+            let wrong = beside_check(c, want, input.view_of())?
+            assert wrong == ""
+        }
+    }
+}

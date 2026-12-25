@@ -1,0 +1,277 @@
+namespace witness.vulkan
+
+pub shareable extern service Lib {
+    @indirect fn find(fp: u64, owner: u64, name: std.ffi.CStr) -> u64
+    @indirect fn instance_version(fp: u64, version: u64) -> i32
+    @indirect fn create_instance(fp: u64, info: u64, allocator: u64, instance: u64) -> i32
+    @indirect fn destroy_root(fp: u64, root: u64, allocator: u64) -> ()
+    @indirect fn create(fp: u64, owner: u64, info: u64, allocator: u64, handle: u64) -> i32
+    @indirect fn destroy(fp: u64, device: u64, handle: u64, allocator: u64) -> ()
+    @indirect fn list_devices(fp: u64, instance: u64, count: u64, devices: u64) -> i32
+    @indirect fn describe(fp: u64, physical_device: u64, answer: u64) -> ()
+    @indirect fn list_queue_families(fp: u64, physical_device: u64, count: u64, families: u64) -> ()
+    @indirect
+    fn list_extensions(
+        fp: u64,
+        physical_device: u64,
+        layer: u64,
+        count: u64,
+        extensions: u64,
+    ) -> i32
+    @indirect fn get_queue(fp: u64, device: u64, family: u32, index: u32, queue: u64) -> ()
+    @indirect fn inspect(fp: u64, device: u64, handle: u64, answer: u64) -> ()
+    @indirect fn bind_memory(fp: u64, device: u64, buffer: u64, memory: u64, offset: u64) -> i32
+    @indirect
+    fn map_memory(
+        fp: u64,
+        device: u64,
+        memory: u64,
+        offset: u64,
+        bytes: u64,
+        flags: u32,
+        mapped: u64,
+    ) -> i32
+    @indirect fn address(fp: u64, device: u64, info: u64) -> u64
+    @indirect fn get_cache_data(fp: u64, device: u64, cache: u64, bytes: u64, data: u64) -> i32
+    @indirect
+    fn create_pipelines(
+        fp: u64,
+        device: u64,
+        cache: u64,
+        count: u32,
+        infos: u64,
+        allocator: u64,
+        pipelines: u64,
+    ) -> i32
+    @indirect fn reset_pool(fp: u64, device: u64, pool: u64, flags: u32) -> i32
+    @indirect fn allocate_command_buffers(fp: u64, device: u64, info: u64, buffers: u64) -> i32
+    @indirect fn begin_commands(fp: u64, buffer: u64, info: u64) -> i32
+    @indirect fn end_commands(fp: u64, buffer: u64) -> i32
+    @indirect fn bind_pipeline(fp: u64, buffer: u64, bind_point: u32, pipeline: u64) -> ()
+    @indirect
+    fn push(
+        fp: u64,
+        buffer: u64,
+        layout: u64,
+        stages: u32,
+        offset: u32,
+        bytes: u32,
+        @ptr words: [u64],
+    ) -> ()
+    @indirect fn dispatch(fp: u64, buffer: u64, x: u32, y: u32, z: u32) -> ()
+    @indirect
+    fn barrier(
+        fp: u64,
+        buffer: u64,
+        from_stages: u32,
+        to_stages: u32,
+        flags: u32,
+        memory_barrier_count: u32,
+        memory_barriers: u64,
+        buffer_barrier_count: u32,
+        buffer_barriers: u64,
+        image_barrier_count: u32,
+        image_barriers: u64,
+    ) -> ()
+    @indirect
+    fn copy(fp: u64, buffer: u64, from: u64, to: u64, count: u32, @ptr regions: [u64]) -> ()
+    @indirect fn fill(fp: u64, buffer: u64, target: u64, offset: u64, bytes: u64, value: u32) -> ()
+    @indirect fn submit(fp: u64, queue: u64, count: u32, submissions: u64, fence: u64) -> i32
+    @indirect fn get_counter(fp: u64, device: u64, semaphore: u64, value: u64) -> i32
+    @indirect fn wait_semaphores(fp: u64, device: u64, info: u64, timeout_ns: u64) -> i32
+}
+
+priv const LIBRARY: str = if std.os.target() is .Windows {
+    "vulkan-1.dll"
+} else {
+    "libvulkan.so.1"
+}
+priv const RTLD_LAZY: i32 = 1
+
+const API_VERSION_1_2: u32 = 0x40_2000
+const API_VERSION_1_3: u32 = 0x40_3000
+
+const VK_TIMEOUT: i32 = 2
+const VK_INCOMPLETE: i32 = 5
+const VK_OUT_OF_HOST_MEMORY: i32 = -1
+const VK_OUT_OF_DEVICE_MEMORY: i32 = -2
+const VK_INITIALIZATION_FAILED: i32 = -3
+const VK_DEVICE_LOST: i32 = -4
+const VK_EXTENSION_NOT_PRESENT: i32 = -7
+const VK_FEATURE_NOT_PRESENT: i32 = -8
+const VK_INCOMPATIBLE_DRIVER: i32 = -9
+
+@derive(Copy, std.Default)
+struct InstanceApi {
+    destroy_instance: u64,
+    enumerate_physical_devices: u64,
+    physical_device_properties: u64,
+    physical_device_features: u64,
+    physical_device_memory: u64,
+    queue_family_properties: u64,
+    enumerate_extensions: u64,
+    create_device: u64,
+    destroy_device: u64,
+    get_device_proc_addr: u64,
+}
+
+priv fn instance_functions(find: u64, instance: u64, destroy_instance: u64) -> InstanceApi
+    needs { Lib }
+    fails { witness.device.Error }
+{
+    InstanceApi {
+        destroy_instance: destroy_instance,
+        enumerate_physical_devices: lookup(find, instance, c"vkEnumeratePhysicalDevices")?,
+        physical_device_properties: lookup(find, instance, c"vkGetPhysicalDeviceProperties2")?,
+        physical_device_features: lookup(find, instance, c"vkGetPhysicalDeviceFeatures2")?,
+        physical_device_memory: lookup(find, instance, c"vkGetPhysicalDeviceMemoryProperties2")?,
+        queue_family_properties: lookup(
+            find, instance, c"vkGetPhysicalDeviceQueueFamilyProperties"
+        )?,
+        enumerate_extensions: lookup(find, instance, c"vkEnumerateDeviceExtensionProperties")?,
+        create_device: lookup(find, instance, c"vkCreateDevice")?,
+        destroy_device: lookup(find, instance, c"vkDestroyDevice")?,
+        get_device_proc_addr: lookup(find, instance, c"vkGetDeviceProcAddr")?,
+    }
+}
+
+@derive(Copy, std.Default)
+struct Api {
+    get_device_queue: u64,
+    allocate_memory: u64,
+    free_memory: u64,
+    map_memory: u64,
+    create_buffer: u64,
+    destroy_buffer: u64,
+    buffer_memory_requirements: u64,
+    bind_buffer_memory: u64,
+    buffer_device_address: u64,
+    create_shader_module: u64,
+    destroy_shader_module: u64,
+    shader_module_identifier: u64,
+    create_pipeline_layout: u64,
+    destroy_pipeline_layout: u64,
+    create_pipeline_cache: u64,
+    pipeline_cache_data: u64,
+    destroy_pipeline_cache: u64,
+    create_compute_pipelines: u64,
+    destroy_pipeline: u64,
+    create_command_pool: u64,
+    destroy_command_pool: u64,
+    reset_command_pool: u64,
+    allocate_command_buffers: u64,
+    begin_command_buffer: u64,
+    end_command_buffer: u64,
+    cmd_bind_pipeline: u64,
+    cmd_push_constants: u64,
+    cmd_dispatch: u64,
+    cmd_pipeline_barrier: u64,
+    cmd_copy_buffer: u64,
+    cmd_fill_buffer: u64,
+    queue_submit: u64,
+    create_semaphore: u64,
+    destroy_semaphore: u64,
+    semaphore_counter: u64,
+    wait_semaphores: u64,
+}
+
+fn device_functions(find: u64, device: u64, has_identifiers: bool) -> Api
+    needs { Lib }
+    fails { witness.device.Error }
+{
+    Api {
+        get_device_queue: lookup(find, device, c"vkGetDeviceQueue")?,
+        allocate_memory: lookup(find, device, c"vkAllocateMemory")?,
+        free_memory: lookup(find, device, c"vkFreeMemory")?,
+        map_memory: lookup(find, device, c"vkMapMemory")?,
+        create_buffer: lookup(find, device, c"vkCreateBuffer")?,
+        destroy_buffer: lookup(find, device, c"vkDestroyBuffer")?,
+        buffer_memory_requirements: lookup(find, device, c"vkGetBufferMemoryRequirements")?,
+        bind_buffer_memory: lookup(find, device, c"vkBindBufferMemory")?,
+        buffer_device_address: lookup(find, device, c"vkGetBufferDeviceAddress")?,
+        create_shader_module: lookup(find, device, c"vkCreateShaderModule")?,
+        destroy_shader_module: lookup(find, device, c"vkDestroyShaderModule")?,
+        shader_module_identifier: if has_identifiers {
+            lookup(find, device, c"vkGetShaderModuleIdentifierEXT")?
+        } else {
+            0
+        },
+        create_pipeline_layout: lookup(find, device, c"vkCreatePipelineLayout")?,
+        destroy_pipeline_layout: lookup(find, device, c"vkDestroyPipelineLayout")?,
+        create_pipeline_cache: lookup(find, device, c"vkCreatePipelineCache")?,
+        pipeline_cache_data: lookup(find, device, c"vkGetPipelineCacheData")?,
+        destroy_pipeline_cache: lookup(find, device, c"vkDestroyPipelineCache")?,
+        create_compute_pipelines: lookup(find, device, c"vkCreateComputePipelines")?,
+        destroy_pipeline: lookup(find, device, c"vkDestroyPipeline")?,
+        create_command_pool: lookup(find, device, c"vkCreateCommandPool")?,
+        destroy_command_pool: lookup(find, device, c"vkDestroyCommandPool")?,
+        reset_command_pool: lookup(find, device, c"vkResetCommandPool")?,
+        allocate_command_buffers: lookup(find, device, c"vkAllocateCommandBuffers")?,
+        begin_command_buffer: lookup(find, device, c"vkBeginCommandBuffer")?,
+        end_command_buffer: lookup(find, device, c"vkEndCommandBuffer")?,
+        cmd_bind_pipeline: lookup(find, device, c"vkCmdBindPipeline")?,
+        cmd_push_constants: lookup(find, device, c"vkCmdPushConstants")?,
+        cmd_dispatch: lookup(find, device, c"vkCmdDispatch")?,
+        cmd_pipeline_barrier: lookup(find, device, c"vkCmdPipelineBarrier")?,
+        cmd_copy_buffer: lookup(find, device, c"vkCmdCopyBuffer")?,
+        cmd_fill_buffer: lookup(find, device, c"vkCmdFillBuffer")?,
+        queue_submit: lookup(find, device, c"vkQueueSubmit")?,
+        create_semaphore: lookup(find, device, c"vkCreateSemaphore")?,
+        destroy_semaphore: lookup(find, device, c"vkDestroySemaphore")?,
+        semaphore_counter: lookup(find, device, c"vkGetSemaphoreCounterValue")?,
+        wait_semaphores: lookup(find, device, c"vkWaitSemaphores")?,
+    }
+}
+
+priv fn lookup(find: u64, owner: u64, name: std.ffi.CStr) -> u64
+    needs { Lib }
+    fails { witness.device.Error }
+{
+    let function = Lib.find(find, owner, name)
+    if function == 0 {
+        let label = try { name.to_str()? } catch { std.Malformed { .. } => "function" }
+        fail not_here("The Vulkan driver has no ${label}")
+    }
+    function
+}
+
+fn Gpu.load(mut g: Gpu) -> () needs { witness.device.Drivers } fails { witness.device.Error } {
+    g.scratch = witness.os.map(SCRATCH_SLOTS * SLOT_BYTES)
+    if g.scratch == 0 { fail refused("No memory to start Vulkan with", INTERNAL_ERROR) }
+    g.handles = std.Vec.zeroed_atomic_u64(2 * MAX_HANDLES)
+    let find = loader_function()?
+    let version = Lib.find(find, 0, c"vkEnumerateInstanceVersion")
+    if version == 0
+        || Lib.instance_version(version, g.answer()) != 0
+        || read_u32(g.slot(ANSWER)) < API_VERSION_1_2
+    {
+        fail not_here("The Vulkan of this computer is older than 1.2. A newer driver may bring it")
+    }
+    let app = write_words(g.slot(0), [APPLICATION_INFO, 0, 0, 0, 0, pair(0, API_VERSION_1_3)])
+    let info = write_words(g.slot(1), [INSTANCE_CREATE_INFO, 0, 0, app, 0, 0, 0, 0])
+    let create = lookup(find, 0, c"vkCreateInstance")?
+    let rc = Lib.create_instance(create, info, 0, g.answer())
+    if rc == VK_INCOMPATIBLE_DRIVER { fail no_vulkan(ABSENT[1]) }
+    check("vkCreateInstance", rc)?
+    g.instance = read_u64(g.slot(ANSWER))
+    g.root.destroy_instance = lookup(find, g.instance, c"vkDestroyInstance")?
+    g.root = instance_functions(find, g.instance, g.root.destroy_instance)?
+}
+
+priv fn loader_function() -> u64 needs { witness.device.Drivers } fails { witness.device.Error } {
+    let chosen = witness.os.Machine.env("WITNESS_VULKAN_LIB")
+    let path = if chosen.is_empty() { LIBRARY.clone() } else { chosen }
+    let library = provide { std.mem.Arena } {
+        witness.os.Lib.dlopen(
+            try { std.ffi.CStr.from_str(path)? } catch { std.Malformed { .. } => c"" }, RTLD_LAZY
+        )
+    }
+    if library == 0 {
+        fail no_vulkan(
+            "${ABSENT[0]}: ${witness.os.why_not(path)}. It comes with the driver of the graphics card",
+        )
+    }
+    let find = witness.os.Lib.dlsym(library, c"vkGetInstanceProcAddr")
+    if find == 0 { fail not_here("${path} is no Vulkan") }
+    find
+}

@@ -1,0 +1,168 @@
+namespace witness.serve
+
+pub struct Order {
+    pub text: str,
+    pub model: str,
+    pub voice: str,
+    pub language: str,
+    pub format: str,
+    pub seed: str,
+    pub speed: Option<f64>,
+    pub device: str = "",
+    pub exact: Option<bool> = .None,
+}
+
+pub struct Refusal { pub field: str, pub why: str }
+
+const OPENAI_MODELS: [str; 3] = ["tts-1", "tts-1-hd", "gpt-4o-mini-tts"]
+const OPENAI_VOICES: [str; 13] = [
+    "alloy", "ash", "ballad", "cedar", "coral", "echo", "fable", "marin", "nova", "onyx", "sage",
+    "shimmer", "verse",
+]
+
+pub fn openai_model(name: str) -> Option<str> {
+    for m in OPENAI_MODELS {
+        if name == m { return .Some(m.clone()) }
+        if name.starts_with(m) && is_date_suffix(name[m.len()..name.len()]) {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+fn is_date_suffix(s: str) -> bool {
+    let parts = s.split("-")
+    parts.len() == 4
+        && [p.len() for p in parts] == [0, 4, 2, 2]
+        && is_digits(std.text.join(parts, ""))
+}
+
+pub fn is_openai_voice(name: str) -> bool {
+    for v in OPENAI_VOICES {
+        if name == v { return true }
+    }
+    false
+}
+
+pub struct Format {
+    pub name: str,
+    pub kind: str,
+    pub encoding: Option<witness.sound.encode.Format> = .None,
+}
+
+const DEFAULT_FORMAT: str = "wav"
+
+pub fn formats() -> Vec<Format> {
+    [
+        Format { name: "wav", kind: "audio/wav" },
+        Format { name: "pcm", kind: "audio/pcm" },
+        Format { name: "mp3", kind: "audio/mpeg", encoding: .Some(.Mp3) },
+        Format { name: "opus", kind: "audio/opus", encoding: .Some(.Opus) },
+        Format { name: "aac", kind: "audio/aac", encoding: .Some(.Aac) },
+        Format { name: "flac", kind: "audio/flac", encoding: .Some(.Flac) },
+    ]
+}
+
+pub fn format(name: str) -> Format fails { Refusal } {
+    let wanted = if name.is_empty() { DEFAULT_FORMAT } else { name.clone() }
+    let all = formats()
+    for f in all {
+        if f.name == wanted { return f.clone() }
+    }
+    fail Refusal {
+        field: "response_format",
+        why: "There is no response_format ${name} here. These are: ${std.text.join([f.name.clone() for f in all], ", ")}",
+    }
+}
+
+pub fn read(body: [u8]) -> Order fails { Refusal } {
+    let v = try {
+        std.json.Value.parse_bytes(body)?
+    } catch {
+        std.json.Bad { .. } => fail refusal("", "The body of the request is not JSON"),
+    }
+    if !v.is_object() { fail refusal("", "The body of the request is no JSON object") }
+    let text = text_of(v, "input")?
+    if text.trim().is_empty() { fail refusal("input", "input has no text to speak") }
+    if text_of(v, "stream_format")? == "sse" {
+        fail refusal(
+            "stream_format",
+            "stream_format is audio here, not sse. The sound comes while it is made",
+        )
+    }
+    Order {
+        text: text,
+        model: text_of(v, "model")?,
+        voice: voice_named(v)?,
+        language: std.text.lower(text_of(v, "language")?),
+        format: std.text.lower(text_of(v, "response_format")?),
+        seed: seed_of(v)?,
+        speed: speed_of(v)?,
+        device: text_of(v, "device")?,
+        exact: exact_of(v)?,
+    }
+}
+
+fn refusal(field: str, why: str) -> Refusal { Refusal { field: field.clone(), why: why.clone() } }
+
+fn given(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let x = v.get_view(key) ?? return .None
+    if x.is_null() { .None } else { .Some(x.to_owned()) }
+}
+
+fn text_of(v: std.json.Value, key: str) -> str fails { Refusal } {
+    let x = given(v, key) ?? return ""
+    (x.as_str() ?? fail refusal(key, "${key} has to be a text")).clone()
+}
+
+fn voice_named(v: std.json.Value) -> str fails { Refusal } {
+    if given(v, "voice") is .Some(x) && x.is_object() { return text_of(x, "id")? }
+    text_of(v, "voice")?
+}
+
+fn speed_of(v: std.json.Value) -> Option<f64> fails { Refusal } {
+    let x = given(v, "speed") ?? return .None
+    let speed = x.as_f64() ?? fail refusal("speed", "speed has to be a number")
+    if speed >= witness.speech.text.pace.SLOWEST && speed <= witness.speech.text.pace.FASTEST {
+        return .Some(speed)
+    }
+    fail refusal(
+        "speed",
+        "speed goes from ${witness.speech.text.pace.SLOWEST} to ${witness.speech.text.pace.FASTEST} here",
+    )
+}
+
+fn exact_of(v: std.json.Value) -> Option<bool> fails { Refusal } {
+    let x = given(v, "exact") ?? return .None
+    .Some(x.as_bool() ?? fail refusal("exact", "exact has to be true or false"))
+}
+
+fn seed_of(v: std.json.Value) -> str fails { Refusal } {
+    let x = given(v, "seed") ?? return ""
+    let seed = if x.is_number() { x.encode() } else { text_of(v, "seed")? }
+    if !seed.is_empty() && !is_seed(seed) {
+        fail refusal("seed", "seed has to be a whole number from ${witness.serve.SEEDS}")
+    }
+    seed
+}
+
+@derive(std.Json)
+struct ErrorDetails { message: str, type: str, param: Option<str>, code: Option<str> }
+
+@derive(std.Json)
+struct ErrorBody { error: ErrorDetails }
+
+pub fn error_body(status: u64, r: Refusal) -> str {
+    std.json.encode(ErrorBody {
+        error: ErrorDetails {
+            message: r.why.clone(),
+            type: if status < 500 && status != 429 {
+                "invalid_request_error"
+            } else {
+                "server_error"
+            },
+            param: if r.field.is_empty() { .None } else { .Some(r.field.clone()) },
+            code: .None,
+        },
+    })
+}

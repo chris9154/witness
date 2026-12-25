@@ -1,0 +1,93 @@
+namespace witness.speech.draft
+
+priv const PIECE: u64 = 64
+
+@derive(Copy)
+struct Memory {
+    draft: witness.speech.t3.Job,
+    near: witness.speech.t3.Job,
+    exact: witness.speech.t3.Job,
+    x: witness.device.DevPtr,
+    x_near: witness.device.DevPtr,
+    normed: witness.device.DevPtr,
+    q: witness.device.DevPtr,
+    a: witness.device.DevPtr,
+    h: witness.device.DevPtr,
+    logits: witness.device.DevPtr,
+    own: u64,
+    bytes: u64,
+}
+
+priv fn memory(
+    base: witness.device.DevPtr,
+    shared: witness.device.DevPtr,
+    text: u64,
+    prompt: u64,
+    seed: u64,
+    knobs: witness.speech.settings.Knobs,
+    one: bool,
+) -> Memory {
+    let s = witness.device.Space.at(base)
+    let draft = witness.speech.t3.place_in(mut s, .None, text, prompt, seed, knobs)
+    let near = if one {
+        draft
+    } else {
+        witness.speech.t3.place_in(mut s, .Some(draft.kv), text, prompt, seed, knobs)
+    }
+    let own = s.used
+    if !shared.is_null() { s = witness.device.Space.at(shared) }
+    let cache: Option<witness.device.DevPtr> = if one { .Some(draft.kv) } else { .None }
+    let exact = witness.speech.t3.place_in(mut s, cache, text, prompt, seed, knobs)
+    if one {
+        exact.share_rope(draft)
+        near = exact
+    }
+    let rows = 2 * PIECE
+    let m = Memory {
+        draft: draft,
+        near: near,
+        exact: exact,
+        x: s.take(
+            witness.device.round_up(witness.speech.t3.MAX_TOKENS, PIECE) / PIECE * rows * 4096
+        ),
+        x_near: s.take(
+            if one {
+                0
+            } else {
+                (witness.device.round_up(witness.speech.t3.MAX_TOKENS, PIECE) / PIECE + 1)
+                    * rows
+                    * 4096
+            },
+        ),
+        normed: s.take(rows * 4096),
+        q: s.take(rows * 4096),
+        a: s.take(rows * 4096),
+        h: s.take(rows * 16384),
+        logits: s.take(rows * witness.speech.t3.VOCAB * 4),
+        own: own,
+        bytes: if shared.is_null() { s.used } else { own + s.used },
+    }
+    m.exact.keep_logits(m.logits)
+    m.near.keep_logits(m.logits)
+    m
+}
+
+pub fn workspace_two(text_tokens: u64, shares_cache: bool) -> u64 {
+    largest(text_tokens, shares_cache).bytes
+}
+
+pub fn own_of(text_tokens: u64, shares_cache: bool = false) -> u64 {
+    largest(text_tokens, shares_cache).own
+}
+
+priv fn largest(text: u64, shares_cache: bool) -> Memory {
+    memory(
+        witness.device.DevPtr.null(),
+        witness.device.DevPtr.null(),
+        text,
+        witness.speech.t3.MAX_PROMPT,
+        0,
+        (witness.speech.settings.Settings {}).knobs(),
+        shares_cache,
+    )
+}

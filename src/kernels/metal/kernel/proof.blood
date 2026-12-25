@@ -1,0 +1,224 @@
+namespace witness.kernels
+
+struct ProofRange { from: i32, to: i32, signs: bool }
+
+fn proof_ranges() -> Vec<(str, ProofRange)> {
+    let all: Vec<(str, ProofRange)> = []
+    for (names, from, to, signs) in [
+        ("add subtract", 40i32, 200i32, true),
+        ("multiply divide fused", 70, 160, true),
+        ("reciprocal", 2, 252, true),
+        ("nearest below above", 90, 180, true),
+        ("whole", 90, 157, true),
+        ("half_way", 103, 142, true),
+        ("product_of_two", 96, 130, true),
+        ("sum_of_three two_products", 117, 137, true),
+        ("chip_rcp", 1, 252, true),
+        ("root chip_rsq chip_sqrt chip_log2 logf log10f rsqrtf rsqrt_near", 1, 255, false),
+        ("chip_sin chip_cos", 90, 127, false),
+        ("chip_exp expf expf_bare erff", 90, 135, true),
+        ("expm1f", 90, 133, true),
+        ("log1pf", 90, 227, false),
+        ("tanhf", 90, 140, true),
+        ("sinf cosf", 90, 144, true),
+        ("softmax", 27, 127, false),
+    ] {
+        for name in names.split(" ") {
+            all.push((name.clone(), ProofRange { from: from, to: to, signs: signs }))
+        }
+    }
+    all
+}
+
+fn proof_names() -> Vec<str> { ["proof_${one.0}" for one in proof_ranges()] }
+
+fn mac_proof(name: str, can: Can) -> Option<Program> {
+    for (what, range) in proof_ranges() {
+        if name == "proof_${what}" { return .Some(proof_of(can, name, what, range)) }
+    }
+    .None
+}
+
+priv fn proof_result(mut k: Kernel, what: str, x: V, y: V, z: V) -> V {
+    let one = k.f(1.0)
+    match what {
+        "add" => k.add(x, y),
+        "subtract" => k.sub(x, y),
+        "multiply" => k.mul(x, y),
+        "divide" => k.own_div(x, y),
+        "reciprocal" => k.own_div(one, x),
+        "fused" => k.fma(x, y, z),
+        "root" => k.own_sqrt(x),
+        "nearest" => k.round(x),
+        "below" => k.floor(x),
+        "above" => k.ceil(x),
+        "whole" => k.to(F32, k.to(I32, x)),
+        "half_way" => k.to(F32, k.to(F16, x)),
+        "product_of_two" => k.add(k.mul(x, y), z),
+        "sum_of_three" => k.add(k.add(x, y), z),
+        "two_products" => k.sub(k.mul(x, y), k.mul(z, x)),
+        "chip_rcp" => k.chip_rcp(x),
+        "chip_rsq" | "rsqrtf" => k.rsqrt(x),
+        "chip_sqrt" => math_chip_sqrt(mut k, x),
+        "chip_log2" => k.chip_log2(x),
+        "chip_sin" => {
+            let quarter = k.no()
+            k.chip_turn(x, quarter)
+        },
+        "chip_cos" => {
+            let quarter = k.yes()
+            k.chip_turn(x, quarter)
+        },
+        "chip_exp" => math_two_power(mut k, x),
+        "expf" => k.exp(x),
+        "expf_bare" => k.exp_native(x),
+        "logf" => k.log(x),
+        "log10f" => k.log10(x),
+        "log1pf" => {
+            let all = mac_log1ps(mut k, [x])
+            let far = k.log1p(x)
+            k.pick(k.lt(x, k.f(22100.0)), all[0], far)
+        },
+        "tanhf" => k.tanh(x),
+        "erff" => k.erf(x),
+        "expm1f" => k.expm1(x),
+        "sinf" => k.sin(x),
+        "cosf" => k.cos(x),
+        "rsqrt_near" => k.rsqrt_near(x),
+        "softmax" => {
+            let by = mac_by(mut k, k.add(one, k.mul(k.abs(y), k.f(1024.0))))
+            mac_quotient(mut k, x, by)
+        },
+        _ => {
+            k.bad("no proof of ${what}")
+            x
+        },
+    }
+}
+
+priv fn proof_half_mixed(mut k: Kernel, x: V) -> V {
+    let a = k.mul(k.xor(x, math_right(mut k, x, 16)), k.u(0x7feb352d))
+    k.mul(k.xor(a, math_right(mut k, a, 15)), k.u(0x846ca68b))
+}
+
+priv fn proof_mixed(mut k: Kernel, x: V) -> V {
+    let b = proof_half_mixed(mut k, x)
+    k.xor(b, math_right(mut k, b, 16))
+}
+
+priv fn proof_float(mut k: Kernel, digits: V, exponent: V, sign: V) -> V {
+    let e = math_bits(mut k, k.min(k.max(exponent, k.i(1)), k.i(254)))
+    math_float(
+        mut k,
+        k.or(
+            k.or(math_and(mut k, digits, 0x007FFFFF), math_left(mut k, e, 23)),
+            math_left(mut k, sign, 31),
+        ),
+    )
+}
+
+priv fn proof_of(can: Can, name: str, what: str, range: ProofRange) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (out, first) = (k.arg(U32), k.arg_u32())
+    let sum = k.var(k.u(0))
+    k.loop_to(k.i(0), k.i(16), 1) { k, i =>
+        let n = k.add(
+            first,
+            math_bits(mut k, k.add(k.times(k.add(k.times(k.group_x(), 16), i), 256), k.me())),
+        )
+        let u = proof_mixed(mut k, n)
+        let v = proof_mixed(mut k, k.add(u, k.u(0x9e3779b9)))
+        let w = proof_mixed(mut k, k.add(v, k.u(0x3c6ef372)))
+        let ex = k.plus(
+            math_int(mut k, k.rem(math_right(mut k, v, 8), k.u((range.to - range.from).to_u32()))),
+            range.from,
+        )
+        let ey = k.plus(k.add(ex, math_int(mut k, math_and(mut k, w, 63))), -32)
+        let bit = [math_and(mut k, math_right(mut k, u, by), 1) for by in [31u32, 30, 29]]
+        let x = proof_float(mut k, u, ex, if range.signs { bit[0] } else { k.u(0) })
+        let y = proof_float(mut k, v, ey, bit[1])
+        let z = proof_float(
+            mut k,
+            math_right(mut k, w, 9),
+            k.plus(k.add(k.add(ex, ey), math_int(mut k, math_and(mut k, v, 63))), -159),
+            bit[2],
+        )
+        let r = math_bits(mut k, proof_result(mut k, what, x, y, z))
+        let b = k.pick(
+            k.eq(math_and(mut k, r, 0x7f800000), k.u(0)),
+            k.u(0),
+            k.pick(k.gt(math_and(mut k, r, 0x7fffffff), k.u(0x7f800000)), k.u(0x7fc00000), r),
+        )
+        k.set(sum, k.add(k.get(sum), proof_mixed(mut k, k.xor(b, k.mul(n, k.u(0x9e3779b1))))))
+    }
+    let all = k.sum_at_ease(k.get(sum))
+    k.when(k.eq(k.lane(), k.i(0))) { k => k.add_to(out, k.i(0), all) }
+    k.done()
+}
+
+fn mac_smoke(name: str, can: Can) -> Option<Program> {
+    match name {
+        "smoke_chain" => .Some(smoke_chain(can, name)),
+        _ => .None,
+    }
+}
+
+fn smoke_chain(can: Can, name: str) -> Program {
+    let k = Kernel.new(can, name, 32)
+    let out = k.arg(I32)
+    let lane = k.lane()
+    let box = k.shared(F32, 256)
+    for more in 0i32..2 {
+        let e = k.plus(lane, more * 32)
+        for part in 0i32..3 {
+            let i = math_bits(mut k, k.add(k.times(k.group_x(), 192), k.plus(e, part * 64)))
+            let x = proof_mixed(mut k, i)
+            let v = math_float(
+                mut k,
+                k.or(
+                    math_and(mut k, x, 0x807fffff),
+                    k.add(
+                        k.u(0x3e800000),
+                        math_left(mut k, math_and(mut k, math_right(mut k, x, 23), 3), 23),
+                    ),
+                ),
+            )
+            k.put(box, k.plus(e, part * 64), v)
+        }
+        k.put(box, k.plus(e, 192), k.to(F32, e))
+    }
+    k.wait()
+    let (none, c8, at) = (k.i(0), k.i(8), mac_at(mut k))
+    let m = [k.square_at(box, k.i(i * 64), c8) for i in 0i32..4]
+    let also = k.square_at(box, k.i(128), c8)
+    let halves = k.square_empty(F16)
+    for n in 0u32..2 { k.square_put(halves, n, k.to(F16, k.square_get(m[1], n))) }
+    k.square_add(m[2], m[0], m[1])
+    k.square_add(also, m[0], halves)
+    let wrong = none
+    let row = k.times(at.row, 8)
+    for i in 0i32..2 {
+        let mine = k.plus(k.add(row, at.column), i)
+        let column = k.plus(at.column, i)
+        let start = k.at(box, k.plus(mine, 128))
+        let (s, t) = (start, start)
+        for j in 0i32..8 {
+            let a = k.at(box, k.plus(row, j))
+            let b = k.at(box, k.plus(column, 64 + j * 8))
+            s = k.fma(a, b, s)
+            t = k.fma(a, k.to(F32, k.to(F16, b)), t)
+        }
+        let n = i.to_u32()
+        for (want, got) in [(s, k.square_get(m[2], n)), (t, k.square_get(also, n)), (
+            k.to(F32, mine),
+            k.square_get(m[3], n),
+        )] {
+            wrong = k.add(
+                wrong, k.pick(k.ne(math_bits(mut k, want), math_bits(mut k, got)), k.i(1), none)
+            )
+        }
+    }
+    let all = k.sum_at_ease(wrong)
+    k.when(k.eq(lane, none)) { k => k.put(out, k.group_x(), all) }
+    k.done()
+}

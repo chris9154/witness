@@ -1,0 +1,177 @@
+namespace witness.speech.text
+
+const UPPERCASE_OF_SEVERAL: [(u32, str); 75] = [
+    (223, "SS"), (329, "ʼN"), (496, "J̌"), (912, "Ϊ́"), (944, "Ϋ́"), (1415, "ԵՒ"), (7830, "H̱"),
+    (7831, "T̈"), (7832, "W̊"), (7833, "Y̊"), (7834, "Aʾ"), (8016, "Υ̓"), (8018, "Υ̓̀"),
+    (8020, "Υ̓́"), (8022, "Υ̓͂"), (8064, "ἈΙ"), (8065, "ἉΙ"), (8066, "ἊΙ"), (8067, "ἋΙ"),
+    (8068, "ἌΙ"), (8069, "ἍΙ"), (8070, "ἎΙ"), (8071, "ἏΙ"), (8080, "ἨΙ"), (8081, "ἩΙ"),
+    (8082, "ἪΙ"), (8083, "ἫΙ"), (8084, "ἬΙ"), (8085, "ἭΙ"), (8086, "ἮΙ"), (8087, "ἯΙ"),
+    (8096, "ὨΙ"), (8097, "ὩΙ"), (8098, "ὪΙ"), (8099, "ὫΙ"), (8100, "ὬΙ"), (8101, "ὭΙ"),
+    (8102, "ὮΙ"), (8103, "ὯΙ"), (8114, "ᾺΙ"), (8115, "ΑΙ"), (8116, "ΆΙ"), (8118, "Α͂"),
+    (8119, "Α͂Ι"), (8130, "ῊΙ"), (8131, "ΗΙ"), (8132, "ΉΙ"), (8134, "Η͂"), (8135, "Η͂Ι"),
+    (8146, "Ϊ̀"), (8147, "Ϊ́"), (8150, "Ι͂"), (8151, "Ϊ͂"), (8162, "Ϋ̀"), (8163, "Ϋ́"),
+    (8164, "Ρ̓"), (8166, "Υ͂"), (8167, "Ϋ͂"), (8178, "ῺΙ"), (8179, "ΩΙ"), (8180, "ΏΙ"),
+    (8182, "Ω͂"), (8183, "Ω͂Ι"), (64256, "FF"), (64257, "FI"), (64258, "FL"), (64259, "FFI"),
+    (64260, "FFL"), (64261, "ST"), (64262, "ST"), (64275, "ՄՆ"), (64276, "ՄԵ"), (64277, "ՄԻ"),
+    (64278, "ՎՆ"), (64279, "ՄԽ"),
+]
+
+pub fn initial(s: str) -> str {
+    let c = std.text.scalar_at(s, 0)
+    if c >= 128 {
+        if std.text.lower(s) != s { return s.clone() }
+        for (small, capitals) in UPPERCASE_OF_SEVERAL {
+            if c == small { return capitals.clone() }
+        }
+    }
+    std.text.upper(s)
+}
+
+pub const NOTHING_TO_SAY: str = "You need to add some text for me to talk."
+const SENTENCE_ENDS: [str; 5] = [".", "!", "?", "-", ","]
+const SIMPLER_MARKS: [(str, str); 12] = [
+    ("...", ", "), ("…", ", "), (":", ","), (" - ", ", "), (";", ", "), ("—", "-"), ("–", "-"),
+    (" ,", ","), ("“", "\""), ("”", "\""), ("‘", "'"), ("’", "'"),
+]
+
+pub fn capitalized(raw: str) -> str {
+    let t = witness.speech.lang.unicode.points(raw)
+    let first = initial(witness.speech.lang.unicode.text([t[0]]))
+    let all = witness.speech.lang.unicode.points(first)
+    for c in t.view_of()[1..t.len()] { all.push(c) }
+    witness.speech.lang.unicode.text(witness.speech.lang.unicode.joined(all))
+}
+
+pub fn simpler_marks(s: str) -> str {
+    let out = s.clone()
+    for (mark, simpler) in SIMPLER_MARKS { out = out.replace(mark, simpler) }
+    out
+}
+
+pub fn ended(move s: str, ends: [str]) -> str {
+    for e in ends {
+        if s.ends_with(e) { return s }
+    }
+    s.push(".")
+    s
+}
+
+pub fn punc_norm(raw: str) -> str {
+    if raw.is_empty() { return NOTHING_TO_SAY.clone() }
+    ended(simpler_marks(capitalized(raw)).trim(), SENTENCE_ENDS)
+}
+
+const START: i32 = 255
+const STOP: i32 = 0
+const UNKNOWN: i32 = 1
+const SPACE: i32 = 2
+const ID_LIMIT: i32 = 4096
+const LONGEST_SPECIAL: u64 = 32
+
+pub struct Tokenizer {
+    vocab: Map<str, i32>,
+    special: Map<str, i32>,
+    merges: Map<i32, i32>,
+}
+
+fn unusable(expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0, expected: expected.clone(), found: .Other }
+}
+
+fn checked_id(id: i64) -> i32 fails { std.json.Bad } {
+    if id < 0 || id >= ID_LIMIT.to_i64() { fail unusable("a token below ${ID_LIMIT}") }
+    id.to_i32()
+}
+
+fn id_of(vocab: Map<str, i32>, symbol: str) -> i32 fails { std.json.Bad } {
+    vocab.lookup(symbol) ?? fail unusable("a merge of known symbols")
+}
+
+fn pair(left: i32, right: i32) -> i32 { left * ID_LIMIT + right }
+
+pub fn parse(json: [u8]) -> Tokenizer fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    let model = root.field("model")?
+    let vocab = model.field("vocab")?.decode<Map<str, i32>>()?
+    for symbol in vocab.keys_view() { let _ = checked_id(id_of(vocab, symbol)?.to_i64())? }
+    let added = root.field("added_tokens")?
+    let special = Map.new<str, i32>()
+    loop {
+        let .Some(entry) = added.next_elem()? else { break }
+        let id = checked_id(entry.field("id")?.as_i64()?)?
+        special.insert(entry.field("content")?.as_str()?, id)
+    }
+    let merges = Map.new<i32, i32>()
+    for rule in model.field("merges")?.decode<Vec<str>>()? {
+        let parts = rule.split(" ")
+        if parts.len() != 2 { fail unusable("a merge of two symbols") }
+        let (left, right) = (id_of(vocab, parts[0])?, id_of(vocab, parts[1])?)
+        merges.insert(pair(left, right), id_of(vocab, "${parts[0]}${parts[1]}")?)
+    }
+    Tokenizer { vocab: move vocab, special: move special, merges: move merges }
+}
+
+@derive(Copy)
+struct Special { id: i32, end: u64 }
+
+fn Tokenizer.special_at(tok: Tokenizer, s: str, at: u64) -> Option<Special> {
+    if s.byte(at) != '[' { return .None }
+    let end = at + 1
+    while end < s.len() && end - at < LONGEST_SPECIAL && s.byte(end) != ']' { end += 1 }
+    if end == s.len() || s.byte(end) != ']' { return .None }
+    match tok.special.lookup(s[at..end + 1]) {
+        .Some(id) => .Some(Special { id: id, end: end + 1 }),
+        .None => .None,
+    }
+}
+
+fn Tokenizer.symbols(tok: Tokenizer, s: str) -> Vec<i32> {
+    let ids = Vec.new<i32>()
+    let at = 0u64
+    while at < s.len() {
+        if tok.special_at(s, at) is .Some(special) {
+            ids.push(special.id)
+            at = special.end
+            continue
+        }
+        let d = std.text.decode_char(s, at)
+        if s.byte(at) == ' ' {
+            ids.push(SPACE)
+        } else if !std.text.is_whitespace(d.c) {
+            ids.push(tok.vocab.lookup(s[at..at + d.len]) ?? UNKNOWN)
+        }
+        at += d.len
+    }
+    ids
+}
+
+fn Tokenizer.merge_first(tok: Tokenizer, mut ids: Vec<i32>) -> bool {
+    let best = ID_LIMIT
+    let at = 0u64
+    for i in 1..ids.len() {
+        let id = tok.merges.lookup(pair(ids[i - 1], ids[i])) ?? ID_LIMIT
+        if id < best {
+            best = id
+            at = i
+        }
+    }
+    if best == ID_LIMIT { return false }
+    ids[at - 1] = best
+    let _ = ids.remove(at) ?? return false
+    true
+}
+
+pub fn encode(tok: Tokenizer, s: str) -> Vec<i32> {
+    let ids = tok.symbols(s)
+    while tok.merge_first(mut ids) {}
+    ids
+}
+
+pub fn tokens(tok: Tokenizer, raw: str) -> Vec<i32> { framed(tok, punc_norm(raw)) }
+
+pub fn framed(tok: Tokenizer, s: str) -> Vec<i32> {
+    let ids: Vec<i32> = [START]
+    for id in encode(tok, s) { ids.push(id) }
+    ids.push(STOP)
+    ids
+}

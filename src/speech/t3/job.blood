@@ -1,0 +1,168 @@
+namespace witness.speech.t3
+
+priv fn row_bytes(capacity: u64) -> u64 { capacity * 512 }
+
+fn layer_bytes(capacity: u64) -> u64 { 32 * row_bytes(capacity) }
+
+@derive(Copy)
+pub struct Job {
+    priv kv: witness.device.DevPtr = NOWHERE,
+    priv step_x: witness.device.DevPtr = NOWHERE,
+    priv step_att: witness.device.DevPtr = NOWHERE,
+    priv step_hidden: witness.device.DevPtr = NOWHERE,
+    priv rope: witness.device.DevPtr = NOWHERE,
+    priv z: witness.device.DevPtr = NOWHERE,
+    priv seen: witness.device.DevPtr = NOWHERE,
+    priv ranked: witness.device.DevPtr = NOWHERE,
+    priv tokens: witness.device.DevPtr = NOWHERE,
+    priv state: witness.device.DevPtr = NOWHERE,
+    priv speaker: witness.device.DevPtr = NOWHERE,
+    priv ids: witness.device.DevPtr = NOWHERE,
+    priv text: witness.device.DevPtr = NOWHERE,
+    priv cond: witness.device.DevPtr = NOWHERE,
+    priv x: witness.device.DevPtr = NOWHERE,
+    priv normed: witness.device.DevPtr = NOWHERE,
+    priv q: witness.device.DevPtr = NOWHERE,
+    priv a: witness.device.DevPtr = NOWHERE,
+    priv h: witness.device.DevPtr = NOWHERE,
+    priv logits: witness.device.DevPtr = NOWHERE,
+    priv seed: u64 = 0,
+    priv knobs: witness.speech.settings.Knobs,
+    priv capacity: u64 = 0,
+    priv row: u64 = 0,
+    priv bytes: u64 = 0,
+}
+
+fn Job.share_text(mut j: Job, other: Job) -> () {
+    j.speaker = other.speaker
+    j.ids = other.ids
+    j.text = other.text
+}
+
+fn Job.share_rope(mut j: Job, other: Job) -> () { j.rope = other.rope }
+
+fn Job.keep_logits(mut j: Job, place: witness.device.DevPtr) -> () { j.logits = place }
+
+priv const NOWHERE: witness.device.DevPtr = witness.device.DevPtr { raw: 0 }
+
+priv fn place(
+    base: witness.device.DevPtr,
+    text: u64,
+    prompt: u64,
+    seed: u64,
+    knobs: witness.speech.settings.Knobs,
+) -> Job {
+    let s = witness.device.Space.at(base)
+    place_in(mut s, .None, text, prompt, seed, knobs)
+}
+
+fn place_in(
+    mut s: witness.device.Space,
+    cache: Option<witness.device.DevPtr>,
+    text: u64,
+    prompt: u64,
+    seed: u64,
+    knobs: witness.speech.settings.Knobs,
+) -> Job {
+    let from = s.used
+    let row = text + 2
+    let capacity = positions(text)
+    let tokens = std.num.max(
+        witness.device.round_up(COND + 2 * row, 16), witness.device.round_up(prompt, 16)
+    )
+    Job {
+        kv: cache ?? s.take(cache_bytes(capacity)),
+        step_x: s.take(2 * 4096),
+        step_att: s.take(2 * 4096),
+        step_hidden: s.take(2 * 16384),
+        rope: s.take(capacity * 256),
+        z: s.take(VOCAB * 4),
+        seen: s.take(VOCAB * 4),
+        ranked: s.take(2 * VOCAB * 4),
+        tokens: s.take(MAX_TOKENS * 4),
+        state: s.take(512),
+        speaker: s.take(1024),
+        ids: s.take(prompt * 4),
+        text: s.take(text * 4),
+        cond: s.take(COND * 4096),
+        x: s.take(tokens * 4096),
+        normed: s.take(tokens * 4096),
+        q: s.take(tokens * 4096),
+        a: s.take(tokens * 4096),
+        h: s.take(tokens * 16384),
+        seed: seed,
+        knobs: knobs,
+        capacity: capacity,
+        row: row,
+        bytes: s.used - from,
+    }
+}
+
+fn positions(text: u64) -> u64 { witness.device.round_up(COND + text + 2 + MAX_TOKENS, 32) }
+
+fn cache_bytes(capacity: u64) -> u64 { LAYERS * layer_bytes(capacity) }
+
+fn new_job(
+    gpu: witness.device.Device,
+    text: u64,
+    prompt: u64,
+    seed: u64,
+    knobs: witness.speech.settings.Knobs,
+) -> Job
+    fails { witness.device.Error }
+{
+    let bytes = place(witness.device.DevPtr.null(), text, prompt, seed, knobs).bytes
+    place(gpu.alloc(bytes)?, text, prompt, seed, knobs)
+}
+
+pub fn workspace(text_tokens: u64) -> u64 {
+    place(
+        witness.device.DevPtr.null(),
+        text_tokens,
+        MAX_PROMPT,
+        0,
+        (witness.speech.settings.Settings {}).knobs(),
+    ).bytes
+}
+
+fn context(t: T3, j: Job) -> witness.device.Args { context_at(t, j, LAYERS) }
+
+fn small_context(t: T3, small: SmallLayers, j: Job) -> witness.device.Args {
+    context_of(small.weights, t.speech_emb, t.speech_pos, j)
+}
+
+priv fn context_at(t: T3, j: Job, i: u64) -> witness.device.Args {
+    context_of(t.layers.at[i].less(i * t.layers.stride), t.speech_emb, t.speech_pos, j)
+}
+
+priv fn context_of(
+    layers: witness.device.DevPtr,
+    speech_emb: witness.device.DevPtr,
+    speech_pos: witness.device.DevPtr,
+    j: Job,
+) -> witness.device.Args {
+    let a = witness.device.Args.with_capacity(160)
+    a.ptr(layers)
+    a.ptr(speech_emb)
+    a.ptr(speech_pos)
+    a.ptr(j.kv)
+    a.ptr(j.step_x)
+    a.ptr(j.step_att)
+    a.ptr(j.step_hidden)
+    a.ptr(j.rope)
+    a.ptr(j.z)
+    a.ptr(j.seen)
+    a.ptr(j.tokens)
+    a.ptr(j.state)
+    a.ptr(j.logits)
+    a.u64(j.seed)
+    a.int(j.capacity)
+    a.int(COND + j.row)
+    settle(mut a, j.knobs)
+    a.ptr(j.ranked)
+    a
+}
+
+priv fn settle(mut a: witness.device.Args, k: witness.speech.settings.Knobs) -> () {
+    for x in [k.cfg, k.penalty, k.per_penalty, k.per_temperature, k.min_p, k.tail] { a.f32(x) }
+}

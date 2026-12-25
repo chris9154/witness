@@ -1,0 +1,110 @@
+namespace witness.kernels
+
+priv fn flow_combine(mut k: Kernel, b: Moments, a: Moments, count: f32) -> Moments {
+    let half = k.f(0.5)
+    let d = k.sub(b.mean, a.mean)
+    let mean = k.fma(half, a.mean, k.mul(half, b.mean))
+    Moments {
+        mean: mean,
+        squares: k.fma(k.mul(d, d), k.f(count * 0.5), k.add(a.squares, b.squares)),
+    }
+}
+
+priv fn flow_halve(mut k: Kernel, from: Vec<Moments>, count: f32) -> Moments {
+    let (all, n) = (from.clone(), count)
+    while all.len() > 1 {
+        let half = all.len() / 2
+        all = [flow_combine(mut k, all[i], all[i + half], n) for i in 0..half]
+        n = n * 2.0
+    }
+    all[0]
+}
+
+@derive(Copy, Eq)
+priv enum FlowNorm { Plain, Mish, MishPlusTensor, Scaled }
+
+fn flow_norm(can: Can, name: str, channels: u32, kind: FlowNorm = .Plain) -> Program {
+    let k = Kernel.new(can, name, channels / 2)
+    let (y, x, gamma, beta) = (k.arg(F32), k.table(F32), k.table(F32), k.table(F32))
+    let add: Option<Ptr> = if kind == .MishPlusTensor { .Some(k.table(F32)) } else { .None }
+    let eps = k.arg_f32()
+    let scale: Option<V> = if kind == .Scaled { .Some(k.arg_f32()) } else { .None }
+    let (lane, team) = (k.lane(), k.team())
+    let parts = k.shared(F32, channels)
+    let mine = k.add(k.times(k.shr(team, k.i(1)), 128), k.times(k.and(team, k.i(1)), 4))
+    let at = k.times(k.add(k.times(k.group_x(), channels.to_i32()), mine), 32)
+    let (from, to) = (k.skip(x, at), k.skip(y, at))
+    let v = [k.at(k.skip_bytes(from, (c / 4 * 8 + c % 4) * 128), lane) for c in 0..64]
+    let leaves = [moments_of_four(mut k, v.view_of()[4 * j..4 * j + 4]) for j in 0..16]
+    let part = flow_halve(mut k, leaves, 4.0)
+    let spreads = k.skip(parts, k.i((channels / 2).to_i32()))
+    k.put(parts, k.me(), part.mean)
+    k.put(spreads, k.me(), part.squares)
+    k.wait()
+    let all: Vec<Moments> = []
+    for i in 0..(channels / 64).to_i32() {
+        let p = k.plus(lane, i * 32)
+        all.push(Moments { mean: k.at(parts, p), squares: k.at(spreads, p) })
+    }
+    let pairs = [flow_combine(mut k, all[2 * i], all[2 * i + 1], 64.0) for i in 0..all.len() / 2]
+    let s = flow_halve(mut k, pairs, 128.0)
+    let r = k.rsqrt(k.add(k.mul(s.squares, k.f(1.0 / channels.to_f32())), eps))
+    if kind is .Mish | .MishPlusTensor {
+        k.loop_to(k.i(0), k.i(16), 1) { k, j =>
+            let on = k.times(j, 8)
+            let (from, to, at) =
+                (k.skip(from, k.times(on, 32)), k.skip(to, k.times(on, 32)), k.add(mine, on))
+            let (g, b) = (k.at_many(gamma, at, 4), k.at_many(beta, at, 4))
+            let a: Option<V> = match add {
+                .Some(p) => .Some(k.at_many(p, at, 4)),
+                .None => .None,
+            }
+            for i in 0u32..4 {
+                let x = k.at(k.skip_bytes(from, i.to_u64() * 128), lane)
+                let t = k.mish(k.fma(k.part(g, i), k.mul(r, k.sub(x, s.mean)), k.part(b, i)))
+                if a is .Some(a) { t = k.add(t, k.part(a, i)) }
+                k.put(k.skip_bytes(to, i.to_u64() * 128), lane, t)
+            }
+        }
+        return k.done()
+    }
+    for j in 0..16 {
+        let (g, b) = (
+            k.at_many(k.skip_bytes(gamma, j * 32), mine, 4),
+            k.at_many(k.skip_bytes(beta, j * 32), mine, 4),
+        )
+        for i in 0u32..4 {
+            let t = k.fma(
+                k.part(g, i), k.mul(r, k.sub(v[4 * j + i.to_u64()], s.mean)), k.part(b, i)
+            )
+            if scale is .Some(by) { t = k.mul(t, by) }
+            k.put(k.skip_bytes(to, (j * 8 + i.to_u64()) * 128), lane, t)
+        }
+    }
+    k.done()
+}
+
+fn flow_normalize192(can: Can) -> Program {
+    let k = Kernel.new(can, "normalize192", 32)
+    let (y, x) = (k.arg(F32), k.table(F32))
+    let lane = k.lane()
+    let early = k.lt(lane, k.i(16))
+    let a: Vec<V> = []
+    for i in 0i32..4 {
+        let at = k.plus(k.times(lane, 4), i)
+        let v = k.at(x, at)
+        let w = k.pick(early, k.at(x, k.pick(early, k.plus(at, 128), at)), k.f(0.0))
+        a.push(k.fma(w, w, k.mul(v, v)))
+    }
+    let n = k.add(k.add(k.add(a[0], a[1]), a[2]), a[3])
+    for bit in [1u32, 2, 4, 8, 16] {
+        let o = k.other32(n, bit)
+        n = k.add(n, o)
+    }
+    let length = k.max(k.sqrt(n), k.f(0.000000000001))
+    for i in 0i32..6 {
+        let at = k.plus(k.times(lane, 6), i)
+        k.put(y, k.times(at, 32), k.div(k.at(x, at), length))
+    }
+    k.done()
+}

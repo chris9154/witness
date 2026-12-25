@@ -1,0 +1,96 @@
+namespace witness.metal
+
+pub fn Gpu.host_place(g: Gpu, p: witness.device.DevPtr) -> Option<witness.device.DevPtr> {
+    if p.raw >= g.arena.base && p.raw - g.arena.base < g.arena.cap {
+        return .Some(witness.device.DevPtr { raw: g.host + (p.raw - g.arena.base) })
+    }
+    g.mappings.host_place(p.raw)
+}
+
+fn Gpu.offset_of(g: Gpu, p: witness.device.DevPtr, bytes: u64) -> u64
+    fails { witness.device.Error }
+{
+    if p.raw < g.arena.base || bytes > g.arena.cap || p.raw - g.arena.base > g.arena.cap - bytes {
+        fail failed("a copy", "outside the arena")
+    }
+    p.raw - g.arena.base
+}
+
+priv fn Gpu.host_of(g: Gpu, p: witness.device.DevPtr, bytes: u64) -> u64
+    needs { Lib, witness.os.Libc }
+    fails { witness.device.Error }
+{
+    let offset = g.offset_of(p, bytes)?
+    g.usable()?
+    g.sync()?
+    g.host + offset
+}
+
+fn size(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
+
+pub fn Gpu.upload(g: Gpu, to: witness.device.DevPtr, from: [u8]) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let _ = witness.cpu.Memory.put(g.host_of(to, from.len())?, from, size(from.len()))
+}
+
+pub fn Gpu.upload_f32(g: Gpu, to: witness.device.DevPtr, from: [f32]) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let n = from.len() * 4
+    let _ = witness.cpu.Memory.put_f32(g.host_of(to, n)?, from, size(n))
+}
+
+pub fn Gpu.upload_i32(g: Gpu, to: witness.device.DevPtr, from: [i32]) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let n = from.len() * 4
+    let _ = witness.cpu.Memory.put_i32(g.host_of(to, n)?, from, size(n))
+}
+
+pub fn Gpu.upload_raw(g: Gpu, to: witness.device.DevPtr, from: u64, bytes: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let _ = witness.cpu.Memory.bytes(g.host_of(to, bytes)?, from, size(bytes))
+}
+
+pub fn Gpu.download(g: Gpu, mut to: [u8], from: witness.device.DevPtr) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let n = to.len()
+    let _ = witness.cpu.Memory.get(mut to, g.host_of(from, n)?, size(n))
+}
+
+pub fn Gpu.download_f32(g: Gpu, mut to: [f32], from: witness.device.DevPtr) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let n = to.len() * 4
+    let _ = witness.cpu.Memory.get_f32(mut to, g.host_of(from, n)?, size(n))
+}
+
+pub fn Gpu.download_i32(g: Gpu, mut to: [i32], from: witness.device.DevPtr) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let n = to.len() * 4
+    let _ = witness.cpu.Memory.get_i32(mut to, g.host_of(from, n)?, size(n))
+}
+
+pub fn Gpu.copy_within(
+    g: Gpu,
+    to: witness.device.DevPtr,
+    from: witness.device.DevPtr,
+    bytes: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let source = g.host_of(from, bytes)?
+    let _ = witness.cpu.Memory.bytes(g.host_of(to, bytes)?, source, size(bytes))
+}

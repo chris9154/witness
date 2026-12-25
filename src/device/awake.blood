@@ -1,0 +1,52 @@
+namespace witness.device.awake
+
+priv const ASSERTION_IS_ON: u64 = 255
+priv const ES_SYSTEM_REQUIRED: u64 = 1
+priv const ES_CONTINUOUS: u64 = 2147483648
+
+pub fn stay() -> bool needs { witness.device.Drivers } {
+    if std.os.linux() {
+        ask_logind()
+    } else if std.os.target() is .Windows {
+        ask_windows()
+    } else {
+        std.os.macos() && ask_mac()
+    }
+}
+
+priv fn ask_mac() -> bool needs { witness.device.Drivers } {
+    let objects = witness.os.Lib.dlopen(
+        c"/System/Library/Frameworks/Foundation.framework/Foundation", witness.os.RTLD_NOW
+    )
+    let power = witness.os.Lib.dlopen(
+        c"/System/Library/Frameworks/IOKit.framework/IOKit", witness.os.RTLD_NOW
+    )
+    if objects == 0 || power == 0 { return false }
+    let send = witness.os.Lib.dlsym(objects, c"objc_msgSend")
+    let class = witness.os.Lib.dlsym(objects, c"objc_getClass")
+    let selector = witness.os.Lib.dlsym(objects, c"sel_registerName")
+    let create = witness.os.Lib.dlsym(power, c"IOPMAssertionCreateWithName")
+    if send == 0 || class == 0 || selector == 0 || create == 0 { return false }
+    let strings = witness.metal.Lib.named(class, c"NSString")
+    let make = witness.metal.Lib.named(selector, c"alloc")
+    let fill = witness.metal.Lib.named(selector, c"initWithUTF8String:")
+    let kind = witness.metal.Lib.send_text(
+        send,
+        witness.metal.Lib.send(send, strings, make, 0, 0, 0, 0),
+        fill,
+        c"PreventUserIdleSystemSleep",
+    )
+    let name = witness.metal.Lib.send_text(
+        send,
+        witness.metal.Lib.send(send, strings, make, 0, 0, 0, 0),
+        fill,
+        c"Witness is speaking a text",
+    )
+    let id = witness.os.U64Box { val: 0 }
+    witness.metal.Lib.make(create, kind, ASSERTION_IS_ON, name, mut id) & 4294967295 == 0
+}
+
+priv fn ask_windows() -> bool needs { witness.device.Drivers } {
+    let ask = witness.os.Lib.system_function(c"SetThreadExecutionState")
+    ask != 0 && witness.os.Lib.one(ask, ES_CONTINUOUS | ES_SYSTEM_REQUIRED) != 0
+}

@@ -1,0 +1,98 @@
+namespace witness.speech.text.sentences
+
+const TAB: u32 = 9
+const SPACE: u32 = 32
+const TAB_STOP: u64 = 8
+
+fn end_of_dashes(t: [u32], at: u64) -> u64 {
+    let e = at
+    while e < t.len() && t[e] == HYPHEN { e = e + 1 }
+    if e >= at + 2 && e < t.len() && is_word(t[e]) { e } else { at }
+}
+
+fn hyphen_joins_words(t: [u32], at: u64) -> bool {
+    let after_two_letters = at >= 2 && is_letter(t[at - 1]) && is_letter(t[at - 2])
+    let after_hyphenated_letter =
+        at >= 3 && is_letter(t[at - 1]) && t[at - 2] == HYPHEN && is_letter(t[at - 3])
+    if !after_two_letters && !after_hyphenated_letter { return false }
+    if at + 2 >= t.len() || !is_letter(t[at + 1]) { return false }
+    is_letter(t[at + 2]) || t[at + 2] == HYPHEN && at + 3 < t.len() && is_letter(t[at + 3])
+}
+
+fn chunk_end(t: [u32], from: u64) -> u64 {
+    let e = from + 1
+    if is_blank(t[from]) {
+        while e < t.len() && is_blank(t[e]) { e = e + 1 }
+        return e
+    }
+    if from > 0 && is_word_punct(t[from - 1]) {
+        let dashes = end_of_dashes(t, from)
+        if dashes > from { return dashes }
+    }
+    while e < t.len() && !is_blank(t[e]) {
+        if t[e] == HYPHEN {
+            if hyphen_joins_words(t, e) { return e + 1 }
+            if is_word_punct(t[e - 1]) && end_of_dashes(t, e) > e { return e }
+        }
+        e = e + 1
+    }
+    e
+}
+
+fn all_space(t: [u32]) -> bool {
+    for c in t {
+        if !witness.speech.lang.unicode.is_space(c) { return false }
+    }
+    true
+}
+
+fn with_plain_spaces(sentence: [u32]) -> Vec<u32> {
+    let t: Vec<u32> = Vec.with_capacity(sentence.len())
+    for c in sentence {
+        t.push(if is_blank(c) { SPACE } else { c })
+        if c == TAB {
+            while t.len() % TAB_STOP != 0 { t.push(SPACE) }
+        }
+    }
+    t
+}
+
+fn cut_in_long_word(t: [u32], at: u64, room: u64) -> u64 {
+    let behind_hyphen = at + room
+    while behind_hyphen > at && t[behind_hyphen - 1] != HYPHEN { behind_hyphen = behind_hyphen - 1 }
+    for k in at + 1..behind_hyphen {
+        if t[k - 1] != HYPHEN { return behind_hyphen }
+    }
+    at + room
+}
+
+fn wrap(sentence: [u32], mut out: Vec<str>) -> () {
+    let t = with_plain_spaces(sentence)
+    let n = t.len()
+    let is_first_line = true
+    let at = 0u64
+    let end = 0u64
+    while at < n {
+        if end == at { end = chunk_end(t, at) }
+        if !is_first_line && all_space(t[at..end]) {
+            at = end
+            if at < n { end = chunk_end(t, at) }
+        }
+        let from = at
+        let last_chunk = at
+        while at < n && end - from <= LINE_WIDTH {
+            last_chunk = at
+            at = end
+            if at < n { end = chunk_end(t, at) }
+        }
+        if at < n && end - at > LINE_WIDTH {
+            last_chunk = at
+            at = cut_in_long_word(t, at, LINE_WIDTH - (at - from))
+        }
+        let stop = if all_space(t[last_chunk..at]) { last_chunk } else { at }
+        if stop > from {
+            out.push(witness.speech.lang.unicode.text(t[from..stop]))
+            is_first_line = false
+        }
+    }
+}

@@ -1,0 +1,339 @@
+namespace witness.sound.opus.bands
+
+pub const COUNT: u64 = 21
+const EIGHTHS: i64 = 8
+const QUALITIES: u64 = 11
+const INTERPOLATION_STEPS: i64 = 64
+const MOST_FINE_BITS: i64 = 8
+const FINE_OFFSET: i64 = 21
+
+pub struct BandBits {
+    pub shape: [i64; 21],
+    pub fine: [i64; 21],
+    pub has_late_fine_bit: [bool; 21],
+    coded_bands: u64,
+    balance: i64,
+    intensity_from: u64,
+    is_dual_stereo: bool,
+}
+
+struct Curve { least: [i64; 21], tilt: [i64; 21], boosts: [i64; 21], caps: [i64; 21] }
+
+pub struct Allocation {
+    bits: BandBits,
+    start: u64,
+    end: u64,
+    channels: u64,
+    log_blocks: u64,
+    caps: [i64; 21],
+    least: [i64; 21],
+    last_boosted: u64,
+    total: i64,
+    spent: i64,
+    end_flag_cost: i64,
+    intensity_cost: i64,
+    dual_cost: i64,
+    top_band_bits: i64,
+}
+
+pub fn band_start(band: u64, log_blocks: u64) -> u64 {
+    witness.sound.opus.tables.BAND_STARTS[band] << log_blocks
+}
+
+fn band_width(band: u64) -> i64 { width_of_bands(band, band + 1) }
+
+fn width_of_bands(from: u64, to: u64) -> i64 {
+    (
+        witness.sound.opus.tables.BAND_STARTS[to] - witness.sound.opus.tables.BAND_STARTS[from]
+    ).to_i64()
+}
+
+pub fn band_caps(log_blocks: u64, channels: u64) -> [i64; 21] {
+    let caps: [i64; 21] = [0; 21]
+    let row = COUNT * (2 * log_blocks + channels - 1)
+    for i in 0..COUNT {
+        let bits_per_line = witness.sound.opus.tables.BAND_CAPS[row + i].to_i64() + 64
+        let lines = band_width(i) << log_blocks.to_i64()
+        caps[i] = (bits_per_line * channels.to_i64() * lines) >> 2
+    }
+    caps
+}
+
+pub fn Allocation.new(
+    start: u64,
+    end: u64,
+    boosts: [i64; 21],
+    caps: [i64; 21],
+    trim: i64,
+    all: i64,
+    channels: u64,
+    log_blocks: u64,
+) -> Allocation {
+    let total = std.num.max(all, 0)
+    let end_flag_cost = if total >= EIGHTHS { EIGHTHS } else { 0 }
+    total -= end_flag_cost
+    let intensity_cost = 0i64
+    let dual_cost = 0i64
+    if channels == 2 && witness.sound.opus.tables.INTENSITY_COST[end - start] <= total {
+        intensity_cost = witness.sound.opus.tables.INTENSITY_COST[end - start]
+        total -= intensity_cost
+        dual_cost = if total >= EIGHTHS { EIGHTHS } else { 0 }
+        total -= dual_cost
+    }
+    let a = Allocation {
+        bits: BandBits {
+            shape: [0; 21],
+            fine: [0; 21],
+            has_late_fine_bit: [false; 21],
+            coded_bands: end,
+            balance: 0,
+            intensity_from: 0,
+            is_dual_stereo: false,
+        },
+        start: start,
+        end: end,
+        channels: channels,
+        log_blocks: log_blocks,
+        caps: caps,
+        least: [0; 21],
+        last_boosted: start,
+        total: total,
+        spent: 0,
+        end_flag_cost: end_flag_cost,
+        intensity_cost: intensity_cost,
+        dual_cost: dual_cost,
+        top_band_bits: 0,
+    }
+    a.spread_total(boosts, trim)
+    a
+}
+
+fn Allocation.spread_total(mut a: Allocation, boosts: [i64; 21], trim: i64) {
+    let curve = a.curve(boosts, trim)
+    a.least = curve.least
+    let quality = a.lowest_quality_over_budget(curve)
+    let low: [i64; 21] = [0; 21]
+    let more: [i64; 21] = [0; 21]
+    for band in a.start..a.end {
+        low[band] = a.bits_at_quality(curve, quality - 1, band)
+        if quality > 1 { low[band] += boosts[band] }
+        let high = if quality < QUALITIES {
+            a.bits_at_quality(curve, quality, band)
+        } else {
+            a.tilted(curve, a.caps[band], band)
+        }
+        more[band] = std.num.max(0, high + boosts[band] - low[band])
+        if boosts[band] > 0 { a.last_boosted = band }
+    }
+    let step = a.highest_step_within_budget(low, more)
+    let c = a.channels.to_i64()
+    let is_above_coded_bands = true
+    for i in a.start..a.end {
+        let band = a.start + a.end - 1 - i
+        let bits = low[band] + ((step * more[band]) >> 6)
+        if bits < a.least[band] && is_above_coded_bands {
+            bits = if bits >= EIGHTHS * c { EIGHTHS * c } else { 0 }
+        } else {
+            is_above_coded_bands = false
+        }
+        a.bits.shape[band] = std.num.min(bits, a.caps[band])
+        a.spent += a.bits.shape[band]
+    }
+}
+
+fn Allocation.curve(a: Allocation, boosts: [i64; 21], trim: i64) -> Curve {
+    let c = a.channels.to_i64()
+    let log_blocks = a.log_blocks.to_i64()
+    let curve = Curve { least: [0; 21], tilt: [0; 21], boosts: boosts, caps: a.caps }
+    for band in a.start..a.end {
+        let width = band_width(band)
+        let bands_above = (a.end - band - 1).to_i64()
+        curve.least[band] = std.num.max(EIGHTHS * c, (3 * width << log_blocks << 3) >> 4)
+        curve.tilt[band] =
+            (c * width * (trim - 5 - log_blocks) * bands_above * (1i64 << (log_blocks + 3))) >> 6
+        if width << log_blocks == 1 { curve.tilt[band] -= EIGHTHS * c }
+    }
+    curve
+}
+
+fn Allocation.tilted(a: Allocation, curve: Curve, bits: i64, band: u64) -> i64 {
+    if bits > 0 { std.num.max(0, bits + curve.tilt[band]) } else { bits }
+}
+
+fn Allocation.bits_at_quality(a: Allocation, curve: Curve, quality: u64, band: u64) -> i64 {
+    let per_line = witness.sound.opus.tables.BITS_PER_LINE[COUNT * quality + band]
+    let bits = (a.channels.to_i64() * band_width(band) * per_line << a.log_blocks.to_i64()) >> 2
+    a.tilted(curve, bits, band)
+}
+
+fn Allocation.lowest_quality_over_budget(a: Allocation, curve: Curve) -> u64 {
+    let low = 1u64
+    let high = QUALITIES - 1
+    while low <= high {
+        let quality = (low + high) / 2
+        let bits: [i64; 21] = [0; 21]
+        for band in a.start..a.end {
+            bits[band] = a.bits_at_quality(curve, quality, band) + curve.boosts[band]
+        }
+        if a.sum(bits) > a.total { high = quality - 1 } else { low = quality + 1 }
+    }
+    low
+}
+
+fn Allocation.highest_step_within_budget(a: Allocation, low: [i64; 21], more: [i64; 21]) -> i64 {
+    let from = 0i64
+    let to = INTERPOLATION_STEPS
+    for _ in 0..6 {
+        let step = (from + to) >> 1
+        let bits: [i64; 21] = [0; 21]
+        for band in a.start..a.end { bits[band] = low[band] + ((step * more[band]) >> 6) }
+        if a.sum(bits) > a.total { to = step } else { from = step }
+    }
+    from
+}
+
+fn Allocation.sum(a: Allocation, bits: [i64; 21]) -> i64 {
+    let least_for_loudness = EIGHTHS * a.channels.to_i64()
+    let sum = 0i64
+    let is_above_coded_bands = true
+    for i in a.start..a.end {
+        let band = a.start + a.end - 1 - i
+        if bits[band] >= a.least[band] || !is_above_coded_bands {
+            is_above_coded_bands = false
+            sum += std.num.min(bits[band], a.caps[band])
+        } else if bits[band] >= least_for_loudness {
+            sum += least_for_loudness
+        }
+    }
+    sum
+}
+
+pub fn Allocation.top_band_may_stay(mut a: Allocation) -> bool {
+    loop {
+        let top = a.bits.coded_bands - 1
+        if top <= a.last_boosted {
+            a.total += a.end_flag_cost
+            return false
+        }
+        let left = a.total - a.spent
+        let width = width_of_bands(a.start, a.bits.coded_bands)
+        let per_line = unsigned_quotient(left, width)
+        left -= width * per_line
+        a.top_band_bits = a.bits.shape[top]
+            + per_line * band_width(top)
+            + std.num.max(left - width_of_bands(a.start, top), 0)
+        let least = std.num.max(a.least[top], EIGHTHS * a.channels.to_i64() + EIGHTHS)
+        if a.top_band_bits >= least { return true }
+        a.leave_out_top_band()
+    }
+}
+
+pub fn Allocation.top_band_was_refused(mut a: Allocation) {
+    a.spent += EIGHTHS
+    a.top_band_bits -= EIGHTHS
+    a.leave_out_top_band()
+}
+
+fn Allocation.leave_out_top_band(mut a: Allocation) {
+    let least_for_loudness = EIGHTHS * a.channels.to_i64()
+    let top = a.bits.coded_bands - 1
+    a.spent -= a.bits.shape[top] + a.intensity_cost
+    if a.intensity_cost > 0 {
+        a.intensity_cost = witness.sound.opus.tables.INTENSITY_COST[top - a.start]
+    }
+    a.spent += a.intensity_cost
+    a.bits.shape[top] = if a.top_band_bits >= least_for_loudness { least_for_loudness } else { 0 }
+    a.spent += a.bits.shape[top]
+    a.bits.coded_bands = top
+}
+
+fn Allocation.read_stereo(mut a: Allocation, mut r: witness.sound.opus.range.Range) {
+    if a.intensity_cost > 0 {
+        let choices = a.bits.coded_bands + 1 - a.start
+        a.bits.intensity_from = a.start + r.read_uniform(choices.to_u32()).to_u64()
+    }
+    if a.bits.intensity_from <= a.start {
+        a.total += a.dual_cost
+    } else if a.dual_cost > 0 {
+        a.bits.is_dual_stereo = r.read_flag(1)
+    }
+}
+
+pub fn read_band_bits(mut a: Allocation, mut r: witness.sound.opus.range.Range) -> BandBits {
+    while a.top_band_may_stay() {
+        if r.read_flag(1) { break }
+        a.top_band_was_refused()
+    }
+    a.read_stereo(mut r)
+    a.finish()
+}
+
+pub fn Allocation.finish(a: Allocation) -> BandBits {
+    let bits = a.bits.clone()
+    let left = a.total - a.spent
+    let width = width_of_bands(a.start, bits.coded_bands)
+    let per_line = unsigned_quotient(left, width)
+    left -= width * per_line
+    for band in a.start..bits.coded_bands { bits.shape[band] += per_line * band_width(band) }
+    for band in a.start..bits.coded_bands {
+        let more = std.num.min(left, band_width(band))
+        bits.shape[band] += more
+        left -= more
+    }
+    for band in a.start..bits.coded_bands { a.take_fine_bits(mut bits, band) }
+    for band in bits.coded_bands..a.end {
+        bits.fine[band] = bits.shape[band] >> (a.channels.to_i64() - 1) >> 3
+        bits.shape[band] = 0
+        bits.has_late_fine_bit[band] = bits.fine[band] < 1
+    }
+    bits
+}
+
+fn Allocation.take_fine_bits(a: Allocation, mut bits: BandBits, band: u64) {
+    let c = a.channels.to_i64()
+    let available = bits.shape[band] + bits.balance
+    let excess = 0i64
+    if band_width(band) << a.log_blocks.to_i64() > 1 {
+        excess = std.num.max(available - a.caps[band], 0)
+        available -= excess
+        let (fine, has_late_bit) = a.fine_bits(bits, band, available)
+        bits.fine[band] = fine
+        bits.has_late_fine_bit[band] = has_late_bit
+        bits.shape[band] = available - (c * fine << 3)
+    } else {
+        excess = std.num.max(0, available - EIGHTHS * c)
+        bits.shape[band] = available - excess
+        bits.fine[band] = 0
+        bits.has_late_fine_bit[band] = true
+    }
+    if excess > 0 {
+        let more = std.num.min(excess >> (c - 1 + 3), MOST_FINE_BITS - bits.fine[band])
+        bits.fine[band] += more
+        let used = more * c << 3
+        bits.has_late_fine_bit[band] = used >= excess - bits.balance
+        excess -= used
+    }
+    bits.balance = excess
+}
+
+fn Allocation.fine_bits(a: Allocation, bits: BandBits, band: u64, available: i64) -> (i64, bool) {
+    let c = a.channels.to_i64()
+    let log_blocks = a.log_blocks.to_i64()
+    let lines = band_width(band) << log_blocks
+    let has_stereo_angle = c == 2 && lines > 2 && !bits.is_dual_stereo && band < bits.intensity_from
+    let freedoms = c * lines + (if has_stereo_angle { 1 } else { 0 })
+    let logs = freedoms * (witness.sound.opus.tables.LOG_BAND_WIDTHS[band] + 8 * log_blocks)
+    let offset = (logs >> 1) - freedoms * FINE_OFFSET
+    if lines == 2 { offset += (freedoms << 3) >> 2 }
+    if available + offset < freedoms * 16 {
+        offset += logs >> 2
+    } else if available + offset < freedoms * 24 {
+        offset += logs >> 3
+    }
+    let fine = std.num.max(0, available + offset + freedoms * 4) / freedoms >> 3
+    if c * fine > available >> 3 { fine = available >> (c - 1) >> 3 }
+    fine = std.num.min(fine, MOST_FINE_BITS)
+    (fine, fine * (freedoms << 3) >= available + offset)
+}
+
+fn unsigned_quotient(a: i64, b: i64) -> i64 { (a.to_u32() / b.to_u32()).to_i32().to_i64() }

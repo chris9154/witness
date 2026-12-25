@@ -1,0 +1,44 @@
+namespace witness.sound.aac
+
+fn leaf(value: u64) -> i32 { -1 - value.to_i32() }
+
+fn value_of_leaf(leaf: i32) -> u64 { (-1 - leaf).to_u64() }
+
+fn tree(codes: [u32]) -> Vec<i32> {
+    let forks: Vec<i32> = [0, 0]
+    for i in 0..codes.len() {
+        let code = (codes[i] >> 5).to_u64()
+        let left = (codes[i] & 31).to_u64()
+        let at = 0u64
+        while left > 0 {
+            left = left - 1
+            let k = 2 * at + (code >> left & 1)
+            if left == 0 {
+                forks[k] = leaf(i)
+                break
+            }
+            if forks[k] == 0 {
+                forks[k] = (forks.len() / 2).to_i32()
+                forks.push(0)
+                forks.push(0)
+            }
+            at = forks[k].to_u64()
+        }
+    }
+    forks
+}
+
+fn decoded(forks: [i32], mut r: witness.sound.Bits, b: [u8]) -> u64 {
+    let at = 0u64
+    loop {
+        let bit = if r.at < r.end {
+            (b[r.at / 8] >> (7 - r.at % 8).to_u8() & 1).to_u64()
+        } else {
+            0
+        }
+        r.at += 1
+        let v = forks[2 * at + bit]
+        if v < 0 { return value_of_leaf(v) }
+        at = v.to_u64()
+    }
+}

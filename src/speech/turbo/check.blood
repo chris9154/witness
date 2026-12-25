@@ -1,0 +1,263 @@
+namespace witness.speech.turbo.t3
+
+priv const LEAST_CHANCE: f64 = 0.6
+
+pub struct Tally {
+    pub steps: u64 = 0,
+    pub drafted: u64 = 0,
+    pub checks: u64 = 0,
+    pub looked: u64 = 0,
+    pub corrected: u64 = 0,
+}
+
+priv fn guess(
+    gpu: witness.device.Device,
+    t: T3,
+    w: SmallWeights,
+    j: Job,
+    o: Settings,
+    at: Vec<Row>,
+    mut state: Vec<i32>,
+    mut tally: Tally,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let chance: Vec<f64> = [if r.busy { 1.0 } else { 0.0 } for r in at]
+    let drawn: Vec<u64> = [r.drawn for r in at]
+    let lines = 0.0f64
+    for c in chance { lines = lines + c }
+    let near: Vec<f32> = [0.0]
+    loop {
+        small_step(gpu, t, w, j, o)?
+        tally.steps = tally.steps + 1
+        gpu.download_i32(mut state.items.slice_mut(0, 4 * j.places), j.state)?
+        let (sure, full) = (0.0f64, false)
+        for r in 0..at.len() {
+            if chance[r] == 0.0 { continue }
+            let line = progress(state, r, drawn[r], at[r].drawn + t.guesses())?
+            if line.end is .Open && line.drawn == drawn[r] {
+                fail wrong("the draft stays at ${line.drawn} tokens")
+            }
+            drawn[r] = line.drawn
+            tally.drafted = tally.drafted + 1
+            gpu.download_f32(mut near.items.slice_mut(0, 1), j.seen.add((r * LOGITS + VOCAB) * 4))?
+            chance[r] = if line.end is .Open { chance[r] / near[0].to_f64() } else { 0.0 }
+            full = full || line.drawn >= at[r].drawn + t.guesses()
+            sure = sure + chance[r]
+        }
+        if full || sure < LEAST_CHANCE * lines { return () }
+    }
+}
+
+priv fn guess_far(
+    gpu: witness.device.Device,
+    t: T3,
+    c: CutKernels,
+    j: Job,
+    o: Settings,
+    at: Vec<Row>,
+    mut state: Vec<i32>,
+    mut tally: Tally,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let busy: u64 = 0
+    for r in at {
+        if r.busy { busy = busy + 1 }
+    }
+    for n in 0..GUESS {
+        far_step(gpu, t, c, j, o)?
+        tally.steps = tally.steps + 1
+        tally.drafted = tally.drafted + busy
+        if (n + 1) % CHUNK != 0 && n + 1 < GUESS { continue }
+        gpu.download_i32(mut state.items.slice_mut(0, 4 * j.places), j.state)?
+        let ended = 0u64
+        for r in 0..at.len() {
+            if at[r].busy && state[4 * r + 1] != 0 { ended = ended + 1 }
+        }
+        if 4 * ended >= busy { return () }
+    }
+}
+
+priv fn check(
+    gpu: witness.device.Device,
+    t: T3,
+    j: Job,
+    o: Settings,
+    lines: Vec<Line>,
+    mut at: Vec<Row>,
+    mut state: Vec<i32>,
+    mut tally: Tally,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let r = reading(gpu, t, j, lines, at, state)?
+    read_all(gpu, t, j, r)?
+    settle(gpu, t, j, o, r)?
+    gpu.checkpoint()?
+    tally.checks = tally.checks + 1
+    tally.looked = tally.looked + r.tokens
+    let known = accept(gpu, j, lines, mut at, mut state, r.mine, mut tally)?
+    if !known.is_empty() && t.small is .Some(w) { hand_over(gpu, w, j, known)? }
+}
+
+struct Reading {
+    ids: Vec<i32>,
+    row_and_position: Vec<i32>,
+    mine: Vec<i32>,
+    turns: Vec<i32>,
+    longest: u64,
+    tokens: u64,
+}
+
+priv fn reading(
+    gpu: witness.device.Device,
+    t: T3,
+    j: Job,
+    lines: Vec<Line>,
+    at: Vec<Row>,
+    state: Vec<i32>,
+) -> Reading
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let ids: Vec<i32> = []
+    let row_and_position: Vec<i32> = []
+    let mine: Vec<i32> = Vec.filled(4 * j.places, 0)
+    let turns: Vec<i32> = []
+    let longest = 0u64
+    for r in 0..at.len() {
+        if !at[r].busy { continue }
+        let right = at[r].drawn
+        let draft = progress(state, r, right, right + t.guesses())?
+        let count = draft.drawn - right + if draft.end is .Open { 1 } else { 0 }
+        if count == 0 { fail wrong("the draft of a line has no token to check") }
+        if ids.len() + count > j.most_checked {
+            fail wrong("more than ${j.most_checked} tokens in a check")
+        }
+        let from = j.prefix + lines[at[r].line].ids.len() + right
+        let v = [ids.len(), count, right, from]
+        for i in 0..4 { mine[4 * r + i] = v[i].to_i32() }
+        let said: Vec<i32> = Vec.filled(count, 0)
+        gpu.download_i32(
+            mut said.items.slice_mut(0, count), j.tokens.add(4096 * r + 4 * (right - 1))
+        )?
+        if !witness.speech.t3.inside(said.view_of(), VOCAB) {
+            fail wrong("the draft has token ids outside the vocabulary")
+        }
+        for i in 0..count {
+            ids.push(said[i])
+            row_and_position.push(r.to_i32())
+            row_and_position.push((from + i).to_i32())
+            turns.push((right + i).to_i32())
+        }
+        longest = std.num.max(longest, from + count)
+    }
+    let n = ids.len()
+    while ids.len() % 16 != 0 {
+        ids.push(0)
+        row_and_position.push(NONE)
+        row_and_position.push(0)
+        turns.push(0)
+    }
+    Reading {
+        ids: move ids,
+        row_and_position: move row_and_position,
+        mine: move mine,
+        turns: move turns,
+        longest: longest,
+        tokens: n,
+    }
+}
+
+priv fn read_all(gpu: witness.device.Device, t: T3, j: Job, r: Reading) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let n = r.tokens
+    let d = j.of_check(n)
+    gpu.upload_i32(j.ids, r.ids.view_of())?
+    gpu.upload_i32(j.row_and_position, r.row_and_position.view_of())?
+    gpu.upload_i32(j.list, [i.to_i32() for i in 0..d.blocks].view_of())?
+    gpu.upload_i32(j.check_live, [1, if n < 16 { ((1u32 << n.to_u32()) - 1).to_i32() } else { 0 }])?
+    gpu.launch_grid(
+        t.embed,
+        r.ids.len(),
+        1,
+        256,
+        pointers([j.x, j.ids, j.row_and_position, j.given_rows, t.speech_emb, t.positions]),
+    )?
+    through(gpu, t, j, d, r.longest)?
+    gpu.launch_grid(
+        t.norm, 2 * d.blocks, 1, 256, pointers([d.normed, d.x, t.tail, d.list, d.live])
+    )?
+    gpu.launch_grid(
+        t.head,
+        d.blocks,
+        (LOGITS / 32 + 3) / 4,
+        128,
+        pointers([t.tail, d.normed, j.check_logits, d.list, d.live]),
+    )?
+}
+
+priv fn settle(gpu: witness.device.Device, t: T3, j: Job, o: Settings, r: Reading) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    gpu.upload_i32(j.check_rows, r.mine.view_of())?
+    if t.cut is .Some(c) {
+        gpu.upload_i32(j.check_steps, r.turns.view_of())?
+        let a = pointers([
+            j.check_logits, j.row_and_position, j.check_steps, j.tokens, j.state, j.check_tokens,
+        ])
+        a.u32(4294967295)
+        knobs(mut a, o)
+        gpu.launch_grid(c.look, r.ids.len(), 1, 512, a)?
+        gpu.launch_grid(
+            c.settle,
+            j.places,
+            1,
+            256,
+            pointers([
+                j.check_rows, j.check_tokens, t.speech_emb, t.positions, j.step_x, j.step_where,
+                j.state, j.tokens, j.seen, j.live,
+            ]),
+        )?
+    } else if t.small is .Some(w) {
+        let a = sampling(t, j, o, 4294967295)
+        a.ptr(j.check_logits)
+        a.ptr(j.check_rows)
+        gpu.launch_grid(w.settle, j.places, 1, 1, a)?
+    }
+}
+
+priv fn accept(
+    gpu: witness.device.Device,
+    j: Job,
+    lines: Vec<Line>,
+    mut at: Vec<Row>,
+    mut state: Vec<i32>,
+    mine: Vec<i32>,
+    mut tally: Tally,
+) -> Vec<(u64, u64, u64)>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let before = state.clone()
+    gpu.download_i32(mut state.items.slice_mut(0, 4 * j.places), j.state)?
+    let known: Vec<(u64, u64, u64)> = []
+    for r in 0..at.len() {
+        if !at[r].busy { continue }
+        let (right, asked) = (at[r].drawn, mine[4 * r + 1].to_u64())
+        let line = progress(state, r, right + 1, right + asked)?
+        let goes_on = before[4 * r + 1] != 0 && line.end is .Open
+        if line.drawn < right + asked || goes_on { tally.corrected = tally.corrected + 1 }
+        let to = j.prefix + lines[at[r].line].ids.len() + line.drawn
+        if line.end is .Open { known.push((r, to, mine[4 * r + 3].to_u64())) }
+        at[r].drawn = line.drawn
+    }
+    known
+}

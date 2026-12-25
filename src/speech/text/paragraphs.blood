@@ -1,0 +1,100 @@
+namespace witness.speech.text.sentences
+
+const SLACK_PARTS: u64 = 8
+const NARROWEST_EDITOR: u64 = 40
+const WIDEST_EDITOR: u64 = 120
+
+fn first_word(l: [u32]) -> u64 {
+    let n: u64 = 0
+    while n < l.len() && !witness.speech.lang.unicode.is_space(l[n]) { n = n + 1 }
+    n
+}
+
+fn is_full(lines: [Vec<u32>], width: u64) -> bool {
+    for i in 1..lines.len() {
+        if lines[i - 1].len() + 1 + first_word(lines[i].view_of()) <= width - width / SLACK_PARTS {
+            return false
+        }
+    }
+    true
+}
+
+fn longest(lines: [Vec<u32>]) -> u64 {
+    let n: u64 = 0
+    for l in lines { n = std.num.max(n, l.len()) }
+    n
+}
+
+@derive(Copy)
+struct Paragraph { from: u64, end: u64 }
+
+fn paragraphs(lines: [Vec<u32>]) -> Vec<Paragraph> {
+    let out: Vec<Paragraph> = []
+    let from = 0u64
+    for k in 0..lines.len() + 1 {
+        if k == lines.len() || lines[k].is_empty() {
+            if k > from + 1 { out.push(Paragraph { from: from, end: k }) }
+            from = k + 1
+        }
+    }
+    out
+}
+
+fn width_if_wrapped(lines: [Vec<u32>]) -> Option<u64> {
+    let width = longest(lines)
+    let continues = false
+    for k in 1..lines.len() { continues = continues || is_small(lines[k][0]) }
+    let is_wrapped =
+        continues && width >= NARROWEST_EDITOR && width <= WIDEST_EDITOR && is_full(lines, width)
+    if is_wrapped { .Some(width) } else { .None }
+}
+
+fn separator_after(line: [u32]) -> str {
+    let n = line.len()
+    let ends_in_hyphenated_word = n > 1 && line[n - 1] == HYPHEN && is_letter(line[n - 2])
+    if is_dash(line[n - 1]) || ends_in_hyphenated_word { "" } else { " " }
+}
+
+pub fn flowing(words: str) -> str {
+    let lines = lines_of(words)
+    let all = paragraphs(lines)
+    let width = 0u64
+    for p in all { width = std.num.max(width, width_if_wrapped(lines[p.from..p.end]) ?? 0) }
+    if width == 0 { return words.clone() }
+    let continues: Vec<bool> = Vec.filled(lines.len(), false)
+    for p in all {
+        let own = lines[p.from..p.end]
+        if width_if_wrapped(own).is_some() || is_full(own, width) {
+            for k in p.from + 1..p.end { continues[k] = true }
+        }
+    }
+    let s = ""
+    for k in 0..lines.len() {
+        if continues[k] {
+            s.push(separator_after(lines[k - 1]))
+        } else if k > 0 {
+            s.push("\n")
+        }
+        s.push(witness.speech.lang.unicode.text(lines[k]))
+    }
+    s
+}
+
+fn lines_of(words: str) -> Vec<Vec<u32>> {
+    let all: Vec<Vec<u32>> = []
+    let line: Vec<u32> = []
+    let last = 0u32
+    for c in witness.speech.lang.unicode.points(words) {
+        if ends_line(c) {
+            if !(c == 10 && last == 13) {
+                all.push(trimmed(line.view_of()))
+                line = []
+            }
+        } else {
+            line.push(c)
+        }
+        last = c
+    }
+    all.push(trimmed(line.view_of()))
+    all
+}

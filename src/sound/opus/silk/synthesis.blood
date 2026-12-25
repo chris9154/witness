@@ -1,0 +1,174 @@
+namespace witness.sound.opus.silk
+
+const PULSE_SHRINKAGE: i32 = 1280
+const EXCITATION_OFFSETS: [[i32; 2]; 2] = [[100, 240], [32, 100]]
+const TAPS_AFTER_LOSS: [i32; 5] = [0, 0, 4096, 0, 0]
+
+@overflow(wrap)
+fn Channel.residual_of_past(c: Channel, predictor: [i32; 16], from: u64, shift: u64) -> Vec<i32> {
+    let residual = Vec.filled(c.memory, 0)
+    for i in from + c.order..c.memory {
+        let predicted = 0i32
+        for j in 0..c.order { predicted += c.past[shift + i - 1 - j] * predictor[j] }
+        residual[i] = witness.sound.opus.fixed.saturate_16(witness.sound.opus.fixed.round_shift(
+            (c.past[shift + i] << 12) - predicted,
+            12,
+        ))
+    }
+    residual
+}
+
+@inline @overflow(wrap)
+fn pitch_prediction(x: Vec<i32>, at: u64, taps: [i32; 5]) -> i32 {
+    2
+        + witness.sound.opus.fixed.times_low_q16(x[at], taps[0])
+        + witness.sound.opus.fixed.times_low_q16(x[at - 1], taps[1])
+        + witness.sound.opus.fixed.times_low_q16(x[at - 2], taps[2])
+        + witness.sound.opus.fixed.times_low_q16(x[at - 3], taps[3])
+        + witness.sound.opus.fixed.times_low_q16(x[at - 4], taps[4])
+}
+
+@inline @overflow(wrap)
+fn filter_sample(
+    mut x: Vec<i32>,
+    at: u64,
+    predictor: [i32; 16],
+    order: u64,
+    excitation: i32,
+) -> i32 {
+    let s = (order / 2).to_i32()
+    for j in 0..order { s += witness.sound.opus.fixed.times_low_q16(x[at - 1 - j], predictor[j]) }
+    let v = witness.sound.opus.fixed.saturating_add(
+        excitation, witness.sound.opus.fixed.saturating_shift_left(s, 4)
+    )
+    x[at] = v
+    v
+}
+
+@inline
+fn pcm(v: i32, gain: i32) -> i32 {
+    witness.sound.opus.fixed.saturate_16(witness.sound.opus.fixed.round_shift(
+        witness.sound.opus.fixed.times_q16(v, gain),
+        8,
+    ))
+}
+
+@overflow(wrap)
+fn Channel.set_excitation(mut c: Channel, pulses: [i32]) {
+    let row = (c.indices.signal >> 1).to_u64()
+    let offset = EXCITATION_OFFSETS[row][c.indices.offset.to_u64()] << 4
+    let seed = c.indices.seed
+    for i in 0..c.frame {
+        seed = witness.sound.opus.fixed.next_random(seed)
+        let v = pulses[i] << 14
+        if v > 0 {
+            v -= PULSE_SHRINKAGE
+        } else if v < 0 {
+            v += PULSE_SHRINKAGE
+        }
+        v += offset
+        c.excitation[i] = if seed < 0 { -v } else { v }
+        seed += pulses[i]
+    }
+}
+
+struct Synthesis { filtered: Vec<i32>, voiced: Vec<i32>, out: Vec<i32> }
+
+@overflow(wrap)
+fn Channel.synthesize(mut c: Channel, mut p: Parameters, pulses: [i32]) -> Vec<i32> {
+    c.set_excitation(pulses)
+    let s = Synthesis {
+        filtered: Vec.filled(FILTER_MEMORY + c.frame, 0),
+        voiced: Vec.filled(c.memory + c.frame, 0),
+        out: Vec.with_capacity<i32>(c.frame),
+    }
+    for i in 0..FILTER_MEMORY { s.filtered[i] = c.filter_state[i] }
+    for quarter in 0..c.quarters {
+        let is_voiced = c.indices.signal == VOICED
+        let continues_lost_pitch = c.lost > 0 && c.signal == VOICED && !is_voiced && quarter < 2
+        if continues_lost_pitch {
+            p.taps[quarter] = TAPS_AFTER_LOSS
+            p.lags[quarter] = c.lag
+        }
+        let gain_change = c.change_gain(p.gains[quarter], mut s, quarter * c.quarter)
+        if is_voiced || continues_lost_pitch {
+            c.scale_voiced_past(p, quarter, gain_change, mut s)
+            c.synthesize_voiced_quarter(p, quarter, mut s)
+        } else {
+            c.synthesize_unvoiced_quarter(p, quarter, mut s)
+        }
+    }
+    for i in 0..FILTER_MEMORY { c.filter_state[i] = s.filtered[c.frame + i] }
+    let Synthesis { out, .. } = move s
+    out
+}
+
+@overflow(wrap)
+fn Channel.change_gain(mut c: Channel, gain: i32, mut s: Synthesis, from: u64) -> i32 {
+    if gain == c.gain { return UNIT_GAIN }
+    let change = witness.sound.opus.fixed.quotient(c.gain, gain, 16)
+    for i in from..from + FILTER_MEMORY {
+        s.filtered[i] = witness.sound.opus.fixed.times_q16(change, s.filtered[i])
+    }
+    c.gain = gain
+    change
+}
+
+@overflow(wrap)
+fn Channel.scale_voiced_past(
+    mut c: Channel,
+    p: Parameters,
+    quarter: u64,
+    gain_change: i32,
+    mut s: Synthesis,
+) {
+    let from = quarter * c.quarter
+    let at = c.memory + from
+    let lag = p.lags[quarter].to_u64()
+    let has_new_predictor =
+        quarter == 0 || (quarter == 2 && c.indices.interpolation < NO_INTERPOLATION)
+    if has_new_predictor {
+        if quarter == 2 {
+            for i in 0..from { c.past[c.memory + i] = s.out[i] }
+        }
+        let first = c.memory - lag - c.order - 2
+        let residual = c.residual_of_past(p.predictors[quarter / 2], first, from)
+        let scale = witness.sound.opus.fixed.reciprocal(p.gains[quarter], 47)
+        if quarter == 0 {
+            scale = witness.sound.opus.fixed.times_low_q16(scale, p.pitch_scale) << 2
+        }
+        for i in 1..lag + 3 {
+            s.voiced[at - i] = witness.sound.opus.fixed.times_low_q16(scale, residual[c.memory - i])
+        }
+    } else if gain_change != UNIT_GAIN {
+        for i in 1..lag + 3 {
+            s.voiced[at - i] = witness.sound.opus.fixed.times_q16(gain_change, s.voiced[at - i])
+        }
+    }
+}
+
+@overflow(wrap)
+fn Channel.synthesize_voiced_quarter(c: Channel, p: Parameters, quarter: u64, mut s: Synthesis) {
+    let from = quarter * c.quarter
+    let lag = p.lags[quarter].to_u64()
+    let taps = p.taps[quarter]
+    let predictor = p.predictors[quarter / 2]
+    for i in from..from + c.quarter {
+        let at = c.memory + i
+        let v = c.excitation[i] + (pitch_prediction(s.voiced, at - lag + 2, taps) << 1)
+        s.voiced[at] = v << 1
+        let filtered = filter_sample(mut s.filtered, FILTER_MEMORY + i, predictor, c.order, v)
+        s.out.push(pcm(filtered, p.gains[quarter] >> 6))
+    }
+}
+
+@overflow(wrap)
+fn Channel.synthesize_unvoiced_quarter(c: Channel, p: Parameters, quarter: u64, mut s: Synthesis) {
+    let from = quarter * c.quarter
+    let predictor = p.predictors[quarter / 2]
+    for i in from..from + c.quarter {
+        let v = c.excitation[i]
+        let filtered = filter_sample(mut s.filtered, FILTER_MEMORY + i, predictor, c.order, v)
+        s.out.push(pcm(filtered, p.gains[quarter] >> 6))
+    }
+}

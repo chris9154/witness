@@ -1,0 +1,15 @@
+namespace witness.kernels
+
+pub fn Kernel.to_half(mut k: Kernel, x: V) -> V {
+    let a = math_and(mut k, math_bits(mut k, x), MAGNITUDE_BITS)
+    let e = k.max(math_and(mut k, a, EXPONENT_BITS), k.u(0x3880_0000))
+    let large = k.add(e, k.u(0x680_0000))
+    let digits = k.sub(
+        math_bits(mut k, k.add(math_float(mut k, a), math_float(mut k, large))), large
+    )
+    let v = k.add(math_right(mut k, k.sub(e, k.u(0x3880_0000)), 13), digits)
+    let whole = k.pick(
+        k.lt(a, k.u(0x477f_f000)), v, k.pick(k.gt(a, k.u(EXPONENT_BITS)), k.u(32256), k.u(31744))
+    )
+    k.or(whole, math_right(mut k, math_and(mut k, math_bits(mut k, x), SIGN_BIT), 16))
+}

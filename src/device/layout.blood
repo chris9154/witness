@@ -1,0 +1,26 @@
+namespace witness.device
+
+pub fn round_up(n: u64, multiple: u64) -> u64 { (n + multiple - 1) / multiple * multiple }
+
+pub struct Space { pub base: DevPtr, pub used: u64 }
+
+pub fn Space.at(base: DevPtr) -> Space { Space { base: base, used: 0 } }
+
+pub fn Space.counting() -> Space { Space.at(DevPtr.null()) }
+
+pub fn Space.take(mut s: Space, bytes: u64) -> DevPtr {
+    let place = s.base.add(s.used)
+    s.used = s.used + round_up(bytes, 256)
+    place
+}
+
+pub fn DevPtr.less(p: DevPtr, bytes: u64) -> DevPtr { DevPtr.from_u64(p.raw.wrapping_sub(bytes)) }
+
+pub fn Args.int(mut a: Args, v: u64) -> () { a.i32(v.to_i32()) }
+
+pub fn Device.launch_grid(d: Device, f: Function, x: u64, y: u64, threads: u32, a: Args) -> ()
+    needs { Drivers }
+    fails { Error }
+{
+    d.launch(f, Dim3.d2(x.to_u32(), y.to_u32()), Dim3.d1(threads), a.bytes())?
+}

@@ -1,0 +1,3 @@
+[
+  {"id": "convert-ferry-42", "args": ["convert", "--seed", "42"], "text": "", "speech": "ferry-default-1234", "sha256": "e0ab565b49ead445b91d2d91d16a5c269a4b9e040c5a4e1a0bbeb1da0d649980", "sha256_processor": "e0ab565b49ead445b91d2d91d16a5c269a4b9e040c5a4e1a0bbeb1da0d649980"}
+]

@@ -1,0 +1,60 @@
+namespace witness.os.places
+
+pub fn home() -> str needs { std.sys.Env } {
+    witness.os.slashes(std.sys.home_dir_for(std.path.host_flavor()) ?? "")
+}
+
+priv fn data_folder() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        let local = std.sys.Env.var("LOCALAPPDATA") ?? "${home()}/AppData/Local"
+        "${witness.os.slashes(local)}/witness"
+    } else {
+        "${home()}/.local/share/witness"
+    }
+}
+
+priv fn named_or(variable: str, default_name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(variable) {
+        .Some(path) => witness.os.slashes(path),
+        .None => "${data_folder()}/${default_name}",
+    }
+}
+
+pub fn models() -> str needs { std.sys.Env } { named_or("WITNESS_MODELS", "models") }
+
+pub fn voices() -> str needs { std.sys.Env } { named_or("WITNESS_VOICES", "voices") }
+
+pub fn page() -> str needs { std.sys.Env } { named_or("WITNESS_PAGE", "page") }
+
+pub fn hugging_face_cache() -> str needs { std.sys.Env } {
+    let folder = std.sys.Env.var("HF_HUB_CACHE") ?? match std.sys.Env.var("HF_HOME") {
+        .Some(hugging_face_home) => "${hugging_face_home}/hub",
+        .None => "${home()}/.cache/huggingface/hub",
+    }
+    witness.os.slashes(folder)
+}
+
+pub fn cache() -> str needs { witness.os.Machine } {
+    if std.os.target() is .Windows {
+        let local = witness.os.Machine.env("LOCALAPPDATA")
+        return if local.is_empty() { "" } else { "${witness.os.slashes(local)}/witness/cache" }
+    }
+    let cache_home = witness.os.Machine.env("XDG_CACHE_HOME")
+    let user_home = witness.os.Machine.env("HOME")
+    if !cache_home.is_empty() {
+        "${cache_home}/witness"
+    } else if !user_home.is_empty() {
+        "${user_home}/.cache/witness"
+    } else {
+        ""
+    }
+}
+
+pub fn curl() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        let system = std.sys.Env.var("SystemRoot") ?? "C:/Windows"
+        "${witness.os.slashes(system)}/System32/curl.exe"
+    } else {
+        "curl"
+    }
+}

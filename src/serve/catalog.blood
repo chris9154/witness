@@ -1,0 +1,220 @@
+namespace witness.serve
+
+@derive(std.Json)
+struct Model {
+    id: str,
+    name: str,
+    about: str,
+    there: bool,
+    get: str,
+    small: bool,
+    both: bool,
+    languages: Vec<str>,
+    lacks: Vec<str>,
+}
+
+@derive(std.Json)
+struct Language { code: str, name: str, fast: bool }
+
+@derive(Copy, std.Json)
+struct Paces { slowest: f64, fastest: f64, exact: f64, fast: f64, neither: f64 }
+
+@derive(Copy, std.Json)
+struct UsualSettings {
+    exaggeration: f64 = 0.0,
+    cfg_weight: f64 = 0.0,
+    temperature: f64,
+    repetition_penalty: f64,
+    min_p: f64 = 0.0,
+    top_p: f64,
+    top_k: f64 = 0.0,
+}
+
+@derive(std.Json)
+struct Device { id: str, name: str }
+
+@derive(std.Json)
+struct Catalog {
+    devices: Vec<Device>,
+    takes_itself: str,
+    way: str,
+    pace: Paces,
+    folder: str,
+    models: Vec<Model>,
+    converts: bool,
+    languages: Vec<Language>,
+    voices: Vec<Voice>,
+    how: UsualSettings,
+    small: UsualSettings,
+    sample_rate: u32,
+    samples_per_peak: u64,
+    last_peak_length: u64,
+    most_upload_bytes: u64,
+}
+
+pub const LANGUAGES: [(str, str); 23] = [
+    ("en", "English"), ("ar", "Arabic"), ("zh", "Chinese"), ("da", "Danish"), ("nl", "Dutch"),
+    ("fi", "Finnish"), ("fr", "French"), ("de", "German"), ("el", "Greek"), ("he", "Hebrew"),
+    ("hi", "Hindi"), ("it", "Italian"), ("ja", "Japanese"), ("ko", "Korean"), ("ms", "Malay"),
+    ("no", "Norwegian"), ("pl", "Polish"), ("pt", "Portuguese"), ("ru", "Russian"),
+    ("es", "Spanish"), ("sw", "Swahili"), ("sv", "Swedish"), ("tr", "Turkish"),
+]
+
+const FILES_TO_CONVERT: str = "voice positions flow vocoder watermark"
+
+fn Config.has_weights(s: Config, name: str) -> bool needs { std.sys.Fs } {
+    exists("${s.models}/${name}.cbw")
+}
+
+fn Config.can_convert(s: Config) -> bool needs { std.sys.Fs } {
+    for name in FILES_TO_CONVERT.split(" ") {
+        if !s.has_weights(name) { return false }
+    }
+    true
+}
+
+fn Config.catalog(s: Config) -> Catalog needs { std.sys.Fs } {
+    Catalog {
+        devices: s.devices.clone(),
+        takes_itself: s.chosen_device.clone(),
+        way: s.way.clone(),
+        pace: Paces {
+            slowest: witness.speech.text.pace.SLOWEST,
+            fastest: witness.speech.text.pace.FASTEST,
+            exact: witness.speech.text.pace.usual(true),
+            fast: witness.speech.text.pace.usual(false),
+            neither: witness.speech.text.pace.usual(s.is_exact_by_default()),
+        },
+        folder: s.folder_to_show.clone(),
+        models: s.models_to_choose(),
+        converts: s.can_convert(),
+        languages: [
+            Language {
+                code: l.0.clone(),
+                name: l.1.clone(),
+                fast: witness.speech.mode.usually_fast(l.0),
+            }
+            for l in LANGUAGES
+        ],
+        voices: s.voices(),
+        how: usual_settings(),
+        small: usual_settings_of_small_models(),
+        sample_rate: witness.sound.wav.RATE,
+        samples_per_peak: SAMPLES_PER_PEAK,
+        last_peak_length: LAST_PEAK_LENGTH,
+        most_upload_bytes: witness.serve.http.MOST_UPLOAD_BYTES,
+    }
+}
+
+fn usual_settings() -> UsualSettings {
+    let s = witness.speech.settings.Settings {}
+    UsualSettings {
+        exaggeration: s.exaggeration,
+        cfg_weight: s.cfg_weight,
+        temperature: s.temperature,
+        repetition_penalty: s.repetition_penalty,
+        min_p: s.min_p,
+        top_p: s.top_p,
+    }
+}
+
+fn usual_settings_of_small_models() -> UsualSettings {
+    let s = witness.speech.turbo.t3.Settings {}
+    UsualSettings {
+        temperature: s.temperature,
+        repetition_penalty: s.repetition_penalty,
+        top_p: s.top_p,
+        top_k: s.top_k.to_f64(),
+    }
+}
+
+fn Config.models_to_choose(s: Config) -> Vec<Model> needs { std.sys.Fs } {
+    let english = if s.kind.is_card() {
+        "Only English. Faster than V3, most of all with a long text"
+    } else {
+        "Only English, the first Chatterbox"
+    }
+    [
+        s.model(id, name, about)
+        for (id, name, about) in [
+            ("multilingual-v3", "Multilingual V3", "The newest model, for 23 languages"),
+            ("english", "English", english),
+            ("turbo", "Turbo", "Only English, with laughs, sighs and other sounds"),
+            ("nano", "Nano", "Like Turbo, but a smaller model"),
+            ("multilingual-v2", "Multilingual V2", "23 languages, the model before V3"),
+            ("zh-cmn", "Mandarin", "V3 trained further for Mandarin"),
+            ("hi", "Hindi", "V3 trained further for Hindi"),
+            ("es-es", "Spanish (Spain)", "V3 trained further for Spain"),
+            ("es-mx-latam", "Spanish (Latin America)", "V3 trained further for Latin America"),
+            ("pt-br", "Portuguese (Brazil)", "V3 trained further for Brazil"),
+            ("pt-pt", "Portuguese (Portugal)", "V3 trained further for Portugal"),
+        ]
+    ]
+}
+
+fn Config.files_of_model(s: Config, id: str) -> Vec<str> needs { std.sys.Fs } {
+    let short = witness.get.list.short(id)
+    if short != "v3" && witness.get.list.of(short, s.kind) is .Some(files) {
+        return [f.replace("metal/", "") for f in files]
+    }
+    let m = witness.speech.text.multilingual.model(id) ?? return []
+    if s.speaks_only_fast(m) {
+        let sixteen_bits = witness.get.list.sixteen(m.t3)
+        return ["${m.small}.cbw", sixteen_bits, "flow.cbw", "${m.vocoder}.cbw", "watermark.cbw"]
+    }
+    let has_split = s.kind != .Cpu && !m.split.is_empty() && s.has_weights(m.split)
+    let main = if has_split { m.split.clone() } else { m.t3.clone() }
+    ["${f}.cbw" for f in [main, "flow", m.vocoder.clone(), "watermark", "zh", "ja"]]
+}
+
+fn Config.speaks_only_fast(s: Config, m: witness.speech.text.multilingual.Model) -> bool
+    needs { std.sys.Fs }
+{
+    s.kind == .Cpu
+        && !s.has_weights(m.t3)
+        && witness.get.list.small_speaks(m.small)
+        && s.has_weights(m.small)
+        && exists("${s.models}/${witness.get.list.sixteen(m.t3)}")
+}
+
+const LANGUAGE_FILES: str = "zh.cbw ja.cbw"
+const FILES_FOR_NEW_VOICES: str = "detector.cbw positions.cbw voice.cbw"
+
+fn Config.model(s: Config, id: str, name: str, about: str) -> Model needs { std.sys.Fs } {
+    let short = witness.get.list.short(id)
+    let is_small = witness.speech.turbo.t3.size(id) is .Some(_)
+    let files = s.files_of_model(id)
+    let is_there = !files.is_empty()
+    let lacks: Vec<str> = []
+    for f in files {
+        if exists("${s.models}/${f}") { continue }
+        if LANGUAGE_FILES.split(" ").contains(f) {
+            lacks.push(f[0..2].clone())
+        } else if !FILES_FOR_NEW_VOICES.split(" ").contains(f) {
+            is_there = false
+        }
+    }
+    if witness.speech.text.multilingual.model(id) is .Some(m) && s.speaks_only_fast(m) {
+        lacks = [l.0.clone() for l in LANGUAGES if !witness.speech.mode.usually_fast(l.0)]
+    }
+    let only_language = match witness.speech.text.multilingual.model(id) {
+        .Some(m) => m.language.clone(),
+        .None => "en",
+    }
+    let can_be_loaded = witness.get.list.MODELS.split(", ").contains(short)
+    Model {
+        id: id.clone(),
+        name: name.clone(),
+        about: about.clone(),
+        there: is_there,
+        get: if can_be_loaded { "witness get ${short}" } else { "" },
+        small: is_small,
+        both: !is_small || s.kind == .Cpu && witness.get.list.small_speaks("${short}-small"),
+        languages: if only_language.is_empty() {
+            [l.0.clone() for l in LANGUAGES]
+        } else {
+            [only_language]
+        },
+        lacks: move lacks,
+    }
+}

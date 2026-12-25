@@ -1,0 +1,102 @@
+namespace witness.serve.http
+
+test "request head" {
+    let r = parse(
+        "POST /api/voices?name=My%20voice%2Ewav&x=1?2 HTTP/1.1\r\nHost: 127.0.0.1:7860\r\nContent-Length: 12\r\nX-Two:  a: b ",
+    )?
+    assert r.method == "POST"
+        && r.path == "/api/voices"
+        && r.parameter("name") == "My voice.wav"
+        && r.parameter("x") == "1?2"
+        && r.parameter("y") == ""
+        && r.body_size == 12
+        && r.takes_chunks
+        && r.header("x-two") == "a: b"
+    assert !parse("GET / HTTP/1.0")?.takes_chunks
+}
+
+test "percent decoding of damaged escapes" {
+    let r = parse("GET /?a=100%&b=%zz%C3%A9 HTTP/1.1")?
+    assert r.parameter("a") == "100%" && r.parameter("b") == "%zz\u{e9}"
+}
+
+test "malformed heads" {
+    for (head, status) in [
+        ("GET /", 400u64),
+        ("GET http://a/ HTTP/1.1", 400),
+        ("GET / HTTP/2", 400),
+        ("GET / HTTP/1.7", 400),
+        ("GET / HTTP/1.1\r\nHost", 400),
+        ("GET / HTTP/1.1\r\nHost: a\r\nHost: b", 400),
+        ("POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2", 400),
+        ("POST / HTTP/1.1\r\nContent-Length: +1", 400),
+        ("POST / HTTP/1.1\r\nContent-Length : 1", 400),
+        ("POST / HTTP/1.1\r\nTransfer-Encoding: chunked", 411),
+    ] {
+        let got = try {
+            let _ = parse(head)?
+            0
+        } catch { Refusal { status, .. } => status }
+        assert got == status
+    }
+}
+
+test "a body needs a length" {
+    for (request, is_missing) in [
+        ("POST /v1/audio/speech HTTP/1.1", true),
+        ("POST /v1/audio/speech HTTP/1.1\r\nContent-Length: 0", false),
+        ("POST /api/conversions HTTP/1.1", true),
+        ("POST /api/takes/1766500000000/stop HTTP/1.1", false),
+        ("GET / HTTP/1.1", false),
+    ] {
+        assert parse(request)?.lacks_length() == is_missing
+    }
+}
+
+test "body limits by route" {
+    for (request, size, is_fine) in [
+        ("POST /api/takes", 2097152u64, true),
+        ("POST /api/takes", 2097153, false),
+        ("POST /v1/audio/speech", 2097153, false),
+        ("POST /api/voices", 67108864, true),
+        ("POST /api/conversions", 67108865, false),
+        ("GET /", 1, false),
+        ("DELETE /api/voices", 1, false),
+        ("POST /elsewhere", 1, false),
+    ] {
+        let r = parse("${request} HTTP/1.1\r\nContent-Length: ${size}")?
+        assert (r.is_too_large() is .None) == is_fine
+    }
+}
+
+test "only the server's own page is let in" {
+    let own = "Host: 127.0.0.1:7860\r\nOrigin: http://127.0.0.1:7860\r\nSec-Fetch-Site: same-origin"
+    for (first, rest, is_fine) in [
+        ("GET /", "Host: 127.0.0.1:7860", true),
+        ("GET /", "Host: LocalHost:7860", true),
+        ("GET /", "Host: localhost:7860\r\nSec-Fetch-Site: cross-site", true),
+        ("POST /api/takes", own.clone(), true),
+        ("GET /api/state", "Host: 127.0.0.1:7860\r\nSec-Fetch-Site: same-origin", true),
+        ("GET /", "Host: evil.example:7860", false),
+        ("GET /", "Host: 127.0.0.1", false),
+        ("GET /", "X: y", false),
+        ("GET /", "Host: 127.0.0.1:7860.evil.example", false),
+        ("GET /api/state", "Host: 127.0.0.1:7860\r\nSec-Fetch-Site: cross-site", false),
+        ("GET /api/state", "Host: 127.0.0.1:7860\r\nSec-Fetch-Site: same-site", false),
+        ("GET /api/state", "Host: 127.0.0.1:7860\r\nOrigin: https://evil.example", false),
+        ("GET /", "Host: 127.0.0.1:7860\r\nOrigin: null", false),
+        ("POST /api/takes", "Host: 127.0.0.1:7860", false),
+        ("POST /api/takes", "Host: 127.0.0.1:7860\r\nOrigin: http://127.0.0.1:3000", false),
+        ("POST /api/takes", "Host: 127.0.0.1:7860\r\nOrigin: http://localhost:7860", false),
+        ("DELETE /api/takes/x", "Host: 127.0.0.1:7860\r\nOrigin: null", false),
+        ("POST /v1/audio/speech", "Host: localhost:7860", true),
+        ("POST /v1/audio/speech", own, true),
+        ("POST /v1/audio/speech", "Host: evil.example:7860", false),
+        ("POST /v1/audio/speech", "Host: 127.0.0.1:7860\r\nOrigin: https://evil.example", false),
+        ("POST /v1/audio/speech", "Host: 127.0.0.1:7860\r\nOrigin: null", false),
+        ("POST /v1/audio/speech", "Host: 127.0.0.1:7860\r\nSec-Fetch-Site: cross-site", false),
+        ("POST /v1/audio/speech/", "Host: 127.0.0.1:7860", false),
+    ] {
+        assert (parse("${first} HTTP/1.1\r\n${rest}")?.is_foreign(7860) is .None) == is_fine
+    }
+}

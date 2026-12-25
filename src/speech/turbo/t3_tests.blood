@@ -1,0 +1,526 @@
+namespace witness.speech.turbo.t3
+
+test "Turbo weights: layers in separate parts" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.os.Io } {
+            for size in [TURBO, NANO] {
+                let dir = std.r#test.TempDir.new()?
+                defer dir.close_quiet()
+                let path = "${dir.path()}/t3.cbw"
+                let o = witness.get.file.out(path, 4096)?
+                for i in 0..size.layers {
+                    let w: Vec<f32> = std.Vec.filled(5000 + 700 * (i % 3), -1.0)
+                    w[0] = i.to_f32()
+                    o.begin("t3.layer.${i}", "f32", [w.len()])
+                    o.put(w)?
+                }
+                o.seal()?
+                let p = witness.pack.open(path)?
+                let parts = p.cut_at(witness.device.expect.steps(p)?)
+                assert parts.len() == if size.layers == 24 { 8 } else { 4 }
+                let at: Vec<u64> = [
+                    1099511627776 + (parts.len() - k) * 4294967296
+                    for k in 0..parts.len()
+                ]
+                p.lie(parts, at)
+                let file = std.sys.Fs.read(path)?
+                let found = layers(p, size)?
+                assert found.len() == size.layers
+                for i in 0..size.layers {
+                    let k = 0u64
+                    while k < parts.len()
+                        && (
+                            found[i].raw < at[k]
+                                || found[i].raw >= at[k] + parts[k].end - parts[k].page
+                        )
+                    {
+                        k += 1
+                    }
+                    assert k < parts.len()
+                    let b = parts[k].page + found[i].raw - at[k]
+                    assert std.f32.from_bits(std.bytes.load_u32_le(file, b)) == i.to_f32()
+                }
+                p.close()
+            }
+        }
+    }
+}
+
+priv fn first_lines(lines: Vec<Line>, n: u64) -> Vec<Line> {
+    [Line { ids: l.ids.clone(), seed: l.seed } for l in lines.view_of()[0..n]]
+}
+
+priv struct Loaded {
+    size: Size,
+    pack: witness.pack.Pack,
+    words: witness.pack.Pack,
+    voice: Voice,
+}
+
+priv fn open_model(model: str) -> Loaded
+    needs { witness.os.Io, std.sys.Env }
+    fails { witness.pack.PackError }
+{
+    let own = opened("voices/turbo/default.cbv")?
+    defer own.close()
+    let pack = opened("${model}.cbw")?
+    errdefer pack.close()
+    let words = opened("${model}_words.cbw")?
+    errdefer words.close()
+    Loaded {
+        size: size(model) ?? NANO,
+        pack: move pack,
+        words: move words,
+        voice: Voice {
+            speaker: own.read_f32("t3.speaker_emb")?,
+            prompt: own.read_i32("t3.cond_prompt_speech_tokens")?,
+        },
+    }
+}
+
+priv fn opened(file: str) -> witness.pack.Pack
+    needs { witness.os.Io, std.sys.Env }
+    fails { witness.pack.PackError }
+{
+    witness.pack.open("${witness.os.places.models()}/${file}")?
+}
+
+priv fn takes(words: witness.pack.Pack, count: u64) -> Vec<Line>
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let t = witness.speech.turbo.text.load(words)?
+    [Line { ids: witness.speech.turbo.text.tokens(t, TAKES[i]), seed: 4100 + i } for i in 0..count]
+}
+
+priv fn unlike(got: Vec<witness.speech.t3.Speech>, want: Vec<witness.speech.t3.Speech>) -> u64 {
+    let count = 0u64
+    for i in 0..got.len() {
+        if got[i].tokens != want[i].tokens || got[i].offset != want[i].offset { count = count + 1 }
+    }
+    count
+}
+
+@tag("models")
+test "Turbo: same speech from a cached voice" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            std.tasks.PoolTasks,
+            witness.device.Drivers,
+            witness.os.Io,
+        } {
+            if !witness.device.has_weights([
+                "nano-small.cbw", "nano.cbw", "nano_words.cbw", "voices/turbo/default.cbv",
+            ]) {
+                return ()
+            }
+            let Loaded { pack, words, voice, .. } = open_model("nano")?
+            defer pack.close()
+            defer words.close()
+            let bytes = past_bytes(NANO, voice.prompt.len())
+            let gpu = witness.device.open_processor(
+                witness.device.hold()?,
+                workspace(NANO, 24, 3, true) + bytes + pack.on_card() + 1048576,
+            )?
+            defer gpu.deinit()
+            scope {
+                let crew = fork {
+                    std.tasks.parallel_for(gpu.helpers(), { i =>
+                        gpu.worker_loop(i, witness.pack.ahead.none())
+                    })
+                }
+                defer {
+                    gpu.stop_workers()
+                    let _ = std.tasks.Task.join(move crew)
+                }
+                pack.place(gpu)?
+                let t = prepare(gpu, pack, NANO)?
+                pack.upload(gpu)?
+                let lines: Vec<Line> = [
+                    Line { ids: [464, 26450, 13], seed: 8 },
+                    Line { ids: [1870, 994, 30], seed: 9 },
+                    Line { ids: [464, 5667, 379, 2237, 13], seed: 10 },
+                ]
+                let kept = witness.speech.turbo.voice_cache.VoiceCache {
+                    at: gpu.alloc(bytes)?,
+                    bytes: bytes,
+                }
+                listen(gpu, t, pack, words, voice, kept.at)?
+                for rows in [1u64, 3] {
+                    let want = speak(
+                        gpu, t, pack, words, voice, first_lines(lines, rows), Settings {}, rows
+                    )?
+                    let later = speak(
+                        gpu,
+                        t,
+                        pack,
+                        words,
+                        voice,
+                        first_lines(lines, rows),
+                        Settings {},
+                        rows,
+                        .Some(kept),
+                    )?
+                    for i in 0..rows {
+                        assert want[i].tokens.len() > 10
+                        assert later[i].tokens == want[i].tokens
+                            && later[i].offset == want[i].offset
+                    }
+                }
+                let small = opened("nano-small.cbw")?
+                defer small.close()
+                small.place(gpu)?
+                small.upload(gpu)?
+                t.takes(gpu, small)?
+                let none: Option<witness.speech.turbo.voice_cache.VoiceCache> = .None
+                for past in [none, .Some(kept)] {
+                    let all: Vec<Vec<witness.speech.t3.Speech>> = []
+                    for rows in [1u64, 2, 3] {
+                        all.push(speak(gpu, t, pack, words, voice, lines, Settings {}, rows, past)?)
+                    }
+                    for i in 0..3 {
+                        assert all[0][i].tokens.len() > 10
+                            && all[1][i].tokens == all[0][i].tokens
+                            && all[2][i].tokens == all[0][i].tokens
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv const TAKES: [str; 16] = [
+    "The museum closes an hour earlier on Sundays.",
+    "Have you seen my reading glasses anywhere?",
+    "After three weeks of rain, the river had finally reached the garden gate.",
+    "That was the best soup I've had in years, thank you!",
+    "No.",
+    "Please leave the key under the blue flowerpot.",
+    "She laughed so hard that the whole train turned around to look.",
+    "We need four chairs, two tables, and somebody with a van.",
+    "It isn't broken, it's just very, very slow.",
+    "At ten past nine the lights went out, and nobody in the hall said a word.",
+    "Could you spell your last name for me?",
+    "The recipe says two spoons of sugar, but one is plenty.",
+    "My grandfather kept bees behind the old railway station.",
+    "Turn left at the bakery and walk down to the water.",
+    "I don't think that's how the story ends.",
+    "Nobody told me the meeting had been moved to Thursday, so I sat there alone for half an hour.",
+]
+
+@tag("models")
+test "Turbo draft: small weights, original's takes" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            std.tasks.PoolTasks,
+            witness.device.Drivers,
+            witness.os.Io,
+        } {
+            if !witness.device.has_weights([
+                "nano-small.cbw", "nano.cbw", "nano_words.cbw", "voices/turbo/default.cbv",
+            ]) {
+                return ()
+            }
+            let model = "nano"
+            let Loaded { size: which, pack, words, voice } = open_model(model)?
+            defer pack.close()
+            defer words.close()
+            let small = opened("${model}-small.cbw")?
+            defer small.close()
+            let count = 10u64
+            let lines = takes(words, count)?
+            let gpu = witness.device.open_processor(
+                witness.device.hold()?,
+                workspace(which, 64, 8, true, true) + pack.on_card() + small.on_card() + 1048576,
+            )?
+            defer gpu.deinit()
+            scope {
+                let crew = fork {
+                    std.tasks.parallel_for(gpu.helpers(), { i =>
+                        gpu.worker_loop(i, witness.pack.ahead.none())
+                    })
+                }
+                defer {
+                    gpu.stop_workers()
+                    let _ = std.tasks.Task.join(move crew)
+                }
+                pack.place(gpu)?
+                small.place(gpu)?
+                let t = prepare(gpu, pack, which)?
+                pack.upload(gpu)?
+                small.upload(gpu)?
+                let want = speak(gpu, t, pack, words, voice, lines, Settings {}, 8)?
+                t.takes(gpu, small, true)?
+                for rows in [8u64, 1] {
+                    let tally = Tally {}
+                    let n = if rows == 1 { 4 } else { count }
+                    let got = speak_and_count(
+                        gpu,
+                        t,
+                        pack,
+                        words,
+                        voice,
+                        first_lines(lines, n),
+                        Settings {},
+                        rows,
+                        .None,
+                        mut tally,
+                    )?
+                    let other = unlike(got, want)
+                    assert other == 0 && tally.checks > 0
+                }
+            }
+        }
+    }
+}
+
+priv const TOGETHER: u64 = 16
+
+priv fn begun(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    words: witness.pack.Pack,
+    j: Job,
+    voice: Voice,
+    line: Line,
+) -> ()
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    clear(gpu, j)?
+    let seats: Vec<Seat> = [Seat { line: 0, row: 0 }]
+    let lines: Vec<Line> = [Line { ids: line.ids.clone(), seed: line.seed }]
+    let v: Option<Voice> = .Some(voice.again())
+    let b = batch(j, v, lines, seats)
+    prefill(gpu, t, pack, words, j, v, lines, seats, b)?
+    sit(gpu, t, pack, j, lines, seats, b.last, Settings {})?
+}
+
+priv fn same_bits(model: str) -> bool
+    needs { std.Unsafe, witness.device.Drivers, witness.os.Io, std.sys.Env, std.os.Libc }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let Loaded { size: which, pack, words, voice } = open_model(model)?
+    defer pack.close()
+    defer words.close()
+    let gpu = witness.device.start(
+        2 * workspace(which, 64, 1, true, true) + pack.on_card() + 1048576
+    )?
+    defer gpu.deinit()
+    pack.place(gpu)?
+    let t = prepare(gpu, pack, which)?
+    pack.upload(gpu)?
+    let line = Line {
+        ids: witness.speech.turbo.text.tokens(
+            witness.speech.turbo.text.load(words)?,
+            "The museum closes an hour earlier on Sundays, so we had better hurry up a little.",
+        ),
+        seed: 4100,
+    }
+    let n = line.ids.len()
+    let j = place(gpu.alloc(workspace(which, 64, 1, true, true))?, which, Plan {
+        prompt: voice.prompt.len(),
+        text: n,
+        rows: 1,
+        small: true,
+        checked: true,
+    })
+    begun(gpu, t, pack, words, j, voice, line)?
+    let want: Vec<Vec<f32>> = []
+    for i in 0..3 * TOGETHER {
+        step(gpu, t, j, Settings {}, j.prefix + n + 2 + i)?
+        let z: Vec<f32> = Vec.filled(VOCAB, 0.0)
+        gpu.download_f32(mut z.items.slice_mut(0, VOCAB), j.z)?
+        want.push(z)
+    }
+    let state: Vec<i32> = Vec.filled(4, 0)
+    gpu.download_i32(mut state.items.slice_mut(0, 4), j.state)?
+    assert state[0] == (3 * TOGETHER + 1).to_i32() && state[1] == 0
+    let said: Vec<i32> = Vec.filled(3 * TOGETHER, 0)
+    gpu.download_i32(mut said.items.slice_mut(0, 3 * TOGETHER), j.tokens)?
+    begun(gpu, t, pack, words, j, voice, line)?
+    let wrong = 0u64
+    for r in 0..3 {
+        let count = if r == 2 { 5 } else { TOGETHER }
+        let (ids, row_and_position): (Vec<i32>, Vec<i32>) = ([], [])
+        for i in 0..TOGETHER {
+            ids.push(if i < count { said[r * TOGETHER + i] } else { 0 })
+            row_and_position.push(if i < count { 0 } else { NONE })
+            row_and_position.push((j.prefix + n + 1 + r * TOGETHER + i).to_i32())
+        }
+        let d = j.of_check(TOGETHER)
+        gpu.upload_i32(j.ids, ids.view_of())?
+        gpu.upload_i32(j.row_and_position, row_and_position.view_of())?
+        gpu.upload_i32(j.list, [0])?
+        gpu.upload_i32(j.check_live, [
+            1,
+            if count < TOGETHER { ((1u32 << count.to_u32()) - 1).to_i32() } else { 0 },
+        ])?
+        gpu.launch_grid(
+            t.embed,
+            TOGETHER,
+            1,
+            256,
+            pointers([j.x, j.ids, j.row_and_position, j.given_rows, t.speech_emb, t.positions]),
+        )?
+        through(gpu, t, j, d, j.prefix + n + 1 + (r + 1) * TOGETHER)?
+        gpu.launch_grid(t.norm, 2, 1, 256, pointers([d.normed, d.x, t.tail, d.list, d.live]))?
+        gpu.launch_grid(
+            t.head,
+            1,
+            (LOGITS / 32 + 3) / 4,
+            128,
+            pointers([t.tail, d.normed, j.check_logits, d.list, d.live]),
+        )?
+        gpu.checkpoint()?
+        for i in 0..count {
+            let z: Vec<f32> = Vec.filled(VOCAB, 0.0)
+            gpu.download_f32(mut z.items.slice_mut(0, VOCAB), j.check_logits.add(i * LOGITS * 4))?
+            for c in 0..VOCAB {
+                if z[c].to_bits() != want[r * TOGETHER + i][c].to_bits() { wrong = wrong + 1 }
+            }
+        }
+    }
+    wrong == 0
+}
+
+@tag("models", "gpu")
+test "Turbo verify: bits of single steps" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.tasks.PoolTasks,
+            witness.device.Drivers,
+            witness.os.Io,
+            std.os.Libc,
+        } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights([
+                "nano.cbw", "nano_words.cbw", "turbo.cbw", "turbo_words.cbw",
+                "voices/turbo/default.cbv",
+            ]) {
+                return ()
+            }
+            for model in ["nano", "turbo"] { assert same_bits(model)? }
+        }
+    }
+}
+
+priv fn drafted_right(model: str) -> bool
+    needs { std.Unsafe, witness.device.Drivers, witness.os.Io, std.sys.Env, std.os.Libc }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let Loaded { size: which, pack, words, voice } = open_model(model)?
+    defer pack.close()
+    defer words.close()
+    let lines = takes(words, 16)?
+    let gpu = witness.device.start(
+        workspace(which, 64, 16)
+            + workspace(which, 64, 4, false, true, true)
+            + pack.on_card()
+            + 1048576,
+    )?
+    defer gpu.deinit()
+    pack.place(gpu)?
+    let t = prepare(gpu, pack, which)?
+    pack.upload(gpu)?
+    let all = true
+    let want = speak(gpu, t, pack, words, voice, lines, Settings {}, 16)?
+    t.cuts(gpu)?
+    for (rows, n) in [(1u64, 4u64), (4, 9)] {
+        let tally = Tally {}
+        let got = speak_and_count(
+            gpu, t, pack, words, voice, first_lines(lines, n), Settings {}, rows, .None, mut tally
+        )?
+        let other = unlike(got, want)
+        all = all && other == 0 && tally.checks > 0
+    }
+    all && corrects_a_wrong_token(gpu, t, pack, words, voice, lines[0], want[0])?
+}
+
+priv fn corrects_a_wrong_token(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    words: witness.pack.Pack,
+    voice: Voice,
+    line: Line,
+    want: witness.speech.t3.Speech,
+) -> bool
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let .Some(cut) = t.cut else { return false }
+    let mark = gpu.mark()
+    defer gpu.reset(mark)
+    let plan = Plan {
+        prompt: voice.prompt.len(),
+        text: line.ids.len(),
+        rows: 1,
+        checked: true,
+        cut: true,
+    }
+    let j = new_job(gpu, t.size, plan, .None)?
+    begun(gpu, t, pack, words, j, voice, line)?
+    let at = [Row { line: 0, drawn: 1, busy: true }].to_vec()
+    let state: Vec<i32> = Vec.filled(4 * j.places, 0)
+    let tally = Tally {}
+    guess_far(gpu, t, cut, j, Settings {}, at, mut state, mut tally)?
+    let wrong_at = 1u64
+    let token = [(want.tokens[wrong_at] + 1) % START]
+    gpu.upload_i32(j.tokens.add(4 * wrong_at), token)?
+    let lines = [Line { ids: line.ids.clone(), seed: line.seed }].to_vec()
+    check(gpu, t, j, Settings {}, lines, mut at, mut state, mut tally)?
+    gpu.download_i32(mut token, j.tokens.add(4 * wrong_at))?
+    tally.corrected == 1 && at[0].drawn == wrong_at + 1 && token[0] == want.tokens[wrong_at]
+}
+
+@tag("models", "gpu")
+test "Turbo draft: wrong token corrected" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.tasks.PoolTasks,
+            witness.device.Drivers,
+            witness.os.Io,
+            std.os.Libc,
+        } {
+            if !witness.device.may_use_graphics_card() { return () }
+            if !witness.device.has_weights([
+                "nano.cbw",
+                "nano_words.cbw",
+                "voices/turbo/default.cbv",
+            ]) {
+                return ()
+            }
+            if !can_cut(witness.device.choose()?) {
+                std.sys.Stdio.eprintln("SKIPPED: these kernels are for Metal")
+                return ()
+            }
+            assert drafted_right("nano")?
+        }
+    }
+}
+
+fn speak(
+    gpu: witness.device.Device,
+    t: T3,
+    pack: witness.pack.Pack,
+    words: witness.pack.Pack,
+    voice: Voice,
+    lines: Vec<Line>,
+    o: Settings,
+    rows: u64,
+    past: Option<witness.speech.turbo.voice_cache.VoiceCache> = .None,
+) -> Vec<witness.speech.t3.Speech>
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let tally = Tally {}
+    speak_and_count(gpu, t, pack, words, voice, lines, o, rows, past, mut tally)?
+}

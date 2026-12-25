@@ -1,0 +1,105 @@
+namespace witness.cpu.t3
+
+priv fn drawn(z: [f32], tail: f32) -> (u64, u64) needs { std.Unsafe, witness.cpu.kernels.Kernels } {
+    let room: Vec<f32> = Vec.filled(120000, 0.0)
+    defer witness.cpu.raw.keep(room.view_of())
+    let tables: Vec<f32> = Vec.filled(VOCAB * DIM, 0.0)
+    defer witness.cpu.raw.keep(tables.view_of())
+    let rest: Vec<f32> = Vec.filled(4 * VOCAB + 4096, 0.0)
+    defer witness.cpu.raw.keep(rest.view_of())
+    let own = witness.cpu.raw.address_of(rest.view_of())
+    let w: [u32; 48] = [0; 48]
+    for (i, p) in [
+        (2u64, witness.cpu.raw.address_of(tables.view_of())),
+        (4, witness.cpu.raw.address_of(tables.view_of())),
+        (8, own),
+        (16, witness.cpu.raw.address_of(z)),
+        (18, own + 8192),
+        (20, own + 8192 + VOCAB * 4),
+        (22, own + 12288 + VOCAB * 4),
+        (ARG_RANKED, own + 16384 + VOCAB * 4),
+    ] {
+        w[i] = (p & 4294967295).to_u32()
+        w[i + 1] = (p >> 32u32).to_u32()
+    }
+    w[ARG_MIN_P] = std.f32.to_bits(0.05)
+    w[ARG_TAIL] = std.f32.to_bits(tail)
+    let a = witness.cpu.raw.Words { w: w }
+    let at = witness.cpu.raw.address_of(room.view_of())
+    if tail > 0.0 { rank(a, at) }
+    sample(a, at, 4)
+    let said = (
+        witness.cpu.raw.read_u32(a.ptr(20)).to_u64(),
+        witness.cpu.raw.read_u32(a.ptr(22) + 128).to_u64(),
+    )
+    said
+}
+
+test "logits that are no numbers stop T3" {
+    provide { std.Unsafe } {
+        provide {
+            witness.cpu.raw.Raw,
+            witness.cpu.native.Exp,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            assert witness.cpu.x86.ready()
+            let wrong: Vec<str> = []
+            for tail in [0.0f32, 0.2] {
+                for (i, bits) in [
+                    (77u64, 0x7f800000u32), (77, 0xffc00000), (77, 0x7fc00000), (0, 0xffc00000),
+                    (8193, 0x7f800000), (8193, 0xffc00000), (8193, 0x7fc00000),
+                ] {
+                    let z: Vec<f32> = Vec.filled(VOCAB, 0.0)
+                    z[i] = std.f32.from_bits(bits)
+                    let (token, stop) = drawn(z.view_of(), tail)
+                    if stop != 2 {
+                        wrong.push("${bits} at ${i}, tail ${tail}: token ${token}, ${stop}")
+                    }
+                }
+                for (all, one, token) in [(std.f32.NEG_INFINITY, std.f32.NEG_INFINITY, 0u64), (
+                    std.f32.INFINITY,
+                    0.0,
+                    0,
+                )] {
+                    let z: Vec<f32> = Vec.filled(VOCAB, all)
+                    z[77] = one
+                    if drawn(z.view_of(), tail).1 != 2 {
+                        wrong.push("all ${all}, one ${one}, tail ${tail}")
+                    }
+                }
+                for others in [0.0f32, std.f32.NEG_INFINITY] {
+                    let z: Vec<f32> = Vec.filled(VOCAB, others)
+                    z[77] = 100.0
+                    let (token, stop) = drawn(z.view_of(), tail)
+                    if token != 77 || stop != 0 {
+                        wrong.push("100 among ${others}, tail ${tail}: token ${token}, ${stop}")
+                    }
+                }
+            }
+            assert std.text.join(wrong, "; ") == ""
+        }
+    }
+}
+
+test "the exponential of NaN is NaN" {
+    let out: [f32; 8] = [0.0; 8]
+    let x = std.simd.f32x8.from_array([
+        std.f32.from_bits(0xffc00000),
+        std.f32.from_bits(0x7fc00000),
+        std.f32.from_bits(0xff800001),
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+        88.8,
+        -87.4,
+        0.0,
+    ])
+    witness.cpu.math.exp_native(x).store_slice(mut out, 0)
+    assert out[0] != out[0] && out[1] != out[1] && out[2] != out[2]
+    assert out[3] == std.f32.INFINITY
+        && out[4] == 0.0
+        && out[5] == std.f32.INFINITY
+        && out[6] == 0.0
+        && out[7] == 1.0
+}

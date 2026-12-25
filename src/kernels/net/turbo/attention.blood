@@ -1,0 +1,124 @@
+namespace witness.kernels
+
+fn Kernel.turbo_keys(mut k: Kernel, from: Ptr, l4: V) -> Vec<V> {
+    [k.at_many(k.skip(from, k.i(d * 128)), l4, 4) for d in 0i32..16]
+}
+
+fn Kernel.turbo_scores(mut k: Kernel, key: Vec<V>, queries: Vec<Ptr>, held: Vec<V>) -> Vec<V> {
+    let s = [k.f(0.0) for _ in queries]
+    for d in 0..16 {
+        if held.len() > 0 {
+            for j in 0u32..4 {
+                let w = k.part(key[d], j)
+                for t in 0..s.len() {
+                    s[t] = k.fma(w, k.of8(k.part(held[t / 8 * 16 + d], j), (t % 8).to_u32()), s[t])
+                }
+            }
+            continue
+        }
+        let q = [k.at_many(p, k.i(4 * d.to_i32()), 4) for p in queries]
+        for j in 0u32..4 {
+            let w = k.part(key[d], j)
+            for t in 0..q.len() { s[t] = k.fma(w, k.part(q[t], j), s[t]) }
+        }
+    }
+    s
+}
+
+fn Kernel.turbo_mix(
+    mut k: Kernel,
+    a: Vec<Var>,
+    p: Ptr,
+    rows: Vec<V>,
+    values: Ptr,
+    d: V,
+    first: V,
+    length: V,
+) -> () {
+    let now = [k.at_many(k.skip(values, k.i(u * 256)), k.times(d, 4), 4) for u in 0i32..8]
+    k.when_else(k.le(k.plus(first, 32), length), { k =>
+        k.turbo_mix_sum(a, p, rows, now, first, length, true)
+    }) { k => k.turbo_mix_sum(a, p, rows, now, first, length, false) }
+}
+
+priv fn Kernel.turbo_mix_sum(
+    mut k: Kernel,
+    a: Vec<Var>,
+    p: Ptr,
+    rows: Vec<V>,
+    now: Vec<V>,
+    first: V,
+    length: V,
+    whole: bool,
+) -> () {
+    for u in 0i32..8 {
+        let e = [k.at_many(p, k.add(r, k.plus(first, u * 4)), 4) for r in rows]
+        for j in 0u32..4 {
+            let v = k.part(now[u.to_u64()], j)
+            let there = if whole {
+                k.yes()
+            } else {
+                k.lt(k.plus(first, u * 4 + j.to_i32()), length)
+            }
+            for t in 0..e.len() {
+                let next = k.fma(k.part(e[t], j), v, k.get(a[t]))
+                k.set(a[t], if whole { next } else { k.pick(there, next, k.get(a[t])) })
+            }
+        }
+    }
+}
+
+fn Kernel.turbo_hold(mut k: Kernel, from: Ptr, dim: i32, tokens: i32) -> Vec<V> {
+    if !k.can.subgroups_of_32 { return [] }
+    let mine = k.times(k.and(k.lane(), k.i(std.num.min(tokens, 8) - 1)), dim)
+    let out: Vec<V> = []
+    for e in 0..(tokens + 7) / 8 {
+        let part = k.skip(from, k.i(e * 8 * dim))
+        for d in 0i32..16 { out.push(k.at_many(part, k.plus(mine, 4 * d), 4)) }
+    }
+    out
+}
+
+fn turbo_result_of(mut k: Kernel, out: Ptr, s: TurboSize, block: V, head: V, token: V) -> Ptr {
+    let row = k.add(k.times(block, s.units()), k.times(head, 16))
+    k.skip(out, k.times(k.add(k.times(row, 16), token), 4))
+}
+
+fn turbo_result_at(mut k: Kernel, d: V) -> V {
+    k.add(k.times(k.shr(d, k.i(2)), 64), k.and(d, k.i(3)))
+}
+
+priv fn Kernel.turbo_take(mut k: Kernel, sum: Var, p: Ptr, from: V, n: V, i: V) -> () {
+    k.when(k.both(k.ge(i, k.i(0)), k.lt(i, n))) { k =>
+        k.set(sum, k.add(k.get(sum), k.at(p, k.add(from, i))))
+    }
+}
+
+fn Kernel.turbo_long_sum(mut k: Kernel, p: Ptr, from: V, n: V, shift: V, b: Ptr) -> V {
+    let zero = k.f(0.0)
+    let fours = k.eq(k.and(n, k.i(3)), k.i(0))
+    let shifted = k.ne(shift, k.i(0))
+    for half in 0i32..2 {
+        let t = k.plus(k.me(), half * 256)
+        let sum = k.var(zero)
+        k.when_else(fours, { k =>
+            k.loop_to(k.times(t, 4), n, 2048) { k, i =>
+                for j in 0i32..4 { k.turbo_take(sum, p, from, n, k.plus(i, j)) }
+            }
+        }) { k =>
+            k.when_else(shifted, { k =>
+                k.loop_to(k.sub(t, shift), n, 512) { k, i => k.turbo_take(sum, p, from, n, i) }
+            }) { k =>
+                for j in 0i32..4 { k.turbo_take(sum, p, from, n, k.plus(k.times(t, 4), j)) }
+                k.turbo_take(sum, p, from, n, k.plus(t, 2048))
+            }
+        }
+        let all = k.sum32(k.get(sum))
+        k.when(k.eq(k.lane(), k.i(0))) { k => k.put(b, k.plus(k.team(), half * 8), all) }
+    }
+    k.wait()
+    let mine = k.pick(k.lt(k.lane(), k.i(16)), k.at(b, k.and(k.lane(), k.i(15))), zero)
+    let all = k.sum32(mine)
+    k.wait()
+    k.first32(all)
+}

@@ -1,0 +1,223 @@
+namespace witness.sound.vorbis
+
+fn is_long(s: Setup, b: [u8], p: witness.sound.ogg.OggPacket) -> Option<bool> {
+    let r = packet_bits(p)
+    let is_sound = r.read(b, 1) == 0
+    if !is_sound { return .None }
+    let mode = r.read(b, s.mode_bits())
+    if mode < 0 || mode.to_u64() >= s.modes.len() { return .None }
+    let long = s.modes[mode.to_u64()].is_long
+    let is_cut_off = long && r.read(b, 2) < 0
+    if is_cut_off { return .None }
+    .Some(long)
+}
+
+fn Setup.mode_bits(s: Setup) -> u64 { bits_in(s.modes.len() - 1) }
+
+fn Setup.half(s: Setup, long: bool) -> u64 {
+    (if long { s.block_sizes[1] } else { s.block_sizes[0] }) / 2
+}
+
+struct Block { samples: Vec<Vec<f32>>, heights: Vec<Vec<i64>>, is_heard: Vec<bool> }
+
+fn block(s: Setup, t: [Transform], b: [u8], p: witness.sound.ogg.OggPacket) -> Vec<Vec<f32>> {
+    let r = packet_bits(p)
+    let _ = r.read(b, 1)
+    let mode = s.modes[r.read(b, s.mode_bits()).to_u64()]
+    let neighbour_flags = if mode.is_long { 2 } else { 0 }
+    r.at += neighbour_flags
+    let map = s.mappings[mode.mapping]
+    let half = s.half(mode.is_long)
+    let k = Block { samples: [], heights: [], is_heard: [] }
+    for c in 0..s.channels {
+        let heights = s.floors[map.floor_of(c)].read_heights(s.books, mut r, b)
+        k.is_heard.push(!heights.is_empty())
+        k.heights.push(move heights)
+        k.samples.push(Vec.filled(half * 2, 0.0))
+    }
+    k.add_residues(s, map, mut r, b, half)
+    k.uncouple(map, half)
+    for c in 0..s.channels {
+        if k.heights[c].is_empty() {
+            for j in 0..half { k.samples[c][j] = 0.0 }
+        } else {
+            s.floors[map.floor_of(c)].apply(k.heights[c], mut k.samples[c][0..half])
+        }
+        t[if mode.is_long { 1u64 } else { 0 }].to_samples(mut k.samples[c][0..])
+    }
+    let Block { samples, .. } = move k
+    samples
+}
+
+fn Mapping.floor_of(m: Mapping, channel: u64) -> u64 { m.floors[m.submap_of_channel[channel]] }
+
+fn Block.add_residues(mut k: Block, s: Setup, map: Mapping, mut r: Bits, b: [u8], half: u64) {
+    for i in 0..map.magnitudes.len() {
+        if k.is_heard[map.magnitudes[i]] || k.is_heard[map.angles[i]] {
+            k.is_heard[map.magnitudes[i]] = true
+            k.is_heard[map.angles[i]] = true
+        }
+    }
+    for m in 0..map.submaps {
+        let channels: Vec<u64> = [c for c in 0..s.channels if map.submap_of_channel[c] == m]
+        if channels.is_empty() { continue }
+        s.residues[map.residues[m]].add(
+            s.books, mut r, b, mut k.samples, channels, k.is_heard, half
+        )
+    }
+}
+
+fn Block.uncouple(mut k: Block, map: Mapping, half: u64) {
+    for from_last in 0..map.magnitudes.len() {
+        let i = map.magnitudes.len() - 1 - from_last
+        for j in 0..half {
+            let magnitude = k.samples[map.magnitudes[i]][j]
+            let angle = k.samples[map.angles[i]][j]
+            let other = if (magnitude > 0.0) == (angle > 0.0) {
+                magnitude - angle
+            } else {
+                magnitude + angle
+            }
+            k.samples[map.magnitudes[i]][j] = if angle > 0.0 { magnitude } else { other }
+            k.samples[map.angles[i]][j] = if angle > 0.0 { other } else { magnitude }
+        }
+    }
+}
+
+const FIRST_FRAMES: u64 = 1u64 << 20
+
+pub fn read(
+    file: [u8],
+    limit: witness.sound.Limit = witness.sound.FOR_FILES,
+) -> witness.sound.Interleaved
+    fails { witness.sound.Refused }
+{
+    let stream = try { witness.sound.ogg.read(file)? } catch {
+        witness.sound.ogg.Unreadable.Damaged => fail damaged(),
+        witness.sound.ogg.Unreadable.SeveralStreams => fail unsupported("with several streams"),
+    }
+    if stream.packets.len() < 3 { fail damaged() }
+    let setup = read_setup(stream.bytes, stream.packets[0], stream.packets[2])?
+    let first = first_sound_packet(stream)
+    let begin = start_position(setup, stream, first)?
+    let end = stream.end ?? fail damaged()
+    if end < begin { fail damaged() }
+    let decodable = (stream.packets.len() - first) * setup.half(true)
+    let samples = decoded(setup, stream, first, std.num.min(end - begin, decodable), limit)?
+    witness.sound.Interleaved { rate: setup.rate, channels: setup.channels, samples: move samples }
+}
+
+fn first_sound_packet(stream: witness.sound.ogg.Stream) -> u64 {
+    for complete in stream.packets_after_page {
+        if complete >= 3 { return complete }
+    }
+    stream.packets.len()
+}
+
+fn start_position(s: Setup, stream: witness.sound.ogg.Stream, first: u64) -> u64
+    fails { witness.sound.Refused }
+{
+    let page_end = first
+    for complete in stream.packets_after_page {
+        if complete > first {
+            page_end = complete
+            break
+        }
+    }
+    if page_end == first { return 0 }
+    let duration = 0u64
+    let before: Option<bool> = .None
+    for p in stream.packets[first..page_end] {
+        let now = is_long(s, stream.bytes, p)
+        if now is .Some(long) {
+            if before is .Some(last) { duration += (s.half(last) + s.half(long)) / 2 }
+            before = now
+        }
+    }
+    let last = stream.packets[page_end - 1]
+    let position = last.position ?? fail damaged()
+    if last.ends_stream && position <= duration { return 0 }
+    if position < duration { fail damaged() }
+    position - duration
+}
+
+@derive(Copy)
+struct Playhead { position: Option<u64>, decoded: u64 }
+
+fn Playhead.heard_part(mut h: Playhead, frames: u64, p: witness.sound.ogg.OggPacket) -> (u64, u64) {
+    let from = 0u64
+    let to = frames
+    h.decoded += frames
+    if h.position is .Some(before) {
+        let reached = before + frames
+        let stated = p.position ?? reached
+        if p.ends_stream { to -= std.num.min(reached.saturating_sub(stated), frames) }
+        h.position = .Some(stated)
+    } else if p.position is .Some(stated) {
+        let extra = std.num.min(h.decoded.saturating_sub(stated), frames)
+        if p.ends_stream { to -= extra } else { from = extra }
+        h.position = .Some(stated)
+    }
+    (from, to)
+}
+
+fn decoded(
+    s: Setup,
+    stream: witness.sound.ogg.Stream,
+    first: u64,
+    most_frames: u64,
+    limit: witness.sound.Limit,
+) -> Vec<f32>
+    fails { witness.sound.Refused }
+{
+    let b = stream.bytes.view_of()
+    let transforms = [transform(s.block_sizes[0]), transform(s.block_sizes[1])]
+    let out = Vec.with_capacity<f32>(std.num.min(most_frames, FIRST_FRAMES) * s.channels)
+    let playhead = Playhead { position: .None, decoded: 0 }
+    let last_half: Vec<Vec<f32>> = []
+    let last_long = false
+    for p in stream.packets[first..] {
+        let long = is_long(s, b, p) ?? continue
+        limit.check_length(out.len() / s.channels, s.rate)?
+        limit.check_decoded(out.len())?
+        let half = s.half(long)
+        let now = block(s, transforms, b, p)
+        let overlap = s.half(long && last_long)
+        let frames = if last_half.is_empty() { 0 } else { (last_half[0].len() + half) / 2 }
+        let (from, to) = playhead.heard_part(frames, p)
+        let left = most_frames - out.len() / s.channels
+        let window = transforms[if long && last_long { 1 } else { 0 }].window.view_of()
+        overlap_add(last_half, now, window, overlap, from, std.num.min(to, from + left), mut out)
+        last_half = [x[half..].to_vec() for x in now]
+        last_long = long
+    }
+    out
+}
+
+fn overlap_add(
+    last_half: Vec<Vec<f32>>,
+    now: Vec<Vec<f32>>,
+    window: [f32],
+    overlap: u64,
+    from: u64,
+    to: u64,
+    mut out: Vec<f32>,
+) {
+    if from >= to { return () }
+    let flat = (last_half[0].len() - overlap) / 2
+    let silent = (now[0].len() / 2 - overlap) / 2
+    for j in from..to {
+        for c in 0..now.len() {
+            out.push(
+                if j < flat {
+                    last_half[c][j]
+                } else if j < flat + overlap {
+                    last_half[c][j] * window[overlap - 1 - (j - flat)]
+                        + now[c][silent + j - flat] * window[j - flat]
+                } else {
+                    now[c][silent + j - flat]
+                },
+            )
+        }
+    }
+}

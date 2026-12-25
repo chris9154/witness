@@ -1,0 +1,64 @@
+namespace witness.cli
+
+pub shareable service Report {
+    fn tell(e: witness.base.Event) -> ()
+    fn stopped(stop: Stop) -> ()
+}
+
+pub layer Report.ForPeople: Report needs { std.sys.Stdio } {
+    fn tell(e: witness.base.Event) -> () {
+        if !e.message.is_empty() { std.sys.Stdio.eprintln(e.message) }
+    }
+
+    fn stopped(stop: Stop) -> () { std.sys.Stdio.eprintln(stop.msg) }
+}
+
+pub layer Report.AsEvents: Report needs { std.sys.Stdio } {
+    fn tell(e: witness.base.Event) -> () { std.sys.Stdio.eprintln(std.json.encode(e)) }
+    fn stopped(stop: Stop) -> () { std.sys.Stdio.eprintln(std.json.encode(stop.event())) }
+}
+
+priv fn progress(message: str) -> witness.base.Event {
+    witness.base.Event { event: "progress", message: message.trim().clone() }
+}
+
+priv fn notice(code: str, message: str) -> witness.base.Event {
+    witness.base.Event { event: "notice", code: code.clone(), message: message.clone() }
+}
+
+priv fn starts(line: u64, at: u64) -> witness.base.Event {
+    witness.base.Event { event: "starts", line: .Some(line + 1), at: .Some(at) }
+}
+
+priv const STDERR: i32 = 2
+
+priv layer EventStdio: std.sys.Stdio needs { std.sys.Stdio, Report } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in(mut into)?
+    }
+
+    fn write_out(bytes: [u8]) -> () fails { std.sys.IoError } { std.sys.Stdio.write_out(bytes)? }
+
+    fn write_err_bytes(bytes: [u8]) -> () fails { std.sys.IoError } {
+        Report.tell(progress(std.text.from_utf8_lossy(bytes)))
+    }
+
+    fn eprintln(s: str) -> () { Report.tell(progress(s)) }
+    fn is_tty(fd: i32) -> bool { fd != STDERR && std.sys.Stdio.is_tty(fd) }
+}
+
+priv layer EventNotices: witness.os.Notices needs { Report } {
+    fn say(text: str) -> () { Report.tell(progress(text)) }
+
+    fn say_waiting(for_what: witness.os.Wait, holder: str, message: str) -> () {
+        let event = match for_what {
+            .Card => "card",
+            .Memory => "memory",
+        }
+        Report.tell(witness.base.Event {
+            event: event.clone(),
+            message: message.clone(),
+            text: holder.clone(),
+        })
+    }
+}

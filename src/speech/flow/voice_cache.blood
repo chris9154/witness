@@ -1,0 +1,181 @@
+namespace witness.speech.flow
+
+priv const TILE512: u64 = 65536
+
+@derive(Copy)
+struct VoiceRun { s: Estimator, mu: witness.device.DevPtr }
+
+@derive(Copy)
+pub struct VoiceCache {
+    pub tiles: u64 = 0,
+    priv at: witness.device.DevPtr = witness.device.DevPtr { raw: 0 },
+    priv asks: u64 = 0,
+    priv bytes: u64 = TILE512,
+}
+
+fn VoiceCache.heads(k: VoiceCache, ask: u64, block: u64) -> witness.device.DevPtr {
+    k.at.add((ask % k.asks * 56 + block) * 2 * k.tiles * k.bytes)
+}
+
+fn VoiceCache.near(k: VoiceCache, ask: u64, conv: u64) -> witness.device.DevPtr {
+    k.at.add(k.asks * 112 * k.tiles * k.bytes + (ask % k.asks * 31 + conv) * TILE512)
+}
+
+fn VoiceCache.times(k: VoiceCache) -> witness.device.DevPtr {
+    k.near(0, 0).add(k.asks * 31 * TILE512)
+}
+
+fn Solver.tile_kept(w: Solver) -> u64 {
+    if w.half { TILE512 / 2 } else { TILE512 }
+}
+
+fn Solver.keeps_of(w: Solver, mel_frames: u64) -> u64 {
+    if w.keeps && mel_frames > w.tail { (mel_frames - w.tail) / 32 } else { 0 }
+}
+
+pub fn Solver.room(w: Solver, mel_frames: u64, kind: witness.device.Kind) -> u64 {
+    let n = w.keeps_of(mel_frames)
+    if n == 0 {
+        0
+    } else {
+        w.stored_bytes(n) + if w.by_turns { w.voice_run_bytes(mel_frames, kind.joins()) } else { 0 }
+    }
+}
+
+pub fn Solver.stored_for(w: Solver, mel_frames: u64) -> u64 {
+    let n = w.keeps_of(mel_frames)
+    if n == 0 { 0 } else { w.stored_bytes(n) }
+}
+
+fn Solver.stored_bytes(w: Solver, tiles: u64) -> u64 {
+    w.stored() * (112 * tiles * w.tile_kept() + 31 * TILE512) + 14 * TIMES
+}
+
+pub fn Solver.least(w: Solver, mel_frames: u64, kind: witness.device.Kind) -> u64 {
+    let v = w.clone()
+    v.by_turns = v.asks() > 2
+    v.room(mel_frames, kind)
+}
+
+pub fn Solver.can_turn(w: Solver) -> bool { w.keeps && w.asks() > 2 }
+
+fn Solver.stored(w: Solver) -> u64 {
+    if w.by_turns { std.num.min(w.asks(), 2) } else { w.asks() }
+}
+
+fn Solver.voice_run_bytes(w: Solver, mel_frames: u64, has_others: bool = false) -> u64 {
+    let s = witness.device.Space.counting()
+    let _ = s.take(4)
+    let _ = s.take(tile_bytes(tiles_of(mel_frames + 3), 80))
+    s.used
+        + w.estimator_bytes(Layout { frames: 32 * w.keeps_of(mel_frames), has_others: has_others })
+        + w.time_bytes()
+}
+
+pub fn keep(gpu: witness.device.Device, m: Flow, voice: Voice) -> Voice
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let v = with_room(gpu, m, voice)?
+    if v.kept.tiles == 0 { return v }
+    let mark = gpu.mark()
+    let a = prepare_voice_run(gpu, m, v)?
+    if m.way.by_turns {
+        v.run = .Some(a)
+        return v
+    }
+    a.begin(gpu, m, v)?
+    all_steps(gpu, m, a.s)?
+    gpu.reset(mark)
+    v
+}
+
+fn with_room(gpu: witness.device.Device, m: Flow, voice: Voice) -> Voice
+    fails { witness.device.Error }
+{
+    let v = voice
+    let tiles = m.way.keeps_of(v.mel_frames)
+    gpu.allocate_from(witness.device.OF_VOICE)
+    defer { gpu.allocate_from(0) }
+    if tiles > 0 {
+        v.kept = VoiceCache {
+            tiles: tiles,
+            at: gpu.alloc(m.way.stored_bytes(tiles))?,
+            asks: m.way.stored(),
+            bytes: m.way.tile_kept(),
+        }
+    }
+    v
+}
+
+fn all_steps(gpu: witness.device.Device, m: Flow, s: Estimator) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    launches_a_buffer(gpu, 32 * s.kept_tiles + s.frames)
+    defer { gpu.pace(0) }
+    for i in 0..m.way.steps() {
+        solver_step(gpu, m, s, i)?
+        gpu.checkpoint()?
+    }
+}
+
+fn prepare_voice_run(
+    gpu: witness.device.Device,
+    m: Flow,
+    voice: Voice,
+    apart: bool = false,
+) -> VoiceRun
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let ids = gpu.alloc(4)?
+    gpu.upload_i32(ids, [witness.speech.t3.SILENCE])?
+    let count = voice.token_count + 1
+    let mu = buffer(gpu, tiles_of(2 * count), 80)?
+    let inner = gpu.mark()
+    encode(gpu, m, mu, voice, ids, count)?
+    gpu.checkpoint()?
+    gpu.reset(inner)
+    let s = voice_run_memory(gpu, m, voice, apart)?
+    embed_times(gpu, m, s)?
+    VoiceRun { s: s, mu: mu }
+}
+
+priv fn voice_run_memory(
+    gpu: witness.device.Device,
+    m: Flow,
+    voice: Voice,
+    apart: bool,
+) -> Estimator
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let s = memory(gpu, m, 32 * voice.kept.tiles, VoiceCache {}, apart)?
+    s.kept = voice.kept
+    s.keeping = true
+    s.recorded = s.frames
+    s.times = voice.kept.times()
+    s
+}
+
+fn VoiceRun.begin(a: VoiceRun, gpu: witness.device.Device, m: Flow, voice: Voice) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if m.way.tabled() {
+        tabled_start(
+            gpu,
+            m,
+            a.s,
+            Part { behind: 0, tiles: a.s.tiles, frames: a.s.frames },
+            voice,
+            a.mu,
+            voice.mel_frames,
+            0,
+            0,
+        )?
+    } else {
+        start(gpu, m, a.s, voice, a.mu, 0, 1, 1, 0, 0)?
+    }
+}

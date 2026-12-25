@@ -1,0 +1,236 @@
+namespace witness.serve
+
+const LOOK_AROUND_NS: u64 = 200000000
+const REQUEST_TIMEOUT_NS: u64 = 10000000000
+const SEND_TIMEOUT_NS: u64 = 60000000000
+const SEND_TIMEOUT_AT_THE_END_NS: u64 = 1000000000
+const READ_BYTES: u64 = 65536
+const MOST_DISCARDED_READS: u64 = 64
+
+struct Connection { fd: std.os.Fd }
+
+@derive(Copy)
+struct HungUp {}
+
+fn poll_for(fd: std.os.BorrowedFd, ready: std.sys.InterestFlag) -> std.sys.Poller
+    needs { std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    let poll = std.sys.Poll.open()?
+    try {
+        let interest = std.sys.Interest.of(ready)
+        std.sys.Poll.register(mut poll, fd.raw_fd(), std.sys.Token { raw: 1 }, interest)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Poll.close(mut poll) ?? ()
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    poll
+}
+
+fn wait_until(fd: std.os.BorrowedFd, ready: std.sys.InterestFlag, timeout_ns: u64) -> ()
+    needs { std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    let poll = poll_for(fd, ready)?
+    defer std.sys.Poll.close(mut poll)?
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poll, mut events, .Some(timeout_ns))?
+}
+
+fn Connection.receive_some(c: Connection, mut into: std.bytes.Bytes) -> bool
+    needs { std.sys.Net, std.sys.Poll }
+    fails { HungUp }
+{
+    for first in [true, false] {
+        let n: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(c.fd, mut into, READ_BYTES)?)
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .WouldBlock {
+                .None
+            } else {
+                fail HungUp {}
+            },
+        }
+        if n is .Some(received) {
+            if received == 0 { fail HungUp {} }
+            return true
+        }
+        if first {
+            try {
+                wait_until(c.fd.borrow(), .Readable, LOOK_AROUND_NS)?
+            } catch {
+                std.sys.IoError { .. } => fail HungUp {},
+            }
+        }
+    }
+    false
+}
+
+fn Connection.receive(
+    c: Connection,
+    mut into: std.bytes.Bytes,
+    deadline: u64,
+    ending: std.sync.Atomic<bool>,
+) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { HungUp, witness.serve.http.Refusal }
+{
+    loop {
+        let received = c.receive_some(mut into)?
+        if ending.load(.SeqCst) { fail HungUp {} }
+        if received { return () }
+        if std.sys.Clock.now() >= deadline {
+            fail witness.serve.http.Refusal { status: 408, why: "Nothing came for ten seconds" }
+        }
+    }
+}
+
+const END_OF_HEAD: str = "\r\n\r\n"
+
+fn Connection.request(
+    c: Connection,
+    port: u16,
+    mut body: std.bytes.Bytes,
+    ending: std.sync.Atomic<bool>,
+) -> witness.serve.http.Request
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { HungUp, witness.serve.http.Refusal }
+{
+    let deadline = std.sys.Clock.now() + REQUEST_TIMEOUT_NS
+    let searched = 0u64
+    let end = 0u64
+    while end == searched {
+        c.receive(mut body, deadline, ending)?
+        searched = body.len()
+        let from = end.saturating_sub(END_OF_HEAD.len() - 1)
+        end = std.bytes.find(body.view_of(), from, searched, std.bytes.of_str(END_OF_HEAD))
+        if end > witness.serve.http.MOST_HEAD_BYTES {
+            fail witness.serve.http.Refusal {
+                status: 431,
+                why: "The head of the request is too long",
+            }
+        }
+    }
+    let r = witness.serve.http.parse(std.text.from_utf8_lossy(body.view_of()[0..end]))?
+    if r.is_foreign(port) is .Some(why) {
+        fail witness.serve.http.Refusal { status: 403, why: why }
+    }
+    if r.lacks_length() {
+        fail witness.serve.http.Refusal { status: 411, why: witness.serve.http.NEEDS_LENGTH }
+    }
+    if r.is_too_large() is .Some(why) { fail witness.serve.http.Refusal { status: 413, why: why } }
+    body.consume(end + END_OF_HEAD.len())
+    if std.text.lower(r.header("expect")) == "100-continue" {
+        let _ = c.send_text("HTTP/1.1 100 Continue\r\n\r\n", ending)
+    }
+    while body.len() < r.body_size {
+        c.receive(mut body, std.sys.Clock.now() + REQUEST_TIMEOUT_NS, ending)?
+    }
+    body.truncate(r.body_size)
+    r
+}
+
+fn Connection.send(c: Connection, bytes: [u8], ending: std.sync.Atomic<bool>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let all = std.bytes.Bytes.from_vec(bytes.to_vec())
+    let sent = 0u64
+    let last_progress = std.sys.Clock.now()
+    while sent < all.len() {
+        try {
+            sent += std.sys.Net.send_from(c.fd, all, sent)?
+            last_progress = std.sys.Clock.now()
+            continue
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { return false }
+            },
+        }
+        let patience = if ending.load(.SeqCst) {
+            SEND_TIMEOUT_AT_THE_END_NS
+        } else {
+            SEND_TIMEOUT_NS
+        }
+        if std.sys.Clock.now() - last_progress > patience { return false }
+        try {
+            wait_until(c.fd.borrow(), .Writable, LOOK_AROUND_NS)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+    }
+    true
+}
+
+fn Connection.send_text(c: Connection, text: str, ending: std.sync.Atomic<bool>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    c.send(std.bytes.of_str(text).view_of(), ending)
+}
+
+fn Connection.send_chunk(c: Connection, bytes: [u8], ending: std.sync.Atomic<bool>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    bytes.is_empty()
+        || c.send_text("${std.text.fmt_hex_u64(bytes.len(), 1)}\r\n", ending)
+            && c.send(bytes, ending)
+            && c.send_text("\r\n", ending)
+}
+
+fn Connection.end_chunks(c: Connection, ending: std.sync.Atomic<bool>) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let _ = c.send_text("0\r\n\r\n", ending)
+}
+
+struct Answer { status: u64, kind: str, body: std.bytes.Bytes, more_headers: str = "" }
+
+fn plain_text(status: u64, why: str) -> Answer {
+    Answer {
+        status: status,
+        kind: "text/plain; charset=utf-8",
+        body: std.bytes.Bytes.from_vec(std.bytes.of_str(why)),
+    }
+}
+
+fn json(text: str) -> Answer {
+    Answer {
+        status: 200,
+        kind: "application/json",
+        body: std.bytes.Bytes.from_vec(std.bytes.of_str(text)),
+    }
+}
+
+fn Connection.reply(c: Connection, a: Answer, ending: std.sync.Atomic<bool>) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let head = witness.serve.http.answer_head(a.status, a.kind, .Some(a.body.len()), a.more_headers)
+    if c.send_text(head, ending) { let _ = c.send(a.body.view_of(), ending) }
+}
+
+fn Connection.refuse_before_the_body(
+    c: Connection,
+    refusal: witness.serve.http.Refusal,
+    ending: std.sync.Atomic<bool>,
+) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    c.reply(plain_text(refusal.status, refusal.why), ending)
+    try { std.sys.Net.shutdown_write(c.fd)? } catch { std.sys.IoError { .. } => return () }
+    let discarded = std.bytes.Bytes.new()
+    for _ in 0..MOST_DISCARDED_READS {
+        discarded.clear()
+        let more = try { c.receive_some(mut discarded)? } catch { HungUp { .. } => false }
+        if !more { return () }
+    }
+}
+
+fn Connection.has_hung_up(c: Connection) -> bool needs { std.sys.Net } {
+    let ignored = std.bytes.Bytes.new()
+    try {
+        std.sys.Net.recv_upto(c.fd, mut ignored, READ_BYTES)? == 0
+    } catch {
+        std.sys.IoError { kind, .. } => !(kind is .WouldBlock),
+    }
+}

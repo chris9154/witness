@@ -1,0 +1,152 @@
+namespace witness.cpu.arm.mac
+
+priv fn small(n: u64, seed: u64) -> Vec<f32> {
+    let s = seed
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        s = (s * 1103515245 + 12345) % 2147483648
+        v.push((s >> 16 & 15).to_f32() - 7.0)
+    }
+    v
+}
+
+test "ARM instructions have the encoding that clang gives them" {
+    let c = witness.cpu.arm.empty()
+    c.begin()
+    let l = c.here()
+    c.put(witness.cpu.arm.Op.Matrix, 1, 2, 3)
+    c.put(witness.cpu.arm.Op.Outer, 3, 4, 5)
+    c.put(witness.cpu.arm.Op.Ld4, 17, 2)
+    c.put(witness.cpu.arm.Op.Bne, l)
+    let w = witness.cpu.arm.words(c)
+    assert w.n == 4
+        && w.w[0] == 1317250113
+        && w.w[1] == 2156200067
+        && w.w[2] == 2705376337
+        && w.w[3] == 1426063265
+}
+
+test "ARM code has the bytes that were compared with clang's" {
+    let matrix_unit = CODE.view_of()[0..4106]
+    let exponentials = witness.cpu.arm.exponentials.CODE.view_of()[0..2408]
+    assert witness.cpu.testing.checksum_of_words(matrix_unit) == 17020457060259023032
+    assert witness.cpu.testing.checksum_of_words(exponentials) == 16598213636314987989
+}
+
+test "a pause sees a notification sent before it" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.cpu.Memory, witness.cpu.raw.Raw } {
+            if !(std.os.target() is .MacOs) {
+                std.sys.Stdio.eprintln("SKIPPED: this is no Mac")
+                return ()
+            }
+            let wake_word: Vec<u64> = [41]
+            defer witness.cpu.raw.keep_longs(wake_word.view_of())
+            let at = witness.cpu.raw.address_of_longs(wake_word.view_of())
+            notify_waiters(at)
+            assert pause(at, 41) == 42 && wake_word[0] == 42
+        }
+    }
+}
+
+test "the matrix unit adds chains and products of blocks" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            Chip.Asked,
+            witness.cpu.raw.Raw,
+        } {
+            if !Chip.unit() {
+                std.sys.Stdio.eprintln("SKIPPED: this processor has no matrix unit")
+                return ()
+            }
+            let first = ""
+            for (pitch, run, gap, k, lanes) in [(64u64, 100u64, 30u64, 1152u64, 20u64), (
+                128,
+                1024,
+                0,
+                192,
+                3,
+            )] {
+                let (x, w) = (small(k * 32, 1), small((k + k / run * gap) * pitch, 2))
+                defer witness.cpu.raw.keep(w.view_of())
+                defer witness.cpu.raw.keep(x.view_of())
+                let (all, four): (Vec<f32>, Vec<f32>) =
+                    (Vec.filled(lanes * pitch, 99.0), Vec.filled(4 * lanes * pitch, 99.0))
+                defer witness.cpu.raw.keep(four.view_of())
+                defer witness.cpu.raw.keep(all.view_of())
+                let weights = witness.cpu.t3.Lines {
+                    at: witness.cpu.raw.address_of(w.view_of()),
+                    pitch: pitch,
+                    run: run,
+                    gap: gap,
+                }
+                let px = witness.cpu.raw.address_of(x.view_of())
+                assert sums(witness.cpu.raw.address_of(all.view_of()), px, weights, k, lanes, false)
+                assert chains(
+                    witness.cpu.raw.address_of(four.view_of()),
+                    px,
+                    weights,
+                    k,
+                    lanes,
+                    8,
+                    lanes * pitch,
+                )
+                for l in 0..lanes {
+                    for o in 0..pitch {
+                        let want = [0.0f32; 16]
+                        for i in 0..k {
+                            want[i / 4 % 16] = want[i / 4 % 16]
+                                + w[(i + i / run * gap) * pitch + o] * x[i * 32 + l]
+                        }
+                        let sum = 0.0f32
+                        for v in want { sum = sum + v }
+                        if all[l * pitch + o] != sum {
+                            let place = "sum of lane ${l}, output ${o}"
+                            first = "${place}: ${all[l * pitch + o]} instead of ${sum}"
+                        }
+                        for t in 0..4 {
+                            if four[(t * lanes + l) * pitch + o] != want[8 + t] {
+                                first = "chain ${8 + t} of lane ${l}, output ${o}"
+                            }
+                        }
+                    }
+                }
+            }
+            for panels in [1u64, 2] {
+                let k = 5u64
+                let (x, w) = (small(k * 1504, 3), small(panels * k * 752, 4))
+                let out: Vec<f32> = Vec.filled(panels * 8 * 3008, 99.0)
+                defer witness.cpu.raw.keep(out.view_of())
+                assert blocks(
+                    witness.cpu.raw.address_of(out.view_of()),
+                    witness.cpu.raw.address_of(x.view_of()),
+                    witness.cpu.raw.address_of(w.view_of()),
+                    k * 752,
+                    panels,
+                    k,
+                )
+                for c in 0..16 * panels {
+                    for q in 0..47 {
+                        for b in 0..32 {
+                            let sum = 0.0f32
+                            for i in 0..k {
+                                sum = sum
+                                    + w[(c / 16 * k + i) * 752 + q * 16 + c % 16]
+                                        * x[i * 1504 + q * 32 + b]
+                            }
+                            let got = out[c / 2 * 3008 + q * 64 + c % 2 * 32 + b]
+                            if got != sum {
+                                let place = "product ${q}, output ${c}, block ${b}"
+                                first = "${place}: ${got} instead of ${sum}"
+                            }
+                        }
+                    }
+                }
+            }
+            assert first == ""
+        }
+    }
+}

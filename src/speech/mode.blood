@@ -1,0 +1,25 @@
+namespace witness.speech.mode
+
+@derive(Copy, Eq)
+pub enum Way { Exact, Fast }
+
+@derive(Copy, Eq)
+pub struct Mode { pub way: Way = .Exact, pub was_asked_for: bool = false }
+
+pub fn Mode.is_exact(m: Mode) -> bool { m.way == .Exact }
+
+pub fn Mode.promises_original(m: Mode) -> bool { m.is_exact() && m.was_asked_for }
+
+pub fn from_environment() -> Option<bool> needs { witness.os.Machine } {
+    match witness.os.Machine.env("WITNESS_EXACT") {
+        "1" => .Some(true),
+        "0" => .Some(false),
+        _ => .None,
+    }
+}
+
+pub fn usually_fast(language: str) -> bool { language == "en" }
+
+pub const EXACT_FOR: str = "Exact is for "
+pub const ONLY_ENGLISH: str = "The fast way is for English, so this text is spoken the exact way"
+pub const NAMED: str = "Way: "

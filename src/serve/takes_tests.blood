@@ -1,0 +1,169 @@
+namespace witness.serve
+
+fn speech_request(settings: Vec<Setting> = []) -> TakeRequest {
+    TakeRequest {
+        kind: .Speak,
+        text: "Hello there.",
+        model: "multilingual-v3",
+        language: "en",
+        voice: "",
+        seed: "",
+        settings: settings.clone(),
+        source: "",
+    }
+}
+
+fn setting(name: str, value: str) -> Setting {
+    Setting { name: name.clone(), value: value.clone() }
+}
+
+fn files(voice: str = "") -> Files {
+    Files { text: "/t/1.input", source: "/t/1.input", voice: voice.clone(), out: "/t/1.wav" }
+}
+
+test "upload names become plain file names" {
+    for (name, want) in [
+        ("Anna.wav", "Anna.wav"),
+        ("../../etc/x.WAV", "x.wav"),
+        ("a\\b\\c.mp3", "c.mp3"),
+        ("..wav", ""),
+        (".wav", ""),
+        ("", ""),
+        ("..", ""),
+        ("x.exe", ""),
+        ("x", ""),
+        ("...hidden.ogg", "hidden.ogg"),
+        ("a\nb\u{0}:c.wav", "a b  c.wav"),
+        ("what?.wav", "what.wav"),
+        ("con.wav", "_con.wav"),
+        ("LPT1.mp3", "_LPT1.mp3"),
+        ("console.wav", "console.wav"),
+        ("-rf.wav", "-rf.wav"),
+        ("Zo\u{eb} 2.pt", "Zo\u{eb} 2.pt"),
+        ("a.wav/", ""),
+    ] {
+        assert filename(name) == want
+    }
+    assert filename("${std.text.repeat("\u{e9}", 60)}.wav")
+        == "${std.text.repeat("\u{e9}", 40)}.wav"
+}
+
+test "take ids in file names" {
+    for (file, is_ours) in [
+        ("1766500000000-0123456789abcdef.wav", true),
+        ("1766500000000.wav", true),
+        ("1766500000000-0123456789ABCDEF.wav", false),
+        ("1766500000000-0123.wav", false),
+        ("1766500000000-0123456789abcdef-1.wav", false),
+        ("1766500000000-0123456789abcdef.wav.12.part", false),
+        ("1766500000000.json", false),
+        ("1766500000000.input", false),
+        ("1766500000000.from.wav", false),
+        ("1766500000000.wav.12.part", false),
+        ("song.wav", false),
+        ("176650000000.wav", false),
+        ("17665000000001.wav", false),
+        ("1766500000000", false),
+        (".wav", false),
+    ] {
+        assert (id_of(file) is .Some(_)) == is_ours
+    }
+}
+
+test "arguments keep typed text as values" {
+    let r = speech_request([setting("temperature", "-1 --output=/tmp/x"), setting("whole", "on")])
+    let cpu = Hardware { device: "cpu", card: "" }
+    assert r.arguments(files("/v/-a.wav"), cpu)
+        == [
+            "--events",
+            "--first-soon",
+            "--file=/t/1.input",
+            "--output=/t/1.wav",
+            "--model=multilingual-v3",
+            "--language=en",
+            "--temperature=-1 --output=/tmp/x",
+            "--whole",
+            "--voice=/v/-a.wav",
+            "--device=cpu",
+        ]
+}
+
+test "arguments of a conversion" {
+    let r = TakeRequest { kind: .Convert, seed: "-3", ..speech_request() }
+    assert r.arguments(files(), Hardware { device: "", card: "" })
+        == ["convert", "--events", "--output=/t/1.wav", "--seed=-3", "--", "/t/1.input"]
+}
+
+test "a chosen card replaces the usual device" {
+    let r = TakeRequest { device: "${witness.device.choice.CARD}abc", ..speech_request() }
+    let a = r.arguments(files(), Hardware { device: "cpu", card: "" })
+    assert a.contains("--card=abc") && a.contains("--device=vulkan") && !a.contains("--device=cpu")
+}
+
+test "refused requests" {
+    assert speech_request().refusal() is .None
+        && speech_request([setting("temperature", "abc")]).refusal() is .None
+    for r in [
+        speech_request([setting("output", "x")]),
+        speech_request([setting("min-p", "on")]),
+        TakeRequest { text: " \n", ..speech_request() },
+        TakeRequest { way: "--output=x", ..speech_request() },
+        TakeRequest { device: "toaster", ..speech_request() },
+        TakeRequest { kind: .Convert, ..speech_request() },
+    ] {
+        assert r.refusal() is .Some(_)
+    }
+}
+
+test "the usual pace is filled in" {
+    let normal = witness.speech.text.pace.NORMAL
+    for (way, exact_by_default, want) in [
+        ("", false, normal), ("", true, 1.0), ("exact", false, 1.0), ("exact", true, 1.0),
+        ("fast", false, normal), ("fast", true, normal),
+    ] {
+        let without = TakeRequest { way: way.clone(), ..speech_request() }.with_pace(
+            exact_by_default
+        )
+        assert std.num.parse_f64(without.setting("pace") ?? "")? == want
+        let given = TakeRequest { way: way.clone(), ..speech_request([setting("pace", "1.2")]) }
+        assert given.with_pace(exact_by_default).setting("pace") == .Some("1.2")
+    }
+    let conversion = TakeRequest { kind: .Convert, ..speech_request() }
+    assert conversion.with_pace(false).settings.is_empty()
+}
+
+test "failure reasons name files as the user knows them" {
+    let names: Vec<(str, str)> = [("/t/1.input", "Anna.wav"), ("", "nothing")]
+    assert failure_reason("The recording /t/1.input is empty", ["ignored"], names)
+        == "The recording Anna.wav is empty"
+    assert failure_reason("", ["one", "two"], names) == "one\ntwo"
+    assert failure_reason("", [], names) == "The program ended and did not say why"
+}
+
+test "download names come from the text" {
+    let t = Take { id: "1766500000000", wish: speech_request(), state: .Done }
+    for (text, want) in [
+        ("The ferry, at \"seven\"!\r\nX: y", "the-ferry-at-seven-x-y.wav"),
+        ("\u{4f60}\u{597d}", "witness-1766500000000.wav"),
+        (std.text.repeat("word ", 40), "word-word-word-word-word-word-word-word-word.wav"),
+    ] {
+        t.wish.text = text.clone()
+        assert t.title() == want
+    }
+}
+
+test "take JSON keeps its form" {
+    let t = Take { id: "1766500000000", wish: speech_request(), state: .Waiting }
+    let text = std.json.encode(t)
+    assert text.contains("\"state\":\"waiting\"") && text.contains("\"wish\":{\"kind\":\"speak\"")
+    let read: Take = std.json.decode(text)?
+    assert read.id == t.id && read.state == .Waiting && read.wish.kind == .Speak
+}
+
+test "the oldest takes go first" {
+    assert oldest_beyond([5, 5, 5], 15) == 0
+        && oldest_beyond([5, 5, 5], 14) == 1
+        && oldest_beyond([5, 5, 5], 1) == 2
+        && oldest_beyond([], 0) == 0
+        && oldest_beyond([9], 1) == 0
+}

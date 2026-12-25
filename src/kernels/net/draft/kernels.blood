@@ -1,0 +1,23 @@
+namespace witness.kernels
+
+pub fn draft_check_kernel(name: str, can: Can) -> Option<Program> {
+    match name {
+        "check_embed" => .Some(dc_embed(can, name)),
+        "check_norm" => .Some(dc_norm(can, name)),
+        "check_qkv" => .Some(dc_qkv(can, name)),
+        "check_attention" => .Some(dc_attention(can, name)),
+        "check_project" => .Some(dc_add(can, name, 1024, 64, T3_NORMS + T3_QKV)),
+        "check_contract" => .Some(dc_add(
+            can,
+            name,
+            4096,
+            128,
+            T3_NORMS + T3_QKV + T3_OUT + T3_GATE_UP,
+        )),
+        "check_expand" => .Some(dc_expand(can, name)),
+        "check_logits" => .Some(dc_logits(can, name)),
+        "check_sample" => .Some(dc_sample(can, name)),
+        "draft_resume" => .Some(dc_resume(can, name)),
+        _ => .None,
+    }
+}

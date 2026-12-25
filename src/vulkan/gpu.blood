@@ -1,0 +1,353 @@
+namespace witness.vulkan
+
+const MIB: u64 = 1048576
+
+pub struct Gpu {
+    held: witness.os.Held,
+    lock: i32,
+    instance: u64,
+    root: InstanceApi,
+    pub card: Found,
+    device: u64,
+    api: Api,
+    queue: u64,
+    scratch: u64,
+    handles: Vec<std.sync.Atomic<u64>>,
+    handle_count: std.sync.Atomic<u64>,
+    pub arena: witness.device.Arena,
+    arena_block: Block,
+    extra_blocks: Vec<ExtraBlock>,
+    allocating_from: std.sync.Atomic<u64>,
+    frees_early: bool,
+    spare: Vec<u64>,
+    arena_handles: (u64, u64),
+    arguments: Block,
+    uploads: Block,
+    downloads: Block,
+    math_tables: Block,
+    semaphore: u64,
+    layout: u64,
+    cache: u64,
+    cache_file: str,
+    cached_bytes: std.sync.Atomic<u64>,
+    pools: Vec<u64>,
+    buffers: Vec<u64>,
+    names: u64,
+    name_count: std.sync.Atomic<u64>,
+    pipelines: Vec<std.sync.Atomic<u64>>,
+    compile_queue: Vec<std.sync.Atomic<u64>>,
+    queued_count: Vec<std.sync.Atomic<u64>>,
+    dequeued_count: Vec<std.sync.Atomic<u64>>,
+    finished_count: std.sync.Atomic<u64>,
+    compile_states: Vec<std.sync.Atomic<u64>>,
+    compiled_ahead: Vec<std.sync.Atomic<u64>>,
+    cores: u64,
+    compilers: u64,
+    compile_stopped: std.sync.Atomic<bool>,
+    cache_saving: std.sync.Atomic<bool>,
+    identifier_key: str,
+    known_identifiers: Vec<KernelRecord>,
+    new_identifiers: Vec<std.sync.Atomic<u64>>,
+    recording: std.sync.Atomic<u64>,
+    recorded: std.sync.Atomic<u64>,
+    submit_after: std.sync.Atomic<u64>,
+    most_launches: std.sync.Atomic<u64>,
+    slowdown: std.sync.Atomic<u64>,
+    wanted_launches: std.sync.Atomic<u64>,
+    quick_launches: std.sync.Atomic<u64>,
+    submitted_ms: Vec<std.sync.Atomic<u64>>,
+    submitted_launches: Vec<std.sync.Atomic<u64>>,
+    counter_read_ms: std.sync.Atomic<u64>,
+    counter_behind_ms: std.sync.Atomic<u64>,
+    argument_end: std.sync.Atomic<u64>,
+    bound_pipeline: std.sync.Atomic<u64>,
+    last_command: std.sync.Atomic<u64>,
+    submitted: std.sync.Atomic<u64>,
+    completed: std.sync.Atomic<u64>,
+    upload_head: std.sync.Atomic<u64>,
+    upload_tail: std.sync.Atomic<u64>,
+    submission_ends: Vec<std.sync.Atomic<u64>>,
+    flags: Vec<std.sync.Atomic<u64>>,
+    flag_count: std.sync.Atomic<u64>,
+    stake: std.sync.Atomic<u64>,
+    wait_error: std.sync.Atomic<i32>,
+    submit_error: std.sync.Atomic<i32>,
+    feed: witness.device.feed.Feed,
+    weight_buffers: Block,
+    pieces_copied: std.sync.Atomic<u64>,
+    piece_submissions: Vec<std.sync.Atomic<u64>>,
+    patience: witness.device.guard.Patience,
+    slowness_told: std.sync.Atomic<bool>,
+}
+
+fn get(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Relaxed) }
+
+fn put(a: std.sync.Atomic<u64>, v: u64) -> () { a.store(v, std.sync.Ordering.Relaxed) }
+
+fn number(n: u64) -> std.sync.Atomic<u64> { std.sync.Atomic.new(n) }
+
+fn none(held: witness.os.Held) -> Gpu {
+    Gpu {
+        held: held,
+        lock: -1,
+        instance: 0,
+        root: InstanceApi.default(),
+        card: no_card(),
+        device: 0,
+        api: Api.default(),
+        queue: 0,
+        scratch: 0,
+        handles: [],
+        handle_count: number(0),
+        arena: witness.device.Arena.over(0, 0),
+        arena_block: NO_BLOCK,
+        extra_blocks: [],
+        allocating_from: number(0),
+        frees_early: false,
+        spare: [],
+        arena_handles: (0, 0),
+        arguments: NO_BLOCK,
+        uploads: NO_BLOCK,
+        downloads: NO_BLOCK,
+        math_tables: NO_BLOCK,
+        semaphore: 0,
+        layout: 0,
+        cache: 0,
+        cache_file: "",
+        cached_bytes: number(0),
+        pools: [],
+        buffers: [],
+        names: 0,
+        name_count: number(0),
+        pipelines: [],
+        compile_queue: [],
+        queued_count: [],
+        dequeued_count: [],
+        finished_count: number(0),
+        compile_states: [],
+        compiled_ahead: [],
+        cores: 0,
+        compilers: 0,
+        compile_stopped: std.sync.Atomic.new(false),
+        cache_saving: std.sync.Atomic.new(false),
+        identifier_key: "",
+        known_identifiers: [],
+        new_identifiers: [],
+        recording: number(0),
+        recorded: number(0),
+        submit_after: number(FIRST_LAUNCHES),
+        most_launches: number(FIRST_LAUNCHES),
+        wanted_launches: number(MOST_LAUNCHES),
+        quick_launches: number(FIRST_LAUNCHES),
+        submitted_ms: [],
+        submitted_launches: [],
+        counter_read_ms: number(0),
+        counter_behind_ms: number(0),
+        slowdown: number(1),
+        argument_end: number(0),
+        bound_pipeline: number(0),
+        last_command: number(NO_COMMAND),
+        submitted: number(0),
+        completed: number(0),
+        upload_head: number(0),
+        upload_tail: number(0),
+        submission_ends: [],
+        flags: [],
+        flag_count: number(0),
+        stake: number(0),
+        wait_error: std.sync.Atomic.new(0),
+        submit_error: std.sync.Atomic.new(0),
+        feed: witness.device.feed.Feed.none(),
+        weight_buffers: NO_BLOCK,
+        pieces_copied: number(0),
+        piece_submissions: [],
+        patience: witness.device.guard.patience(),
+        slowness_told: std.sync.Atomic.new(false),
+    }
+}
+
+pub fn open_between(
+    held: witness.os.Held,
+    least: u64,
+    most: u64,
+    parts: Vec<witness.device.Part> = [],
+    early: bool = false,
+    card: str = "",
+    threads: u64 = 0,
+) -> Gpu
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let g = none(held)
+    g.cores = witness.cpu.cores(threads, 1).0
+    try {
+        g.start(least, most, parts, early, card)?
+        g.check_card_once()?
+        g.read_identifiers()
+    } catch {
+        witness.device.Error { op, code, msg, kind } => {
+            if g.is_idle_after_failure() { g.release_after_failure() }
+            fail witness.device.Error { op, code, msg, kind }
+        },
+    }
+    move g
+}
+
+priv fn Gpu.is_idle_after_failure(g: Gpu) -> bool needs { witness.device.Drivers } {
+    if g.semaphore == 0 || get(g.submitted) <= get(g.completed) { return true }
+    try {
+        let _ = g.finish()?
+        true
+    } catch { witness.device.Error { .. } => false }
+}
+
+priv fn Gpu.release_after_failure(g: Gpu) -> () needs { witness.device.Drivers } {
+    g.give_back()
+    if g.lock >= 0 { witness.os.Machine.close(g.lock) }
+}
+
+priv fn Gpu.start(
+    mut g: Gpu,
+    least: u64,
+    most: u64,
+    parts: Vec<witness.device.Part>,
+    early: bool,
+    card: str,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.lock = turn(g.held)?
+    g.load()?
+    g.card = if card.is_empty() {
+        best(g.all_cards()?, "")?
+    } else {
+        with_uuid(g.all_cards()?, card)?
+    }
+    if g.card.kind == SOFTWARE_DEVICE {
+        g.release_lock()
+    } else if g.lock < 0 {
+        g.lock = take_card_lock(g.held)?
+    }
+    let largest = g.card.largest_block
+    if divide_memory(least, least, parts, early, largest) is .None {
+        fail not_here(
+            "The ${g.card.name} gives at most ${largest / MIB} MiB of memory at once, and a part of the ${least / MIB} MiB that are needed is larger",
+        )
+    }
+    let bytes = g.fitting(least, most)?
+    witness.device.go_on(g.held)?
+    g.create_device()?
+    let .Some(blocks) = divide_memory(least, bytes, parts, early, largest) else {
+        fail not_here("The memory of the ${g.card.name} cannot be divided")
+    }
+    g.frees_early = early
+    g.prepare(move blocks)?
+}
+
+priv fn Gpu.release_lock(mut g: Gpu) -> () needs { witness.device.Drivers } {
+    if g.lock < 0 { return () }
+    witness.os.Machine.close(g.lock)
+    g.lock = -1
+}
+
+priv fn Gpu.check_card_once(mut g: Gpu) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let asked = questions(g.card.can)
+    let file = "${g.cache_file}-checked"
+    let keeps_note = witness.device.proof.is_stamped() && !g.cache_file.is_empty()
+    let noted = if keeps_note {
+        (witness.os.Machine.read(file, 256) ?? std.bytes.Bytes.new()).into_str_lossy()
+    } else {
+        ""
+    }
+    for exp2 in [true, false] {
+        for rsqrt in [true, false] {
+            if noted == note_of(asked, exp2, rsqrt) {
+                g.card.can.own_exp2 = exp2
+                g.card.can.own_rsqrt = rsqrt
+                return ()
+            }
+        }
+    }
+    let wrong = check_card(g, g.card.can)?
+    if !wrong.is_empty() {
+        fail not_here("This graphics card (${g.card.name}) calculates differently (${wrong})")
+    }
+    let (exp2, rsqrt) = (exp2_is_right(g)?, rsqrt_is_right(g)?)
+    if keeps_note {
+        let _ = witness.device.guard.keep_file(
+            file, std.bytes.of_str(note_of(asked, exp2, rsqrt)).view_of(), []
+        )
+    }
+    g.card.can.own_exp2 = exp2
+    g.card.can.own_rsqrt = rsqrt
+}
+
+pub fn Gpu.end(move g: Gpu) -> witness.device.End needs { witness.device.Drivers } {
+    g.feed.abandon()
+    let unsent: Option<witness.device.Error> = try {
+        g.finish()?
+    } catch {
+        witness.device.Error { op, code, msg, kind } => return .Lost {
+            first: witness.device.Error { op, code, msg, kind },
+        },
+    }
+    for i in 0..g.extra_blocks.len() {
+        if get(g.extra_blocks[i].freed_after) != FREED {
+            put(g.extra_blocks[i].freed_after, FREED)
+            g.destroy_handles(g.extra_blocks[i].handles)
+        }
+    }
+    g.destroy_handles(g.arena_handles)
+    g.save_cache(g.scratch)
+    g.save_identifiers()
+    g.give_back()
+    match unsent {
+        .None => .Clean,
+        .Some(first) => .Kept { first: first },
+    }
+}
+
+fn Gpu.finish(g: Gpu) -> Option<witness.device.Error>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    g.can_wait()?
+    let unsent = g.submit_rest()
+    g.can_wait()?
+    g.wait_until(get(g.submitted))?
+    unsent
+}
+
+priv fn Gpu.submit_rest(g: Gpu) -> Option<witness.device.Error> needs { witness.device.Drivers } {
+    if g.submit_error.load(std.sync.Ordering.Relaxed) != 0 { return .None }
+    try {
+        g.submit()?
+        .None
+    } catch {
+        witness.device.Error { op, code, msg, kind } => .Some(witness.device.Error {
+            op,
+            code,
+            msg,
+            kind,
+        }),
+    }
+}
+
+fn Gpu.give_back(g: Gpu) -> () needs { witness.device.Drivers } {
+    g.destroy_unclaimed_pipelines()
+    let n = get(g.handle_count)
+    for i in 1..=n { g.destroy_handles((n - i, n - i + 1)) }
+    put(g.handle_count, 0)
+    if g.device != 0 && g.root.destroy_device != 0 {
+        Lib.destroy_root(g.root.destroy_device, g.device, 0)
+    }
+    if g.instance != 0 && g.root.destroy_instance != 0 {
+        Lib.destroy_root(g.root.destroy_instance, g.instance, 0)
+    }
+    if g.names != 0 { witness.os.unmap(g.names, MAX_NAMES * MAX_NAME_BYTES) }
+    if g.scratch != 0 { witness.os.unmap(g.scratch, SCRATCH_SLOTS * SLOT_BYTES) }
+}

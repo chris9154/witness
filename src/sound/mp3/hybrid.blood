@@ -1,0 +1,159 @@
+namespace witness.sound.mp3
+
+const SUBBANDS: u64 = 32
+const LINES: u64 = 18
+const OVERLAP: u64 = 9
+const SHORT_LINES: u64 = 6
+const SIN_60_DEGREES: f64 = 0.86602540378443864676
+
+fn dct_9(mut y: [f64; 9]) {
+    let t0 = y[0] + y[6] * 0.5
+    let s0 = y[0] - y[6]
+    let t4 = (y[4] + y[2]) * 0.93969262078590838405
+    let t2 = (y[8] + y[2]) * 0.76604444311897803520
+    let s6 = (y[4] - y[8]) * 0.17364817766693034885
+    let s4 = y[4] + (y[8] - y[2])
+    let a = s0 - s4 * 0.5
+    let middle = s4 + s0
+    let d = t0 - t2 + s6
+    let b = t0 - t4 + t2
+    let c = t0 + t4 - s6
+    let s3 = y[3] * SIN_60_DEGREES
+    let u0 = (y[5] + y[1]) * 0.98480775301220805937
+    let u4 = (y[5] - y[7]) * 0.34202014332566873304
+    let u2 = (y[1] + y[7]) * 0.64278760968653932632
+    let s1 = (y[1] - y[5] - y[7]) * SIN_60_DEGREES
+    let s5 = u0 - s3 - u2
+    let s7 = u4 - s3 - u0
+    let e = u4 + s3 - u2
+    y = [c - s7, a + s1, b - e, d + s5, middle, d - s5, b + e, a - s1, c + s7]
+}
+
+fn dct_3(a: f64, b: f64, c: f64) -> [f64; 3] {
+    let m = b * SIN_60_DEGREES
+    let d = a - c * 0.5
+    [d + m, a + c, d - m]
+}
+
+fn spectrum_to_subbands(t: Tables, h: FrameHeader, g: Granule, mut x: [f64], mut overlap: [f64]) {
+    let long_subbands = long_subbands_of(h, g)
+    if g.short_bands > 0 { interleave_windows(h, g, mut x[long_subbands * LINES..]) }
+    let joined = if g.short_bands > 0 { long_subbands.saturating_sub(1) } else { SUBBANDS - 1 }
+    undo_alias_reduction(t, joined, mut x)
+    for band in 0..SUBBANDS {
+        let window = if band < long_subbands { 0 } else { g.window }
+        transform_subband(
+            t,
+            window,
+            mut x[band * LINES..(band + 1) * LINES],
+            mut overlap[band * OVERLAP..(band + 1) * OVERLAP],
+        )
+        if band % 2 == 1 {
+            for i in 0..LINES / 2 { x[band * LINES + 2 * i + 1] = -x[band * LINES + 2 * i + 1] }
+        }
+    }
+}
+
+fn transform_subband(t: Tables, window: u64, mut x: [f64], mut overlap: [f64]) {
+    if window == SHORT_WINDOWS {
+        transform_short_blocks(t, mut x, mut overlap)
+    } else {
+        transform_long_block(t, window, mut x, mut overlap)
+    }
+}
+
+fn long_subbands_of(h: FrameHeader, g: Granule) -> u64 {
+    if !g.is_mixed { return 0 }
+    if h.rate_row == 1 && !h.is_mpeg1 { 4 } else { 2 }
+}
+
+fn interleave_windows(h: FrameHeader, g: Granule, mut x: [f64]) {
+    let from = 0u64
+    let band = g.long_bands
+    while band < g.bands() {
+        let width = g.band_width(h.rate_row, band)
+        let windows = x[from..from + 3 * width].to_vec()
+        for k in 0..width {
+            for window in 0..3 { x[from + 3 * k + window] = windows[window * width + k] }
+        }
+        from += 3 * width
+        band += 3
+    }
+}
+
+fn undo_alias_reduction(t: Tables, joined: u64, mut x: [f64]) {
+    for band in 0..joined {
+        let border = (band + 1) * LINES
+        for i in 0..8 {
+            let above = x[border + i]
+            let below = x[border - 1 - i]
+            x[border + i] = above * t.alias_kept[i] - below * t.alias_crossed[i]
+            x[border - 1 - i] = above * t.alias_crossed[i] + below * t.alias_kept[i]
+        }
+    }
+}
+
+fn transform_long_block(t: Tables, window: u64, mut x: [f64], mut overlap: [f64]) {
+    let c = [0.0f64; 9]
+    let s = [0.0f64; 9]
+    c[0] = -x[0]
+    s[0] = x[17]
+    for i in 0..4 {
+        s[8 - 2 * i] = x[4 * i + 1] - x[4 * i + 2]
+        c[1 + 2 * i] = x[4 * i + 1] + x[4 * i + 2]
+        s[7 - 2 * i] = x[4 * i + 4] - x[4 * i + 3]
+        c[2 + 2 * i] = -(x[4 * i + 3] + x[4 * i + 4])
+    }
+    dct_9(mut c)
+    dct_9(mut s)
+    for i in 0..OVERLAP {
+        let sine = if i % 2 == 1 { -s[i] } else { s[i] }
+        let sum = c[i] * t.twiddle_sines[i] + sine * t.twiddle_cosines[i]
+        let next = c[i] * t.twiddle_cosines[i] - sine * t.twiddle_sines[i]
+        let (fall, rise) = long_window_at(t, window, i)
+        x[i] = overlap[i] * fall - sum * rise
+        x[17 - i] = overlap[i] * rise + sum * fall
+        overlap[i] = next
+    }
+}
+
+fn long_window_at(t: Tables, window: u64, i: u64) -> (f64, f64) {
+    if window != STOP_WINDOW { return (t.window_fall[i], t.window_rise[i]) }
+    if i < SHORT_LINES { return (1.0, 0.0) }
+    let step = (i - SHORT_LINES) * 3 + 1
+    (t.window_fall[step], t.window_rise[step])
+}
+
+fn transform_short_blocks(t: Tables, mut x: [f64], mut overlap: [f64]) {
+    let lines = [0.0f64; 18]
+    for i in 0..LINES { lines[i] = x[i] }
+    for i in 0..SHORT_LINES { x[i] = overlap[i] }
+    let first = transform_short_block(t, lines, 0, mut overlap)
+    let second = transform_short_block(t, lines, 1, mut overlap)
+    let third = transform_short_block(t, lines, 2, mut overlap)
+    for i in 0..SHORT_LINES {
+        x[SHORT_LINES + i] = first[i]
+        x[2 * SHORT_LINES + i] = second[i]
+        overlap[i] = third[i]
+    }
+}
+
+fn transform_short_block(t: Tables, x: [f64; 18], k: u64, mut overlap: [f64]) -> [f64; 6] {
+    let c = dct_3(-x[k], x[k + 6] + x[k + 3], x[k + 12] + x[k + 9])
+    let s = dct_3(x[k + 15], x[k + 12] - x[k + 9], x[k + 6] - x[k + 3])
+    s[1] = -s[1]
+    let out = [0.0f64; 6]
+    for i in 0..3 {
+        let cosine = t.window_fall[(2 - i) * 3 + 1]
+        let sine = t.window_rise[(2 - i) * 3 + 1]
+        let sum = c[i] * sine + s[i] * cosine
+        let next = c[i] * cosine - s[i] * sine
+        let fall = t.window_fall[i * 3 + 1]
+        let rise = t.window_rise[i * 3 + 1]
+        let before = overlap[SHORT_LINES + i]
+        out[i] = before * fall - sum * rise
+        out[5 - i] = before * rise + sum * fall
+        overlap[SHORT_LINES + i] = next
+    }
+    out
+}

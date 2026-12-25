@@ -1,0 +1,76 @@
+namespace witness.speech.draft
+
+test "draft: every step in one piece" {
+    let base = witness.device.DevPtr.from_u64(1099511627776)
+    for n in [1u64, 2, 16, 17, 64, 65, 66, 128, 129, 130, 999, 1000] {
+        for ended in [false, true] {
+            let l = Draft {
+                m: memory(
+                    base,
+                    witness.device.DevPtr.null(),
+                    2,
+                    1,
+                    0,
+                    (witness.speech.settings.Settings {}).knobs(),
+                    false,
+                ),
+                prompt: 1,
+                emotion: 0.5,
+                tokens: std.Vec.filled(n, 1),
+                launched: if ended { n } else { n + 1 },
+                ended: ended,
+            }
+            let next: u64 = 1
+            for k in 0..pieces_of(l) {
+                assert first_of(k) == next && count_of(l, k) >= 1 && count_of(l, k) <= PIECE
+                next = next + count_of(l, k)
+            }
+            assert next <= l.launched || l.ended
+            assert if ended {
+                next == n || (n == 1 && next == 1)
+            } else {
+                next <= n + 1 && n + 1 - next < PIECE
+            }
+        }
+    }
+}
+
+test "draft: pieces fit their places" {
+    for one in [false, true] {
+        let m = largest(witness.speech.t3.max_text(4), one)
+        let pieces = witness.device.round_up(witness.speech.t3.MAX_TOKENS, PIECE) / PIECE
+        let room = (if one { m.normed.raw } else { m.x_near.raw }) - m.x.raw
+        assert pieces * 2 * PIECE * 4096 <= room
+        assert one || (pieces + 1) * 2 * PIECE * 4096 <= m.normed.raw - m.x_near.raw
+    }
+}
+
+priv fn state_with(drawn: i32, count: i32, steps: Vec<i32>) -> [i32; 128] {
+    let state: [i32; 128] = [0; 128]
+    state[witness.speech.t3.DRAWN] = drawn
+    state[witness.speech.t3.CLOSE] = count
+    for i in 0..steps.len() { state[witness.speech.t3.CLOSE + 1 + i] = steps[i] }
+    state
+}
+
+priv fn close_steps_of(state: [i32; 128], asked: u64) -> Option<Vec<u64>> {
+    try {
+        .Some(witness.speech.t3.close_steps(state, witness.speech.t3.progress(state, asked)?)?)
+    } catch {
+        witness.device.Error { .. } => .None,
+    }
+}
+
+test "draft: impossible close steps refused" {
+    assert close_steps_of(state_with(9, 0, []), 9) == .Some([])
+    assert close_steps_of(state_with(9, 2, [0, 8]), 9) == .Some([0, 8])
+    for (count, steps) in [(-1i32, [0i32, 0]), (1, [-1, 0]), (1, [9, 0]), (2, [5, 5]), (
+        2,
+        [5, 3],
+    )] {
+        assert close_steps_of(state_with(9, count, steps.to_vec()), 9) is .None
+    }
+    let full = state_with(40, 35, [i.to_i32() for i in 0..31])
+    let steps = close_steps_of(full, 40) ?? []
+    assert steps.len() == witness.speech.t3.MOST_CLOSE && steps[30] == 30
+}

@@ -1,0 +1,391 @@
+namespace witness.cli
+
+priv const LARGEST_ARENA: u64 = 4294967296
+priv const BESIDE_SMALL_MODEL_LINES: u64 = 134217728
+priv const LEAST_FOR_BATCH: u64 = 1342177280
+priv const LEAST_MEMORY_TO_KEEP_VOICE: u64 = 12884901888
+priv const MOST_VOICE_FRAMES: u64 = 2 * witness.device.expect.PROMPT_TOKENS + 1
+
+priv fn half_of_memory_beside(taken: u64) -> u64 needs { witness.cpu.Memory } {
+    let all = witness.cpu.sysctl_number(b"hw.memsize\0")
+    if all == 0 { std.u64.MAX } else { (all / 2).saturating_sub(taken) }
+}
+
+priv fn fits_joined_layers(file: u64, half: bool, way: witness.speech.flow.Solver) -> bool
+    needs { witness.cpu.Memory }
+{
+    half_of_memory_beside(
+        file
+            + witness.speech.t3.joined_layers_bytes(half)
+            + 4 * way.floats
+            + way.least(MOST_VOICE_FRAMES, .Metal)
+            + LEAST_FOR_BATCH
+            + witness.speech.long.sound_workspace(way.pace)
+            - witness.speech.long.sound_workspace(),
+    )
+        > 0
+}
+
+priv fn room_for_small_model(
+    kind: witness.device.Kind,
+    weights: u64,
+    on: witness.device.choice.Seen,
+) -> u64
+    needs { witness.device.Drivers }
+{
+    if !kind.is_card() {
+        return std.num.min(
+            LARGEST_ARENA - BESIDE_SMALL_MODEL_LINES,
+            half_of_memory_beside(weights + BESIDE_SMALL_MODEL_LINES),
+        )
+    }
+    let free = match witness.device.choice.memory(on) {
+        .Some(memory) => memory.free,
+        .None => 0,
+    }
+    free.saturating_sub(weights + 2 * witness.device.guard.HEADROOM)
+}
+
+priv fn line_workspace(t3: u64, pace: f64 = 1.0) -> u64 {
+    witness.speech.long.VOICE + std.num.max(t3, witness.speech.long.sound_workspace(pace))
+}
+
+priv fn drafted_line_workspace(text: u64, shares_cache: bool) -> u64 {
+    witness.speech.t3.ROOM + witness.speech.draft.workspace_two(text, shares_cache)
+}
+
+priv fn conversion_workspace(samples: u64) -> u64 {
+    let frames = 2 * witness.speech.voice.count(samples)
+    let flow = 37000 * (frames + 2 * witness.device.expect.PROMPT_TOKENS) + MIB
+    let sound = 320 * frames + 256 + std.num.max(flow, witness.speech.vocoder.workspace(frames))
+    2 * MIB + std.num.max(witness.speech.voice.room(samples), sound)
+}
+
+priv fn looks_twice(
+    last_word: LastWord,
+    is_joined: bool,
+    lines: u64,
+    kind: witness.device.Kind,
+) -> bool {
+    last_word == .SixteenBits && !is_joined && !(kind.is_card() && lines > 1)
+}
+
+priv fn card_memory_with_draft(r: Request, p: Plan, lines: u64) -> u64 needs { witness.os.Io } {
+    let longest = witness.speech.t3.max_text(4)
+    let t3 = if looks_twice(p.last_word, false, lines, p.kind()) {
+        witness.speech.t3.ROOM
+            + line_workspace(witness.speech.draft.workspace_two(longest, true), r.speaking_pace())
+    } else {
+        let shares_cache = witness.speech.draft.one_cache(p.kind(), p.last_word != .Exact)
+        drafted_line_workspace(longest, shares_cache) + line_workspace(0, r.speaking_pace())
+    }
+    let weights = 0
+    for path in p.t3 { weights = weights + bytes_needed(path, p.last_word) }
+    let packs = r.packs()
+    witness.device.guard.HEADROOM
+        + t3
+        + r.flow_way().least(MOST_VOICE_FRAMES, p.kind())
+        + weights
+        + witness.pack.bytes_of(r.models.pack(packs.flow))
+        + witness.pack.bytes_of(r.models.pack(packs.vocoder))
+}
+
+priv fn first_unneeded_tensor(last_word: LastWord) -> Option<str> {
+    match last_word {
+        .Exact => .None,
+        .SixteenBits => .Some("t3.rest.0"),
+        .TwelveBits => .Some("t3.more.0"),
+    }
+}
+
+priv fn bytes_needed(path: str, last_word: LastWord) -> u64 needs { witness.os.Io } {
+    let .Some(tensor) = first_unneeded_tensor(last_word) else { return witness.pack.bytes_of(path) }
+    try {
+        let p = witness.pack.open(path)?
+        defer p.close()
+        p.tensors[p.find(tensor)?].offset
+    } catch { witness.pack.PackError { .. } => witness.pack.bytes_of(path) }
+}
+
+pub fn Files.looks_again(f: Files) -> bool { f.in_half_precision && f.last_word == .SixteenBits }
+
+pub fn Files.is_joined(f: Files) -> bool { f.joined_bytes > 0 }
+
+pub fn Files.has_joined_layers_only(f: Files, kind: witness.device.Kind) -> bool {
+    f.is_joined() && kind.is_card() && !f.looks_again()
+}
+
+pub fn Files.drafts(f: Files) -> bool {
+    !f.is_small() && f.lines_at_once == 0 && f.token_packs.len() == 2
+        || !f.is_joined()
+            && f.last_word != .TwelveBits
+            && witness.speech.t3.is_split(f.token_packs[0])
+}
+
+pub fn Files.shares_cache(f: Files, kind: witness.device.Kind) -> bool {
+    witness.speech.draft.one_cache(kind, f.last_word != .Exact)
+}
+
+pub fn Files.looks_twice_in_turn(f: Files, kind: witness.device.Kind) -> bool {
+    looks_twice(f.last_word, f.is_joined(), f.text_tokens.len(), kind)
+}
+
+pub fn Files.longest_line(f: Files) -> u64 {
+    let longest = 0
+    for l in f.text_tokens { longest = std.num.max(longest, l.len()) }
+    longest
+}
+
+pub fn Files.voice_frames(f: Files) -> u64 {
+    match f.voice {
+        .Ready { voice } => voice.mel.len() / 80,
+        _ => MOST_VOICE_FRAMES,
+    }
+}
+
+pub fn Files.t3_bytes(f: Files, i: u64, kind: witness.device.Kind) -> u64 {
+    if f.has_joined_layers_only(kind) { f.joined_bytes } else { f.token_packs[i].on_card() }
+}
+
+priv fn bytes_on_card(packs: Vec<witness.pack.Pack>) -> u64 {
+    let sum = 0
+    for i in 0..packs.len() { sum = sum + packs[i].on_card() }
+    sum
+}
+
+pub fn Files.weight_bytes(f: Files, kind: witness.device.Kind) -> u64 {
+    let sum = f.flow.on_card()
+        + f.vocoder.on_card()
+        + bytes_on_card(f.positions)
+        + bytes_on_card(f.voice_encoder)
+    for i in 0..f.token_packs.len() { sum = sum + f.t3_bytes(i, kind) }
+    sum
+}
+
+pub fn Files.least_arena(f: Files, kind: witness.device.Kind) -> u64
+    needs { witness.device.Drivers }
+{
+    let line = if f.recording.is_empty() {
+        line_workspace(f.t3_workspace(kind), f.way.pace)
+    } else {
+        conversion_workspace(f.recording.len())
+    }
+    let encoder = if f.voice is .NewOnDevice { .. } { witness.speech.voice.ROOM } else { 0 }
+    f.arena_beside_line(kind)
+        + f.t3_extra_room(kind)
+        + f.way.room(f.voice_frames(), kind)
+        + std.num.max(line, encoder)
+}
+
+pub fn Files.arena_beside_line(f: Files, kind: witness.device.Kind) -> u64
+    needs { witness.device.Drivers }
+{
+    if kind.joins() { return f.processor_room(kind) }
+    let joined = if !kind.is_card() || f.looks_again() { f.joined_bytes } else { 0 }
+    let weights = if kind.is_card() { f.weight_bytes(kind) } else { 0 }
+    let beside = if kind == .Metal { witness.speech.flow.ROOM_BESIDE } else { 0 }
+    joined + weights + beside
+}
+
+pub fn Files.processor_room(f: Files, kind: witness.device.Kind) -> u64
+    needs { witness.device.Drivers }
+{
+    let frames = 2 * witness.device.expect.PROMPT_TOKENS
+        + if f.recording.is_empty() {
+            witness.speech.text.pace.most(witness.speech.long.FRAMES, f.way.pace)
+        } else {
+            2 * witness.speech.voice.count(f.recording.len())
+        }
+    let pairs = if kind.pairs() && f.way.has_pairs() {
+        witness.speech.flow.TWIN_BYTES * (frames + 64)
+    } else {
+        0
+    }
+    witness.speech.flow.SPARE_BYTES * frames + pairs
+}
+
+pub fn Files.t3_workspace(f: Files, kind: witness.device.Kind) -> u64 {
+    if f.lines_after_first > 0 {
+        return witness.speech.t3.workspace_alone(f.longest_text, f.lines_after_first, true)
+    }
+    if f.lines_at_once > 0 {
+        let lines = std.num.min(f.lines_at_once, std.num.max(f.text_tokens.len(), 1))
+        return witness.speech.t3.workspace_alone(f.longest_text, lines, f.token_packs.len() == 1)
+    }
+    if f.looks_again() || f.looks_twice_in_turn(kind) {
+        return witness.speech.draft.workspace_two(f.longest_text, true)
+    }
+    if f.drafts() { return 0 }
+    if f.is_small() {
+        f.small_model[0].workspace(!f.kept_voice.is_empty())
+    } else {
+        witness.speech.t3.workspace(f.longest_text)
+    }
+}
+
+pub fn Files.t3_extra_room(f: Files, kind: witness.device.Kind) -> u64 {
+    let sum = 0
+    if f.looks_again() || f.looks_twice_in_turn(kind) {
+        sum = witness.speech.t3.ROOM
+    } else if f.drafts() {
+        sum = drafted_line_workspace(f.longest_text, f.shares_cache(kind))
+        if witness.speech.t3.is_small(f.token_packs[0]) { sum = sum + witness.speech.t3.SMALL_ROOM }
+    }
+    if f.in_half_precision {
+        sum = sum + witness.speech.t3.tables_half(f.token_packs[0])
+    } else if f.last_word == .TwelveBits {
+        sum = sum + witness.speech.t3.ROOM
+    }
+    if f.lines_after_first > 0 { sum = sum + witness.speech.t3.VOICE_CACHE_BYTES }
+    if kind == .Cpu && !f.is_small() { sum = sum + witness.speech.t3.VOICE_CACHE_BYTES }
+    if !f.kept_voice.is_empty() && f.is_small() { sum = sum + f.small_model[0].past_room() }
+    sum
+}
+
+pub fn Files.most_arena(f: Files, kind: witness.device.Kind) -> u64
+    needs { witness.device.Drivers }
+{
+    let least = f.least_arena(kind)
+    let more = f.room_for_batches(kind)
+    if kind == .Metal {
+        least + std.num.min(more, half_of_memory_beside(f.weight_bytes(kind) + least))
+    } else {
+        least + more
+    }
+}
+
+pub fn Files.second_look_bytes(f: Files) -> u64 {
+    witness.speech.draft.workspace_two(f.longest_line(), true)
+}
+
+pub fn Files.ahead_line_bytes(f: Files) -> u64 {
+    witness.speech.draft.own_of(f.longest_line(), f.last_word != .Exact)
+}
+
+pub fn Files.room_for_batches(f: Files, kind: witness.device.Kind) -> u64
+    needs { witness.device.Drivers }
+{
+    if f.batches {
+        let looks = if f.looks_again() {
+            witness.speech.long.review_places(kind) * f.second_look_bytes()
+        } else {
+            0
+        }
+        return witness.speech.long.most(f.text_tokens, f.shape)
+            + looks
+            + witness.speech.long.helper_workspace(kind, f.way)
+    }
+    if f.drafts() && kind.is_card() {
+        witness.speech.long.most_places(f.text_tokens.len(), f.ahead_line_bytes())
+    } else {
+        0
+    }
+}
+
+pub fn Files.returns_memory_early(f: Files, job: Job, kind: witness.device.Kind) -> bool {
+    kind == .Vulkan
+        && !job.loads_only()
+        && f.text_tokens.len() == 1
+        && f.token_packs.len() == 1
+        && !f.is_small()
+        && f.lines_at_once == 0
+        && !f.in_half_precision
+        && !f.drafts()
+}
+
+pub fn Files.separate_blocks(
+    f: Files,
+    job: Job,
+    kind: witness.device.Kind,
+) -> Vec<witness.device.Part> {
+    let out = [
+        witness.device.Part { of: witness.device.OF_T3, bytes: f.t3_bytes(i, kind) }
+        for i in 0..f.token_packs.len()
+    ]
+    if f.looks_again() {
+        out.push(witness.device.Part { of: witness.device.OF_T3, bytes: f.joined_bytes })
+    } else if f.drafts() && !f.looks_twice_in_turn(kind) {
+        out.push(witness.device.Part {
+            of: witness.device.OF_LINE,
+            bytes: witness.speech.draft.workspace_two(f.longest_text, f.shares_cache(kind)),
+        })
+    }
+    let voice = if f.returns_memory_early(job, kind) {
+        f.way.stored_for(f.voice_frames())
+    } else {
+        0
+    }
+    out.push(witness.device.Part { of: witness.device.OF_FLOW, bytes: f.flow.on_card() + voice })
+    out
+}
+
+priv fn is_tight(is_card: bool, there: u64, need: u64) -> bool {
+    there < if is_card { need + witness.device.guard.HEADROOM } else { LEAST_MEMORY_TO_KEEP_VOICE }
+}
+
+priv fn free_on_card(on: witness.device.choice.Seen) -> Option<u64>
+    needs { witness.device.Drivers }
+{
+    match witness.device.choice.memory(on) {
+        .Some(memory) => .Some(memory.free),
+        .None => .None,
+    }
+}
+
+pub fn Files.lacks_room(f: Files, r: Request, p: Plan, lines: u64) -> bool
+    needs { witness.device.Drivers, witness.os.Io }
+{
+    if p.kind().is_card() {
+        return match free_on_card(p.on) {
+            .Some(free) => is_tight(true, free, f.least_arena(p.kind())),
+            .None => false,
+        }
+    }
+    let .Some(free) = witness.device.memory.free() else { return false }
+    p.kind() == .Cpu
+        && free < memory_with(r, often_read(r, p), lines) + f.way.room(f.voice_frames(), p.kind())
+}
+
+pub fn Files.computes_voice_by_turns(f: Files, r: Request, p: Plan, lines: u64) -> bool
+    needs { witness.device.Drivers, witness.os.Io }
+{
+    if !f.way.can_turn() { return false }
+    if p.kind().is_card() {
+        return is_tight(true, free_on_card(p.on) ?? 0, f.least_arena(p.kind()))
+    }
+    is_tight(false, witness.cpu.all_memory(), 0) || f.lacks_room(r, p, lines)
+}
+
+priv fn fit_flow(job: Job, mut f: Files, p: Plan, held: witness.os.Held, lines: u64) -> ()
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error }
+{
+    let r = job.request
+    if !r.chooses_way_itself()
+        || job.goal is .RetrySentence
+        || !f.way.by_turns
+        || !f.lacks_room(r, p, lines)
+    {
+        return ()
+    }
+    let is_card = p.kind().is_card()
+    if is_card {
+        take_card(held)?
+        let began = witness.os.Machine.now_ms()
+        while f.lacks_room(r, p, lines)
+            && witness.os.Machine.now_ms() - began < witness.device.guard.ROOM_SOON_MS
+        {
+            witness.os.Machine.sleep_us(MEMORY_POLL_US)
+        }
+        if !f.lacks_room(r, p, lines) {
+            f.way.by_turns = f.computes_voice_by_turns(r, p, lines)
+            return ()
+        }
+    }
+    let pace = f.way.pace
+    f.way = witness.speech.flow.original()
+    f.way.pace = pace
+    witness.os.Notices.say(
+        "Too little ${if is_card { "video " } else { "" }}memory is free for what the fast way keeps of the voice, so the sound is made the exact way, which takes longer",
+    )
+}

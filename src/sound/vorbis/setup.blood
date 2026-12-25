@@ -1,0 +1,156 @@
+namespace witness.sound.vorbis
+
+const MOST_CHANNELS: u64 = 8
+const SMALLEST_BLOCK: u64 = 64
+const LARGEST_BLOCK: u64 = 8192
+const VORBIS: u64 = 0x736962726f76
+const IDENTIFICATION: u64 = 1
+const SETUP: u64 = 5
+const IDENTIFICATION_BYTES: u64 = 30
+
+struct Mapping {
+    submaps: u64,
+    magnitudes: Vec<u64>,
+    angles: Vec<u64>,
+    submap_of_channel: Vec<u64>,
+    floors: Vec<u64>,
+    residues: Vec<u64>,
+}
+
+@derive(Copy)
+struct Mode { is_long: bool, mapping: u64 }
+
+struct Setup {
+    channels: u64,
+    rate: u64,
+    block_sizes: [u64; 2],
+    books: Vec<Book>,
+    floors: Vec<Floor>,
+    residues: Vec<Residue>,
+    mappings: Vec<Mapping>,
+    modes: Vec<Mode>,
+}
+
+fn read_mapping(mut r: Bits, b: [u8], channels: u64, floors: u64, residues: u64) -> Mapping
+    fails { witness.sound.Refused }
+{
+    let m = Mapping {
+        submaps: 1,
+        magnitudes: [],
+        angles: [],
+        submap_of_channel: Vec.filled(channels, 0),
+        floors: [],
+        residues: [],
+    }
+    let has_submaps = r.need(b, 1)? == 1
+    if has_submaps { m.submaps = r.need(b, 4)? + 1 }
+    let has_coupled_channels = r.need(b, 1)? == 1
+    if has_coupled_channels {
+        for _ in 0..r.need(b, 8)? + 1 {
+            let magnitude = r.need(b, bits_in(channels - 1))?
+            let angle = r.need(b, bits_in(channels - 1))?
+            if magnitude == angle || magnitude >= channels || angle >= channels { fail damaged() }
+            m.magnitudes.push(magnitude)
+            m.angles.push(angle)
+        }
+    }
+    let reserved = r.need(b, 2)?
+    if reserved != 0 { fail damaged() }
+    if m.submaps > 1 {
+        for i in 0..channels {
+            m.submap_of_channel[i] = r.need(b, 4)?
+            if m.submap_of_channel[i] >= m.submaps { fail damaged() }
+        }
+    }
+    for _ in 0..m.submaps {
+        let _ = r.need(b, 8)?
+        let floor = r.need(b, 8)?
+        let residue = r.need(b, 8)?
+        if floor >= floors || residue >= residues { fail damaged() }
+        m.floors.push(floor)
+        m.residues.push(residue)
+    }
+    m
+}
+
+fn expect_zero(mut r: Bits, b: [u8], bits: u64) -> () fails { witness.sound.Refused } {
+    if r.need(b, bits)? != 0 { fail damaged() }
+}
+
+fn packet_bits(p: witness.sound.ogg.OggPacket) -> Bits { Bits { at: p.from * 8, end: p.to * 8 } }
+
+fn read_identification(b: [u8], p: witness.sound.ogg.OggPacket) -> Setup
+    fails { witness.sound.Refused }
+{
+    let r = packet_bits(p)
+    if p.to - p.from < IDENTIFICATION_BYTES
+        || r.need(b, 8)? != IDENTIFICATION
+        || r.need(b, 48)? != VORBIS
+    {
+        fail witness.sound.unsupported("an Ogg file, but not Vorbis")
+    }
+    let version = r.need(b, 32)?
+    if version != 0 { fail unsupported("of an unknown version") }
+    let s = Setup {
+        channels: r.need(b, 8)?,
+        rate: r.need(b, 32)?,
+        block_sizes: [0, 0],
+        books: [],
+        floors: [],
+        residues: [],
+        mappings: [],
+        modes: [],
+    }
+    let bit_rates = 3u64
+    for _ in 0..bit_rates { let _ = r.need(b, 32)? }
+    s.block_sizes[0] = 1 << r.need(b, 4)?
+    s.block_sizes[1] = 1 << r.need(b, 4)?
+    let has_good_sizes = s.block_sizes[0] >= SMALLEST_BLOCK
+        && s.block_sizes[1] >= s.block_sizes[0]
+        && s.block_sizes[1] <= LARGEST_BLOCK
+    let end_mark = r.need(b, 1)?
+    if s.rate == 0 || s.channels == 0 || !has_good_sizes || end_mark != 1 { fail damaged() }
+    if s.channels > MOST_CHANNELS { fail unsupported("with ${s.channels} channels") }
+    s
+}
+
+fn read_setup(
+    b: [u8],
+    identification: witness.sound.ogg.OggPacket,
+    setup: witness.sound.ogg.OggPacket,
+) -> Setup
+    fails { witness.sound.Refused }
+{
+    let s = read_identification(b, identification)?
+    let r = packet_bits(setup)
+    if r.need(b, 8)? != SETUP || r.need(b, 48)? != VORBIS { fail damaged() }
+    let room = MOST_BOOK_VALUES
+    for _ in 0..r.need(b, 8)? + 1 { s.books.push(read_book(mut r, b, mut room)?) }
+    let time_transforms = r.need(b, 6)? + 1
+    for _ in 0..time_transforms { expect_zero(mut r, b, 16)? }
+    for _ in 0..r.need(b, 6)? + 1 {
+        let kind = r.need(b, 16)?
+        if kind == 0 { fail unsupported("from before 2002 (floor 0)") }
+        if kind != 1 { fail damaged() }
+        s.floors.push(read_floor(mut r, b, s.books.len())?)
+    }
+    for _ in 0..r.need(b, 6)? + 1 {
+        let kind = r.need(b, 16)?
+        if kind > CHANNELS_IN_TURNS { fail damaged() }
+        s.residues.push(read_residue(mut r, b, kind, s.books)?)
+    }
+    for _ in 0..r.need(b, 6)? + 1 {
+        expect_zero(mut r, b, 16)?
+        s.mappings.push(read_mapping(mut r, b, s.channels, s.floors.len(), s.residues.len())?)
+    }
+    for _ in 0..r.need(b, 6)? + 1 {
+        let is_long = r.need(b, 1)? == 1
+        expect_zero(mut r, b, 32)?
+        let mapping = r.need(b, 8)?
+        if mapping >= s.mappings.len() { fail damaged() }
+        s.modes.push(Mode { is_long: is_long, mapping: mapping })
+    }
+    let end_mark = r.need(b, 1)?
+    if end_mark != 1 { fail damaged() }
+    s
+}

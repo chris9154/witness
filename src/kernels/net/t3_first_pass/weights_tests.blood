@@ -1,0 +1,204 @@
+namespace witness.kernels
+
+priv fn t3b_word(b: [u8], i: u64) -> u32 { std.bytes.load_u32_le(b, i * 4) }
+
+priv fn t3b_number(b: [u8], n: u64, j: u64) -> i32 {
+    let (i, s) = (n * 3 + j * 12 / 32, (j * 12 % 32).to_u32())
+    let low = t3b_word(b, i) >> s
+    let all = if s <= 20 { low } else { low | (t3b_word(b, i + 1) << (32 - s)) }
+    let v = (all & 4095).to_i32()
+    if v >= 2048 { v - 4096 } else { v }
+}
+
+priv fn t3b_power(x: f32) -> i32 { ((x.to_bits() >> 23) & 255).to_i32() }
+
+priv fn t3b_noise(n: u64, seed: u64) -> Vec<u8> {
+    let s = seed
+    let b = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n / 4 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        b.push_u32_le((s >> 32u32).to_u32())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t3b_where(t: u64, j: u64, head: bool) -> (u64, u64) {
+    let (run, lane) = (t / 32, t % 32)
+    if head || t >= 524288 && t < 1572864 {
+        let u = if head { run } else { run - 16384 }
+        return (
+            2048 + (if head { 0 } else { 4194304 }) + u * 256 + lane * 8 + j,
+            (if head { 0 } else { 65536 })
+                + u / 1024 * 4096
+                + u % 1024 / 4 % 16 * 256
+                + lane * 8
+                + j,
+        )
+    }
+    if t < 393216 {
+        let (three, kind) = (run / 3, run % 3)
+        let (h, four) = (three / 256, three % 256)
+        return (
+            2048 + (h * 1024 + four * 4 + j / 2) * 192 + lane * 6 + kind * 2 + j % 2,
+            (h * 16 + four % 16) * 192 + lane * 6 + kind * 2 + j % 2,
+        )
+    }
+    let down = t >= 1572864
+    let m = t - (if down { 1572864 } else { 393216 })
+    let per = if down { 32 } else { 16 }
+    let (p, line) = (m % 128, m / 128)
+    let (r, x) = (line % per, line / per)
+    (
+        2048
+            + 3145728
+            + (if down { 9437184 } else { 0 })
+            + (line * 4 + j / 2) * 256
+            + p * 2
+            + j % 2,
+        (if down { 196608 + x / 4 / 8 * 16384 } else { 49152 })
+            + r % 16 * 1024
+            + x % 4 * 256
+            + p * 2
+            + j % 2,
+    )
+}
+
+@tag("gpu")
+test "unpack: a layer from 12 bits" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert t3b_restored(false, 1)?
+        }
+    }
+}
+
+@tag("gpu")
+test "unpack: a layer from all three parts" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert t3b_restored(false, 3)?
+        }
+    }
+}
+
+@tag("gpu")
+test "unpack: the head from 16 bits" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert t3b_restored(true, 2)?
+        }
+    }
+}
+
+priv fn t3b_restored(head: bool, parts: u64) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let (triples, plain, scales, size, groups) = if head {
+        (1048576u64, 3072u64, 131072u64, 8392704u64, 4096u32)
+    } else {
+        (2097152u64, 2048u64, 262144u64, 16779264u64, 8192u32)
+    }
+    let norms = t3m_random(plain, 91, 1.0)
+    let draft = floats(norms)
+    let steps = [t3m_half_of(v.to_f64() + 0.0625) for v in t3m_random(scales, 92, 0.05)]
+    std.Vec.append_move(mut draft, t3m_halves(steps))
+    let packed = t3b_noise(triples * 12, 93)
+    std.Vec.append_move(mut draft, packed.clone())
+    let more = t3b_noise(triples * 4, 94)
+    let rest = t3b_noise(triples * 12, 95)
+    std.Vec.append_move(mut rest, ints([(i * 37 % 5000).to_i32() for i in 0..triples / 32]))
+    let extra = t3b_noise(8000, 96)
+    let low = rest.clone()
+    std.Vec.append_move(mut rest, extra.clone())
+    let number = if head { 1 } else { 0 }
+    let out = launched(
+        t3b_program("draft", "restore", witness.vulkan.abilities_for_tests()?),
+        [groups, 1, 1],
+        [
+            Given.Out(size * 4),
+            Given.In(draft.clone()),
+            if parts > 1 { Given.In(more.clone()) } else { Given.Null },
+            if parts > 2 { Given.In(rest.clone()) } else { Given.Null },
+            Given.I32(number),
+            Given.I32(if parts > 2 { rest.len().to_i32() } else { 0 }),
+        ],
+    )?
+    let got = out[0].view_of()
+    let (bad, of) = (0u64, 0u64)
+    let run = 0u64
+    while run < triples / 32 {
+        let before = run * 37 % 5000
+        let n: Vec<i32> = []
+        let step: Vec<f32> = []
+        let level: Vec<i32> = []
+        let d: Vec<u32> = []
+        for lane in 0..32 {
+            for j in 0..8 {
+                let t = run * 32 + lane
+                let (_, from) = t3b_where(t, j, head)
+                let (a, s) = (t3b_number(packed.view_of(), t, j), steps[from] * 0.00048828125)
+                if parts > 1 {
+                    let four = ((t3b_word(more.view_of(), t) >> 4 * j.to_u32()) & 15).to_i32()
+                    a = a * 16 + (if four >= 8 { four - 16 } else { four })
+                    s = s * 0.0625
+                }
+                n.push(a)
+                step.push(s)
+                let far = t3b_power(((if a < 0 { -a } else { a }) * 2 - 1).to_f32() * (s * 0.5))
+                    - t3b_power(s)
+                level.push(
+                    if a == 0 {
+                        3
+                    } else {
+                        (if far < 12 { 1 } else { 0 }) + (if far < 4 { 1 } else { 0 })
+                    },
+                )
+                d.push((t3b_number(low.view_of(), t, j) & 4095).to_u32())
+            }
+        }
+        for part in 0i32..3 {
+            for j in 0..8 {
+                for lane in 0..32 {
+                    let i = lane * 8 + j
+                    if level[i] > part {
+                        d[i] = d[i] | (extra[before].to_u32() << (12 + 8 * part).to_u32())
+                        before = before + 1
+                    }
+                }
+            }
+        }
+        for lane in 0..32 {
+            for j in 0..8 {
+                let i = lane * 8 + j
+                let (to, _) = t3b_where(run * 32 + lane, j, head)
+                let want = (n[i].to_f32() * step[i]).to_bits()
+                if parts > 2 {
+                    let unused = if level[i] == 0 {
+                        20
+                    } else if level[i] == 1 {
+                        12
+                    } else if level[i] == 2 {
+                        4
+                    } else {
+                        0
+                    }
+                    let e = ((d[i] << unused).to_i32() >> unused.to_i32()).to_u32()
+                    want = if n[i] == 0 { e } else { want.wrapping_add(e) }
+                }
+                of = of + 1
+                if t3b_word(got, to) != want { bad = bad + 1 }
+            }
+        }
+        run = run + 97
+    }
+    for i in 0..2048 {
+        let want = if head && i >= 1024 { 0 } else { norms[i].to_bits() }
+        if t3b_word(got, i) != want { bad = bad + 1 }
+        if head && t3b_word(got, 8390656 + i) != norms[1024 + i].to_bits() { bad = bad + 1 }
+    }
+    t3b_ids("restore, head ${head}, ${parts} parts", bad, of)
+}

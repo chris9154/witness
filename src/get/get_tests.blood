@@ -1,0 +1,495 @@
+namespace witness.get
+
+test "float16 to float32 and back" {
+    for h in 0u32..65536 {
+        if (h >> 10) & 31 == 31 { continue }
+        let x = std.f32.to_bits(std.f16.to_f32(std.f16.from_bits(h.to_u16())))
+        let (back, lost) = witness.get.file.half(x)
+        assert back.to_u32() == h && lost == 0
+        if x << 1 != 0 {
+            for by in [1u32, 4096] {
+                let (_, more) = witness.get.file.half(x + by)
+                assert more != 0
+            }
+        }
+    }
+    for x in [65536.0f32, 0.00000002, 100000000.0] {
+        let (_, lost) = witness.get.file.half(std.f32.to_bits(x))
+        assert lost != 0
+    }
+}
+
+test "the T3 file of V3 for each device" {
+    assert t3("v3", .Vulkan) == ["t3-v3-split.cbw"]
+        && t3("v3", .Metal) == ["metal/t3-v3-split.cbw"]
+        && t3("v3", .Cpu) == ["t3-v3.cbw", "t3-v3-16.cbw", "t3-v3-small.cbw"]
+    assert t3("multilingual-v3", .Cpu) == t3("v3", .Cpu)
+        && t3("t3-v3-split", .Metal) == ["metal/t3-v3-split.cbw"]
+        && t3("t3-v3-split", .Vulkan) == ["t3-v3-split.cbw"]
+    assert t3("english", .Metal) == ["t3.cbw"]
+        && witness.get.list.of("metal/t3-v3-split", .Metal) is .None
+    assert witness.get.list.models_with("t3-v3-split.cbw") == ["v3"]
+        && witness.get.list.models_with("t3-v3.cbw") == ["v3"]
+}
+
+test "files that only Apple's GPU can use" {
+    let all: Vec<str> = [
+        "english", "multilingual-v3", "turbo", "nano", "v2", "zh-cmn", "pt-br", "convert",
+        "t3-v3-split",
+    ]
+    assert witness.get.list.apart(all, .Metal) == ["v3"]
+        && witness.get.list.apart(all, .Vulkan).is_empty()
+        && witness.get.list.apart(all, .Cpu).is_empty()
+}
+
+test "small weights are for processors" {
+    for (model, pack) in [
+        ("v3", "t3-v3-small.cbw"), ("english", "t3-small.cbw"), ("turbo", "turbo-small.cbw"),
+        ("nano", "nano-small.cbw"),
+    ] {
+        for (device, there) in [
+            (witness.device.Kind.Cpu, true),
+            (witness.device.Kind.Vulkan, false),
+            (witness.device.Kind.Metal, false),
+        ] {
+            let packs = witness.get.list.of(model, device) ?? []
+            assert packs.contains(pack)
+                == (
+                    there
+                        && (
+                            model == "v3"
+                                || model == "english"
+                                || witness.get.list.small_speaks(pack.replace(".cbw", ""))
+                        )
+                )
+                && !packs.contains("")
+        }
+    }
+    for small in ["turbo-small", "nano-small"] {
+        assert witness.get.list.of(small, .Cpu) == .Some(["${small}.cbw"])
+    }
+}
+
+test "the list for --fast alone" {
+    for m in witness.get.list.MODELS.split(", ") {
+        for device in [
+            witness.device.Kind.Cpu, witness.device.Kind.Vulkan, witness.device.Kind.Metal
+        ] {
+            let (all, light) =
+                (witness.get.list.of(m, device) ?? [], witness.get.list.of(m, device, true) ?? [])
+            if device == .Cpu && m == "v3" {
+                assert light == [p.clone() for p in all if p != "t3-v3.cbw"]
+                    && [p.clone() for p in light if p == "t3-v3-16.cbw"].len() == 1
+            } else {
+                assert light == all
+            }
+        }
+    }
+    let light = witness.get.list.of("v3", .Cpu, true) ?? []
+    assert light.contains("t3-v3-small.cbw") && !light.contains("t3-v3.cbw")
+    assert witness.get.list.models_with("t3-v3-16.cbw") == ["v3"]
+    for p in witness.get.list.packs() {
+        if p.is_sixteen() { assert !p.is_small() && !p.speaks() }
+    }
+    for p in witness.get.list.packs() {
+        if p.of_voice() {
+            assert [q.name.clone() for q in witness.get.list.packs() if q.name == exact_of(p)].len()
+                == 1
+        }
+    }
+}
+
+test "the kept voice is for processors" {
+    for model in ["turbo", "nano"] {
+        let past = witness.speech.turbo.voice_cache.name(model)
+        assert (witness.get.list.of(model, .Cpu) ?? []).contains(past)
+        assert !(witness.get.list.of(model, .Metal) ?? []).contains(past)
+            && !(witness.get.list.of(model, .Vulkan) ?? []).contains(past)
+        for p in witness.get.list.packs() {
+            if p.name == past { assert p.of_voice() && p.large.is_empty() && p.small.is_empty() }
+        }
+    }
+    assert !(witness.get.list.of("v3", .Cpu) ?? []).contains(witness.speech.turbo.voice_cache.name(
+        "turbo",
+    ))
+}
+
+test "every pack has a size and a SHA-256" {
+    let hex = "0123456789abcdef"
+    for p in witness.get.list.packs() {
+        assert p.bytes > 4096 && p.sum.len() == 64
+        for c in std.bytes.of_str(p.sum) { assert hex.contains(std.text.from_utf8([c])?) }
+        if !p.is_small() { continue }
+        let (lines, table, layers, matrices) = match p.name {
+            "t3-v3-small.cbw" => (witness.get.lines.V3.to_vec(), witness.get.small.V3, 30u64, 7u64),
+            "t3-small.cbw" =>
+                (witness.get.lines.ENGLISH.to_vec(), witness.get.small.ENGLISH, 30u64, 7u64),
+            "turbo-small.cbw" =>
+                (witness.get.lines.TURBO.to_vec(), witness.get.small.TURBO, 24u64, 6u64),
+            _ => (witness.get.lines.NANO.to_vec(), witness.get.small.NANO, 12u64, 6u64),
+        }
+        let l = witness.get.small.lines(lines)
+        assert l.voices.len() == 17 && l.said.len() >= 72
+        let bits = table.split(" ")
+        assert bits.len() == layers
+        for w in bits {
+            assert w.len() == matrices
+            for b in std.bytes.of_str(w) { assert b == 52 || b == 53 || b == 56 }
+        }
+    }
+}
+
+test "every model has one decoder" {
+    for m in witness.get.list.MODELS.split(", ") {
+        for device in [
+            witness.device.Kind.Cpu, witness.device.Kind.Vulkan, witness.device.Kind.Metal
+        ] {
+            let packs = witness.get.list.of(m, device) ?? []
+            let small = m == "turbo" || m == "nano"
+            assert packs.contains(witness.get.list.TWO_STEPS) == small
+                && packs.contains("flow.cbw") == !small
+        }
+    }
+    assert witness.get.list.of("flow_turbo", .Cpu) == .Some([witness.get.list.TWO_STEPS.clone()])
+}
+
+test "small packs are made with their large file" {
+    let packs = witness.get.list.packs()
+    assert names_along(packs, "flow_turbo") == ["voice_turbo.cbw"]
+    for m in ["v3", "english", "pt-br", "turbo"] { assert names_along(packs, m).is_empty() }
+}
+
+fn names_along(packs: Vec<witness.get.list.Pack>, model: str) -> Vec<str> {
+    let missing = named(packs, witness.get.list.of(model, .Cpu) ?? [])
+    [p.name.clone() for p in along(packs, missing)]
+}
+
+fn named(packs: Vec<witness.get.list.Pack>, names: Vec<str>) -> Vec<witness.get.list.Pack> {
+    [p.clone() for p in packs if names.contains(p.name)]
+}
+
+test "what turns speech into another voice needs no T3" {
+    let packs = witness.get.list.of("convert", .Cpu) ?? []
+    for n in [
+        "voice.cbw", "flow.cbw", "vocoder.cbw", "watermark.cbw", "positions.cbw",
+        "voices/default.cbv",
+    ] {
+        assert packs.contains(n)
+    }
+    assert t3("convert", .Cpu).is_empty() && !packs.contains(witness.get.list.TWO_STEPS)
+}
+
+fn t3(model: str, device: witness.device.Kind) -> Vec<str> {
+    [n.clone() for n in witness.get.list.of(model, device) ?? [] if n.contains("t3")]
+}
+
+test "names are sorted by the numbers in them" {
+    let names = ["b.10.weight", "b.2.weight", "b.2.bias", "b.weight", "a10", "a9b", "a9", "a"]
+    names.sort_by({ a, b => witness.get.voice.natural(a, b) })
+    assert names == ["a", "a9", "a9b", "a10", "b.2.bias", "b.2.weight", "b.10.weight", "b.weight"]
+}
+
+fn safe_of(head: str, data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(head.len())
+    b.push_str(head)
+    b.push_bytes(data)
+    b.view_of().to_vec()
+}
+
+test "a .safetensors file is checked" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let path = "${dir.path()}/x.safetensors"
+            let data: Vec<u8> = [0, 0, 128, 63, 0, 0, 0, 192, 0, 0, 64, 64]
+            let good = "{\"__metadata__\":{\"format\":\"pt\"},\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[8,12]},\"a\":{\"dtype\":\"F32\",\"shape\":[2,1],\"data_offsets\":[0,8]}}"
+            std.sys.Fs.write(path, safe_of(good, data))?
+            let s = witness.get.file.safe(path)?
+            defer s.close()
+            assert s.names == ["b", "a"]
+                && s.shape("a")? == [2, 1]
+                && s.f32("a")? == [1.0, -2.0]
+                && s.f32("b")? == [3.0]
+                && s.f32("a", 1)? == [1.0]
+            assert try {
+                let _ = s.f32("c")?
+                false
+            } catch { witness.get.file.Failed { msg } => msg.ends_with("x.safetensors has no c") }
+            std.sys.Fs.write(path, safe_of(good.replace("\"a\"", "\"t3.a\""), data))?
+            let s = witness.get.file.safe(path)?
+            defer s.close()
+            assert s.names == ["b", "a"] && s.f32("a")? == [1.0, -2.0]
+            for (from, to) in [
+                ("[8,12]", "[8,16]"),
+                ("[8,12]", "[12,8]"),
+                ("[2,1]", "[2,2]"),
+                ("[0,8]", "[0]"),
+                ("[0,8]", "[0,18446744073709551615]"),
+                ("[2,1]", "[4294967296,4294967296,2]"),
+                ("\"F32\",\"shape\":[1]", "\"F32\""),
+            ] {
+                std.sys.Fs.write(path, safe_of(good.replace(from, to), data))?
+                assert try {
+                    let s = witness.get.file.safe(path)?
+                    s.close()
+                    false
+                } catch {
+                    witness.get.file.Failed { msg } => msg.ends_with("x.safetensors is damaged"),
+                }
+            }
+            let long: Vec<u8> = std.Vec.filled(20000000, 0)
+            long[19999998] = 128
+            long[19999999] = 63
+            std.sys.Fs.write(
+                path,
+                safe_of(
+                    "{\"a\":{\"dtype\":\"F32\",\"shape\":[5000000],\"data_offsets\":[0,20000000]}}",
+                    long,
+                ),
+            )?
+            let l = witness.get.file.safe(path)?
+            defer l.close()
+            let x = l.f32("a")?
+            assert x.len() == 5000000 && x[4999999] == 1.0 && x[0] == 0.0
+            std.sys.Fs.write(path, [1, 2, 3])?
+            assert try {
+                let s = witness.get.file.safe(path)?
+                s.close()
+                false
+            } catch { witness.get.file.Failed { msg } => msg.ends_with("is damaged") }
+        }
+    }
+}
+
+test "a plain file is replaced whole" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let path = "${dir.path()}/default.past"
+            witness.get.file.whole(path, std.bytes.of_str("a longer one").view_of())?
+            witness.get.file.whole(path, std.bytes.of_str("short").view_of())?
+            assert std.sys.Fs.read(path)? == std.bytes.of_str("short")
+            assert std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.mode & 292 == 292
+            assert try {
+                witness.get.file.whole("${dir.path()}/none/x", [1])?
+                false
+            } catch { witness.get.file.Failed { .. } => true }
+        }
+    }
+}
+
+test "a pack with a long index" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.os.Io } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let path = "${dir.path()}/x.cbw"
+            let o = witness.get.file.out(path)?
+            let late = o.reserve("late", "u8", [3], 3)
+            for i in 0..60 {
+                o.begin("a tensor with a long name, number ${i}", "f32", [2, 1])
+                o.put([1.5, i.to_f32()])?
+            }
+            o.begin("half", "f16", [])
+            o.put_half([1.0, -0.0, 65504.0])?
+            o.count(2)
+            let end = o.go(late)
+            o.put_u8([7, 8, 9])?
+            let _ = o.go(end)
+            o.seal()?
+            let p = witness.pack.open(path)?
+            assert p.tensors[0].offset == 8192
+            assert p.read_bytes("late")?.view_of().to_vec() == [7, 8, 9]
+                && p.read_f32("a tensor with a long name, number 0")? == [1.5, 0.0]
+                && p.read_f32("a tensor with a long name, number 59")? == [1.5, 59.0]
+            assert p.read_bytes("half")?.view_of().to_vec() == [0, 60, 0, 128, 255, 123]
+            p.close()
+        }
+    }
+}
+
+test "a safetensors file with the same name twice is refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/x.safetensors"
+        let entry = "{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}"
+        std.sys.Fs.write(path, safe_of("{\"a\":${entry},\"t3.a\":${entry}}", [1]))?
+        assert try {
+            let s = witness.get.file.safe(path)?
+            s.close()
+            false
+        } catch { witness.get.file.Failed { msg } => msg.ends_with("has a twice") }
+    }
+}
+
+test "own weights have folders of their own" {
+    let packs = witness.get.list.packs()
+    let voice: Vec<Other> = [Other { id: "conds", path: "/a/conds.pt", sum: "00" }]
+    let other: Vec<Other> = [Other { id: "conds", path: "/a/conds.pt", sum: "01" }]
+    let english = named(packs, witness.get.list.of("english", .Cpu) ?? [])
+    let v2 = named(packs, witness.get.list.of("v2", .Cpu) ?? [])
+    assert name_of(english, voice) != name_of(v2, voice)
+        && name_of(english, voice) != name_of(english, other)
+        && name_of(english, voice).len() == 16
+}
+
+test "cleaning keeps what another request has half loaded" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let work = "${dir.path()}/.get"
+        std.sys.Fs.make_dir_all(work)?
+        for name in ["t3_v3.part", "t3_cfg", "pack.part"] {
+            std.sys.Fs.write("${work}/${name}", [1])?
+        }
+        clean(work, ["t3_cfg"])
+        assert exists("${work}/t3_v3.part")
+            && !exists("${work}/t3_cfg")
+            && !exists("${work}/pack.part")
+        remove("${work}/t3_v3.part")
+        clean(work, [])
+        assert !exists(work)
+    }
+}
+
+test "the list of own packs tells made ones from published ones" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let list = "0f1e  t3.cbw\n${PUBLISHED} voices/default.cbv\nbroken\n"
+        std.sys.Fs.write("${dir.path()}/${PACK_SUMS}", std.bytes.of_str(list))?
+        let sums = read_sums(dir.path())
+        assert sums.len() == 2
+            && sums.get_cloned("t3.cbw") == .Some("0f1e")
+            && sums.get_cloned("voices/default.cbv") == .Some("published")
+    }
+}
+
+test "a voice of one's own keeps its folder" {
+    let sums: Map<str, str> = Map.new()
+    for place in ["t3.cbw", "voice.cbw", "voice_turbo.cbw", "voices/default.cbv"] {
+        sums.insert(place.clone(), PUBLISHED.clone())
+    }
+    assert !has_own_voice(sums)
+    sums.insert("t3.cbw", "0f1e")
+    assert !has_own_voice(sums)
+    for place in ["voice.cbw", "voice_turbo.cbw", "voices/default.cbv"] {
+        sums.insert(place.clone(), "0f1e")
+        assert has_own_voice(sums)
+        sums.insert(place.clone(), PUBLISHED.clone())
+    }
+}
+
+test "a noted sum counts before the published one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let folder = dir.path()
+        for name in ["t3.cbw", "mine.cbw"] {
+            std.sys.Fs.write("${folder}/${name}", std.bytes.of_str(name))?
+        }
+        assert state_of(folder, "t3.cbw") is .Changed && state_of(folder, "mine.cbw") is .Unknown
+        let list = ""
+        for name in ["t3.cbw", "mine.cbw"] {
+            let (sum, _) = witness.get.file.sum("${folder}/${name}")?
+            list.push("${sum}  ${name}\n")
+        }
+        std.sys.Fs.write("${folder}/${PACK_SUMS}", std.bytes.of_str(list))?
+        assert state_of(folder, "t3.cbw") is .AsMade && state_of(folder, "mine.cbw") is .AsMade
+        std.sys.Fs.write("${folder}/mine.cbw", std.bytes.of_str("other"))?
+        assert state_of(folder, "mine.cbw") is .Changed && state_of(folder, "none") is .Changed
+    }
+}
+
+test "what is loaded in part counts as loaded" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let f = original("t3_cfg")?
+        assert left_to_load(f, dir.path()) == f.bytes
+        std.sys.Fs.write("${dir.path()}/${f.id}.part", [1, 2, 3])?
+        assert left_to_load(f, dir.path()) == f.bytes - 3
+        f.bytes = 3
+        assert left_to_load(f, dir.path()) == 0
+        f.bytes = 2
+        assert left_to_load(f, dir.path()) == 0
+    }
+}
+
+test "a pack made only for a voice is cleaned away" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let voices = [p.clone() for p in witness.get.list.packs() if p.of_voice()]
+        assert !voices.is_empty()
+        for voice in voices {
+            let plan = plan_for([voice.clone()], Set.new(), dir.path(), "", false)?
+            assert plan.files_in_work().contains(exact_of(voice))
+        }
+    }
+}
+
+test "weights in three parts" {
+    let w: Vec<f32> = []
+    for i in 0..256 {
+        let x = (1.0 + (i * 37 % 256).to_f32() / 256.0)
+            * std.f32.from_bits((127 - i * 7 % 40).to_u32() << 23)
+        w.push(if i % 2 == 0 { x } else { -x })
+    }
+    let p = witness.get.split.Parts {
+        plain: [],
+        scales: [],
+        words: [],
+        more: [],
+        low: [],
+        starts: [],
+        extra: [],
+    }
+    witness.get.split.add(mut p, w, .Rows, 4)?
+    assert p.scales == [16168, 15944, 15496, 16296] && p.starts == [0] && p.extra.len() == 558
+    assert sha(p.extra) == "8b902ee2499a29e08ca6a9c46a92b03d91654b386e025a426e0faa0d04cb8c7d"
+    assert sha(words(p.words)) == "50428af4c948008926fdc06878be1417b09886db2ea975d0976a9dc86cb6e7c6"
+    assert sha(words(p.more)) == "98c6449f55a1fd67c338636c06a0949d107cb851eb89de5a9fe51459444fefa7"
+    assert sha(words(p.low)) == "fcc6d2fe8b03232aa431bf7baa4a78bddfbd6560ecc55137ce97d78fedbbb3d7"
+}
+
+fn words(w: [u32]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for x in w {
+        for k in 0u32..4 { b.push((x >> (8 * k) & 255).to_u8()) }
+    }
+    b
+}
+
+fn sha(b: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(b)
+    std.enc.hex_str(h.finish())
+}
+
+test "a disk is large enough if 200 MB stay free" {
+    assert enough(4200000000, 4000000000) && !enough(4199999999, 4000000000) && !enough(0, 0)
+}
+
+test "a link to a file is the file" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            std.sys.Fs.write("${dir.path()}/pack", std.bytes.of_str("abc"))?
+            std.sys.Fs.symlink("pack", "${dir.path()}/link")?
+            let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            for name in ["pack", "link"] {
+                let path = "${dir.path()}/${name}"
+                assert witness.get.file.is(path, 3, abc)
+                    && !witness.get.file.is(path, 4, abc)
+                    && !witness.get.file.is(path, 3, "")
+            }
+            assert !witness.get.file.is("${dir.path()}/none", 3, abc)
+        }
+    }
+}

@@ -1,0 +1,25 @@
+namespace witness.device
+
+pub fn may_use_graphics_card(needed: Option<Kind> = .None) -> bool
+    needs { std.sys.Env, std.sys.Stdio }
+{
+    let why = why_skipped(needed)
+    if why.is_empty() { return true }
+    std.sys.Stdio.eprintln("SKIPPED: ${why}")
+    false
+}
+
+priv fn why_skipped(needed: Option<Kind>) -> str needs { std.sys.Env } {
+    if (std.sys.Env.var("WITNESS_TEST_GPU") ?? "") != "1" {
+        return "this test needs a graphics card. WITNESS_TEST_GPU=1 runs it"
+    }
+    let has_vulkan = !std.os.macos() || !(std.sys.Env.var("WITNESS_VULKAN_LIB") ?? "").is_empty()
+    let kind = needed ?? if has_vulkan { Kind.Vulkan } else { Kind.Metal }
+    if kind == .Vulkan && !has_vulkan { return "this test needs Vulkan, and a Mac has Metal" }
+    if kind != .Metal { return "" }
+    if !std.os.macos() { return "this test needs a Mac" }
+    if !witness.device.proof.is_stamped() {
+        return "this test needs a stamp. After tools/build.sh, run it in build/source with WITNESS_KERNELS=../kernels"
+    }
+    ""
+}

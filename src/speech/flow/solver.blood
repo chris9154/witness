@@ -1,0 +1,150 @@
+namespace witness.speech.flow
+
+priv fn solver_step(gpu: witness.device.Device, m: Flow, s: Estimator, step: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if m.way.tabled() { return tabled_step(gpu, m, s, step)? }
+    for n in 0..PIECES {
+        if n > 0 && n < PIECES - 1 && n % GROUP == 0 { part(gpu, s.frames)? }
+        piece(gpu, m, s, step, n, s.before(n))?
+    }
+    advance(gpu, m, s, step)?
+}
+
+priv fn tabled_step(gpu: witness.device.Device, m: Flow, s: Estimator, step: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let asked = 2 * step - std.num.min(step, 1)
+    let count = std.num.min(step, 1) + 1
+    if s.pairs && count == 2 {
+        let two = s
+        two.earlier_asks = asked - step
+        two.batch = 2
+        for n in 0..PIECES { piece(gpu, m, two, step, n, two.before(n))? }
+        linear(
+            gpu,
+            m,
+            s.answers.add((1 + asked) * s.tiles * 10240),
+            s.normed,
+            m.w.project,
+            256,
+            80,
+            PLAIN,
+            0,
+            2 * s.tiles,
+        )?
+    } else if count == 2 && s.twin.raw != 0 {
+        let (one, two) = (s, s.twin_of())
+        one.earlier_asks = asked - step
+        two.earlier_asks = one.earlier_asks + 1
+        two.x = s.bare
+        for n in 0..PIECES + 1 {
+            for i in 0..2 {
+                let e = if i == 0 { one } else { two }
+                gpu.on_side(i)
+                if n < PIECES {
+                    piece(gpu, m, e, step, n, e.before(n))?
+                } else {
+                    linear(
+                        gpu,
+                        m,
+                        s.answers.add((1 + asked + i) * s.tiles * 10240),
+                        e.normed,
+                        m.w.project,
+                        256,
+                        80,
+                        PLAIN,
+                        0,
+                        s.tiles,
+                    )?
+                }
+            }
+        }
+        gpu.on_side(0)
+    } else {
+        for i in 0..count { answer(gpu, m, s, step, i, 0, PIECES)? }
+    }
+    blend(gpu, m, s, step)?
+}
+
+priv fn answer(
+    gpu: witness.device.Device,
+    m: Flow,
+    s: Estimator,
+    step: u64,
+    i: u64,
+    from: u64,
+    to: u64,
+) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let asked = 2 * step - std.num.min(step, 1)
+    let one = s
+    one.earlier_asks = asked + i - step
+    if i == 1 { one.x = s.bare }
+    for n in from..to { piece(gpu, m, one, step, n, one.before(n))? }
+    if to == PIECES {
+        linear(
+            gpu,
+            m,
+            s.answers.add((1 + asked + i) * s.tiles * 10240),
+            s.normed,
+            m.w.project,
+            256,
+            80,
+            PLAIN,
+            0,
+            s.tiles,
+        )?
+    }
+}
+
+priv fn blend(gpu: witness.device.Device, m: Flow, s: Estimator, step: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    for p in s.each() {
+        let a = witness.device.Args.with_capacity(144)
+        a.ptr(s.x.add(p.behind * 320 * 128))
+        a.ptr(s.bare.add(p.behind * 320 * 128))
+        a.ptr(s.answers.add(p.behind * 80 * 128))
+        for w in m.way.sums.view_of()[2 * LINE * step..2 * LINE * (step + 1)] { a.f32(w) }
+        a.int(2 * step + 1)
+        a.int(p.frames)
+        a.int(s.recorded)
+        a.int(s.tiles)
+        waves(gpu, m.k.blend, 5, p.tiles, a)?
+    }
+}
+
+priv fn advance(gpu: witness.device.Device, m: Flow, s: Estimator, step: u64) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    for p in s.each() { move_on(gpu, m, s, step, p)? }
+}
+
+priv fn move_on(gpu: witness.device.Device, m: Flow, s: Estimator, step: u64, p: Part) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let a = witness.device.Args.with_capacity(64)
+    a.ptr(s.x.add(p.behind * 320 * 128))
+    a.ptr(s.normed.add(p.behind * 256 * 128))
+    both(mut a, m.w.project)
+    if m.way.mean {
+        a.f32(m.way.times[step + 1] - m.way.times[step])
+        a.int(p.frames)
+        waves(gpu, m.k.mean_step, 5, p.tiles, a)?
+        return ()
+    }
+    a.ptr(s.dt)
+    a.int(step)
+    a.int(p.frames)
+    a.int(s.tiles)
+    a.ptr(witness.device.DevPtr.null())
+    waves(gpu, m.k.project_step, 5, p.tiles, a)?
+}

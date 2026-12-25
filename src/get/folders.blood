@@ -1,0 +1,85 @@
+namespace witness.get
+
+const KEPT_FREE: u64 = 200000000
+
+fn stop(msg: str) -> witness.get.file.Failed { witness.get.file.stop(msg) }
+
+fn cannot_write(folder: str) -> witness.get.file.Failed {
+    stop("Cannot write into the folder ${folder}")
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+fn leads_to_file(path: str) -> bool needs { std.sys.Fs } {
+    let status = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    status is .Ok(_)
+}
+
+fn length(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.len
+    } catch {
+        std.sys.IoError { .. } => 0,
+    }
+}
+
+fn remove(path: str) -> () needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
+
+fn make_folder(path: str) -> () needs { std.sys.Fs } fails { witness.get.file.Failed } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { .. } => fail stop("Cannot create the folder ${path}"),
+    }
+}
+
+fn move_to(from: str, path: str) -> () needs { std.sys.Fs } fails { witness.get.file.Failed } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.rename(from, path)?
+    } catch { std.sys.IoError { .. } => fail stop("Cannot write ${path}") }
+}
+
+fn open_lock(folder: str) -> std.os.Fd needs { std.sys.Fs } fails { witness.get.file.Failed } {
+    try {
+        std.sys.Fs.open("${folder}/.get.lock", .ReadWriteCreate)?
+    } catch {
+        std.sys.IoError { .. } => fail cannot_write(folder),
+    }
+}
+
+fn try_to_lock(lock: std.os.Fd, how: std.os.FlockMode) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lock(lock, how)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn lock_or_stop(folder: str) -> std.os.Fd needs { std.sys.Fs } fails { witness.get.file.Failed } {
+    let lock = open_lock(folder)?
+    if try_to_lock(lock, .ExclusiveNonBlocking) { return move lock }
+    std.sys.Fs.close_quiet(move lock)
+    fail stop("Another `witness get` is at work in ${folder}")
+}
+
+fn wait_for_lock(folder: str) -> std.os.Fd needs { std.sys.Fs } fails { witness.get.file.Failed } {
+    let lock = open_lock(folder)?
+    if try_to_lock(lock, .Exclusive) { return move lock }
+    std.sys.Fs.close_quiet(move lock)
+    fail cannot_write(folder)
+}
+
+pub fn size(bytes: u64) -> str {
+    if bytes < 100000000 { return "${(bytes + 999999) / 1000000} MB" }
+    let n = (bytes + 5000000) / 10000000
+    "${n / 100}.${n / 10 % 10}${n % 10} GB"
+}
+
+fn free_bytes(folder: str) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.get.file.Failed }
+{
+    witness.os.disk.free(folder) ?? fail stop("Cannot find out how much room the disk has")
+}
+
+fn enough(free: u64, needed: u64) -> bool { free >= needed.saturating_add(KEPT_FREE) }

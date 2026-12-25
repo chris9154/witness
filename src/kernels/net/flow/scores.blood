@@ -1,0 +1,281 @@
+namespace witness.kernels
+
+fn flow_scores(mut k: Kernel, l: FlowLook, row: V, head: V) -> () {
+    let sets = if l.pass > 8 { 2 } else { 1 }
+    let each = l.pass / sets.to_u32()
+    let (lane, team) = (k.lane(), k.team())
+    let from = k.skip(
+        flow_tile_of(mut k, l.q, k.add(head, k.shr(row, k.i(5)))), k.and(row, k.i(31))
+    )
+    let mine = k.and(lane, k.i(each.to_i32() - 1))
+    let channels = k.times(k.group_y(), 64)
+    let bias: Vec<V> = match l.places {
+        .Some(p) => {
+            let u = k.skip(p.u, channels)
+            [k.at(k.skip_bytes(u, c * 4), k.i(0)) for c in 0..64]
+        },
+        .None => [],
+    }
+    let a = flow_queries(mut k, from, bias, sets, mine)
+    let none = k.i(0)
+    let keys = flow_tile_of(mut k, l.k, head)
+    if l.kept is .Some(p) {
+        let old = flow_tile_of(mut k, p, k.mul(k.group_y(), l.before))
+        k.when(k.gt(l.before, none)) { k =>
+            flow_score_tiles(mut k, l, a, bias, from, old, none, l.before)
+        }
+        flow_score_tiles(
+            mut k, l, a, bias, from, flow_tile_of(mut k, keys, l.before), l.before, l.tiles
+        )
+    } else {
+        flow_score_tiles(mut k, l, a, bias, from, keys, none, l.tiles)
+    }
+}
+
+priv fn flow_score_tiles(
+    mut k: Kernel,
+    l: FlowLook,
+    a: Vec<V>,
+    bias: Vec<V>,
+    from: Ptr,
+    keys: Ptr,
+    first: V,
+    tiles: V,
+) -> () {
+    let sets = if l.pass > 8 { 2 } else { 1 }
+    let each = l.pass / sets.to_u32()
+    let (lane, team) = (k.lane(), k.team())
+    let last = k.plus(k.sub(tiles, first), -1)
+    let begin = flow_tile_of(mut k, keys, k.min(team, last))
+    let ahead = [
+        k.var(flow_load(mut k, k.skip_bytes(begin, i * 32 * begin.t.bytes().to_u64()), lane))
+        for i in 0..16
+    ]
+    let end = k.times(k.shr(k.plus(last, 4), k.i(2)), 4)
+    let walk = k.walk(begin)
+    let tile_bytes = 2048 * keys.t.bytes()
+    let block = tile_bytes.to_u64() / 4
+    k.loop_to(k.i(0), end, 4) { k, round =>
+        let t = k.add(round, team)
+        let here = k.walked(keys, walk)
+        let step = k.pick(k.le(k.plus(t, 4), last), k.u(4 * tile_bytes), k.u(0))
+        let next = flow_on(mut k, here, step)
+        k.set(walk, scalar(next.id, U64))
+        let sums = [k.f(0.0) for _ in 0..l.pass]
+        let blocks: Vec<Vec<V>> = [
+            flow_16_channels(mut k, ahead, true, here, lane),
+            flow_16_channels(mut k, ahead, false, k.skip_bytes(here, block), lane),
+            flow_16_channels(mut k, ahead, false, k.skip_bytes(here, 2 * block), lane),
+        ]
+        for c in 0..4 {
+            if c == 1 {
+                let then = flow_16_channels(mut k, ahead, false, next, lane)
+                for i in 0..16 { k.set(ahead[i], then[i]) }
+                blocks.push(flow_16_channels(
+                    mut k,
+                    ahead,
+                    false,
+                    k.skip_bytes(here, 3 * block),
+                    lane,
+                ))
+            }
+            flow_add_scores(mut k, mut sums, a, bias, from, c, blocks[c].view_of(), sets, each)
+        }
+        k.when(k.le(t, last)) { k =>
+            let key = k.add(k.times(k.add(first, t), 32), lane)
+            for r in 0..l.pass { k.put(l.s, k.plus(key, r.to_i32() * l.stride), sums[r.to_u64()]) }
+        }
+        k.wait()
+    }
+    if l.places is .None && keys.t == F32 {
+        let key = k.add(k.times(k.add(first, last), 32), lane)
+        k.when(k.both(k.eq(k.and(last, k.i(3)), team), k.ge(key, l.frames))) { k =>
+            for r in 0..l.pass {
+                k.put(l.s, k.plus(key, r.to_i32() * l.stride), k.f(FLOW_SCORE_OF_NO_FRAME))
+            }
+        }
+    }
+}
+
+priv fn flow_add_scores(
+    mut k: Kernel,
+    mut sums: Vec<V>,
+    queries: Vec<V>,
+    bias: Vec<V>,
+    from: Ptr,
+    block: u64,
+    keys: [V],
+    sets: u64,
+    rows_of_set: u32,
+) -> () {
+    for i in 0..16 {
+        let channel = block * 16 + i
+        let key = k.to(F32, keys[i])
+        for g in 0..sets {
+            for r in 0..rows_of_set {
+                let row = g * 8 + r.to_u64()
+                let query = if k.can.subgroups_of_32 {
+                    k.of8(queries[channel * sets + g], r)
+                } else {
+                    flow_query(mut k, from, bias, channel, row)
+                }
+                sums[row] = if channel == 0 {
+                    k.mul(query, key)
+                } else {
+                    k.fma(query, key, sums[row])
+                }
+            }
+        }
+    }
+}
+
+fn flow_load(mut k: Kernel, p: Ptr, i: V) -> V {
+    let v = k.at(p, i)
+    if k.can.float16 { v } else { k.to(F32, v) }
+}
+
+priv fn flow_16_channels(mut k: Kernel, ahead: Vec<Var>, known: bool, p: Ptr, lane: V) -> Vec<V> {
+    if known {
+        [k.get(b) for b in ahead]
+    } else {
+        [flow_load(mut k, k.skip_bytes(p, i * 32 * p.t.bytes().to_u64()), lane) for i in 0..16]
+    }
+}
+
+priv fn flow_queries(mut k: Kernel, from: Ptr, bias: Vec<V>, sets: u64, mine: V) -> Vec<V> {
+    let out: Vec<V> = []
+    for c in 0..64 {
+        for g in 0..sets {
+            let v = k.at(k.skip_bytes(from, c * 128 + g * 32), mine)
+            out.push(if bias.is_empty() { v } else { k.add(v, bias[c]) })
+        }
+    }
+    out
+}
+
+priv fn flow_query(mut k: Kernel, from: Ptr, bias: Vec<V>, channel: u64, row: u64) -> V {
+    let v = k.at(k.skip_bytes(from, channel * 128), k.i(row.to_i32()))
+    if bias.is_empty() { v } else { k.add(v, bias[channel]) }
+}
+
+fn flow_place_scores(mut k: Kernel, l: FlowLook, p: FlowPlaces, row: V, head: V) -> () {
+    let sets = if l.pass > 8 { 2 } else { 1 }
+    let each = l.pass / sets.to_u32()
+    let (lane, team) = (k.lane(), k.team())
+    let from = k.skip(
+        flow_tile_of(mut k, l.q, k.add(head, k.shr(row, k.i(5)))), k.and(row, k.i(31))
+    )
+    let channels = k.times(k.group_y(), 64)
+    let by = k.skip(p.v, channels)
+    let bias = [k.at(k.skip_bytes(by, c * 4), k.i(0)) for c in 0..64]
+    let mine = k.and(lane, k.i(each.to_i32() - 1))
+    let a = flow_queries(mut k, from, bias, sets, mine)
+    let table = k.skip(p.table, k.times(k.sub(channels, k.times(l.tiles, 512)), 32))
+    let end = k.times(k.shr(k.plus(l.tiles, 3), k.i(2)), 4)
+    k.loop_to(k.i(0), end, 4) { k, round =>
+        let t = k.add(round, team)
+        let there = k.lt(t, l.tiles)
+        let key = k.add(k.times(k.min(t, k.plus(l.tiles, -1)), 32), lane)
+        let far = k.add(k.sub(row, key), k.times(l.tiles, 32))
+        let places: Vec<V> = []
+        for r in 0..l.pass.to_i32() {
+            let d = k.plus(far, r)
+            places.push(k.add(k.times(k.shr(d, k.i(5)), 512 * 32), k.and(d, k.i(31))))
+        }
+        let sums = [k.f(0.0) for _ in 0..l.pass]
+        for c in 0..32 {
+            let x = [
+                k.at(
+                    k.skip_bytes(table, (2 * c + i / l.pass.to_u64()) * 128),
+                    places[i % l.pass.to_u64()],
+                )
+                for i in 0..2 * l.pass.to_u64()
+            ]
+            for u in 0..2 {
+                for g in 0..sets {
+                    for r in 0..each {
+                        let to = g * 8 + r.to_u64()
+                        let query = if k.can.subgroups_of_32 {
+                            k.of8(a[(2 * c + u) * sets + g], r)
+                        } else {
+                            flow_query(mut k, from, bias, 2 * c + u, to)
+                        }
+                        sums[to] = if c == 0 && u == 0 {
+                            k.mul(query, x[to])
+                        } else {
+                            k.fma(query, x[u * l.pass.to_u64() + to], sums[to])
+                        }
+                    }
+                }
+            }
+        }
+        k.when(there) { k =>
+            let real = k.lt(key, l.frames)
+            for r in 0..l.pass {
+                let at = k.plus(key, r.to_i32() * l.stride)
+                let whole = k.mul(k.add(k.at(l.s, at), sums[r.to_u64()]), k.f(0.125))
+                k.put(l.s, at, k.pick(real, whole, k.f(FLOW_SCORE_OF_NO_FRAME)))
+            }
+        }
+        k.wait()
+    }
+}
+
+fn flow_each_score(
+    mut k: Kernel,
+    l: FlowLook,
+    rows: u64,
+    store: bool,
+    body: (mut Kernel, V, u64) -> V,
+) -> () {
+    if l.pass < 4 {
+        k.when(k.lt(k.team(), k.i(l.pass.to_i32()))) { k =>
+            flow_every_score(mut k, l, rows, store, body)
+        }
+    } else {
+        flow_every_score(mut k, l, rows, store, body)
+    }
+}
+
+priv fn flow_every_score(
+    mut k: Kernel,
+    l: FlowLook,
+    rows: u64,
+    store: bool,
+    body: (mut Kernel, V, u64) -> V,
+) -> () {
+    let base = k.add(k.times(k.team(), rows.to_i32() * l.stride), k.lane())
+    let at_once = 16 / rows.to_i32()
+    let whole = k.times(k.div(l.tiles, k.i(at_once)), at_once)
+    k.loop_to(k.i(0), whole, at_once) { k, t =>
+        flow_some_scores(mut k, l, rows, at_once, k.add(base, k.times(t, 32)), store, body)
+    }
+    k.loop_to(whole, l.tiles, 1) { k, t =>
+        flow_some_scores(mut k, l, rows, 1, k.add(base, k.times(t, 32)), store, body)
+    }
+}
+
+priv fn flow_some_scores(
+    mut k: Kernel,
+    l: FlowLook,
+    rows: u64,
+    tiles: i32,
+    at: V,
+    store: bool,
+    body: (mut Kernel, V, u64) -> V,
+) -> () {
+    let places = [k.plus(at, u * 32 + r.to_i32() * l.stride) for (u, r) in flow_pairs(tiles, rows)]
+    let x = [k.at(l.s, p) for p in places]
+    for i in 0..x.len() {
+        let y = body(mut k, x[i], i % rows)
+        if store { k.put(l.s, places[i], y) }
+    }
+}
+
+priv fn flow_pairs(tiles: i32, rows: u64) -> Vec<(i32, u64)> {
+    let out: Vec<(i32, u64)> = []
+    for u in 0..tiles {
+        for r in 0..rows { out.push((u, r)) }
+    }
+    out
+}

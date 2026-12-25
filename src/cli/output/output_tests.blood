@@ -1,0 +1,126 @@
+namespace witness.cli
+
+test "a path is made absolute from the current folder" {
+    provide { std.sys.Host } {
+        let here = std.sys.Fs.resolve(".")?
+        for (path, want) in [
+            ("/a/b.wav", "/a/b.wav"),
+            ("//a/./b//c.wav", "/a/b/c.wav"),
+            ("/a/../b.wav", "/a/../b.wav"),
+            ("x.wav", "${here}/x.wav"),
+            ("./d/x.wav", "${here}/d/x.wav"),
+            ("../x.wav", "${here}/../x.wav"),
+            (".wav", "${here}/.wav"),
+        ] {
+            assert absolute(path) == want
+        }
+    }
+}
+
+test "a finished file never takes the place of another one" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for links in [true, false] {
+            let (tmp, path, other) = (
+                "${dir.path()}/${links}.part",
+                "${dir.path()}/${links}.wav",
+                "${dir.path()}/other.wav",
+            )
+            std.sys.Fs.write(tmp, std.bytes.of_str("sound"))?
+            give_name(tmp, path, links)?
+            assert std.sys.Fs.read_text(path)? == "sound"
+            std.sys.Fs.write(tmp, std.bytes.of_str("sound"))?
+            std.sys.Fs.write(other, std.bytes.of_str("mine"))?
+            let code = try {
+                give_name(tmp, other, links)?
+                0
+            } catch { std.os.Errno { code } => code }
+            assert code == std.os.EEXIST
+            assert std.sys.Fs.read_text(other)? == "mine"
+        }
+    }
+}
+
+test "a published file is as readable as any new file" {
+    provide { std.sys.Host, std.os.Libc } {
+        provide { std.Unsafe } {
+            provide { witness.os.Io } {
+                let dir = std.r#test.TempDir.new()?
+                defer dir.close_quiet()
+                std.os.close(std.os.open(
+                    "${dir.path()}/any",
+                    std.os.O_WRONLY | std.os.O_CREAT,
+                    438,
+                )?)?
+                for name in ["a.wav", "a.wav"] {
+                    let sound = std.bytes.Bytes.from_vec(std.bytes.of_str("sound"))
+                    let _ = try {
+                        publish("${dir.path()}/${name}", sound)?
+                        ""
+                    } catch {
+                        Stop { msg, .. } => {
+                            assert msg
+                                == "Already exists: ${dir.path()}/a.wav. Choose a new output name."
+                            msg
+                        },
+                    }
+                }
+                let all_may_read: u16 = 292
+                assert (std.sys.Fs.lstat("${dir.path()}/a.wav")?.mode & all_may_read)
+                    == (std.sys.Fs.lstat("${dir.path()}/any")?.mode & all_may_read)
+                assert std.sys.Fs.list(dir.path())?.len() == 2
+            }
+        }
+    }
+}
+
+test "reserve_part never takes the file of another run" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, witness.os.Io } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let out = "${dir.path()}/a.wav"
+            let first = reserve_part(out)?
+            std.sys.Fs.write(first, std.bytes.of_str("another run's"))?
+            let second = reserve_part(out)?
+            assert first != second && std.sys.Fs.read_text(first)? == "another run's"
+        }
+    }
+}
+
+test "the parts of a run go and the files of others stay" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, witness.os.Io } {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let out = "${dir.path()}/a.wav"
+            let others = reserve_parts(out)?
+            let mine = reserve_parts(out)?
+            assert mine.sound != others.sound && mine.waiting != others.waiting
+            mine.remove()
+            assert !exists(mine.sound) && !exists(mine.waiting)
+            assert exists(others.sound) && exists(others.waiting)
+        }
+    }
+}
+
+test "the last line for people" {
+    assert summary(witness.sound.wav.seconds(120480), 1840000000)
+        == "5.02 seconds of speech in 1.8 s"
+    assert summary(0.996, 62960000000) == "1.00 seconds of speech in 63.0 s"
+}
+
+test "the end names what stopped a sentence from being spoken again" {
+    let lines: Vec<str> = ["One.", "Two."]
+    assert missing_said([MissingLine { line: 1, failure: .None }], lines)
+        == "1 of 2 sentences is missing. Chatterbox stayed silent with 4 seeds, so there is a pause in its place. The file has all the others\nSentence 2: Two."
+    assert missing_said([MissingLine { line: 0, failure: .Some("The disk is full") }], lines)
+        .contains("speaking again failed (The disk is full)")
+}
+
+test "the exit code of a signal is the one a shell shows" {
+    assert device_stop("", -102, "stopped by SIGINT", .Stopped).code == 130
+    assert device_stop("", -115, "stopped by SIGTERM", .Stopped).code == 143
+    for code in [-100i32, -165, -11, 1, 999] { assert device_stop("", code, "", .Other).code == 1 }
+}

@@ -1,0 +1,282 @@
+namespace witness.cpu.math
+
+@inline(always)
+fn with_bias(s: [f32], bias: [f32], i: u64) -> simd<f32, 8> {
+    let v = std.simd.f32x8.load_slice(s, i)
+    if bias.len() > 0 { v + c(bias[i / 32]) } else { v }
+}
+
+@overflow(wrap)
+pub fn gelus(mut out: [f32], s: [f32], bias: [f32]) -> () {
+    let (e, who) = ([0.0f32; 1024], [0u64; 128])
+    let from = 0u64
+    while from < out.len() {
+        let to = std.num.min(from + 1024, out.len())
+        let n = 0u64
+        for i in from / 8..to / 8 {
+            let x = with_bias(s, bias, i * 8)
+            let z = x * c(0.70710677)
+            let a = magnitude(z)
+            if (a < c(1.0)).all() {
+                half(x, z, erf_near(a)).store_slice(mut out, i * 8)
+                continue
+            }
+            erf_far_exponent(a).store_slice(mut e, n * 8)
+            who[n] = i
+            n = n + 1
+        }
+        exps(mut e[0..n * 8])
+        for j in 0..n {
+            let i = who[j]
+            let x = with_bias(s, bias, i * 8)
+            let z = x * c(0.70710677)
+            let a = magnitude(z)
+            half(x, z, pick(a < c(1.0), erf_near(a), c(1.0) - std.simd.f32x8.load_slice(e, j * 8)))
+                .store_slice(mut out, i * 8)
+        }
+        from = to
+    }
+}
+
+@inline(always)
+pub fn erf_far_exponent(a: simd<f32, 8>) -> simd<f32, 8> {
+    let l = fma(
+        a,
+        fma(
+            a,
+            fma(
+                a,
+                fma(a, fma(a, c(0.00001699881), c(-0.00037867785)), c(0.0038578159)),
+                c(-0.024181698),
+            ),
+            c(0.10666826),
+        ),
+        c(0.6349333),
+    )
+    c(0.0) - fma(a, fma(a, l, c(0.12868941)), a)
+}
+
+@inline(always)
+fn half(x: simd<f32, 8>, z: simd<f32, 8>, e: simd<f32, 8>) -> simd<f32, 8> {
+    x * c(0.5) * (with_sign_of(e, z) + c(1.0))
+}
+
+@inline(always)
+pub fn erf_near(z: simd<f32, 8>) -> simd<f32, 8> {
+    let t = z * z
+    fma(
+        z,
+        fma(
+            t,
+            fma(
+                t,
+                fma(
+                    t,
+                    fma(t, fma(t, c(-0.0005618018), c(0.004913816)), c(-0.026707515)),
+                    c(0.11280011),
+                ),
+                c(-0.37612295),
+            ),
+            c(0.1283791),
+        ),
+        z,
+    )
+}
+
+@overflow(wrap)
+pub fn silus(mut out: [f32], s: [f32], bias: [f32]) -> () {
+    for i in 0..out.len() / 8 { (c(0.0) - with_bias(s, bias, i * 8)).store_slice(mut out, i * 8) }
+    exps(mut out)
+    for i in 0..out.len() / 8 {
+        (with_bias(s, bias, i * 8) / (std.simd.f32x8.load_slice(out, i * 8) + c(1.0))).store_slice(
+            mut out, i * 8
+        )
+    }
+}
+
+@inline(always)
+pub fn log1p(x: simd<f32, 8>) -> simd<f32, 8> {
+    let m = ratio(x)
+    let l = quotient(m, witness.cpu.reference.rcp(m.b))
+    with_exponent(x, m.n, l.0, l.1)
+}
+
+@derive(Copy)
+struct Ratio {
+    n: simd<u32, 8>,
+    a: simd<f32, 8>,
+    al: simd<f32, 8>,
+    b: simd<f32, 8>,
+    bl: simd<f32, 8>,
+}
+
+@inline(always) @overflow(wrap)
+fn ratio(x: simd<f32, 8>) -> Ratio {
+    let one = c(1.0)
+    let s = x + one
+    let s1 = s - one
+    let low = (x - s1) + ((s1 - s) + one)
+    let n = sub(bits(s), u(1059760811)) >> 23
+    let down = float(sub(u(1065353216), n << 23))
+    let m = s * down
+    let ml = low * down
+    let d = m - one
+    let dl = ml + (m - (d + one))
+    let a = d + dl
+    let al = dl + (d - a)
+    let b0 = m + one
+    let bl0 = ml + (m - (b0 - one))
+    let b = b0 + bl0
+    Ratio { n: n, a: a, al: al, b: b, bl: bl0 + (b0 - b) }
+}
+
+@inline(always)
+fn quotient(m: Ratio, r: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let (a, al, b, bl) = (m.a, m.al, m.b, m.bl)
+    let q1 = a * r
+    let product1 = b * q1
+    let product1_low = fma(q1, bl, fma(q1, b, c(0.0) - product1))
+    let taken1 = product1 + product1_low
+    let taken1_kept = taken1 - product1
+    let rest1 = a - taken1
+    let rest1_lost = (a - rest1) - taken1
+    let rest1_low = (taken1_kept - product1_low) + (al + rest1_lost)
+    let rest1_sum = rest1 + rest1_low
+    let q2 = r * rest1_sum
+    let product2 = b * q2
+    let product2_low = fma(q2, bl, fma(q2, b, c(0.0) - product2))
+    let rest2_carried = rest1_low + (rest1 - rest1_sum)
+    let taken2 = product2 + product2_low
+    let taken2_kept = taken2 - product2
+    let rest2 = rest1_sum - taken2
+    let rest2_lost = (rest1_sum - rest2) - taken2
+    let rest2_low = (taken2_kept - product2_low) + (rest2_carried + rest2_lost)
+    let q3 = r * (rest2 + rest2_low)
+    let q12 = q1 + q2
+    let q_low = (q2 - (q12 - q1)) + q3
+    let z = q12 + q_low
+    (z, q_low - (z - q12))
+}
+
+@inline(always) @overflow(wrap)
+fn with_exponent(
+    x: simd<f32, 8>,
+    n: simd<u32, 8>,
+    z: simd<f32, 8>,
+    z_low: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let zz = z * z
+    let poly = fma(zz, fma(zz, c(0.3035711), c(0.39957914)), c(0.6666695))
+    let e = float(add(n, u(ROUNDS_TO_WHOLE_BITS))) - c(ROUNDS_TO_WHOLE)
+    let exponent_log = e * c(0.6931472)
+    let exponent_log_error = fma(
+        e, c(-0.0000000019046542), fma(e, c(0.6931472), c(0.0) - exponent_log)
+    )
+    let scale = exponent_log + exponent_log_error
+    let scale_low = exponent_log_error - (scale - exponent_log)
+    let doubled = z * c(2.0)
+    let series = z * zz * poly
+    let mantissa = doubled + series
+    let mantissa_carried = z_low * c(2.0) + (series - (mantissa - doubled))
+    let mantissa_sum = mantissa + mantissa_carried
+    let mantissa_low = mantissa_carried - (mantissa_sum - mantissa)
+    let total = scale + mantissa_sum
+    let total_kept = total - scale
+    let total_lost = (mantissa_sum - total_kept) + (scale - (total - total_kept))
+    let lows = scale_low + mantissa_low
+    let lows_kept = lows - scale_low
+    let lows_lost = (mantissa_low - lows_kept) + (scale_low - (lows - lows_kept))
+    let carried = lows + total_lost
+    let total_sum = total + carried
+    let total_low = lows_lost + (carried - (total_sum - total))
+    let y = total_sum + total_low
+    pick(x < c(0.000000059604645), x, y)
+}
+
+priv const CLOSE_TO_THE_MIDDLE: u32 = 64
+priv const LOG_OF_2: f64 = 0.6931471805599454
+
+@inline(always) @overflow(wrap)
+pub fn log1ps(mut y: [f32], x: [f32]) -> () requires y.len() == 32 && x.len() == 32 {
+    let (v, w, doubt) = ([0.0f32; 32], [0.0f32; 32], [0u32; 32])
+    for l in [0u64, 8, 16, 24] { std.simd.f32x8.load_slice(x, l).store_slice(mut v, l) }
+    for i in 0..32 {
+        let n = (std.f32.to_bits(v[i] + 1.0) - 1059760811) >> 23
+        let down = std.f32.from_bits(1065353216 - (n << 23)).to_f64()
+        let d = std.f64.fma(v[i].to_f64(), down, down - 1.0)
+        let q = d / (d + 2.0)
+        let z = q.to_f32()
+        let zz = z * z
+        let t = z * zz * std.f32.fma(zz, std.f32.fma(zz, 0.3035711, 0.39957914), 0.6666695)
+        let l = (q + q) + t.to_f64() + n.to_f64() * LOG_OF_2
+        w[i] = l.to_f32()
+        doubt[i] =
+            ((std.f64.to_bits(l) & 536870911).to_u32() - (268435456 - CLOSE_TO_THE_MIDDLE)) >> 7
+    }
+    let least = 1u32
+    for i in 0..32 { least = std.num.min(least, doubt[i]) }
+    if least == 0 { repair_log1ps(mut w, v, doubt) }
+    for l in [0u64, 8, 16, 24] { std.simd.f32x8.load_slice(w, l).store_slice(mut y, l) }
+}
+
+@inline(never)
+fn repair_log1ps(mut w: [f32; 32], x: [f32; 32], doubt: [u32; 32]) -> () {
+    for i in 0..32 {
+        if doubt[i] == 0 { w[i] = log1p(c(x[i])).to_array()[0] }
+    }
+}
+
+@inline(always)
+pub fn mish_row(mut y: [f32], l: [f32], e: [f32], more: simd<f32, 8>, adds: bool) -> ()
+    requires y.len() == 32 && l.len() == 32 && e.len() == 32
+{
+    let r: [f32; 32] = [0.0; 32]
+    for i in [0u64, 8, 16, 24] { (std.simd.f32x8.load_slice(e, i) + c(1.0)).store_slice(mut r, i) }
+    witness.cpu.reference.rcps(mut r, 4.4)
+    for i in [0u64, 8, 16, 24] {
+        let x = std.simd.f32x8.load_slice(y, i)
+        let v = pick(
+            x > c(20.0),
+            x,
+            x
+                * tanh_from_reciprocal(
+                    std.simd.f32x8.load_slice(l, i), std.simd.f32x8.load_slice(r, i)
+                ),
+        )
+        (if adds { v + more } else { v }).store_slice(mut y, i)
+    }
+}
+
+@overflow(wrap)
+pub fn mishes(mut v: [f32]) -> () {
+    let (b, e) = ([0.0f32; 128], [0.0f32; 128])
+    let (m, r, low) = ([ratio(c(0.0)); 16], [c(0.0); 16], [c(0.0); 16])
+    let from = 0u64
+    while from < v.len() {
+        let n = std.num.min((v.len() - from) / 8, 16)
+        for i in 0..n { std.simd.f32x8.load_slice(v, from + i * 8).store_slice(mut b, i * 8) }
+        exps(mut b[0..n * 8])
+        for i in 0..n { m[i] = ratio(std.simd.f32x8.load_slice(b, i * 8)) }
+        for i in 0..n { r[i] = witness.cpu.reference.rcp(m[i].b) }
+        for i in 0..n {
+            let z = quotient(m[i], r[i])
+            r[i] = z.0
+            low[i] = z.1
+        }
+        for i in 0..n {
+            r[i] = with_exponent(std.simd.f32x8.load_slice(b, i * 8), m[i].n, r[i], low[i])
+            (magnitude(r[i]) * c(2.0)).store_slice(mut e, i * 8)
+        }
+        exps(mut e[0..n * 8])
+        for i in 0..n {
+            low[i] = witness.cpu.reference.rcp(std.simd.f32x8.load_slice(e, i * 8) + c(1.0))
+        }
+        for i in 0..n {
+            let x = std.simd.f32x8.load_slice(v, from + i * 8)
+            pick(x > c(20.0), x, x * tanh_from_reciprocal(r[i], low[i])).store_slice(
+                mut v, from + i * 8
+            )
+        }
+        from = from + n * 8
+    }
+}

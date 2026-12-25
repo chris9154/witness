@@ -1,0 +1,194 @@
+namespace witness.pack.ahead
+
+pub shareable service Disk {
+    fn open(path: str) -> i32
+    fn size(fd: i32) -> u64
+    fn ask(fd: i32, from: u64, bytes: u64) -> ()
+    fn wait(fd: i32, at: u64) -> bool
+    fn close(fd: i32) -> ()
+}
+
+priv const PART: u64 = 1048576
+priv const WINDOW: u64 = 8
+priv const SMALL_WINDOW: u64 = 64
+priv const ALL: u64 = 18446744073709551615
+
+pub struct Span {
+    pub path: str,
+    pub from: u64 = 0,
+    pub to: u64 = 18446744073709551615,
+    pub stage: Option<u64> = .None,
+}
+
+pub struct Ahead {
+    priv small: Vec<str>,
+    priv packs: Vec<Span>,
+    pub first: u64,
+    priv there: Vec<std.sync.Atomic<u64>>,
+    priv stopped: std.sync.Atomic<bool>,
+}
+
+priv fn get(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Acquire) }
+
+priv fn put(a: std.sync.Atomic<u64>, v: u64) -> () { a.store(v, std.sync.Ordering.Release) }
+
+pub fn plan(move packs: Vec<Span>, small: Vec<str> = []) -> Ahead {
+    let there = std.Vec.zeroed_atomic_u64(packs.len())
+    Ahead {
+        small: small.clone(),
+        packs: move packs,
+        first: 0,
+        there: move there,
+        stopped: std.sync.Atomic.new(false),
+    }
+}
+
+pub fn none() -> Ahead { plan([]) }
+
+pub fn Ahead.has(a: Ahead, pack: u64, end: u64) -> bool {
+    pack >= a.there.len() || get(a.there[pack]) >= end
+}
+
+pub fn Ahead.stop(a: Ahead) -> () { a.stopped.store(true, std.sync.Ordering.Release) }
+
+priv fn Ahead.is_stopped(a: Ahead) -> bool { a.stopped.load(std.sync.Ordering.Acquire) }
+
+@derive(Copy)
+struct Part { fd: i32, end: u64, pack: u64, last: bool }
+
+struct Window { parts: Vec<Part>, done: u64 }
+
+fn Ahead.wait_one(a: Ahead, mut w: Window, tl: witness.base.timeline.Timeline) -> ()
+    needs { Disk }
+{
+    let p = w.parts[w.done]
+    w.done = w.done + 1
+    let ok = Disk.wait(p.fd, p.end - 1)
+    if p.pack == ALL { return () }
+    put(a.there[p.pack], if ok { p.end } else { ALL })
+    if p.last && a.packs[p.pack].stage is .Some(stage) { tl.add(stage, 1) }
+}
+
+fn Ahead.ask(
+    a: Ahead,
+    mut w: Window,
+    fd: i32,
+    from: u64,
+    end: u64,
+    pack: u64,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { Disk }
+{
+    let at = from
+    while at < end {
+        while !a.is_stopped()
+            && w.parts.len() - w.done >= if pack == ALL { SMALL_WINDOW } else { WINDOW }
+        {
+            a.wait_one(mut w, tl)
+        }
+        if a.is_stopped() { return () }
+        let to = std.num.min(at + PART, end)
+        Disk.ask(fd, at, to - at)
+        w.parts.push(Part { fd: fd, end: to, pack: pack, last: pack != ALL && to == end })
+        at = to
+    }
+}
+
+pub fn Ahead.run(a: Ahead, tl: witness.base.timeline.Timeline) -> () needs { Disk } {
+    let w = Window { parts: [], done: 0 }
+    let open: Vec<i32> = []
+    for path in a.small {
+        if a.is_stopped() { break }
+        let fd = Disk.open(path)
+        if fd < 0 { continue }
+        open.push(fd)
+        a.ask(mut w, fd, 0, Disk.size(fd), ALL, tl)
+    }
+    for n in 0..a.packs.len() {
+        if a.is_stopped() { break }
+        let i = if a.first >= a.packs.len() || n > a.first {
+            n
+        } else if n == 0 {
+            a.first
+        } else {
+            n - 1
+        }
+        let fd = Disk.open(a.packs[i].path)
+        if fd < 0 {
+            put(a.there[i], ALL)
+            continue
+        }
+        open.push(fd)
+        a.ask(mut w, fd, a.packs[i].from, std.num.min(a.packs[i].to, Disk.size(fd)), i, tl)
+    }
+    while w.done < w.parts.len() && !a.is_stopped() { a.wait_one(mut w, tl) }
+    for i in 0..a.there.len() { put(a.there[i], ALL) }
+    for fd in open { Disk.close(fd) }
+}
+
+pub shareable extern service Files {
+    @target(os: "macos")
+    fn control(
+        fd: i32,
+        command: i32,
+        r2: u64,
+        r3: u64,
+        r4: u64,
+        r5: u64,
+        r6: u64,
+        r7: u64,
+        @ptr argument: [u64],
+    ) -> i32 = "fcntl"
+    @indirect fn fadvise(function: u64, fd: i32, from: i64, bytes: i64, advice: i32) -> i32
+}
+
+priv const POSIX_FADV_RANDOM: i32 = 1
+priv const POSIX_FADV_WILLNEED: i32 = 3
+priv const F_RDADVISE: i32 = 44
+priv const SEEK_END: i32 = 2
+
+priv fn find_posix_fadvise() -> u64 needs { witness.os.Lib } {
+    if std.os.linux() { witness.os.Lib.system_function(c"posix_fadvise") } else { 0 }
+}
+
+pub layer Disk.Live: Disk needs { Files, witness.os.Io, witness.os.Lib, std.sys.Fs } {
+    let posix_fadvise: u64 = find_posix_fadvise()
+
+    fn open(path: str) -> i32 {
+        if std.os.target() is .Windows { return -1 }
+        let file = std.sys.Fs.open(path, .ReadNonBlock) ?? return -1
+        let is_file = try {
+            std.sys.Fs.stat_fd(file)?.kind == std.sys.FileKind.File
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let fd = std.os.into_raw(move file)
+        if !is_file {
+            let _ = witness.os.Io.close(fd)
+            return -1
+        }
+        if posix_fadvise != 0 { let _ = Files.fadvise(posix_fadvise, fd, 0, 0, POSIX_FADV_RANDOM) }
+        fd
+    }
+
+    fn size(fd: i32) -> u64 { std.num.max(witness.os.Io.lseek(fd, 0, SEEK_END), 0).to_u64() }
+
+    fn ask(fd: i32, from: u64, bytes: u64) -> () {
+        if std.os.target() is .MacOs {
+            let _ = Files.control(fd, F_RDADVISE, 0, 0, 0, 0, 0, 0, [from, bytes])
+        }
+        if posix_fadvise != 0 {
+            let _ = Files.fadvise(
+                posix_fadvise, fd, from.to_i64(), bytes.to_i64(), POSIX_FADV_WILLNEED
+            )
+        }
+    }
+
+    fn wait(fd: i32, at: u64) -> bool {
+        let one: [u8; 1] = [0]
+        witness.os.Io.pread_u8(fd, mut one, std.ffi.CSize.from_u64(1), at.to_i64()) == 1
+    }
+
+    fn close(fd: i32) -> () { let _ = witness.os.Io.close(fd) }
+}

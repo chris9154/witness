@@ -1,0 +1,233 @@
+namespace witness.sound.opus.silk
+
+const NOISE_SAMPLES: u64 = 128
+const LEAST_PITCH_GAIN: i32 = 11469
+const MOST_PITCH_GAIN: i32 = 15565
+const PREDICTOR_FACTOR: i32 = 64881
+const LONGEST_LAG_MS: u64 = 18
+
+struct Concealment {
+    lag: i32,
+    taps: [i32; 5],
+    predictor: [i32; 16],
+    was_lost: bool,
+    seed: i32,
+    noise_gain: i32,
+    energy: i32,
+    energy_shift: i32,
+    pitch_scale: i32,
+    gains: [i32; 2],
+    khz: u64,
+    quarter: u64,
+    quarters: u64,
+}
+
+@derive(Copy)
+struct Fades { pitch: i32, noise: i32 }
+
+fn Concealment.new() -> Concealment {
+    Concealment {
+        lag: 0,
+        taps: [0; 5],
+        predictor: [0; 16],
+        was_lost: false,
+        seed: 0,
+        noise_gain: 0,
+        energy: 0,
+        energy_shift: 0,
+        pitch_scale: 0,
+        gains: [UNIT_GAIN; 2],
+        khz: 0,
+        quarter: 20,
+        quarters: 2,
+    }
+}
+
+fn Channel.prepare_concealment(mut c: Channel) {
+    if c.concealment.khz == c.khz { return }
+    c.concealment.lag = c.frame.to_i32() * 128
+    c.concealment.gains = [UNIT_GAIN; 2]
+    c.concealment.quarter = 20
+    c.concealment.quarters = 2
+    c.concealment.khz = c.khz
+}
+
+@overflow(wrap)
+fn Channel.remember_for_concealment(mut c: Channel, p: Parameters) {
+    c.signal = c.indices.signal
+    let last = c.quarters - 1
+    let pitch_gain = 0i32
+    if c.signal == VOICED {
+        pitch_gain = limited_pitch_gain(c.remember_strongest_pitch(p))
+    } else {
+        c.concealment.lag = (c.khz * LONGEST_LAG_MS * 256).to_i32()
+    }
+    c.concealment.taps = [0, 0, pitch_gain, 0, 0]
+    c.concealment.predictor = p.predictors[1]
+    c.concealment.pitch_scale = p.pitch_scale
+    c.concealment.gains = [p.gains[last - 1], p.gains[last]]
+    c.concealment.quarter = c.quarter
+    c.concealment.quarters = c.quarters
+}
+
+@overflow(wrap)
+fn Channel.remember_strongest_pitch(mut c: Channel, p: Parameters) -> i32 {
+    let last = c.quarters - 1
+    let strongest = 0i32
+    for j in 0..c.quarters {
+        if (j * c.quarter).to_i32() >= p.lags[last] { break }
+        let sum = 0i32
+        for tap in p.taps[last - j] { sum += tap }
+        if sum > strongest {
+            strongest = sum
+            c.concealment.lag = p.lags[last - j] << 8
+        }
+    }
+    strongest
+}
+
+@overflow(wrap)
+fn limited_pitch_gain(sum: i32) -> i32 {
+    if sum < LEAST_PITCH_GAIN {
+        witness.sound.opus.fixed.times_low(sum, 11744256 / std.num.max(sum, 1)) >> 10
+    } else if sum > MOST_PITCH_GAIN {
+        witness.sound.opus.fixed.times_low(sum, 255016960 / sum) >> 14
+    } else {
+        sum
+    }
+}
+
+@overflow(wrap)
+fn Channel.start_of_noise(c: Channel) -> u64 {
+    let energies: [(i32, i32); 2] = [(0, 0), (0, 0)]
+    for half in 0..2 {
+        let from = (half + c.quarters - 2) * c.quarter
+        let gain = c.concealment.gains[half] >> 6
+        let x = Vec.with_capacity<i32>(c.quarter)
+        for i in from..from + c.quarter {
+            x.push(witness.sound.opus.fixed.saturate_16(
+                witness.sound.opus.fixed.times_q16(c.excitation[i], gain) >> 8,
+            ))
+        }
+        energies[half] = witness.sound.opus.fixed.energy_and_shift(x)
+    }
+    let (first, first_shift) = energies[0]
+    let (second, second_shift) = energies[1]
+    let is_first_quieter = (first >> second_shift) < (second >> first_shift)
+    let quarters = c.concealment.quarters - (if is_first_quieter { 1 } else { 0 })
+    (quarters * c.concealment.quarter).saturating_sub(NOISE_SAMPLES)
+}
+
+@overflow(wrap)
+fn Channel.fades(mut c: Channel, predictor: [i32; 16]) -> Fades {
+    let is_voiced = c.signal == VOICED
+    if c.lost > 0 {
+        return Fades { pitch: 31130, noise: if is_voiced { 26214 } else { 29491 } }
+    }
+    if !is_voiced {
+        c.concealment.noise_gain = 16384
+        let inverse_gain = inverse_prediction_gain(predictor, c.order)
+        let limited = std.num.max(4194304, std.num.min(134217728, inverse_gain)) << 3
+        return Fades {
+            pitch: 32440,
+            noise: witness.sound.opus.fixed.times_low_q16(limited, 32440) >> 14,
+        }
+    }
+    let gain = 16384i32
+    for tap in c.concealment.taps { gain = (gain - tap).to_i16().to_i32() }
+    c.concealment.noise_gain = witness.sound.opus.fixed.times_low(
+        std.num.max(3277, gain), c.concealment.pitch_scale
+    )
+        >> 14
+    Fades { pitch: 32440, noise: 31130 }
+}
+
+@overflow(wrap)
+fn Channel.conceal(mut c: Channel, mut p: Parameters) -> Vec<i32> {
+    let gain = c.concealment.gains[1] >> 6
+    if c.is_first_block { c.concealment.predictor = [0; 16] }
+    let predictor = c.concealment.predictor
+    expand_bandwidth_16(mut predictor, c.order, PREDICTOR_FACTOR)
+    c.concealment.predictor = predictor
+    let x = c.repeated_pitch(predictor)
+    for i in 0..FILTER_MEMORY { x[c.memory - FILTER_MEMORY + i] = c.filter_state[i] }
+    let out = Vec.with_capacity<i32>(c.frame)
+    for at in c.memory..c.memory + c.frame {
+        let v = x[at]
+        out.push(pcm(filter_sample(mut x, at, predictor, c.order, v), gain))
+    }
+    for i in 0..FILTER_MEMORY { c.filter_state[i] = x[c.memory + c.frame - FILTER_MEMORY + i] }
+    p.lags = [witness.sound.opus.fixed.round_shift(c.concealment.lag, 8); 4]
+    out
+}
+
+@overflow(wrap)
+fn Channel.repeated_pitch(mut c: Channel, predictor: [i32; 16]) -> Vec<i32> {
+    let noise = c.start_of_noise()
+    let fades = c.fades(predictor)
+    let lag = witness.sound.opus.fixed.round_shift(c.concealment.lag, 8).to_u64()
+    let start = c.memory - lag - c.order - 2
+    let residual = c.residual_of_past(predictor, start, 0)
+    let scale = std.num.min(
+        witness.sound.opus.fixed.reciprocal(c.concealment.gains[1], 46), 1073741823
+    )
+    let x = Vec.filled(c.memory + c.frame, 0i32)
+    for i in start + c.order..c.memory {
+        x[i] = witness.sound.opus.fixed.times_low_q16(scale, residual[i])
+    }
+    let at = c.memory
+    for _ in 0..c.quarters {
+        for _ in 0..c.quarter {
+            let pitch = pitch_prediction(x, at - lag + 2, c.concealment.taps)
+            c.concealment.seed = witness.sound.opus.fixed.next_random(c.concealment.seed)
+            let sample = c.excitation[noise + ((c.concealment.seed >> 25) & 127).to_u64()]
+            x[at] = (
+                pitch + witness.sound.opus.fixed.times_low_q16(sample, c.concealment.noise_gain)
+            )
+                << 2
+            at += 1
+        }
+        for j in 0..TAPS {
+            c.concealment.taps[j] =
+                witness.sound.opus.fixed.times_low(fades.pitch, c.concealment.taps[j]) >> 15
+        }
+        c.concealment.noise_gain =
+            witness.sound.opus.fixed.times_low(c.concealment.noise_gain, fades.noise) >> 15
+        c.concealment.lag = std.num.min(
+            c.concealment.lag + witness.sound.opus.fixed.times_low_q16(c.concealment.lag, 655),
+            (LONGEST_LAG_MS * 256 * c.khz).to_i32(),
+        )
+        lag = witness.sound.opus.fixed.round_shift(c.concealment.lag, 8).to_u64()
+    }
+    x
+}
+
+@overflow(wrap)
+fn Channel.smooth_after_loss(mut c: Channel, mut out: Vec<i32>) {
+    if c.lost == 0 && !c.concealment.was_lost { return }
+    let (energy, shift) = witness.sound.opus.fixed.energy_and_shift(out)
+    if c.lost > 0 {
+        c.concealment.energy = energy
+        c.concealment.energy_shift = shift
+        c.concealment.was_lost = true
+        return
+    }
+    c.concealment.was_lost = false
+    let before = c.concealment.energy
+    if shift > c.concealment.energy_shift {
+        before = before >> (shift - c.concealment.energy_shift)
+    } else {
+        energy = energy >> (c.concealment.energy_shift - shift)
+    }
+    if energy <= before { return }
+    let zeros = witness.sound.opus.fixed.leading_zeros(before) - 1
+    before = before << zeros
+    energy = energy >> std.num.max(24 - zeros, 0)
+    let gain = witness.sound.opus.fixed.square_root(before / std.num.max(energy, 1)) << 4
+    let slope = ((UNIT_GAIN - gain) / out.len().to_i32()) << 2
+    for i in 0..out.len() {
+        out[i] = witness.sound.opus.fixed.times_low_q16(gain, out[i])
+        gain += slope
+        if gain > UNIT_GAIN { return }
+    }
+}

@@ -1,0 +1,88 @@
+namespace witness.cpu.t3
+
+test "a token's phases follow each other" {
+    let j = witness.cpu.kernels.Job {
+        kernel: number_of(FIRST_DRAFT_KERNEL, "small_step"),
+        x: 2,
+        y: 1,
+        z: 1,
+        threads: 1,
+        args: 0,
+    }
+    let unit = 0u64
+    let phases: Vec<u64> = [16, 16, 32, 16, 16, 16, 32, 16, 33, 1]
+    for n in phases {
+        let first = unit
+        for _ in 0..n {
+            assert small_after(j, unit) == first
+            unit = unit + 1
+        }
+    }
+    assert small_units(j) == unit
+    let first_token = witness.cpu.kernels.Job {
+        kernel: number_of(FIRST_DRAFT_KERNEL, "small_step"),
+        x: 0,
+        y: 1,
+        z: 1,
+        threads: 1,
+        args: 0,
+    }
+    assert small_units(first_token) == 1 && small_after(first_token, 0) == 0
+}
+
+test "a first pass has lanes for unknown tokens only" {
+    for row in [4u64, 15, 71] {
+        for known in [0u64, COND, COND + 1, COND + row - 2] {
+            let n = COND + 2 * row
+            let t = tokens_left(n, row, known)
+            let want: Vec<u64> = [
+                k
+                for k in 0..n
+                if known == 0 || k >= COND && (k < COND + row || k - row >= known)
+            ]
+            assert t.count == want.len()
+            for i in 0..want.len() { assert t.of(i) == want[i] && t.lane(want[i]) == i }
+        }
+    }
+}
+
+test "phases of a check and a first pass follow each other" {
+    for (kernel, end) in [
+        (number_of(FIRST_DRAFT_KERNEL, "small_check"), true),
+        (number_of(FIRST_DRAFT_KERNEL, "several"), true),
+        (number_of(FIRST_HALF_KERNEL, "first_pass"), false),
+        (number_of(FIRST_FULL_KERNEL, "first_pass"), false),
+        (number_of(FIRST_DRAFT_KERNEL, "first_pass"), false),
+    ] {
+        let j = witness.cpu.kernels.Job { kernel: kernel, x: 2, y: 1, z: 1, threads: 1, args: 0 }
+        let phases: Vec<u64> = [16, 16, 16, 16, 32, 16, 16, 16, 16, 16, 32, 16, 16]
+        if end {
+            phases.push(33)
+            phases.push(1)
+        }
+        let unit = 0u64
+        for n in phases {
+            let first = unit
+            for _ in 0..n {
+                assert witness.cpu.kernels.after(j, unit) == first
+                unit = unit + 1
+            }
+        }
+        provide { std.Unsafe } {
+            provide {
+                witness.cpu.raw.Raw,
+                witness.cpu.native.Exp,
+                witness.cpu.product.Matrix,
+                witness.cpu.Memory,
+                witness.cpu.arm.mac.Chip.Asked,
+            } {
+                assert witness.cpu.kernels.units(j) == unit
+            }
+        }
+    }
+}
+
+fn number_of(module: u64, name: str) -> u64 {
+    let .Some(kernel) = find(module, name) else { assert false }
+    kernel
+}

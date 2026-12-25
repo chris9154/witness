@@ -1,0 +1,148 @@
+namespace witness.kernels
+
+const T3B_VOICE_POSITIONS: i32 = 34
+const T3B_POSITIONS_IN_ONE_PASS: i32 = 480
+const T3B_HEAD_TILES: i32 = 2048
+const T3B_HEAD_TAIL: i32 = 8390656
+
+fn t3b_chain(
+    mut k: Kernel,
+    weight: Type,
+    inputs: i32,
+    outputs: i32,
+    apart: i32,
+    x: Ptr,
+    first: (mut Kernel, V) -> V,
+    line: (mut Kernel, V) -> Ptr,
+) -> Vec<Var> {
+    let form = T3mForm { weight: weight, kept: F32, fast: false }
+    let round = if weight == F32 && outputs > 2 { 4 } else { 8 }
+    let sums = [k.var(k.f(0.0)) for _ in 0..16 * outputs]
+    let ahead = [t3m_line_var(mut k, form, outputs) for _ in 0i32..round]
+    let zero = k.constant(F32.by(16), 0.0)
+    let inputs_ahead = [k.var(zero), k.var(zero)]
+    t3b_weights(mut k, ahead, k.i(0), outputs, apart, first, line)
+    t3b_pair(mut k, inputs_ahead, first(mut k, k.i(0)), x)
+    k.loop_to(k.i(0), k.i(inputs), round) { k, i =>
+        let more = k.plus(i, round)
+        let next = k.pick(k.lt(more, k.i(inputs)), more, i)
+        let now: Vec<V> = []
+        for l in ahead {
+            for o in 0..outputs { now.push(t3m_weight(mut k, l, o)) }
+        }
+        t3b_weights(mut k, ahead, next, outputs, apart, first, line)
+        for pair in 0..round / 2 {
+            let both = [k.get(inputs_ahead[0]), k.get(inputs_ahead[1])]
+            let then = pair + 1
+            let at = if then < round / 2 {
+                k.plus(first(mut k, k.plus(i, then / 2 * 4)), then % 2 * 2)
+            } else {
+                first(mut k, next)
+            }
+            t3b_pair(mut k, inputs_ahead, at, x)
+            for e in 0i32..2 {
+                for o in 0..outputs {
+                    let w = now[((pair * 2 + e) * outputs + o).to_u64()]
+                    for t in 0i32..16 {
+                        let s = sums[(t * outputs + o).to_u64()]
+                        k.set(s, k.fma(w, k.part(both[e.to_u64()], t.to_u32()), k.get(s)))
+                    }
+                }
+            }
+        }
+    }
+    sums
+}
+
+priv fn t3b_weights(
+    mut k: Kernel,
+    to: Vec<T3mLine>,
+    i: V,
+    outputs: i32,
+    apart: i32,
+    first: (mut Kernel, V) -> V,
+    line: (mut Kernel, V) -> Ptr,
+) -> () {
+    let lane = k.times(k.lane(), outputs)
+    let n = to.len().to_i32()
+    let four = 0i32
+    while four < n {
+        let at = first(mut k, k.plus(i, four))
+        let p = line(mut k, at)
+        for u in 0i32..4 {
+            let place = k.plus(lane, u * apart)
+            t3m_load(mut k, to[(four + u).to_u64()], p, place)
+        }
+        four = four + 4
+    }
+}
+
+priv fn t3b_pair(mut k: Kernel, to: [Var], n: V, x: Ptr) -> () {
+    for e in 0i32..2 {
+        let v = k.at_many(x, k.plus(k.times(n, 16), 16 * e), 16)
+        k.set(to[e.to_u64()], v)
+    }
+}
+
+fn t3b_place(mut k: Kernel, token: V, row_len: V) -> (V, V) {
+    let one = k.lt(token, k.plus(row_len, T3B_VOICE_POSITIONS))
+    (k.pick(one, k.i(0), k.i(1)), k.pick(one, token, k.sub(token, row_len)))
+}
+
+fn t3b_block(mut k: Kernel, x: V) -> V {
+    let (first, stride) = (k.arg_i32(), k.arg_i32())
+    k.add(first, k.mul(x, stride))
+}
+
+fn t3b_norm(can: Can, name: str, weight: Type) -> Program {
+    let k = Kernel.new(can, name, 256)
+    let (out, x, norm) = (k.arg(F32), k.table(F32), k.table(weight))
+    let group = k.group_x()
+    let b = t3b_block(mut k, k.shr(group, k.i(1)))
+    let t = k.add(k.times(k.and(group, k.i(1)), 8), k.team())
+    let from = t3m_line(mut k, x, k.add(k.times(b, 16), t), 1024)
+    let (v, s) = t3b_scale(mut k, from)
+    let to = t3m_line(mut k, out, b, 16384)
+    let lane = k.lane()
+    for i in 0i32..8 {
+        let one = k.mul(v[i.to_u64()], k.fill(F32.by(4), s))
+        let w = k.to(F32.by(4), k.at_many(norm, k.plus(k.times(lane, 4), i * 128), 4))
+        let y = k.mul(w, one)
+        for j in 0i32..4 {
+            let e = k.part(y, j.to_u32())
+            k.put(to, k.plus(k.add(k.times(lane, 64), t), (i * 128 + j) * 16), e)
+        }
+    }
+    k.done()
+}
+
+fn t3b_scale(mut k: Kernel, x: Ptr) -> (Vec<V>, V) {
+    let lane = k.times(k.lane(), 4)
+    let v = [k.at_many(x, k.plus(lane, i * 128), 4) for i in 0i32..8]
+    let q = k.mul(v[0], v[0])
+    for i in 1..8 { q = k.add(q, k.mul(v[i], v[i])) }
+    let s = k.add(k.add(k.add(k.part(q, 0), k.part(q, 1)), k.part(q, 2)), k.part(q, 3))
+    let all = t3m_sum_up(mut k, s)
+    (v, t3m_rms(mut k, all))
+}
+
+fn t3b_gate_up(can: Can, name: str, weight: Type) -> Program {
+    let k = Kernel.new(can, name, 128)
+    let (layer, x, hidden) = (k.table(weight), k.table(F32), k.arg(F32))
+    let b = t3b_block(mut k, k.group_x())
+    let slice = k.add(k.times(k.group_y(), 4), k.team())
+    let start = k.times(k.and(slice, k.i(15)), 64)
+    let w = k.skip(layer, k.plus(k.times(slice, 262144), T3_NORMS + T3_QKV + T3_OUT))
+    let a = t3b_chain(mut k, weight, 1024, 8, 256, t3m_line(mut k, x, b, 16384), { k, i =>
+        k.and(k.add(start, i), k.i(1023))
+    }) { k, n => t3m_line(mut k, w, n, 256) }
+    let to = t3m_line(mut k, hidden, b, 65536)
+    let first = k.times(k.add(k.times(slice, 128), k.times(k.lane(), 4)), 16)
+    for j in 0i32..4 {
+        for t in 0i32..16 {
+            let gate = k.silu(k.get(a[(t * 8 + j).to_u64()]))
+            k.put(to, k.plus(first, j * 16 + t), k.mul(gate, k.get(a[(t * 8 + 4 + j).to_u64()])))
+        }
+    }
+    k.done()
+}

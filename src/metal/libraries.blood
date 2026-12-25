@@ -1,0 +1,219 @@
+namespace witness.metal
+
+priv const NO_COMPILING: u64 = 4
+priv const LANES: u64 = 32
+const SIZES: u64 = 10
+const SIZED: u64 = 1
+priv const TABLES_INDEX: u64 = 1
+
+pub fn kernels_dir() -> str needs { witness.device.Drivers } {
+    let dir = witness.device.guard.kernels_dir()
+    if !dir.is_empty() || !std.os.macos() { return dir }
+    let ask = witness.os.Lib.dlsym(RTLD_DEFAULT, c"_NSGetExecutablePath")
+    if ask == 0 { return "" }
+    let buf: [u8; 4096] = [0; 4096]
+    let size = witness.os.U64Box { val: 4095 }
+    if Lib.path(ask, mut buf, mut size) != 0 { return "" }
+    let n: u64 = 0
+    while buf[n] != 0 { n = n + 1 }
+    let program = witness.device.guard.behind_links(std.text.from_utf8_lossy(buf[0..n]))
+    "${std.path.parent(program) ?? ""}/kernels"
+}
+
+pub fn kernels() -> witness.device.guard.Kernels
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let dir = kernels_dir()
+    try {
+        witness.device.guard.kernels_in(dir)?
+    } catch {
+        witness.os.Refused { why, code } => fail witness.device.refused(why, code),
+    }
+}
+
+pub fn code(k: witness.device.guard.Kernels, name: str) -> std.bytes.Bytes
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    try {
+        witness.device.guard.kernel_file(k, "${name}.metallib")?
+    } catch {
+        witness.os.Refused { why, code } => fail witness.device.refused(why, code),
+    }
+}
+
+pub fn Gpu.load_kernels(g: Gpu, name: str) -> witness.device.Module
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let pool = g.api.pool()
+    defer g.api.drain(pool)
+    let key = g.api.string(name)?
+    let known = g.api.tell_with(g.libraries, c"objectForKey:", key)
+    if known != 0 { return witness.device.Module { raw: known } }
+    let code = code(g.kernels, name)?
+    let data = Lib.data(g.api.data, code.view_of(), code.len(), 0, 0)
+    defer g.api.free(data)
+    let error = witness.os.U64Box { val: 0 }
+    let made = Lib.make(
+        g.api.send,
+        g.device,
+        Lib.named(g.api.selector, c"newLibraryWithData:error:"),
+        data,
+        mut error,
+    )
+    if made == 0 { fail failed("newLibraryWithData(${name}.metallib)", g.api.why(error.val)) }
+    defer g.api.free(made)
+    g.make_tables()?
+    let _ = g.api.tell_with(made, c"setLabel:", key)
+    let archive = g.compiled("${name}.${g.type_name}.metallib")?
+    if archive != 0 {
+        let _ = g.api.tell_with(g.archives, c"setObject:forKey:", archive, key)
+        g.api.free(archive)
+    }
+    let _ = g.api.tell_with(g.libraries, c"setObject:forKey:", made, key)
+    witness.device.Module { raw: made }
+}
+
+priv fn Gpu.compiled(g: Gpu, file: str) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    if !g.kernels.manifest.contains("  ${file}\n") { return 0 }
+    try { let _ = witness.device.guard.kernel_file(g.kernels, file)? } catch {
+        witness.os.Refused { .. } => { return 0 },
+    }
+    let path = g.api.string("${g.kernels.dir}/${file}")?
+    let descriptor = g.api.tell(g.api.class_of(c"MTLBinaryArchiveDescriptor"), c"new")
+    defer g.api.free(descriptor)
+    let url = g.api.tell_with(g.api.class_of(c"NSURL"), c"fileURLWithPath:", path)
+    let _ = g.api.tell_with(descriptor, c"setUrl:", url)
+    let error = witness.os.U64Box { val: 0 }
+    Lib.make(
+        g.api.send,
+        g.device,
+        Lib.named(g.api.selector, c"newBinaryArchiveWithDescriptor:error:"),
+        descriptor,
+        mut error,
+    )
+}
+
+pub fn Gpu.function(g: Gpu, m: witness.device.Module, name: str) -> witness.device.Function
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let pool = g.api.pool()
+    defer g.api.drain(pool)
+    let module = g.api.tell(m.raw, c"label")
+    if witness.kernels.metal_sized(witness.os.text_at(g.api.just(module, g.api.text)), name) {
+        return witness.device.Function { raw: SIZED }
+    }
+    witness.device.Function { raw: g.pipeline(m.raw, module, name)? }
+}
+
+fn Gpu.of_size(g: Gpu, threads: u64) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let size: u64 = 0
+    while size < SIZES && 1u64 << size < threads { size = size + 1 }
+    if size == SIZES || 1u64 << size != threads {
+        fail failed("a launch", "voc_cumsum with ${threads} threads")
+    }
+    if get(g.sized[size]) == 0 {
+        let module = g.api.string("vocoder")?
+        let library = g.api.tell_with(g.libraries, c"objectForKey:", module)
+        put(g.sized[size], g.pipeline(library, module, "voc_cumsum_${threads}")?)
+    }
+    get(g.sized[size])
+}
+
+priv fn Gpu.pipeline(g: Gpu, library: u64, module: u64, name: str) -> u64
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let f = g.keep(g.api.tell_with(library, c"newFunctionWithName:", g.api.string(name)?))
+    if f == 0 { fail failed("newFunctionWithName(${name})", "there is no such kernel for Metal") }
+    let archive = if module == 0 {
+        0
+    } else {
+        g.api.tell_with(g.archives, c"objectForKey:", module)
+    }
+    let made = if archive == 0 { 0 } else { g.keep(g.ready_pipeline(f, archive)) }
+    if made == 0 {
+        let error = witness.os.U64Box { val: 0 }
+        made = g.keep(Lib.make(
+            g.api.send,
+            g.device,
+            Lib.named(g.api.selector, c"newComputePipelineStateWithFunction:error:"),
+            f,
+            mut error,
+        ))
+        if made == 0 {
+            fail unfit(name, "Metal cannot compile it for this chip: ${g.api.why(error.val)}")
+        }
+    }
+    let lanes = g.api.tell(made, c"threadExecutionWidth")
+    if lanes != LANES {
+        fail unfit(name, "it needs ${LANES} lanes, and this chip gives it ${lanes}")
+    }
+    made
+}
+
+priv fn Gpu.ready_pipeline(g: Gpu, function: u64, archive: u64) -> u64 needs { Lib } {
+    let descriptor = g.api.tell(g.api.class_of(c"MTLComputePipelineDescriptor"), c"new")
+    defer g.api.free(descriptor)
+    let archives = g.api.tell_with(g.api.class_of(c"NSArray"), c"arrayWithObject:", archive)
+    let _ = g.api.tell_with(descriptor, c"setComputeFunction:", function)
+    let _ = g.api.tell_with(descriptor, c"setBinaryArchives:", archives)
+    g.api.tell_with(
+        g.device,
+        c"newComputePipelineStateWithDescriptor:options:reflection:error:",
+        descriptor,
+        NO_COMPILING,
+    )
+}
+
+fn Gpu.show_tables(g: Gpu, encoder: u64) -> () needs { Lib } {
+    if encoder == 0 || get(g.tables) == 0 { return () }
+    let _ = Lib.send(
+        g.api.send,
+        encoder,
+        Lib.named(g.api.selector, c"setBuffer:offset:atIndex:"),
+        get(g.tables),
+        0,
+        TABLES_INDEX,
+        0,
+    )
+}
+
+fn Gpu.make_tables(g: Gpu) -> () needs { witness.device.Drivers } fails { witness.device.Error } {
+    if get(g.tables) != 0 { return () }
+    let b = std.bytes.Bytes.new()
+    for w in witness.kernels.constants() { b.push_u32_le(w) }
+    let made = g.keep(g.api.tell_with(g.device, c"newBufferWithLength:options:", b.len()))
+    if made == 0 { fail failed("newBufferWithLength", "no memory for the tables") }
+    let _ = witness.cpu.Memory.put(g.api.tell(made, c"contents"), b.view_of(), size(b.len()))
+    put(g.tables, made)
+    g.show_tables(get(g.encoder))
+}
+
+pub fn Gpu.adds_in_order(g: Gpu) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let f = g.function(g.load_kernels("smoke")?, "smoke_chain")?
+    let mark = g.arena.mark()
+    let out = g.arena.alloc(1024)?
+    let a = witness.device.Args.new()
+    a.ptr(out)
+    g.launch(f, witness.device.Dim3.d1(256), witness.device.Dim3.d1(32), 0, a.bytes())?
+    let wrong: [i32; 256] = [1; 256]
+    g.download_i32(mut wrong, out)?
+    g.arena.reset(mark)
+    for n in wrong {
+        if n != 0 { return false }
+    }
+    true
+}

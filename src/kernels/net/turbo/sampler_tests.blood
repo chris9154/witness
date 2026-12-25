@@ -1,0 +1,139 @@
+namespace witness.kernels
+
+@derive(Copy)
+priv struct TurboRules {
+    warm: f32 = 1.25,
+    top_k: i32 = 1000,
+    cut: f32 = 0.05,
+    use_cut: i32 = 1,
+    penalty: f32 = 1.2,
+}
+
+priv fn turbo_draws_right(o: TurboRules, count: i32, seed: u64) -> bool
+    needs { std.sys.Host, witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let z = [v * 9.0 for v in turbo_noise(6592, 30 + count.to_u32())]
+    for i in 0..40 { z[100 + i] = z[3000 + i] }
+    let seen = Vec.filled(6592, 0i32)
+    for i in 0..300 { seen[i * 21] = 1 }
+    seen[6561] = if count == 0 { 1 } else { 0 }
+    let (row, places) = (turbo_noise(TB_DIM, 31), turbo_noise(60 * TB_DIM, 32))
+    let less = 1.0 / o.penalty
+    let out = Vec.filled(6564, 0.0f32)
+    let said = [std.f32.from_bits(v.to_u32()) for v in seen]
+    witness.cpu.turbo.draw_body(
+        mut out.items.slice_mut(0, 6564),
+        z[0..6563],
+        said[0..6563],
+        [],
+        [],
+        [
+            seed,
+            count.to_u64(),
+            o.warm.to_bits().to_u64(),
+            o.top_k.to_u64(),
+            o.cut.to_bits().to_u64(),
+            o.use_cut.to_u64(),
+            o.penalty.to_bits().to_u64(),
+            less.to_bits().to_u64(),
+            0,
+        ],
+    )
+    let token = out[0].to_bits().to_i32()
+    let args: Vec<Given> = [
+        Given.In(floats(z)),
+        Given.In(turbo_with(6563 * TB_DIM, [(token.to_u64() * TB_DIM, row.clone())])),
+        Given.In(floats(places)),
+        Given.InOut(floats(Vec.filled(TB_DIM, 0.0))),
+        Given.InOut(ints([0, 50])),
+        Given.InOut(ints([
+            count,
+            0,
+            (seed & 4294967295).to_u32().to_i32(),
+            (seed >> 32u32).to_u32().to_i32(),
+        ])),
+        Given.InOut(ints(seen)),
+        Given.InOut(ints(Vec.filled(1024, -5))),
+        Given.InOut(ints([1, 0])),
+        Given.U32(4294967295),
+        Given.F32(o.warm),
+        Given.I32(o.top_k),
+        Given.F32(o.cut),
+        Given.I32(o.use_cut),
+        Given.F32(o.penalty),
+        Given.F32(less),
+        Given.Out(6592 * 4),
+    ]
+    let got = launched(turbo_nano("sample")?, [1, 1, 1], args)?
+    let probs = as_floats(got[6])
+    let ok = turbo_equal("probabilities", probs[0..6563], out[1..6564])
+    let drawn = as_ints(got[4])[count.to_u64()]
+    if drawn != token {
+        std.sys.Stdio.eprintln("token ${drawn} and not ${token}")
+        return false
+    }
+    let ends = count > 0 && token == 6562
+    let state = as_ints(got[2])
+    let step = as_floats(got[0])
+    let next = [row[i] + places[51 * TB_DIM + i] for i in 0..TB_DIM]
+    let seen_now = as_ints(got[3])
+    ok
+        && state[0] == count + 1
+        && state[1] == (if ends { 1 } else { 0 })
+        && as_ints(got[5])[0] == (if ends { 0 } else { 1 })
+        && as_ints(got[1])[1] == (if ends { 50 } else { 51 })
+        && seen_now[token.to_u64()] == 1
+        && (token == 6561 || seen_now[6561] == 0)
+        && (ends || turbo_equal("the next input", step.view_of(), next.view_of()))
+}
+
+@tag("gpu")
+test "turbo: sample, the first token" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_draws_right(TurboRules {}, 0, 1234)?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: sample, a later token" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_draws_right(TurboRules {}, 7, 98765432109)?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: sample without top k" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_draws_right(TurboRules { top_k: 0 }, 3, 5)?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: sample without top p" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_draws_right(TurboRules { use_cut: 0, cut: 0.0 }, 4, 6)?
+        }
+    }
+}
+
+@tag("gpu")
+test "turbo: sample, small top p" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers } {
+            if !may_launch()? { return () }
+            assert turbo_draws_right(TurboRules { top_k: 1, cut: 0.9 }, 5, 7)?
+        }
+    }
+}

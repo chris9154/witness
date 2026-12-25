@@ -1,0 +1,115 @@
+namespace witness.kernels
+
+const T3M_ROWS_TOGETHER: i32 = 8
+
+const T3M_HEAD: i32 = T3_LAYERS * T3_LAYER
+const T3M_HEAD_TILES: i32 = 2048
+const T3M_HEAD_TAIL: i32 = 8390656
+const T3M_BOS: i32 = 6561
+priv const T3M_PAGES_OF_ROW: i32 = 48
+const T3M_TOKENS: i32 = 1000
+const T3M_HALF_PRODUCT_SCALE: f32 = 0.0625
+
+struct T3mBatch {
+    w: Ptr,
+    speech_emb: Ptr,
+    speech_pos: Ptr,
+    pool: Ptr,
+    pages: Ptr,
+    rows: Ptr,
+    slots: Ptr,
+    x: Ptr,
+    input: Ptr,
+    q: Ptr,
+    att: Ptr,
+    hidden: Ptr,
+    rope: Ptr,
+    logits: Ptr,
+    z: Ptr,
+    seen: Ptr,
+    tokens: Ptr,
+    state: Ptr,
+    knobs: T3mKnobs,
+}
+
+@derive(Copy)
+struct T3mKnobs { cfg: V, penalty: V, per_penalty: V, per_temperature: V, min_p: V, tail: V }
+
+fn t3m_knobs(mut k: Kernel) -> T3mKnobs {
+    T3mKnobs {
+        cfg: k.arg_f32(),
+        penalty: k.arg_f32(),
+        per_penalty: k.arg_f32(),
+        per_temperature: k.arg_f32(),
+        min_p: k.arg_f32(),
+        tail: k.arg_f32(),
+    }
+}
+
+@derive(Copy, Eq)
+enum T3mWrites { Pool, X, Input, Q, Att, Hidden, Logits, Seen, Tokens, State }
+
+fn t3m_batch(mut k: Kernel, form: T3mForm, writes: [T3mWrites]) -> T3mBatch {
+    T3mBatch {
+        w: k.table(form.weight),
+        speech_emb: k.table(form.weight),
+        speech_pos: k.table(form.weight),
+        pool: t3m_arg(mut k, form.kept, .Pool, writes),
+        pages: k.table(I32),
+        rows: k.table(I32),
+        slots: k.table(I32),
+        x: t3m_arg(mut k, F32, .X, writes),
+        input: t3m_arg(mut k, form.kept, .Input, writes),
+        q: t3m_arg(mut k, F32, .Q, writes),
+        att: t3m_arg(mut k, form.kept, .Att, writes),
+        hidden: t3m_arg(mut k, form.kept, .Hidden, writes),
+        rope: k.table(F32),
+        logits: t3m_arg(mut k, F32, .Logits, writes),
+        z: k.arg(F32),
+        seen: t3m_arg(mut k, I32, .Seen, writes),
+        tokens: t3m_arg(mut k, I32, .Tokens, writes),
+        state: t3m_arg(mut k, I32, .State, writes),
+        knobs: t3m_knobs(mut k),
+    }
+}
+
+priv fn t3m_arg(mut k: Kernel, t: Type, written: T3mWrites, writes: [T3mWrites]) -> Ptr {
+    for w in writes {
+        if w == written { return k.arg(t) }
+    }
+    k.table(t)
+}
+
+fn t3m_line(mut k: Kernel, p: Ptr, n: V, size: i32) -> Ptr { k.skip(p, k.times(n, size)) }
+
+fn t3m_idle(mut k: Kernel, c: T3mBatch, pos: V, slot: V) -> V {
+    let stopped = k.at(c.state, k.plus(k.times(slot, 128), T3_STOPPED))
+    k.either(k.lt(pos, k.i(0)), k.ne(stopped, k.i(0)))
+}
+
+fn t3m_row(mut k: Kernel, c: T3mBatch, row: V) -> (V, V) {
+    let two = k.at_many(c.rows, k.times(row, 2), 2)
+    (k.part(two, 0), k.part(two, 1))
+}
+
+fn t3m_page(mut k: Kernel, c: T3mBatch, row: V, block: V, layer: V, head: V) -> Ptr {
+    t3m_page_at(mut k, c.pool, c.pages, row, block, layer, head)
+}
+
+fn t3m_page_at(mut k: Kernel, pool: Ptr, pages: Ptr, row: V, block: V, layer: V, head: V) -> Ptr {
+    let page = k.at(pages, k.add(k.times(row, T3M_PAGES_OF_ROW), block))
+    let far = k.skip(pool, k.times(k.to(I64, k.add(k.times(page, 30), layer)), 65536))
+    t3m_line(mut k, far, head, 4096)
+}
+
+fn t3m_scale_of(mut k: Kernel, c: T3mBatch, row: V) -> V {
+    let squares = t3m_squares(mut k, c, row)
+    let s = k.sum32(k.at(squares, k.lane()))
+    k.mul(k.rsqrt(k.add(k.mul(s, k.f(0.0009765625)), k.f(0.00001))), k.f(16.0))
+}
+
+fn t3m_scales(mut k: Kernel, c: T3mBatch, set: V, scales: Ptr) -> () {
+    let r = k.team()
+    let s = t3m_scale_of(mut k, c, k.add(k.times(set, T3M_ROWS_TOGETHER), r))
+    k.when(k.eq(k.lane(), k.i(0))) { k => k.put(scales, r, s) }
+}

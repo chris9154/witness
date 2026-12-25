@@ -1,0 +1,83 @@
+namespace witness.speech.text.sentences
+
+const SHORTEST_PART: u64 = 60
+
+const NO_PAUSE: u64 = 0
+const BETWEEN_WORDS: u64 = 1
+const AFTER_COMMA: u64 = 2
+const AFTER_CLAUSE: u64 = 3
+const AFTER_SENTENCE: u64 = 4
+
+@derive(Copy)
+struct Pause { at: u64, strength: u64 }
+
+fn pause_after_dash(t: [u32], i: u64) -> u64 {
+    if i > 1 && ends_sentence(t[i - 2]) { AFTER_SENTENCE } else { AFTER_CLAUSE }
+}
+
+fn pause_after_closed_sentence(t: [u32], i: u64) -> u64 {
+    let n = i
+    while n < t.len() && (witness.speech.lang.unicode.is_space(t[n]) || opens(t[n])) { n = n + 1 }
+    if n < t.len() && is_small(t[n]) { AFTER_COMMA } else { AFTER_SENTENCE }
+}
+
+fn pause_strength(t: [u32], i: u64) -> u64 {
+    let last = t[i - 1]
+    if is_dash(last) && !is_dash(t[i]) { return pause_after_dash(t, i) }
+    if !witness.speech.lang.unicode.is_space(t[i]) || witness.speech.lang.unicode.is_space(last) {
+        return NO_PAUSE
+    }
+    let k = i
+    while k > 1 && closes(t[k - 1]) { k = k - 1 }
+    let c = t[k - 1]
+    if ends_sentence(c) && k < i { return pause_after_closed_sentence(t, i) }
+    let is_lone_hyphen = c == HYPHEN && i > 1 && witness.speech.lang.unicode.is_space(t[i - 2])
+    if witness.speech.lang.unicode.is_one_of(";:", c) || is_dash(c) || is_lone_hyphen {
+        AFTER_CLAUSE
+    } else if c == ',' || witness.speech.lang.unicode.is_one_of(")]", last) {
+        AFTER_COMMA
+    } else {
+        BETWEEN_WORDS
+    }
+}
+
+fn distance(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { b - a }
+}
+
+fn best_pause(t: [u32], least: u64, prefer_equal_halves: bool) -> Pause {
+    let best = Pause { at: 0, strength: NO_PAUSE }
+    for i in least..=std.num.min(LINE_WIDTH, t.len().saturating_sub(SHORTEST_PART)) {
+        let strength = pause_strength(t, i)
+        if strength == NO_PAUSE || strength < best.strength { continue }
+        let is_nearer = distance(2 * i, t.len()) < distance(2 * best.at, t.len())
+        if strength > best.strength || !prefer_equal_halves || is_nearer {
+            best = Pause { at: i, strength: strength }
+        }
+    }
+    best
+}
+
+fn pause_for_two_lines(t: [u32]) -> Pause {
+    if t.len() > 2 * LINE_WIDTH { return Pause { at: 0, strength: NO_PAUSE } }
+    best_pause(t, std.num.max(SHORTEST_PART, t.len() - LINE_WIDTH), true)
+}
+
+fn cut_at_pauses(sentence: [u32], mut out: Vec<str>) -> () {
+    let from = 0u64
+    while sentence.len() - from > LINE_WIDTH {
+        let t = sentence[from..]
+        let best = pause_for_two_lines(t)
+        if best.strength < AFTER_COMMA {
+            let last = best_pause(t, SHORTEST_PART, false)
+            if last.strength > best.strength { best = last }
+        }
+        if best.strength == NO_PAUSE { break }
+        wrap(t[0..best.at], mut out)
+        from = from + best.at
+        while from < sentence.len() && witness.speech.lang.unicode.is_space(sentence[from]) {
+            from = from + 1
+        }
+    }
+    wrap(sentence[from..], mut out)
+}

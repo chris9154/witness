@@ -1,0 +1,72 @@
+namespace witness.sound.pcm
+
+fn text(v: std.json.Value, i: u64) -> str {
+    match v.at_view(i) {
+        .Some(x) => x.as_str() ?? x.encode(),
+        .None => "",
+    }
+}
+
+const COVERED_BY_SOUNDS: [str; 4] = [
+    "ALAW in WAV", "ULAW in WAV", "IMA_ADPCM in WAV", "PCM_16 in RF64"
+]
+
+fn outcome(file: [u8]) -> str {
+    try {
+        let w = read_wav(file, witness.sound.FOR_FILES)?
+        let b = std.bytes.Bytes.new()
+        for x in w.samples { b.push_u32_le(x.to_bits()) }
+        "${w.rate} ${std.enc.hex_str(std.crypto.sha256(b.view_of()))}"
+    } catch { witness.sound.Refused { msg, .. } => "refused: ${msg}" }
+}
+
+test "WAV files give the samples the original reads, and other files are refused" {
+    provide { std.sys.Host } {
+        let cases = std.json.Value.parse(std.sys.Fs.read_text("tests/data/recordings.json")?)?
+        let read = 0u64
+        let refused = 0u64
+        for i in 0..cases.len() {
+            let .Some(c) = cases.at_view(i) else { continue }
+            let name = text(c, 0)
+            if COVERED_BY_SOUNDS.to_vec().contains(name) { continue }
+            let file = std.enc.base64_decode_vec(
+                std.bytes.of_str(text(c, 1)), std.enc.Base64.Standard
+            )?
+            let got = outcome(file)
+            let is_readable = c.len() == 4
+            let expected = if is_readable { "${text(c, 2)} ${text(c, 3)}" } else { "refused: " }
+            if is_readable { read += 1 } else { refused += 1 }
+            if !got.starts_with(expected) { std.sys.Stdio.eprintln("${name}: ${got}") }
+            assert got.starts_with(expected)
+        }
+        assert read > 40 && refused > 12
+    }
+}
+
+fn packet_table(count: u8, sizes: [u8]) -> Vec<u8> {
+    let table = Vec.filled(24, 0)
+    table[7] = count
+    for v in sizes { table.push(v) }
+    table
+}
+
+test "packet lengths are read from their own table only" {
+    let whole = packet_places(packet_table(2, [5, 129, 2]), 200, 1000)
+    assert whole.len() == 2
+        && whole[0].at == 1000
+        && whole[0].size == 5
+        && whole[1].at == 1005
+        && whole[1].size == 130
+    assert packet_places(packet_table(9, [5, 129]), 200, 0).len() == 1
+    assert packet_places(packet_table(2, [5, 6]), 10, 0).len() == 1
+}
+
+test "length limit to the sample" {
+    let limit = witness.sound.FOR_ADDED_VOICES
+    limit.check_length(600 * 24000, 24000)?
+    let is_refused = try {
+        limit.check_length(600 * 24000 + 1, 24000)?
+        false
+    } catch { witness.sound.Refused { .. } => true }
+    assert is_refused
+}
