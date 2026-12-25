@@ -216,7 +216,7 @@ test "output: a full disk leaves no file" {
                 env: program_tests.stage.with(
                     program_tests.program.short_speech(), "STANDIN_LOG", "/dev/null"
                 ),
-                shell: "ulimit -f 16",
+                shell: "trap '' XFSZ; ulimit -f 16",
             })?,
         )?
         assert r.code == 1 && r.out.is_empty()

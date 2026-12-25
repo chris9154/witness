@@ -265,7 +265,7 @@ test "long text: a full disk leaves no file" {
         let how = program_tests.program.Options {
             args: [book(), "--seed", "1", "-o", program_tests.stage.out("many-full")],
             env: lines("many-full", 7000, "60", [("STANDIN_LOG", "/dev/null")]),
-            shell: "ulimit -f 2000",
+            shell: "trap '' XFSZ; ulimit -f 2000",
         }
         let r = program_tests.program.Run.end(program_tests.program.start("many-full", how)?)?
         assert r.code == 1
