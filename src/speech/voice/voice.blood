@@ -5,12 +5,33 @@ const TWIDDLES_512: u64 = 380
 const TWIDDLES_400: u64 = 290
 const COMPLEX_BYTES: u64 = 8
 
+@derive(Copy)
+struct Kept {
+    w1920: witness.device.DevPtr,
+    w512: witness.device.DevPtr,
+    w400: witness.device.DevPtr,
+    window: witness.device.DevPtr,
+}
+
+priv fn kept_in(mut s: witness.device.Space) -> Kept {
+    Kept {
+        w1920: s.take(TWIDDLES_1920 * COMPLEX_BYTES),
+        w512: s.take(TWIDDLES_512 * COMPLEX_BYTES),
+        w400: s.take(TWIDDLES_400 * COMPLEX_BYTES),
+        window: s.take(TOKENIZER_FFT * 4),
+    }
+}
+
+pub fn kept_bytes() -> u64 {
+    let s = witness.device.Space.counting()
+    let _ = kept_in(mut s)
+    s.used
+}
+
 pub struct Voice {
     priv at: Map<str, witness.device.DevPtr>,
     priv kernels: Kernels,
-    priv w1920: witness.device.DevPtr,
-    priv w512: witness.device.DevPtr,
-    priv w400: witness.device.DevPtr,
+    priv kept: Kept,
     priv fft: Vec<f64>,
     priv filters: Vec<f32>,
 }
@@ -21,19 +42,18 @@ pub fn prepare(gpu: witness.device.Device, pack: witness.pack.Pack) -> Voice
 {
     let at: Map<str, witness.device.DevPtr> = Map.new()
     for (name, _) in layout().tensors { at.insert(name.clone(), pack.tensor(name)?) }
+    let place = witness.device.Space.at(gpu.alloc(kept_bytes())?)
     let v = Voice {
-        w1920: gpu.alloc(TWIDDLES_1920 * COMPLEX_BYTES)?,
-        w512: gpu.alloc(TWIDDLES_512 * COMPLEX_BYTES)?,
-        w400: gpu.alloc(TWIDDLES_400 * COMPLEX_BYTES)?,
+        kept: kept_in(mut place),
         at: move at,
         kernels: load_kernels(gpu)?,
         fft: witness.speech.voice.cpu.doubles(pack.read_i32("ve.fft")?),
         filters: pack.read_f32("ve.mel")?,
     }
     let a = witness.device.Args.new()
-    a.ptr(v.w1920)
-    a.ptr(v.w512)
-    a.ptr(v.w400)
+    a.ptr(v.kept.w1920)
+    a.ptr(v.kept.w512)
+    a.ptr(v.kept.w400)
     let one = witness.device.Dim3.d1(1)
     gpu.launch(v.kernels.fft_tables, one, one, a.bytes())?
     gpu.checkpoint()?

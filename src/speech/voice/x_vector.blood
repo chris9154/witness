@@ -19,7 +19,7 @@ fn Voice.filter_bank(
         gpu, v.kernels.kaldi_frames, [t, 1, 1], 128, args([f, x, mean, v.w("window.kaldi")?], [])
     )?
     let z = v.floats(gpu, t * 257 * 2)?
-    v.run(gpu, v.kernels.fft512, [t, 1, 1], 64, args([z, f, v.w512], []))?
+    v.run(gpu, v.kernels.fft512, [t, 1, 1], 64, args([z, f, v.kept.w512], []))?
     let power = v.spectrum(gpu, z, t * 257, 1)?
     let m = v.product(gpu, t * 80, power, v.w("mel.kaldi")?, witness.device.DevPtr.null(), Dot {
         rows: t,

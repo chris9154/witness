@@ -170,10 +170,15 @@ pub fn Files.least_arena(f: Files, kind: witness.device.Kind) -> u64
     } else {
         conversion_workspace(f.recording.len())
     }
-    let encoder = if f.voice is .NewOnDevice { .. } { witness.speech.voice.ROOM } else { 0 }
+    let (kept, encoder) = if f.voice is .NewOnDevice { .. } {
+        (witness.speech.voice.kept_bytes(), witness.speech.voice.ROOM)
+    } else {
+        (0u64, 0u64)
+    }
     f.arena_beside_line(kind)
         + f.t3_extra_room(kind)
         + f.way.room(f.voice_frames(), kind)
+        + kept
         + std.num.max(line, encoder)
 }
 

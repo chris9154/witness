@@ -6,6 +6,11 @@ test "the weight layout fills the pack exactly" {
     assert bytes == WEIGHTS
 }
 
+test "the tables that stay beside the weights are counted as they are taken" {
+    let window = 1792
+    assert kept_bytes() == 1913304640 + 568488448 - 2481775936 + window
+}
+
 test "a pack with a shorter tensor is refused" {
     provide { std.sys.Host, witness.os.Io } {
         let dir = std.r#test.TempDir.new()?

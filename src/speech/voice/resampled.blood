@@ -19,7 +19,7 @@ fn Voice.prompt_mel(
         args([f, x, v.w("window.1920")?], [n, 1920, 480, 720]),
     )?
     let z = v.floats(gpu, t * 961 * 2)?
-    v.run(gpu, v.kernels.fft1920, [t, 1, 1], 96, args([z, f, v.w1920], []))?
+    v.run(gpu, v.kernels.fft1920, [t, 1, 1], 96, args([z, f, v.kept.w1920], []))?
     let m = v.filter(gpu, "mel.s3gen", v.spectrum(gpu, z, t * 961, 0)?, 80, 961, t, 8)?
     v.map(gpu, m, 80 * t, LOG, 1e-5, witness.device.DevPtr.null())?
 }

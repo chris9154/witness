@@ -44,8 +44,8 @@ pub fn Voice.window(mut v: Voice, gpu: witness.device.Device, w: [f32]) -> ()
     fails { witness.device.Error }
 {
     if w.len() != TOKENIZER_FFT { fail witness.device.refused("a window of ${w.len()} values", -1) }
-    let p = v.upload(gpu, w)?
-    v.at.insert("window.400", p)
+    gpu.upload_f32(v.kept.window, w)?
+    v.at.insert("window.400", v.kept.window)
 }
 
 fn Voice.upload(v: Voice, gpu: witness.device.Device, x: [f32]) -> witness.device.DevPtr

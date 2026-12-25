@@ -130,7 +130,7 @@ fn Voice.log_mel(
         args([f, x, v.w("window.400")?], [n, TOKENIZER_FFT, TOKENIZER_HOP, TOKENIZER_FFT / 2]),
     )?
     let z = v.floats(gpu, frames * TOKENIZER_BINS * 2)?
-    v.run(gpu, v.kernels.fft400, [frames, 1, 1], 32, args([z, f, v.w400], []))?
+    v.run(gpu, v.kernels.fft400, [frames, 1, 1], 32, args([z, f, v.kept.w400], []))?
     let w = frames - 1
     let l = v.map(
         gpu,

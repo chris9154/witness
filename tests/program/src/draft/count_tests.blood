@@ -1,0 +1,120 @@
+namespace program_tests.draft
+
+priv const BLOCKS_OF_4_GB: (str, str) = (LARGEST_BLOCK, "4095")
+priv const LONGEST_SPEECH: str = "1000"
+priv const MOM: str = "It's Mom. I'm recording my voice so you can have a story while I'm at work. Now, keep an eye on that bookmark."
+
+priv struct Voices { recording: str, pack: str }
+
+priv fn twelve_seconds(name: str) -> Voices
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError }
+{
+    let (recording, pack) = program_tests.voice.fresh(
+        "${name}-voice.wav", program_tests.stage.recording(288000, 91).view_of()
+    )?
+    Voices { recording: recording, pack: std.path.file_name(pack) ?? "" }
+}
+
+priv fn folder_with_voice_weights(name: str) -> str
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let d = models(name, program_tests.packs.FORM)?
+    std.sys.Fs.remove("${d}/voices")?
+    std.sys.Fs.make_dir_all("${d}/voices/turbo")?
+    let s = "${program_tests.stage.dir()}/models"
+    for f in [
+        "voices/default.cbv", "voices/turbo/default.cbv", "voice.cbw", "voice_turbo.cbw", "t3.cbw",
+        "turbo.cbw", "turbo_words.cbw", "nano.cbw", "nano_words.cbw", "flow_turbo.cbw",
+    ] {
+        std.os.symlink("${s}/${f}", "${d}/${f}")?
+    }
+    d
+}
+
+priv fn speaks(name: str, d: str, options: str, voices: Voices, text: str, tokens: str) -> str
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, program_tests.proc.Failed }
+{
+    let to = program_tests.stage.out(name)
+    let args: Vec<str> = [text.clone(), "--device", "vulkan", "--seed", "63", "-o", to.clone()]
+    for o in options.split(" ") {
+        args.push(if o == "new" { "--voice=${voices.recording}" } else { o.clone() })
+    }
+    let r = program_tests.program.run(name, args, [
+        ("WITNESS_MODELS", d.clone()),
+        ("WITNESS_EXACT", ""),
+        BLOCKS_OF_4_GB,
+        program_tests.stage.card_with(ALL),
+        ("STANDIN_TOKENS", tokens.clone()),
+        ("STANDIN_LAUNCH_US", "0"),
+        ("STANDIN_READ_AHEAD_US", "0"),
+    ])?
+    program_tests.proc.remove(to)
+    for folder in ["voices", "voices/turbo"] {
+        program_tests.proc.remove("${d}/${folder}/${voices.pack}")
+    }
+    if r.code == 0 && r.fault() == "" {
+        ""
+    } else {
+        "${options}, ${tokens} tokens, ${text.len()} letters: ${r.last_line()}\n"
+    }
+}
+
+priv fn short_of_memory(name: str, ways: Vec<str>, texts: Vec<str>) -> str
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, std.os.Errno, program_tests.proc.Failed }
+{
+    let d = folder_with_voice_weights(name)?
+    let voices = twelve_seconds(name)?
+    let short = ""
+    let n = 0u64
+    for way in ways {
+        for voice in ["", " new"] {
+            for text in texts {
+                for tokens in ["60", LONGEST_SPEECH] {
+                    if text == SEVEN && tokens == LONGEST_SPEECH { continue }
+                    n = n + 1
+                    short.push(speaks("${name}-${n}", d, "${way}${voice}", voices, text, tokens)?)
+                }
+            }
+        }
+    }
+    short
+}
+
+test "count: a new voice says two sentences on an empty card" {
+    provide { program_tests.stage.Host } {
+        let d = folder_with_voice_weights("count-mom")?
+        let voices = twelve_seconds("count-mom")?
+        let options = "--model v3 --exaggeration 0.4 --pace 0.865 new"
+        let short = speaks("count-mom", d, options, voices, MOM, "60")?
+        if !short.is_empty() { std.sys.Stdio.eprintln(short) }
+        assert short.is_empty()
+    }
+}
+
+test "count: V3 never takes more memory than was counted" {
+    provide { program_tests.stage.Host } {
+        let short = short_of_memory(
+            "count-v3",
+            ["--model v3 --fast", "--model v3 --exact", "--model v3 --pace 0.6"],
+            ["One is here now.", TWO.clone(), SEVEN.clone()],
+        )?
+        if !short.is_empty() { std.sys.Stdio.eprintln(short) }
+        assert short.is_empty()
+    }
+}
+
+test "count: the other models never take more memory than was counted" {
+    provide { program_tests.stage.Host } {
+        let short = short_of_memory(
+            "count-others",
+            ["--model english --fast", "--model english --exact", "--model turbo", "--model nano"],
+            ["One is here now.", TWO.clone()],
+        )?
+        if !short.is_empty() { std.sys.Stdio.eprintln(short) }
+        assert short.is_empty()
+    }
+}
