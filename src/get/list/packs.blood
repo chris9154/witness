@@ -31,7 +31,7 @@ pub fn packs() -> Vec<Pack> {
         ),
         made(
             "metal/t3-v3-split.cbw",
-            1977520128,
+            1977860096,
             "8dc992de051e1592d55af87bd98743145bf38bd189bf02af81d51597661feb2d",
             "t3_v3",
             "graphemes",
