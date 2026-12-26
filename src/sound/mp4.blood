@@ -9,6 +9,7 @@ pub struct Track {
     pub time_scale: u64,
     pub packets: Vec<witness.sound.Packet>,
     pub heard: Vec<Interval>,
+    pub noted_start: u64,
 }
 
 const TO_THE_END: u64 = 1u64 << 62
@@ -399,6 +400,54 @@ fn edits(b: [u8], trak: Atom, movie_scale: u64, time_scale: u64) -> Vec<Interval
     out
 }
 
+const GAPLESS_DATA_HEAD: u64 = 8
+const GAPLESS_FIELDS: u64 = 4
+const MOST_HEX_DIGITS: u64 = 16
+const NOTED_START_END: u64 = 16384
+
+fn noted_start(b: [u8], moov: Atom) -> u64 {
+    let meta = descendant(b, moov, ["udta", "meta"]) ?? return 0
+    let inside = Atom { name: meta.name, start: meta.start, from: meta.from + 4, to: meta.to }
+    let list = child(b, inside, "ilst") ?? return 0
+    for x in atoms(b, list.from, list.to) {
+        let .Some(name) = child(b, x, "name") else { continue }
+        let .Some(data) = child(b, x, "data") else { continue }
+        if !witness.sound.has(b, name.from + 4, "iTunSMPB") { continue }
+        let text = std.num.min(data.from + GAPLESS_DATA_HEAD, data.to)
+        let fields = hex_fields(b[text..data.to])
+        let makes_sense = fields.len() == GAPLESS_FIELDS && fields[1] < NOTED_START_END
+        return if makes_sense { fields[1] } else { 0 }
+    }
+    0
+}
+
+fn hex_digit(c: u8) -> Option<u64> {
+    match c.to_u64() {
+        d if d >= 48 && d <= 57 => .Some(d - 48),
+        d if d >= 65 && d <= 70 => .Some(d - 55),
+        d if d >= 97 && d <= 102 => .Some(d - 87),
+        _ => .None,
+    }
+}
+
+fn hex_fields(text: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let digits = 0u64
+    for c in text {
+        let .Some(digit) = hex_digit(c) else {
+            if out.len() == GAPLESS_FIELDS { break }
+            digits = 0
+            continue
+        }
+        if digits == MOST_HEX_DIGITS { return [] }
+        if digits == 0 { out.push(0) }
+        digits = digits + 1
+        let last = out.len() - 1
+        out[last] = out[last] << 4 | digit
+    }
+    out
+}
+
 fn version(b: [u8], x: Atom) -> u64 { witness.sound.be(b, x.from, 1) }
 
 fn field_after_dates(b: [u8], header: Option<Atom>) -> u64 {
@@ -458,11 +507,13 @@ fn read_track(b: [u8], all: [Atom], moov: Atom, s: SoundTrack) -> Track
     f.bytes_left = b.len()
     f.read_fragments(b, all, moov)
     if f.packets.is_empty() { fail witness.sound.damaged("an MP4 file without sound in it") }
+    let parts = edits(b, s.trak, movie_scale, time_scale)
     Track {
         kind: s.format.kind.clone(),
         config: s.format.config.clone(),
         time_scale: time_scale,
-        heard: within(edits(b, s.trak, movie_scale, time_scale), f.duration),
+        heard: within(parts, f.duration),
+        noted_start: if parts.is_empty() { noted_start(b, moov) } else { 0 },
         packets: move f.packets,
     }
 }
@@ -489,10 +540,11 @@ pub fn heard_samples(
     fails { witness.sound.Refused }
 {
     let n = x.len() / channels
+    let start = if t.noted_start < n { t.noted_start } else { 0 }
     let all = 0u64
     let out: Vec<f32> = []
     for p in t.heard {
-        let from = std.num.min(rescaled(p.from, rate, t.time_scale), n)
+        let from = std.num.min(start + rescaled(p.from, rate, t.time_scale), n)
         let to = if p.count >= TO_THE_END {
             n
         } else {
