@@ -43,7 +43,40 @@ jobs:
           blood pkg fetch
           blood check
           blood lint
+      - name: Check that the parts hold every test
+        run: tests/part.sh complete
   tests:
+    needs: quick
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [ubuntu-24.04, macos-15]
+        part: [units, draft, program]
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          blood="https://github.com/anomalyco/blood/raw/v$BLOOD_VERSION"
+          curl -fsSL "$blood/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch the packages
+        run: blood pkg fetch
+      - name: Test
+        run: tests/part.sh ${{ matrix.part }}
+      - name: Test the stand-in for a graphics card
+        if: matrix.part == 'units'
+        working-directory: tests/standins/vulkan
+        run: blood test
+      - name: Test the reader of the reference cases
+        if: matrix.part == 'units'
+        working-directory: tests/golden
+        run: blood test --skip-tag models
+  archives:
     needs: quick
     strategy:
       fail-fast: false
@@ -63,14 +96,6 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Fetch the packages
         run: blood pkg fetch
-      - name: Test
-        run: blood test --skip-tag models --skip-tag slow
-      - name: Test the stand-in for a graphics card
-        working-directory: tests/standins/vulkan
-        run: blood test
-      - name: Test the reader of the reference cases
-        working-directory: tests/golden
-        run: blood test --skip-tag models
       - name: Test the installer
         run: tests/install/test.sh
       - name: Build the program
@@ -107,7 +132,7 @@ jobs:
           if-no-files-found: error
           retention-days: 3
   windows:
-    needs: tests
+    needs: archives
     runs-on: windows-2025
     timeout-minutes: 10
     defaults:
