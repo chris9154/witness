@@ -31,6 +31,8 @@ Mac and Linux:
 rm -rf ~/.local/share/witness ~/.cache/witness ~/.local/bin/witness ~/.local/share/man/man1/witness.1
 ```
 
+The line that the installer added to your PATH stays in your shell's start file, such as `~/.zshrc` or `~/.bashrc`. It does no harm, and you can delete it.
+
 Windows:
 
 ```powershell
@@ -64,7 +66,7 @@ On Linux, use the Linux archive, replace `shasum -a 256` with `sha256sum`, and s
 
 `./witness` only works in that folder. To type just `witness` anywhere, add the folder to your `PATH`.
 
-To install a specific version with the script: `curl -fsSL https://raw.githubusercontent.com/chris9154/witness/main/install.sh | WITNESS_VERSION=0.1.0 sh`.
+To install a specific version with the script: `curl -fsSL --retry 5 --retry-all-errors https://raw.githubusercontent.com/chris9154/witness/main/install.sh | WITNESS_VERSION=0.1.0 sh`.
 
 ## If something goes wrong
 

@@ -19,7 +19,7 @@ Revelation 12:11
 Mac (the app is called Terminal) and Linux:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/chris9154/witness/main/install.sh | sh
+curl -fsSL --retry 5 --retry-all-errors https://raw.githubusercontent.com/chris9154/witness/main/install.sh | sh
 ```
 
 Windows (open PowerShell from the Start menu):
