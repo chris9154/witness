@@ -96,7 +96,7 @@ test "page: a model is downloaded, one at a time, and goes on after a stop" {
         let failed = until_download(p, "state", "failed")?
         assert field(failed, "note").starts_with("curl could not load https://huggingface.co/")
             && field(failed, "note").ends_with(
-                "(its error 6). Press Download to go on where it stopped"
+                ": there is no connection to huggingface.co (its error 6). Check the network. Press Download to go on where it stopped"
             )
         program_tests.proc.remove("${d}/enough")
         assert ask(p, "POST", english, [])?.status == 200

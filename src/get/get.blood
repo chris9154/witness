@@ -2,6 +2,7 @@ namespace witness.get
 
 pub fn run(models: Vec<str>, device: witness.device.Kind, folder: str, light: bool = false) -> ()
     needs {
+        std.os.Libc,
         witness.device.Drivers,
         std.sys.Fs,
         std.sys.Env,
@@ -41,6 +42,7 @@ pub fn tell_processor_files(models: Vec<str>, folder: str) -> ()
 
 fn bring(wanted: Set<str>, what: str, folder: str) -> ()
     needs {
+        std.os.Libc,
         witness.device.Drivers,
         std.sys.Fs,
         std.sys.Env,
@@ -53,17 +55,17 @@ fn bring(wanted: Set<str>, what: str, folder: str) -> ()
     let lock = lock_or_stop(folder)?
     defer std.sys.Fs.close_quiet(move lock)
     let missing = missing_packs(wanted, folder)?
-    if missing.is_empty() {
+    let notice = witness.get.list.notice()
+    let lacks_notice = !is_offline()
+        && !witness.get.file.is("${folder}/${notice.name}", notice.bytes, notice.sum)
+    if missing.is_empty() && !lacks_notice {
         std.sys.Stdio.eprintln("Everything is there: ${folder}")
         return ()
     }
-    tell(missing, what, folder)?
+    defer remove_if_empty(work_folder(folder))
+    if !missing.is_empty() { tell(missing, what, folder)? }
     for p in missing { load(p, folder)? }
-    let notice = witness.get.list.notice()
-    if !witness.get.file.is("${folder}/${notice.name}", notice.bytes, notice.sum) {
-        load(notice, folder)?
-    }
-    remove_if_empty(work_folder(folder))
+    if lacks_notice { load(notice, folder)? }
     std.sys.Stdio.eprintln("Done: ${folder}")
 }
 

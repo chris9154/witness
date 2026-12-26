@@ -13,6 +13,7 @@ pub bundle Computer = {
 }
 
 pub bundle Getting = {
+    std.os.Libc,
     witness.device.Drivers,
     witness.os.Io,
     std.tasks.Tasks,

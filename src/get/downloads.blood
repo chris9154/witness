@@ -10,7 +10,12 @@ fn part_of(p: witness.get.list.Pack, folder: str) -> str {
 }
 
 fn left_to_load(p: witness.get.list.Pack, folder: str) -> u64 needs { std.sys.Fs } {
-    p.bytes.saturating_sub(length(part_of(p, folder)))
+    p.bytes - loaded(part_of(p, folder), p.bytes)
+}
+
+fn loaded(part: str, bytes: u64) -> u64 needs { std.sys.Fs } {
+    let there = length(part)
+    if there > bytes { 0 } else { there }
 }
 
 fn load(p: witness.get.list.Pack, folder: str) -> ()
@@ -35,12 +40,16 @@ fn load(p: witness.get.list.Pack, folder: str) -> ()
     move_to(part, path)?
 }
 
+fn is_offline() -> bool needs { std.sys.Env } {
+    let offline = std.text.upper(std.sys.Env.var("HF_HUB_OFFLINE") ?? "")
+    "1 ON YES TRUE".split(" ").contains(offline)
+}
+
 fn load_rest(p: witness.get.list.Pack, part: str, path: str) -> ()
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
     fails { witness.get.file.Failed }
 {
-    let offline = std.text.upper(std.sys.Env.var("HF_HUB_OFFLINE") ?? "")
-    if "1 ON YES TRUE".split(" ").contains(offline) {
+    if is_offline() {
         fail stop("${p.name} has to be loaded, and HF_HUB_OFFLINE forbids it")
     }
     let loaded = length(part)
@@ -70,9 +79,8 @@ fn curl(p: witness.get.list.Pack, part: str, path: str) -> ()
     fails { witness.get.file.Failed }
 {
     let is_watched = std.sys.Stdio.is_tty(STDERR)
-    let argv: Vec<std.bytes.Bytes> = []
-    for a in [
-        witness.os.places.curl(),
+    let cmd = std.sys.command(witness.os.places.curl())
+    cmd.args = [
         "--disable",
         "--max-filesize",
         "${p.bytes}",
@@ -94,21 +102,24 @@ fn curl(p: witness.get.list.Pack, part: str, path: str) -> ()
         "-",
         if is_watched && p.bytes > PROGRESS_FROM_BYTES { "--progress-bar" } else { "--silent" },
         "--show-error",
+        "--write-out",
+        "%{http_code}",
         "--output",
         part.clone(),
         p.url(),
-    ] {
-        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a)))
-    }
+    ]
     let how = std.sys.SpawnOptions {
         stdin: .Null,
-        stdout: .Inherit,
+        stdout: .Capture,
         stderr: if is_watched { .Inherit } else { .Null },
-        own_group: false,
+        own_group: std.os.target() is .Windows,
         reset_sigpipe: true,
     }
+    let answer = std.bytes.Bytes.new()
     let end = try {
-        std.sys.run_raw_inherit(std.sys.RawCommand { argv: argv, cwd: "" }, how)?
+        let child = std.sys.spawn_io(cmd, how)?
+        while (child.read_stdout_some(mut answer) ?? 0) > 0 {}
+        std.sys.IoChild.wait(move child)?
     } catch {
         std.sys.IoError { kind, .. } => fail stop(
             if kind == .NotFound {
@@ -118,9 +129,34 @@ fn curl(p: witness.get.list.Pack, part: str, path: str) -> ()
             },
         ),
     }
-    let reason = match end {
-        .Code { code } => if code == 0 { return } else { " (its error ${code})" },
-        _ => "",
+    let (reason, advice) = match end {
+        .Code { code } => if code == 0 {
+            return
+        } else {
+            why_curl_failed(code, answer.into_str_lossy().trim())
+        },
+        _ => ("", ""),
     }
-    fail stop("curl could not load ${p.url()}${reason}. The same command goes on where it stopped")
+    fail stop(
+        "curl could not load ${p.url()}${reason}. ${advice}The same command goes on where it stopped",
+    )
+}
+
+fn why_curl_failed(code: u8, answer: str) -> (str, str) {
+    let (reason, advice) = match code {
+        6 | 7 => (": there is no connection to huggingface.co", "Check the network. "),
+        18 | 56 | 92 => (": the connection broke off", "Check the network. "),
+        22 => (": huggingface.co refused the file with the answer ${answer}", "Try it again later. "),
+        23 => (": the file cannot be written", "Check whether the disk is full. "),
+        28 => (
+            ": huggingface.co does not answer or is too slow",
+            "Check the network, or try it again later. ",
+        ),
+        35 | 60 => (
+            ": the secure connection failed",
+            "Check the date of this computer, and whether the network wants you to sign in on a page first. ",
+        ),
+        _ => ("", ""),
+    }
+    ("${reason} (its error ${code})", advice.clone())
 }

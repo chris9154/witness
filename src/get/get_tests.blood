@@ -376,9 +376,28 @@ test "what is loaded in part counts as loaded" {
         assert part_of(p, folder) == "${folder}/.get/metal-t3-v3-split.cbw.part"
         std.sys.Fs.write(part_of(p, folder), [1, 2, 3])?
         assert left_to_load(p, folder) == p.bytes - 3
-        p.bytes = 2
+        p.bytes = 3
         assert left_to_load(p, folder) == 0
+        p.bytes = 2
+        assert left_to_load(p, folder) == 2
     }
+}
+
+test "the common errors of curl are told in words" {
+    for (code, said) in [
+        (6u8, "no connection to huggingface.co"),
+        (7, "no connection to huggingface.co"),
+        (22, "refused the file with the answer 503"),
+        (23, "cannot be written"),
+        (28, "too slow"),
+        (35, "secure connection failed"),
+        (60, "secure connection failed"),
+    ] {
+        let (reason, advice) = why_curl_failed(code, "503")
+        assert reason.contains(said) && reason.ends_with(" (its error ${code})")
+        assert advice.ends_with(". ")
+    }
+    assert why_curl_failed(2, "") == (" (its error 2)", "")
 }
 
 test "only what is missing in somebody's folder comes from the published files" {

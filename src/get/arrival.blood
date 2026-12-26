@@ -23,7 +23,7 @@ pub fn Arrival.look(mut a: Arrival) -> () needs { std.sys.Fs } {
         f.loaded = if leads_to_file(f.path) {
             f.bytes
         } else {
-            std.num.min(length(f.part), f.bytes)
+            loaded(f.part, f.bytes)
         }
     }
 }

@@ -9,7 +9,7 @@ good) : >> \"$$part\"; have=$$(wc -c < \"$$part\")
     tail -c +$$((have + 1)) \"$$D/page/$${last#*/resolve/*/}\" >> \"$$part\"; code=$$?;;
 other) : >> \"$$part\"; head -c $$((BYTES - $$(wc -c < \"$$part\"))) /dev/zero >> \"$$part\"; code=0;;
 slow) printf x >> \"$$part\"; code=0;;
-*) code=22;;
+*) printf 404; code=22;;
 esac
 echo \"$$*\" >> \"$$D/asked\"
 [ \"$$WAY\" != slow ] || while [ ! -e \"$$D/enough\" ]; do sleep 0.05; done
@@ -153,7 +153,11 @@ test "get: tells sizes before loading" {
                 "With --fast it is 2.68 GB in all, and then only the fast way is there\n"
             )
             && r.err.contains("The disk has ")
+            && r.err.contains(
+                ": huggingface.co refused the file with the answer 404 (its error 22). Try it again later. The same command",
+            )
             && packs(d).is_empty()
+            && !program_tests.stage.exists("${d}/models/.get")
         let r = get(d, "v3 --device cpu --fast", "")?
         assert r.err.contains("v3: loads 2.68 GB into") && !r.err.contains("With --fast")
         let r = get(d, "v3 --device vulkan", "")?
@@ -168,11 +172,13 @@ test "get: continues a partial load and refuses a second one" {
         let r = get(d, "positions", "cut")?
         assert r.code == 1
             && r.err.contains("Loading positions.cbw, 34 MB\n")
-            && r.err.contains("The same command goes on where it stopped")
+            && r.err.contains(
+                "/${FILE}: the connection broke off (its error 18). Check the network. The same command goes on where it stopped",
+            )
             && length(part) == 1000
         let line = asked(d)
         assert line.starts_with(
-            "--disable --max-filesize ${FILE_BYTES} --fail --location --proto =https --proto-redir =https --retry 5 --connect-timeout 30 --speed-limit 1000 --speed-time 60 --continue-at - --silent --show-error --output ${part} ${PAGE}"
+            "--disable --max-filesize ${FILE_BYTES} --fail --location --proto =https --proto-redir =https --retry 5 --connect-timeout 30 --speed-limit 1000 --speed-time 60 --continue-at - --silent --show-error --write-out %{http_code} --output ${part} ${PAGE}"
         )
             && line.ends_with("/${FILE}\n")
         let r = get(d, "positions", "cut")?
@@ -198,6 +204,54 @@ test "get: continues a partial load and refuses a second one" {
         assert c.code() != 0 && packs(d).is_empty() && length(part) == 2001
         let r = get(d, "positions", "cut")?
         assert r.code == 1 && r.err.contains(", of which 1 MB are there\n") && length(part) == 3001
+    }
+}
+
+test "get: a load whose program was killed keeps others away until it ends" {
+    provide { program_tests.stage.Host } {
+        let d = place("orphan")?
+        let c = program_tests.proc.start(program_tests.proc.Start {
+            argv: command(d, "positions"),
+            env: around(d, "slow"),
+            out: "${d}/slow.out",
+            err: "${d}/slow.err",
+            own_session: true,
+        })?
+        let began = program_tests.proc.now_ms()
+        while asked(d).is_empty() && !c.poll() && program_tests.proc.now_ms() - began < 60000 {
+            program_tests.proc.sleep_ms(5)
+        }
+        let _ = program_tests.proc.C.kill(c.pid, program_tests.proc.KILL)
+        c.end(60000)?
+        let taken = "Another `witness get` is at work in ${d}/models"
+        let r = get(d, "positions", "cut")?
+        assert r.code == 1 && r.err.contains(taken) && asked(d).is_empty()
+        program_tests.stage.write("${d}/enough", "")?
+        while r.err.contains(taken) && program_tests.proc.now_ms() - began < 60000 {
+            r = get(d, "positions", "cut")?
+        }
+        assert length("${d}/models/.get/${FILE}.part") == 1001
+    }
+}
+
+test "get: the credits come back if they are gone, but not without the network" {
+    provide { program_tests.stage.Host } {
+        let d = place("credits")?
+        write_page(d)?
+        assert get(d, "positions", "good")?.code == 0
+        let credits = "${d}/models/LICENSES.txt"
+        program_tests.proc.remove(credits)
+        program_tests.proc.remove("${d}/asked")
+        let offline = program_tests.stage.with(around(d, "good"), "HF_HUB_OFFLINE", "1")
+        let r = program_tests.proc.run(command(d, "positions"), offline, "", d, 120000)?
+        assert r.code == 0 && r.err.contains("Everything is there") && asked(d).is_empty()
+        for before in ["", "of an older build"] {
+            if !before.is_empty() { program_tests.stage.write(credits, before)? }
+            let r = get(d, "positions", "good")?
+            assert r.code == 0
+                && asked(d).lines().len() == 1
+                && std.sys.Fs.read(credits)? == std.sys.Fs.read("${d}/page/LICENSES.txt")?
+        }
     }
 }
 
@@ -229,13 +283,13 @@ test "get: wrong files are never used" {
                 "What arrived as positions.cbw is not the file this program was made for (SHA-256 ",
             )
             && r.err.contains(", not ${FILE_SUM}). It was deleted")
-        assert program_tests.stage.names_in("${d}/models/.get").is_empty()
+        assert !program_tests.stage.exists("${d}/models/.get")
         let r = get(d, "positions", "page")?
         assert r.code == 1
             && r.err.contains(
                 "What arrived as positions.cbw is too short: 15 bytes, not ${FILE_BYTES}. It was deleted",
             )
-            && program_tests.stage.names_in("${d}/models/.get").is_empty()
+            && !program_tests.stage.exists("${d}/models/.get")
             && packs(d).is_empty()
     }
 }
@@ -427,7 +481,24 @@ test "get: --from takes the right vocabulary from a model that is there, or load
             program_tests.packs.write_pack("${d}/models/t3.cbw", [vocabulary(words)])?
             let r = get(d, mine, "cut")?
             assert r.code == 1 && asked(d).contains("/from/tokenizer.json\n") == loads
+            assert program_tests.stage.exists("${d}/models/from/tokenizer.json") != loads
+                && program_tests.stage.exists("${d}/models/.get") == loads
         }
+    }
+}
+
+test "get: --from takes the rest of a pack only from the published one" {
+    provide { program_tests.stage.Host } {
+        let d = place("own-base")?
+        rest(d)?
+        weight(d, "sound/s3gen.safetensors", "x", "F32", 4)?
+        std.sys.Fs.make_dir_all("${d}/models/voices")?
+        program_tests.stage.write("${d}/models/voices/default.cbv", "x")?
+        let r = get(d, "convert --from @/sound --device cpu", "cut")?
+        assert r.code == 1
+            && r.err.contains("voice.cbw is damaged or of another version and is loaded again\n")
+            && asked(d).lines().len() == 1
+            && asked(d).contains("/voice.cbw\n")
     }
 }
 

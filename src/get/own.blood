@@ -11,6 +11,7 @@ struct Given { dir: str, files: Map<str, str>, others: Vec<Other> }
 
 pub fn from(model: str, device: witness.device.Kind, path: str, folder: str) -> str
     needs {
+        std.os.Libc,
         witness.device.Drivers,
         witness.os.Io,
         std.sys.Fs,
@@ -36,11 +37,8 @@ pub fn from(model: str, device: witness.device.Kind, path: str, folder: str) -> 
     let shared = [p.clone() for p in packs if !given.changes(p)]
     check_complete(mine, given)?
     let what = if mine.is_empty() { model.clone() } else { "What ${model} needs besides" }
-    let published = shared.clone()
-    for p in mine {
-        if takes_from_published(p, given.files) { published.push(p.clone()) }
-    }
-    bring_missing(published, what, folder)?
+    let bases = [p.clone() for p in mine if takes_from_published(p, given.files)]
+    bring_missing(shared, bases, what, folder)?
     if mine.is_empty() { return folder.clone() }
 
     let lock = wait_for_lock(own)?
@@ -54,8 +52,14 @@ pub fn from(model: str, device: witness.device.Kind, path: str, folder: str) -> 
     home
 }
 
-fn bring_missing(packs: Vec<witness.get.list.Pack>, what: str, folder: str) -> ()
+fn bring_missing(
+    shared: Vec<witness.get.list.Pack>,
+    bases: Vec<witness.get.list.Pack>,
+    what: str,
+    folder: str,
+) -> ()
     needs {
+        std.os.Libc,
         witness.device.Drivers,
         std.sys.Fs,
         std.sys.Env,
@@ -65,8 +69,13 @@ fn bring_missing(packs: Vec<witness.get.list.Pack>, what: str, folder: str) -> (
     fails { witness.get.file.Failed }
 {
     let missing: Set<str> = Set.new()
-    for p in packs {
+    for p in shared {
         if !leads_to_file("${folder}/${p.place()}") { let _ = missing.insert(p.name.clone()) }
+    }
+    for p in bases {
+        if !witness.get.file.is("${folder}/${p.place()}", p.bytes, p.sum) {
+            let _ = missing.insert(p.name.clone())
+        }
     }
     if !missing.is_empty() { bring(missing, what, folder)? }
 }
@@ -208,6 +217,7 @@ fn make_own(
     command: str,
 ) -> ()
     needs {
+        std.os.Libc,
         witness.device.Drivers,
         witness.os.Io,
         std.sys.Fs,
@@ -289,22 +299,27 @@ fn vocabulary_of(p: witness.get.list.Pack) -> Option<witness.get.list.Pack> {
 }
 
 fn bring_vocabulary(v: witness.get.list.Pack, folder: str) -> str
-    needs { witness.os.Io, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    needs { std.os.Libc, witness.os.Io, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
     fails { witness.get.file.Failed }
 {
     let path = "${folder}/${v.place()}"
     if witness.get.file.is(path, v.bytes, v.sum) { return path }
     let lock = wait_for_lock(folder)?
     defer std.sys.Fs.close_quiet(move lock)
+    make_folder(work_folder(folder))?
+    defer remove_if_empty(work_folder(folder))
+    let part = part_of(v, folder)
     for p in witness.get.list.packs() {
         if p.small != v.small || !leads_to_file("${folder}/${p.place()}") { continue }
         let words = vocabulary_in("${folder}/${p.place()}") ?? continue
-        make_folder(std.path.parent(path) ?? folder)?
-        witness.get.file.whole(path, words)?
-        if witness.get.file.is(path, v.bytes, v.sum) { return path }
+        witness.get.file.whole(part, words)?
+        if witness.get.file.is(part, v.bytes, v.sum) {
+            move_to(part, path)?
+            return path
+        }
+        remove(part)
     }
     load(v, folder)?
-    remove_if_empty(work_folder(folder))
     path
 }
 
@@ -343,7 +358,7 @@ fn write_own(p: witness.get.list.Pack, inputs: Map<str, str>, folder: str, made:
 }
 
 fn share(p: witness.get.list.Pack, made: str, folder: str) -> ()
-    needs { std.sys.Fs }
+    needs { std.os.Libc, std.sys.Fs }
     fails { witness.get.file.Failed }
 {
     let lock = wait_for_lock(folder)?
