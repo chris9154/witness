@@ -119,7 +119,7 @@ priv fn text_part(
     let unit = witness.speech.t3.unit(t3[last])?
     TextPart {
         tokens: witness.device.expect.lines(
-            t3[last], lines, r.language, r.models.folder, in_one_piece
+            t3[last], as_said(r, lines), r.language, r.models.folder, in_one_piece
         )?,
         longest: witness.speech.t3.max_text(if in_one_piece { 4 } else { unit }),
         unit: if parts.in_half_precision { 2 } else { unit },
@@ -130,6 +130,14 @@ priv fn text_part(
             && (parts.joined_bytes > 0 || !witness.speech.t3.is_split(t3[0]))
             && witness.speech.t3.takes_many(r.settings),
     }
+}
+
+priv fn as_said(r: Request, lines: Vec<str>) -> Vec<str> {
+    let is_v3 = witness.speech.text.multilingual.model(r.model) is .Some(m) && m.t3 == "t3-v3"
+    if !is_v3 || !r.weights.is_empty() || r.mode.is_exact() || r.language != "en" {
+        return lines.clone()
+    }
+    [witness.speech.text.sentences.with_spoken_abbreviations(line) for line in lines]
 }
 
 priv fn text_rows(t3: witness.pack.Pack) -> u64 fails { witness.pack.PackError } {

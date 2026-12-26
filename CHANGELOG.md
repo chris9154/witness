@@ -10,6 +10,7 @@ The first version.
 
 - Speech in 23 languages with Chatterbox's models: Multilingual V3 and V2, English, Turbo, Nano, and six models for a single language.
 - `--exact`, which gives Chatterbox's own bytes with the built-in voices, and `--fast`, which speaks English with less computation.
+- With `--fast`, V3 says "AI" as two letters. Chatterbox reads it as one word, and so does `--exact`.
 - Voices from a short recording, `convert` for the words of a recording in another voice, and `voice` for a file that Chatterbox reads too.
 - Fine-tuned models with `--weights` and `get --from`.
 - Graphics cards through Vulkan, the GPU of a Mac through Metal, and processors: Apple silicon and x86-64-v3.

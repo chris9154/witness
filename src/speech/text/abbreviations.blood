@@ -1,0 +1,89 @@
+namespace witness.speech.text.sentences
+
+struct Abbreviation { word: str, first: str, inside: str, owner: str }
+
+const ABBREVIATIONS: [Abbreviation; 1] = [
+    Abbreviation { word: "AI", first: "A.I.", inside: "ay i", owner: "ay-i" },
+]
+
+const APOSTROPHES: str = "'’"
+const SMALL_S: u32 = 115
+
+pub fn with_spoken_abbreviations(line: str) -> str {
+    let out = line.clone()
+    for a in ABBREVIATIONS {
+        if out.contains(a.word) { out = spelled(witness.speech.lang.unicode.points(out), a) }
+    }
+    out
+}
+
+fn spelled(t: [u32], a: Abbreviation) -> str {
+    let word = witness.speech.lang.unicode.points(a.word)
+    let out = ""
+    let i = 0u64
+    while i < t.len() {
+        if !is_at(t, word, i) || joins_before(t, i) {
+            std.text.push_scalar(mut out, t[i])
+            i = i + 1
+            continue
+        }
+        let after = i + word.len()
+        let owns = after < t.len() && witness.speech.lang.unicode.is_one_of(APOSTROPHES, t[after])
+        let s = if owns { after + 1 } else { after }
+        let has_s = s < t.len() && t[s] == SMALL_S && !joins_after(t, s + 1)
+        if !has_s && joins_after(t, after) {
+            std.text.push_scalar(mut out, t[i])
+            i = i + 1
+            continue
+        }
+        let is_first = begins_sentence(t, i)
+        let has_stop = after < t.len() && t[after] == FULL_STOP
+        out.push(
+            if is_first && has_stop {
+                a.first[0..a.first.len() - 1]
+            } else if is_first {
+                a.first
+            } else if has_s && owns {
+                a.owner
+            } else {
+                a.inside
+            },
+        )
+        if has_s { out.push("'s") }
+        i = if has_s { s + 1 } else { after }
+    }
+    out
+}
+
+fn is_at(t: [u32], word: [u32], at: u64) -> bool {
+    if at + word.len() > t.len() { return false }
+    for k in 0..word.len() {
+        if t[at + k] != word[k] { return false }
+    }
+    true
+}
+
+fn joins_before(t: [u32], at: u64) -> bool {
+    at > 0 && (is_word(t[at - 1]) || t[at - 1] == FULL_STOP)
+}
+
+fn joins_after(t: [u32], at: u64) -> bool {
+    at < t.len()
+        && (is_word(t[at]) || t[at] == FULL_STOP && at + 1 < t.len() && is_word(t[at + 1]))
+}
+
+fn begins_sentence(t: [u32], at: u64) -> bool {
+    let i = at
+    let is_quoted = false
+    while i > 0 {
+        let c = t[i - 1]
+        if ends_line(c) || ends_sentence(c) { return true }
+        if opens(c) || closes(c) {
+            is_quoted = true
+        } else if !witness.speech.lang.unicode.is_space(c) {
+            return is_quoted && witness.speech.lang.unicode.is_one_of(",:", c)
+        }
+        i = i - 1
+    }
+    true
+}

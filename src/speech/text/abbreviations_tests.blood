@@ -1,0 +1,34 @@
+namespace witness.speech.text.sentences
+
+test "AI is spelled as it is said, but only as a word of its own" {
+    for (typed, said) in [
+        ("AI can help.", "A.I. can help."),
+        ("AI's price", "A.I.'s price"),
+        ("AIs play.", "A.I.'s play."),
+        ("AI-powered tools", "A.I.-powered tools"),
+        ("AI.", "A.I."),
+        ("AI!", "A.I.!"),
+        ("AI... is it?", "A.I... is it?"),
+        ("We use AI daily.", "We use ay i daily."),
+        ("About AI, and AI.", "About ay i, and ay i."),
+        ("Is it AI?", "Is it ay i?"),
+        ("Of AI's and AI’s price", "Of ay-i's and ay-i's price"),
+        ("Two AIs play.", "Two ay i's play."),
+        ("An AI-powered non-AI tool", "An ay i-powered non-ay i tool"),
+        ("I like it. AI can help. So can AI.", "I like it. A.I. can help. So can ay i."),
+        ("Is it?\nAI can help.", "Is it?\nA.I. can help."),
+        ("A title\nAI can help.", "A title\nA.I. can help."),
+        ("“AI can help.” “Is it AI?”", "“A.I. can help.” “Is it ay i?”"),
+        ("She said, \"AI can help.\"", "She said, \"A.I. can help.\""),
+        ("(AI can help.)", "(A.I. can help.)"),
+        ("a model (AI) and “AI”", "a model (ay i) and “ay i”"),
+    ] {
+        assert with_spoken_abbreviations(typed) == said
+    }
+    for same in [
+        "", "HAIL OpenAI AIDS XAI AI2 AI_x", "Ai and ai", "A.I. and A.I", "see x.AI or AI.com",
+        "AIsle", "Größe  “…” 你好",
+    ] {
+        assert with_spoken_abbreviations(same) == same
+    }
+}

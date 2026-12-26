@@ -116,6 +116,26 @@ test "English is spoken the fast way, and an option counts more than the environ
     }
 }
 
+test "only the fast way of V3 in English spells abbreviations as they are said" {
+    provide { std.sys.Host } {
+        provide {
+            witness.device.fake.Desk.Fake,
+            witness.os.Libc,
+            std.sys.Env.Test,
+            Report.ForPeople,
+        } {
+            for (options, said) in [
+                ("", "We use ay i."), ("--fast", "We use ay i."), ("--exact", "We use AI."),
+                ("--model multilingual-v3", "We use ay i."), ("--model v2 --fast", "We use AI."),
+                ("--model english --fast", "We use AI."), ("--language de --fast", "We use AI."),
+                ("--language none", "We use AI."), ("--weights own.cbw --fast", "We use AI."),
+            ] {
+                assert as_said(asked("/models", options)?, ["We use AI."]) == [said.clone()]
+            }
+        }
+    }
+}
+
 test "a conversion keeps the original's sound and pace" {
     provide { std.sys.Host } {
         provide { witness.device.fake.Desk.Fake, witness.os.Libc, Report.ForPeople } {

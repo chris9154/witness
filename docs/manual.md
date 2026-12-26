@@ -250,6 +250,9 @@ To speak a single word that is also a command, put it after
   nearly always speaks the same take as
   `--exact`;
   it does not check every token.
+  With V3 it also says
+  `AI`
+  as two letters, which Chatterbox does not.
   The bytes differ.
   If a processor has too little free memory to check the words, a message says so.
   This is for English.
