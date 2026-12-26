@@ -53,9 +53,9 @@ WITNESS_TEST_GPU=1 WITNESS_KERNELS=../kernels blood test --tag gpu --skip-tag mo
 - `src/**/*_tests.blood` stand beside the code they test. Their longer inputs and expected values are in `tests/data`.
 - `tests/program` starts the whole program with tiny made-up models. It needs neither a graphics card nor a download, because the packages in `tests/standins` play the part of Vulkan, Metal and the system's signals.
 - `tests/program/work.txt` holds the work of each way to speak: launches, operations, and bytes read and written. The test fails if a change makes it more or less, and writes a new list. Put that in place only if the change is meant.
-- `tools/packs` has the tests that compare the list of the program with the page of the models.
+- `tools/packs` has the tests that compare the program's list of models with the text of their page in `tools/packs/page`, without the network. Run `blood test` in the root of the repository, not in that folder.
 - `tests/golden` compares whole WAV files by their SHA-256. Run `tools/build.sh`, then `blood test` in that folder, with `models` and `gpu` as above.
-- `tests/standins/vulkan` and `python/tests` have tests of their own, and `tests/install` tries the installers without the network. [checks.yml](.github/workflows/checks.yml) shows how all of them are started.
+- `tests/standins/vulkan` and `python/tests` have tests of their own, and `tests/install` tries the installers without the network, and with `stop.py` whether Stop on the page ends the download on Windows. [checks.yml](.github/workflows/checks.yml) shows how all of them are started.
 
 The sums in `tests/golden/cases` for `--exact` at the usual pace come from Chatterbox itself, run in PyTorch 2.9.1. Those with `--pace` or `--sound`, and the one for `convert`, come from an earlier version of this program, because Chatterbox has no such thing or its bytes are not promised. Never change an expected value just to make a test pass. If it has to change, say where the new one comes from.
 

@@ -139,6 +139,8 @@ jobs:
           grep -F "commit ${GITHUB_SHA::12}" version.txt
           ./witness.exe --help
           ./witness.exe devices
+      - name: Test that Stop on the page ends the download
+        run: python tests/install/stop.py build/witness/witness.exe
   speaks:
     if: inputs.speaks
     needs: quick
