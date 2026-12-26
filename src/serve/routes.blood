@@ -128,20 +128,25 @@ fn Server.convert(server: Server, r: witness.serve.http.Request, body: std.bytes
 
 fn Config.expected_sentences(s: Config, r: TakeRequest) -> Vec<str> {
     if r.kind == .Convert { return [] }
-    let is_exact = r.is_exact(s.is_exact_by_default())
+    let usually_exact = s.is_exact_by_default()
+    let is_exact = r.is_exact(usually_exact)
     let is_one_piece = is_exact && s.exact_is_one_piece || r.setting("whole") is .Some(_)
-    if is_one_piece { [r.text.clone()] } else { sentences_of(r) }
+    if is_one_piece { [r.text.clone()] } else { sentences_of(r, usually_exact) }
 }
 
-pub fn sentences_of(r: TakeRequest) -> Vec<str> {
+pub fn sentences_of(r: TakeRequest, usually_exact: bool = false) -> Vec<str> {
     let of_model = match witness.speech.text.multilingual.model(r.model) {
         .Some(m) => if m.language.is_empty() { "en" } else { m.language.clone() },
         .None => "",
     }
     let is_fixed = of_model.is_empty() || r.language.is_empty()
-    witness.speech.text.sentences.lines(
-        r.text, if is_fixed { of_model } else { r.language.clone() }
-    )
+    let speaker = witness.speech.text.sentences.Speaker {
+        model: r.model.clone(),
+        language: if is_fixed { of_model } else { r.language.clone() },
+        has_new_voice: !r.voice.is_empty(),
+        is_original: r.is_exact(usually_exact),
+    }
+    witness.speech.text.sentences.script_for(r.text, speaker).lines
 }
 
 fn Config.page(s: Config) -> Answer {

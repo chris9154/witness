@@ -576,11 +576,21 @@ uses, so words with several readings can be read differently.
 ## Text
 
 A text is spoken sentence by sentence.
+In English and with a voice of your own, neighboring sentences are spoken
+together, up to 235 characters, but never across a line break.
+That makes fewer mistakes, and the first sound comes later.
+Turbo, Nano and
+`--exact`
+do not do this.
+Such a group counts as one sentence for the seed, for
+`--events`
+and for a repetition.
 One WAV file can hold about 24.8 hours of speech.
 
 - A line break ends a sentence, except in a paragraph whose lines are all wrapped
   at the same width.
-- At pace 1 there is a pause of 0.19 seconds between two sentences, and 0.4
+- At pace 1 there is a pause of 0.19 seconds between two sentences, or between two
+  groups of sentences that are spoken together, and 0.4
   seconds more where an empty line ends a paragraph.
   Another pace makes the pauses longer or shorter.
 - A long sentence is divided near a pause.

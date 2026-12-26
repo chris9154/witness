@@ -147,7 +147,9 @@ fn Server.take_in(server: Server, lines: str, id: str, mut report: Report) -> ()
             continue
         }
         server.takes.with { mut l =>
-            if l.index_of(id) is .Some(i) { note(mut l.takes[i], e, now) }
+            if l.index_of(id) is .Some(i) {
+                note(mut l.takes[i], e, now, server.config.is_exact_by_default())
+            }
         }
     }
 }

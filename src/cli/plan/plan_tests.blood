@@ -38,6 +38,30 @@ priv fn model_folder(dir: str) -> () needs { std.os.Libc } fails { std.os.Errno 
     }
 }
 
+test "sentences stay together for a new voice, but not for the built-in one or by request" {
+    provide { std.sys.Host, std.os.Libc, witness.os.Io } {
+        provide {
+            witness.device.fake.Desk.Fake,
+            witness.os.Libc,
+            std.sys.Env.Test,
+            Report.ForPeople,
+        } {
+            witness.device.fake.Desk.put_env("WITNESS_WHOLE", "0")
+            for (options, lines) in [
+                ("", 2u64), ("--voice a.wav", 1), ("--voice a.wav --fast", 1),
+                ("--voice a.wav --exact", 2),
+                ("--voice a.wav --model english", 1), ("--voice a.wav --model turbo", 2),
+                ("--voice a.wav --language de", 2),
+            ] {
+                let r = asked("/none", options)?
+                r.text = "Are you coming over tonight? I made way too much soup."
+                assert reading_of(r)?.script.lines.len() == lines
+                assert reading_in_parts(r).script.lines.len() == lines
+            }
+        }
+    }
+}
+
 test "the last seed has to be a seed too" {
     let largest = Seed { value: std.u64.MAX }
     for (seed, lines, fits) in [(largest, 1u64, true), (largest, 2, false), (

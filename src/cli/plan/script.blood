@@ -28,10 +28,10 @@ priv fn reading_of(r: Request) -> Reading
         }
         Report.tell(witness.base.Event {
             event: "parts",
-            message: "In one piece this text could take longer than the 40 seconds that the model has for one, so it is spoken sentence by sentence",
+            message: "In one piece this text could take longer than the 40 seconds that the model has for one, so it is spoken in parts",
         })
     }
-    let script = witness.speech.text.sentences.script(r.text, r.language)
+    let script = script_in_parts(r)
     if r.in_one_piece || !original || r.text.trim().is_empty() || r.always_in_parts {
         return Reading { script: move script }
     }
@@ -49,8 +49,18 @@ priv fn reading_of(r: Request) -> Reading
     Reading { script: witness.speech.text.sentences.whole(r.text), must_end: has_parts }
 }
 
+priv fn script_in_parts(r: Request) -> witness.speech.text.sentences.Script {
+    let speaker = witness.speech.text.sentences.Speaker {
+        model: r.model.clone(),
+        language: r.language.clone(),
+        has_new_voice: !r.voice.is_empty(),
+        is_original: r.mode.promises_original(),
+    }
+    witness.speech.text.sentences.script_for(r.text, speaker)
+}
+
 priv fn reading_in_parts(r: Request) -> Reading needs { Report } {
-    let script = witness.speech.text.sentences.script(r.text, r.language)
+    let script = script_in_parts(r)
     say_in_parts(r, script, "Chatterbox stops after 40 seconds")
     Reading { script: move script }
 }

@@ -57,11 +57,7 @@ test "page: parts of a speech and its loudness can be asked for" {
         let t = until(p, b, over())?
         let file = wav(p, b)?
         assert file == typed(p, "same-many", ["--seed", "7", "--", MANY])?
-        let lines = match t.get_view("lines") {
-            .Some(l) => l.len(),
-            .None => 0,
-        }
-        assert lines == 4
+        assert count(t, "lines") == 4
             && get(p, "/api/takes/${b}/sound?from=5000")?.body == file.slice(10044, file.len())
         let samples = program_tests.wav.samples(file.view_of())
         for (from, n, want) in [
@@ -535,10 +531,8 @@ test "page: paragraphs and headings are cut as on the command line" {
         let a = begin(p, wish("CHAPTER I.\n\nThe first one. The second one.\n\nThe third one."))?
         let t = until(p, a, over())?
         assert field(t, "state") == "done" && wav(p, a)? == file
-        assert match t.get_view("lines") {
-            .Some(l) => std.json.encode(l.clone()),
-            .None => "",
-        } == "[\"CHAPTER I. The first one.\",\"The second one.\",\"The third one.\"]"
+        assert encoded(t, "lines")
+            == "[\"CHAPTER I. The first one.\",\"The second one.\",\"The third one.\"]"
         assert file.len()
             == program_tests.wav.HEADER
                 + 2
@@ -555,6 +549,32 @@ test "page: paragraphs and headings are cut as on the command line" {
             "1.0",
         )?
         assert r.status == 200 && r.body == file
+        assert close(move p, program_tests.proc.TERM)?.code == 0
+    }
+}
+
+test "page: the marks follow the sentences that a new voice speaks together" {
+    provide { program_tests.stage.Host } {
+        let p = open("groups", [("WITNESS_WHOLE", "0")])?
+        let one = program_tests.stage.recording(24000, 506)
+        let r = ask(p, "POST", "/api/voices?model=english&name=Zoe.wav", one.view_of())?
+        assert r.status == 200
+        let first = "The ferry to the island leaves at seven, and the gate is closed ten minutes before that. Please have your ticket ready when you come to the gate, because the line is long."
+        let second = "The crossing takes about an hour when the sea is calm, and a little longer in the winter. There is coffee on the upper deck."
+        let w = wish("${first} ${second}")
+        for (voice, way, parts) in [
+            ("own/Zoe.wav", "fast", 2u64), ("own/Zoe.wav", "", 4), ("", "fast", 4),
+        ] {
+            w.voice = voice.clone()
+            w.way = way.clone()
+            let id = begin(p, w)?
+            let waiting = encoded(take(p, id)?, "lines")
+            let t = until(p, id, over())?
+            assert field(t, "state") == "done"
+            assert count(t, "lines") == parts && count(t, "starts") == parts
+            assert waiting == encoded(t, "lines")
+            if parts == 2 { assert waiting == "[\"${first}\",\"${second}\"]" }
+        }
         assert close(move p, program_tests.proc.TERM)?.code == 0
     }
 }

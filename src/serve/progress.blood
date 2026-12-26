@@ -13,13 +13,13 @@ pub fn enter_phase(mut t: Take, phase: str, note: str, now_ms: u64) -> () {
     t.since = now_ms
 }
 
-pub fn note(mut t: Take, e: witness.base.Event, now_ms: u64) -> () {
+pub fn note(mut t: Take, e: witness.base.Event, now_ms: u64, usually_exact: bool = false) -> () {
     match e.event {
         "way" => { t.way = e.text.clone() },
         "seed" => { t.seed = e.text.clone() },
         "card" => enter_phase(mut t, "card", e.text, now_ms),
         "memory" | "checking" | "voice" => enter_phase(mut t, e.event, "", now_ms),
-        "parts" => { t.lines = sentences_of(t.wish) },
+        "parts" => { t.lines = sentences_of(t.wish, usually_exact) },
         "sentence" => note_sentence(mut t, e.line ?? 0, now_ms),
         "starts" => {
             if e.line is .Some(line) && e.at is .Some(at) && line == t.starts.len() + 1 {

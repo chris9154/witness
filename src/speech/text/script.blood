@@ -2,14 +2,30 @@ namespace witness.speech.text.sentences
 
 pub struct Script { pub lines: Vec<str>, pub quiet: Vec<u64> }
 
-pub fn script(text: str, language: str) -> Script {
+pub struct Speaker {
+    pub model: str,
+    pub language: str,
+    pub has_new_voice: bool,
+    pub is_original: bool,
+}
+
+pub fn script_for(text: str, s: Speaker) -> Script {
+    let speaks_english = s.language == "en" || s.language.is_empty()
+    let is_small = witness.speech.turbo.t3.size(s.model) is .Some(_)
+    let in_groups = s.has_new_voice && speaks_english && !is_small && !s.is_original
+    script(text, s.language, in_groups)
+}
+
+pub fn script(text: str, language: str, in_groups: bool = false) -> Script {
     let flat = flowing(text)
     let said = spoken_pieces(flat, language)
     if said.is_empty() {
         said = [Piece { line: l.clone(), begins: false, ends: false } for l in cut(flat, language)]
     }
     let s = Script { lines: [], quiet: [] }
-    for p in together(said, language) {
+    let pieces = together(said, language)
+    if in_groups { pieces = grouped(pieces) }
+    for p in pieces {
         s.quiet.push(silence_before(p, s.lines.is_empty()))
         s.lines.push(p.line.clone())
     }
@@ -48,7 +64,7 @@ fn spoken_pieces(text: str, language: str) -> Vec<Piece> {
 
 pub fn whole(text: str) -> Script { Script { lines: [text.clone()], quiet: [0] } }
 
-pub fn lines(text: str, language: str) -> Vec<str> { script(text, language).lines }
+fn lines(text: str, language: str) -> Vec<str> { script(text, language).lines }
 
 fn cut(text: str, language: str) -> Vec<str> {
     if language.is_empty() {
@@ -103,6 +119,23 @@ fn together(said: Vec<Piece>, language: str) -> Vec<Piece> {
             .Err(_) => rest.clone(),
         }
         fit(last, language, mut out)
+    }
+    out
+}
+
+fn grouped(pieces: Vec<Piece>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let length = 0u64
+    for p in pieces {
+        let more = witness.speech.lang.unicode.points(p.line).len()
+        let last = out.len()
+        if last > 0 && !out[last - 1].ends && length + 1 + more <= LINE_WIDTH {
+            out[last - 1] = joined(out[last - 1], p)
+            length = length + 1 + more
+        } else {
+            out.push(p.clone())
+            length = more
+        }
     }
     out
 }
