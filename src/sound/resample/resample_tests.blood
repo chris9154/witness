@@ -36,6 +36,40 @@ test "no seams between blocks" {
     for from in [8000u64, 44100, 48000] { check_tones(from, 24000, 40000) }
 }
 
+test "the highest tones fade as they do in Chatterbox" {
+    for (from, to, shares) in [
+        (24000u64, 16000u64, [1.0000f64, 0.9912, 0.7174, 0.1338]),
+        (48000, 24000, [1.0000, 0.9912, 0.7174, 0.1338]),
+        (48000, 16000, [1.0000, 0.9912, 0.7174, 0.1338]),
+        (16000, 24000, [1.0000, 0.9912, 0.7174, 0.1338]),
+        (44100, 24000, [0.9994, 0.9920, 0.7224, 0.1265]),
+        (44100, 16000, [0.9993, 0.9917, 0.7215, 0.1277]),
+    ] {
+        for i in 0u64..4 {
+            let hz = std.num.min(from, to) / 2 * (91 + 2 * i) / 100
+            let len = 3000 * from / to
+            let level = loudness(resample(tone(hz, from, len), from, to), ends(from, to))
+            assert std.f64.abs(level - shares[i]) < 0.01
+        }
+    }
+}
+
+test "noise becomes the samples that Chatterbox makes of it" {
+    let x = noise(3, 6000)
+    for (from, to, want) in [
+        (44100u64, 24000u64, [0.06444f64, 0.08453, -0.21742, -0.30662, 0.01555, 0.02776]),
+        (44100, 16000, [0.13154, -0.06741, 0.01824, 0.29025, -0.18437, 0.17824]),
+        (48000, 24000, [-0.38426, 0.22385, -0.0081, -0.05109, -0.08511, -0.06475]),
+        (24000, 16000, [-0.04001, 0.20376, -0.29778, 0.21099, 0.14563, -0.19965]),
+    ] {
+        let y = resample(x, from, to)
+        for i in 0u64..6 {
+            let error = std.f64.abs(y[1000 + i].to_f64() - want[i])
+            assert error < 0.0005
+        }
+    }
+}
+
 test "constant level" {
     for to in [24000u64, 16000] {
         for list in [USUAL.to_vec(), UNUSUAL.to_vec()] {
@@ -145,7 +179,7 @@ test "same bits on every processor" {
         fingerprint(resample(x, 11025, 24000)),
     ]
     let want: Vec<u64> = [
-        13579990931349035072, 18402296655424738122, 12677656348074910974, 18026416550568163033
+        282124090033395642, 9944146314199761457, 1843698665335761349, 11388751352892344921
     ]
     for i in 0..4 { assert got[i] == want[i] }
 }

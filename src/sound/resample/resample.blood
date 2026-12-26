@@ -126,14 +126,14 @@ fn FractionalFilter.new(from: u64, to: u64, lower_rate: f64) -> FractionalFilter
     let common = gcd(from, to)
     let parts = to / common
     let rows = if parts <= MOST_FRACTIONS { parts } else { MOST_FRACTIONS }
-    let width = 1.05 * lower_rate
+    let width = 1.02 * lower_rate
     let half = half_length(width, ATTENUATION)
     let taps = 2 * half
     let table: Vec<f64> = Vec.with_capacity<f64>((rows + 1) * taps)
     for r in 0..=rows {
         for j in 0..taps {
             let t = ratio(r, rows) + (half - 1).to_f64() - j.to_f64()
-            table.push(lowpass(t, 0.975 * lower_rate, half.to_f64(), width))
+            table.push(lowpass(t, 0.99 * lower_rate, half.to_f64(), width))
         }
     }
     let sum = 0.0
@@ -174,7 +174,10 @@ fn FractionalFilter.dot(b: FractionalFilter, row: u64, source: [f64], at: u64) -
 }
 
 const TRANSFORM: u64 = 2048
-const STEEP_REACH: u64 = 162
+const STEEP_REACH: u64 = 194
+const STEEP_HALF_LENGTH: f64 = 193.66
+const STEEP_CUTOFF: f64 = 0.239218
+const STEEP_WIDTH: f64 = 0.0214129
 const USABLE: u64 = TRANSFORM - 2 * STEEP_REACH
 const CHUNKS_AT_ONCE: u64 = 8
 
@@ -196,9 +199,9 @@ fn SteepFilter.new(gain: f64) -> SteepFilter {
         mirrored_bits,
         response: [],
     }
-    let cutoff = 0.2375
-    let width = 0.025
-    let taps = [lowpass(j.to_f64(), cutoff, STEEP_REACH.to_f64(), width) for j in 0..STEEP_REACH]
+    let taps = [
+        lowpass(j.to_f64(), STEEP_CUTOFF, STEEP_HALF_LENGTH, STEEP_WIDTH) for j in 0..STEEP_REACH
+    ]
     let sum = taps[0]
     for j in 1..STEEP_REACH { sum = sum + 2.0 * taps[j] }
     let scale = gain / (sum * TRANSFORM.to_f64())
