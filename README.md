@@ -108,7 +108,8 @@ English is spoken the fast way unless you ask for `--exact`. Chatterbox's times 
 
 ## Good to know
 
-- Witness is new. We've tested it on Macs with Apple silicon, on Linux and on Windows. Graphics cards from NVIDIA and Intel are untested, and so is any graphics card on Windows. On Linux, we've tried the graphics chip in one Intel laptop. It worked, but the laptop's processor was about three times faster. Witness uses such a chip only if you ask for it. [Tell us](https://github.com/chris9154/witness/issues) how yours does.
+- Witness is new. We've tested it on Macs with Apple silicon, on Linux and on Windows. We haven't tested NVIDIA graphics cards, or any graphics card on Windows. Of Intel's graphics, we've only tried the chip in one laptop, on Linux. It worked, but the laptop's processor was about three times faster. Witness uses such a chip only if you ask for it. [Tell us](https://github.com/chris9154/witness/issues) how yours does.
+- Chatterbox's README says that, as of August 2026, it "is retired research and is no longer maintained". It stays available under the MIT license, and we're thankful for it.
 - As in Chatterbox, all speech carries Resemble AI's inaudible watermark.
 - To build it yourself or change something, start with [CONTRIBUTING](https://github.com/chris9154/witness/blob/main/CONTRIBUTING.md).
 

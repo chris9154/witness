@@ -17,9 +17,24 @@ Chatterbox's times include starting Python and loading the model. We used the fa
 
 On the GPU, `--exact` takes longer for 25 seconds than for 61. It speaks the shorter text in one piece, as Chatterbox does, and splits the longer one into sentences, which the GPU computes together.
 
+## On a PC
+
+The two shorter texts again, with `v3`, on a PC with Linux:
+
+| Device | Length of the speech | Chatterbox | `--exact` | `--fast` |
+|---|---|---:|---:|---:|
+| AMD graphics card, with Vulkan | about 5 s | 24.9 | 1.65 | 1.43 |
+| | about 25 s | 43.6 | 5.86 | 3.83 |
+| x86-64 processor | about 5 s | 32.7 | 6.93 | 3.91 |
+| | about 25 s | 104.8 | 25.2 | 13.9 |
+
+These too are medians of three runs, except for Chatterbox's 25 seconds, which are single runs. We measured Witness on 25 December 2026 and Chatterbox the day before. No model file was in memory at the start. The graphics driver had already compiled Witness's kernels, which it does once.
+
+Chatterbox ran in PyTorch 2.9.1 with ROCm on the graphics card, where we replaced two of PyTorch's calls with equivalent, faster ones. On the processor it ran in PyTorch 2.6.0, with the number of threads it chooses itself.
+
 ## With Chatterbox kept loaded
 
-In a Python program that keeps Chatterbox loaded, each further sentence of five seconds takes about 6 s on this GPU. With the [Python package](manual.md#python) of Witness it takes about 1 s, even though the program starts anew each time.
+In a Python program that keeps Chatterbox loaded, each further sentence of five seconds takes about 6 s on the GPU of the M4 Pro. With the [Python package](manual.md#python) of Witness it takes about 1 s, even though the program starts anew each time.
 
 ## Size
 

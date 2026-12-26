@@ -2,7 +2,7 @@
 
 The form is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.1.0] - 2026-12-25
+## [0.1.0] - 2026-12-26
 
 The first version.
 
@@ -32,7 +32,8 @@ Metal has fewer cases because it does not run `convert`.
 
 ### Known limits
 
-- On Windows, the program has only been tested on the processor, under Windows Server 2025. No NVIDIA or Intel graphics card has been tested.
-- On the graphics chip in one Intel laptop, with Linux, only five cases with `--exact` were run. They passed, but the laptop's processor was about three times faster.
+- On Windows, the program has only been tested on the processor, under Windows Server 2025.
+- No NVIDIA graphics card has been tested.
+- Of Intel's graphics, only the chip in one laptop has been tested, with Linux and five cases with `--exact`. They passed, but the laptop's processor was about three times faster.
 
 [0.1.0]: https://github.com/chris9154/witness/releases/tag/v0.1.0

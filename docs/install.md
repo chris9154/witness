@@ -60,7 +60,7 @@ xattr -d com.apple.quarantine witness
 
 macOS blocks programs downloaded with a browser unless they are notarized, and this one isn't. The `xattr` line lifts that block. If it prints `No such xattr`, there was nothing to lift. Keep the `kernels` folder next to the program, because the GPU needs it.
 
-On Linux, use the Linux archive, replace `shasum -a 256` with `sha256sum`, and skip the `xattr` line. On Windows, compare the output of `Get-FileHash witness-0.1.0-windows-x86_64.zip` with `SHA256SUMS`, unpack the archive, and run `.\witness get v3` in its folder.
+On Linux, use the Linux archive, replace `shasum -a 256` with `sha256sum`, and skip the `xattr` line. On Windows, compare the output of `Get-FileHash witness-0.1.0-windows-x86_64.zip` with `SHA256SUMS`, unpack the archive, and run `.\witness get v3` in its folder. The program isn't signed, so Windows may say "Windows protected your PC". In that case, select **More info** and then **Run anyway**.
 
 `./witness` only works in that folder. To type just `witness` anywhere, add the folder to your `PATH`.
 
