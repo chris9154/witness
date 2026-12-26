@@ -261,7 +261,8 @@ code {
 .spoken-text .playing {
   --from: 90deg;
   --front: calc(var(--soaked, 0) * 100%);
-  color: transparent;
+  color: var(--dried);
+  -webkit-text-fill-color: transparent;
   background: linear-gradient(var(--from), #fff calc(var(--front) - .02em), var(--ink) calc(var(--front) + .04em)) text;
   transition: none;
 }
@@ -1226,6 +1227,7 @@ details .seed {
 @media (forced-colors: active) {
   .spoken-text .playing {
     color: HighlightText;
+    -webkit-text-fill-color: currentcolor;
     background: Highlight;
   }
 
