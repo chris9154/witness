@@ -94,6 +94,20 @@ test "sentences follow the language of the model" {
     }
 }
 
+test "the page marks what is spoken together" {
+    let r = heard_request("Are you coming over? I made too much soup.", "v3", "en")
+    assert sentences_of(r).len() == 2
+    r.voice = "own/Anna.wav"
+    assert sentences_of(r).len() == 1 && sentences_of(r, true).len() == 2
+    r.way = "fast"
+    assert sentences_of(r, true).len() == 1
+    r.way = "exact"
+    assert sentences_of(r).len() == 2
+    r.way = ""
+    r.model = "turbo"
+    assert sentences_of(r).len() == 2
+}
+
 test "one take runs and the others wait" {
     let l = TakeList.of([], "")
     let ids = ["1766500000001", "1766500000002", "1766500000003"]

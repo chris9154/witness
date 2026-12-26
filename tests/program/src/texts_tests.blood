@@ -100,7 +100,7 @@ test "text: --whole with more than 40 seconds" {
             }
             assert r.code == 0
                 && program_tests.wav.fault(std.sys.Fs.read(o)?.view_of()) == ""
-                && r.err.contains("spoken sentence by sentence") == (want != "1")
+                && r.err.contains("so it is spoken in parts") == (want != "1")
             assert r.err.contains(
                 if model == "turbo" { "Speaking ${want} line" } else { "Speaking 1/${want}\n" }
             )

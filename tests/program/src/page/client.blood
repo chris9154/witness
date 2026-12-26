@@ -228,6 +228,20 @@ pub fn field(v: std.json.Value, key: str) -> str {
     }
 }
 
+pub fn encoded(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(l) => std.json.encode(l.clone()),
+        .None => "",
+    }
+}
+
+pub fn count(v: std.json.Value, key: str) -> u64 {
+    match v.get_view(key) {
+        .Some(l) => l.len(),
+        .None => 0,
+    }
+}
+
 pub fn until(p: Page, id: str, states: Vec<str>) -> std.json.Value
     needs { std.sys.Net, std.os.Libc, program_tests.proc.C }
     fails { std.sys.IoError, std.json.Bad }

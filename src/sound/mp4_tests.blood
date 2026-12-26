@@ -14,3 +14,63 @@ test "atom with a 64-bit length" {
     let found = atoms(b.view_of(), 0, b.len())
     assert found.len() == 1 && found[0].start == 0 && found[0].from == 16 && found[0].to == 20
 }
+
+fn atom(name: str, inside: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((8 + inside.len()).to_u32())
+    b.push_str(name)
+    let out = b.view_of().to_vec()
+    for v in inside { out.push(v) }
+    out
+}
+
+fn after_zeros(count: u64, text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(count, 0)
+    for v in std.bytes.of_str(text) { out.push(v) }
+    out
+}
+
+fn start_in(data: [u8]) -> u64 {
+    let entry = atom("name", after_zeros(4, "iTunSMPB").view_of())
+    entry.append_move(atom("data", data))
+    let meta: Vec<u8> = Vec.filled(4, 0)
+    meta.append_move(atom("ilst", atom("----", entry.view_of()).view_of()))
+    let b = atom("moov", atom("udta", atom("meta", meta.view_of()).view_of()).view_of())
+    noted_start(b.view_of(), atoms(b.view_of(), 0, b.len())[0])
+}
+
+test "the note on gapless playback says where the sound starts, as ffmpeg reads it" {
+    for (note, start) in [
+        (" 00000000 00000840 000003C0 00000000000E6000 00000000", 2112u64), (" 0 3fff 0 0", 16383),
+        (" 0 4000 0 0", 0), (" 0 0 3C0 E6000", 0),
+    ] {
+        assert start_in(after_zeros(8, note).view_of()) == start
+    }
+}
+
+test "a note on gapless playback that makes no sense is ignored" {
+    let endless = "F".repeat(5000)
+    for note in [
+        "", " 0 840", " 0 FFFFFFFFFFFFFFFF 0 1", " 0 840 3C0 100000000000E6000",
+        " 0 ${endless} 0 E6000", endless,
+    ] {
+        assert start_in(after_zeros(8, note).view_of()) == 0
+    }
+    for bytes in 0u64..8 { assert start_in(Vec.filled(bytes, 48u8).view_of()) == 0 }
+}
+
+test "the noted start counts decoded samples, whatever the time scale of the track" {
+    for (time_scale, start, want) in [(24000u64, 3u64, 3u64), (48000, 3, 3), (24000, 10, 0)] {
+        let t = Track {
+            kind: "aac",
+            config: [],
+            time_scale: time_scale,
+            packets: [],
+            heard: within([], 0),
+            noted_start: start,
+        }
+        let x: Vec<f32> = [i.to_f32() for i in 0..20]
+        let y = heard_samples(x, 2, 48000, t, witness.sound.FOR_FILES)?
+        assert y.len() == 20 - 2 * want && y[0] == (2 * want).to_f32() && y[y.len() - 1] == 19.0
+    }
+}

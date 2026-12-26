@@ -460,3 +460,13 @@ test "no word is lost in any text" {
         }
     }
 }
+
+test "neighbors in a group share a line of at most 235 characters" {
+    let short = script("Are you coming? I made soup. Bring bread.\n\nSee you later then.", "en", true)
+    assert short.lines == ["Are you coming? I made soup. Bring bread.", "See you later then."]
+    assert short.quiet == [0, witness.speech.text.pace.GAP + witness.speech.text.pace.PARAGRAPH]
+    let sentence = "The ferry leaves at seven in the morning from the old harbor."
+    let long = script("${sentence} ${sentence} ${sentence} ${sentence}", "en", true)
+    assert long.lines == ["${sentence} ${sentence} ${sentence}", sentence.clone()]
+    assert script("One line here.\nAnother line here.", "en", true).lines.len() == 2
+}
