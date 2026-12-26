@@ -1,7 +1,7 @@
 ---
 license: other
 license_name: mit-and-others
-license_link: LICENSES.txt
+license_link: https://huggingface.co/Chrissstopher/witness/blob/main/LICENSES.txt
 pipeline_tag: text-to-speech
 tags:
 - text-to-speech
