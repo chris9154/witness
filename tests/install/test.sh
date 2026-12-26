@@ -119,6 +119,14 @@ test_new_terminal() {
         || die "a new terminal does not find witness"
 }
 
+test_without_a_login_shell() {
+    new_home bare
+    env -i HOME="$home" PATH=/usr/bin:/bin:/usr/sbin:/sbin WITNESS_RELEASES="file://$work/releases" \
+        "$shell" < "$installer" > "$work/said" 2>&1 || die "it failed"
+    says "Close this window, open a new one"
+    runs "$newest"
+}
+
 test_refusals() {
     new_home refused
     ! install_as /bin/sh WITNESS_VERSION=9.9.9 || die "it installed a version that is not there"
@@ -233,6 +241,7 @@ test_shell() {
     work="$work/$shell"
     test_new_and_again
     test_new_terminal
+    test_without_a_login_shell
     test_refusals
     test_damage
     test_interruption

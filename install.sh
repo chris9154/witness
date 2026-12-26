@@ -156,7 +156,8 @@ put_in_place() {
 
 choose_start_file() {
     line='export PATH="$HOME/.local/bin:$PATH"'
-    case "${SHELL##*/}" in
+    shell="${SHELL:-}"
+    case "${shell##*/}" in
         zsh) start="${ZDOTDIR:-$HOME}/.zshrc" ;;
         bash)
             start="$HOME/.bashrc"
