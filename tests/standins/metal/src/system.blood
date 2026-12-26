@@ -23,6 +23,14 @@ pub shareable extern service Sys {
     @target(os: "macos") fn clock(id: i32) -> u64 = "clock_gettime_nsec_np"
     @target(os: "macos") fn lock(at: u64) -> () = "os_unfair_lock_lock"
     @target(os: "macos") fn unlock(at: u64) -> () = "os_unfair_lock_unlock"
+    @target(os: "macos")
+    fn sysctl(
+        name: u64,
+        value: u64,
+        n: u64,
+        new: u64,
+        new_n: std.ffi.CSize,
+    ) -> i32 = "sysctlbyname"
     fn quit(code: i32) -> () = "_exit"
     @indirect fn sleeps(f: u64, seconds: i32) -> ()
 }
@@ -70,5 +78,21 @@ fn text_at(at: u64) -> str needs { Host } {
         ""
     } else {
         std.bytes.Bytes.from_vec(bytes_at(at, Sys.strlen(at).to_u64())).into_str_lossy()
+    }
+}
+
+priv const GIB: u64 = 1073741824
+
+fn sysctl(name: u64, value: u64, n: u64, new: u64, new_n: std.ffi.CSize) -> i32 needs { Host } {
+    let r = if std.os.target() is .MacOs { Sys.sysctl(name, value, n, new, new_n) } else { 0 }
+    let is_told = r == 0 && value != 0 && get(MEMORY_GIB) != 0
+    if is_told && text_at(name) == "hw.memsize" { w64(value, get(MEMORY_GIB) * GIB) }
+    r
+}
+
+@export("standin_sysctlbyname")
+pub fn c_sysctl(name: u64, value: u64, n: u64, new: u64, new_n: std.ffi.CSize) -> i32 {
+    provide { std.Unsafe } {
+        provide { Sys } { sysctl(name, value, n, new, new_n) }
     }
 }

@@ -19,7 +19,8 @@ const LIBRARIES_ASKED: u64 = 15
 const COMMITTED: u64 = 16
 const FAILING_COMMIT: u64 = 17
 const WORKING_SET_MIB: u64 = 18
-const TABLES: u64 = 19
+const MEMORY_GIB: u64 = 19
+const TABLES: u64 = 20
 
 fn get(k: u64) -> u64 needs { Host } { r64(Sys.state() + 8 * k) }
 
@@ -92,6 +93,7 @@ pub fn on_load() -> () {
             set(LAUNCH_US, setting(c"STANDIN_LAUNCH_US"))
             set(FAILING_COMMIT, setting(c"STANDIN_FAIL_AT_COMMIT"))
             set(WORKING_SET_MIB, setting(c"STANDIN_WORKING_SET_MIB"))
+            set(MEMORY_GIB, setting(c"STANDIN_MEMORY_GIB"))
         }
     }
 }

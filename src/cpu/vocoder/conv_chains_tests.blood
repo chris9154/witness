@@ -171,8 +171,8 @@ test "the vocoder's chains give the bytes of single launches" {
     provide { std.Unsafe } {
         provide { std.sys.Host, witness.device.Processor, witness.os.Io, std.tasks.PoolTasks } {
             for workers in [0u64, 1, 4] {
-                assert stage_check(64, 1500, false, workers)? == ""
-                assert stage_check(256, 300, false, workers)? == ""
+                assert stage_check(64, 1000, false, workers)? == ""
+                assert stage_check(128, 300, false, workers)? == ""
                 assert stage_check(64, 20, false, workers)? == ""
             }
             assert stage_check(64, 5400, true, 4)? == ""

@@ -73,6 +73,36 @@ test "draft: with too little memory lines are spoken one by one" {
     }
 }
 
+@target(os: "macos")
+test "draft: a Mac with 8 GB of memory speaks lines one by one" {
+    provide { program_tests.stage.Host } {
+        let s = program_tests.stage.dir()
+        let d = models("small-mac", program_tests.packs.FORM_METAL)?
+        for way in ["--exact", "--fast"] {
+            for (memory, together) in [("8", false), ("16", true)] {
+                let name = "small-mac${way}-${memory}"
+                std.sys.Fs.make_dir_all("${s}/run-${name}")?
+                let env = program_tests.stage.with(
+                    program_tests.stage.around_metal(s, "${s}/run-${name}", "${s}/${name}.log"),
+                    "WITNESS_MODELS",
+                    d,
+                )
+                env = program_tests.stage.with(env, "STANDIN_MEMORY_GIB", memory)
+                env.push(("STANDIN_TOKENS", "30"))
+                program_tests.stage.vouch_metal(env)?
+                let argv: Vec<str> = [
+                    "${s}/bin/witness", "--model", "v3", "--language", "en", "--sound", "original",
+                    "--pace", "1", "--seed", "1", "--device", "metal", "--timeline", way.clone(),
+                    "-o", program_tests.stage.out(name), program_tests.work_cases.SIX,
+                ]
+                let r = program_tests.proc.run(argv, env, "", s, 120000)?
+                assert r.code == 0
+                assert r.err.contains("t3 spoke up to 6 lines at once") == together
+            }
+        }
+    }
+}
+
 test "draft: a finished sentence does not wait for later lines" {
     provide { program_tests.stage.Host } {
         let d = models("waits", program_tests.packs.FORM)?

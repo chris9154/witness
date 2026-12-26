@@ -2,6 +2,7 @@
 .p2align 3
 table:
 .quad _standin_dlopen, _dlopen
+.quad _standin_sysctlbyname, _sysctlbyname
 .section __DATA,__mod_init_func,mod_init_funcs
 .p2align 3
 .quad _standin_begin

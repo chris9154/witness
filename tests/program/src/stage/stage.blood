@@ -174,10 +174,12 @@ pub fn around(s: str, runtime_dir: str, log: str) -> Vec<(str, str)> {
     ]
 }
 
+priv const MEMORY_GIB: str = "16"
 priv const TOO_FEW_TO_HELP_THE_GPU: str = "3"
 
 pub fn around_metal(s: str, runtime_dir: str, log: str) -> Vec<(str, str)> {
     let env = with(around(s, runtime_dir, log), PRELOAD, "${s}/libmetal.${SO}")
+    env = with(env, "STANDIN_MEMORY_GIB", MEMORY_GIB)
     with(env, "WITNESS_THREADS", TOO_FEW_TO_HELP_THE_GPU)
 }
 

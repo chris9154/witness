@@ -1,7 +1,7 @@
 namespace witness.cpu
 
-pub fn all_memory() -> u64 needs { Memory, witness.os.Machine } {
-    if std.os.target() is .MacOs { return sysctl_number(b"hw.memsize\0") }
+pub fn all_memory() -> u64 needs { witness.os.Machine, witness.cpu.arm.mac.Chip } {
+    if std.os.target() is .MacOs { return witness.cpu.arm.mac.Chip.memory() }
     match witness.os.Machine.memory() {
         .Some(m) => m.total,
         .None => 0,

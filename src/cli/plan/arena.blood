@@ -6,13 +6,13 @@ priv const LEAST_FOR_BATCH: u64 = 1342177280
 priv const LEAST_MEMORY_TO_KEEP_VOICE: u64 = 12884901888
 priv const MOST_VOICE_FRAMES: u64 = 2 * witness.device.expect.PROMPT_TOKENS + 1
 
-priv fn half_of_memory_beside(taken: u64) -> u64 needs { witness.cpu.Memory } {
-    let all = witness.cpu.sysctl_number(b"hw.memsize\0")
+priv fn half_of_memory_beside(taken: u64) -> u64 needs { witness.cpu.arm.mac.Chip } {
+    let all = witness.cpu.arm.mac.Chip.memory()
     if all == 0 { std.u64.MAX } else { (all / 2).saturating_sub(taken) }
 }
 
 priv fn fits_joined_layers(file: u64, half: bool, way: witness.speech.flow.Solver) -> bool
-    needs { witness.cpu.Memory }
+    needs { witness.cpu.arm.mac.Chip }
 {
     half_of_memory_beside(
         file

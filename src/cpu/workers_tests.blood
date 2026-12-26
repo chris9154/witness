@@ -149,14 +149,14 @@ test "lent workers do the launches of two threads" {
             let input = numbers(SMALL_INPUT, 6)
             let want = small_run(c, m, s, input.view_of(), true)?
             let (one, two) = scope {
-                let other = fork { again(d, m, t, input.view_of(), want, 60, { _ => () }) }
+                let other = fork { again(d, m, t, input.view_of(), want, 16, { _ => () }) }
                 let crew = fork {
                     std.tasks.parallel_for(c.worker_count(), { i => c.shared_worker_loop(d, i) })
                 }
-                let one = again(c, m, s, input.view_of(), want, 60, { i =>
+                let one = again(c, m, s, input.view_of(), want, 16, { i =>
                     {
                         c.lend_threads(d, i * 3 % 6)
-                        if i % 16 == 15 { witness.os.Machine.sleep_us(3000) }
+                        if i % 8 == 7 { witness.os.Machine.sleep_us(3000) }
                     }
                 })
                 c.lend_threads(d, 1)

@@ -3,12 +3,13 @@ Package {
     ffi: Ffi {
         symbols: [
             "@indirect", "standin_state", "standin_begin", "standin_message", "standin_dlopen",
+            "standin_sysctlbyname",
             "sel_registerName", "objc_getClass", "objc_autoreleasePoolPush",
             "objc_autoreleasePoolPop", "dispatch_data_create", "MTLCreateSystemDefaultDevice",
             "MTLCopyAllDevices", "dlopen", "dlsym", "dladdr", "getenv", "unsetenv", "strdup",
             "strlen", "strcmp", "calloc", "realloc", "memcpy", "memcmp", "memset", "mmap", "open",
             "write", "usleep", "clock_gettime_nsec_np", "os_unfair_lock_lock",
-            "os_unfair_lock_unlock", "_exit",
+            "os_unfair_lock_unlock", "sysctlbyname", "_exit",
         ],
     },
 }

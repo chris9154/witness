@@ -51,16 +51,25 @@ test "several lines are compared in the batch that the look is about, and a long
             sized("${dir.path()}/t3-v3-split.cbw", 1977860096)?
             let on = Progress { on: witness.device.choice.Seen { kind: .Metal } }
             provide { witness.device.fake.Desk.Fake, std.sys.Env.Test } {
-                let r = asked(dir.path(), "--fast")?
-                for half in [false, true] {
-                    let job = comparison_of_lines(r, half)?
-                    let p = plan_of(job, on, job.reading.script.lines, .None)?
-                    assert p.batches_draft == half && p.batches_exact != half
-                    assert batches_to_compare(job.request, p, job.reading.script.lines.len())
-                        == [half]
-                    job.goal = .WriteFile
-                    let long = plan_of(job, on, job.reading.script.lines, .None)?
-                    assert long.batches_exact && !long.batches_draft
+                provide { MacOfTheDesk } {
+                    let r = asked(dir.path(), "--fast")?
+                    for (memory, has_room) in [(8u64, false), (16, true)] {
+                        put_memory(memory)
+                        for half in [false, true] {
+                            let job = comparison_of_lines(r, half)?
+                            let lines = job.reading.script.lines.clone()
+                            let p = plan_of(job, on, lines, .None)?
+                            assert p.batches_draft == half
+                            assert p.batches_exact == (has_room && !half)
+                            job.goal = .WriteFile
+                            let long = plan_of(job, on, lines, .None)?
+                            assert long.batches_exact == has_room
+                            assert long.batches_draft == (half && !has_room)
+                            if has_room {
+                                assert batches_to_compare(job.request, p, lines.len()) == [half]
+                            }
+                        }
+                    }
                 }
             }
         }

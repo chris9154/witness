@@ -28,6 +28,25 @@ priv fn sized(path: str, bytes: u64) -> () needs { std.os.Libc } fails { std.os.
     std.os.ftruncate(mut file, bytes)?
 }
 
+priv layer MacOfTheDesk: witness.cpu.arm.mac.Chip needs { witness.os.Machine } {
+    fn unit() -> bool { false }
+    fn eights() -> bool { false }
+
+    fn memory() -> u64 {
+        match witness.os.Machine.memory() {
+            .Some(memory) => memory.total,
+            .None => 0,
+        }
+    }
+}
+
+priv fn put_memory(gigabytes: u64) -> () needs { witness.device.fake.Desk } {
+    let bytes = "${gigabytes * 1048576} kB"
+    witness.device.fake.Desk.put_text(
+        witness.os.MEMORY_LIST, "MemTotal: ${bytes}\nMemAvailable: ${bytes}\n"
+    )
+}
+
 priv fn model_folder(dir: str) -> () needs { std.os.Libc } fails { std.os.Errno } {
     for (name, size) in [
         ("t3-v3", V3), ("t3-v3-small", 360382464), ("t3", 1055006720), ("t3-small", 420413440),

@@ -79,6 +79,7 @@ pub fn pause(wake_word: u64, seen: u64) -> u64 needs { witness.cpu.Memory, witne
 pub shareable service Chip {
     fn unit() -> bool
     fn eights() -> bool
+    fn memory() -> u64
 }
 
 pub layer Chip.Asked: Chip needs { witness.cpu.Memory, witness.cpu.raw.Raw } {
@@ -101,6 +102,8 @@ pub layer Chip.Asked: Chip needs { witness.cpu.Memory, witness.cpu.raw.Raw } {
         }
         k == 1
     }
+
+    fn memory() -> u64 { witness.cpu.sysctl_number(b"hw.memsize\0") }
 }
 
 fn asked_unit() -> bool needs { witness.cpu.Memory, witness.cpu.raw.Raw } {
