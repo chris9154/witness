@@ -1,5 +1,7 @@
 namespace witness.speech.text.sentences
 
+priv fn lines(text: str, language: str) -> Vec<str> { script(text, language).lines }
+
 test "cuts as Python makes them" {
     provide { std.sys.Host } {
         let cases = std.json.Value.parse(std.sys.Fs.read_text("tests/data/sentences.json")?)?

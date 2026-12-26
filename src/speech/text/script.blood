@@ -64,8 +64,6 @@ fn spoken_pieces(text: str, language: str) -> Vec<Piece> {
 
 pub fn whole(text: str) -> Script { Script { lines: [text.clone()], quiet: [0] } }
 
-fn lines(text: str, language: str) -> Vec<str> { script(text, language).lines }
-
 fn cut(text: str, language: str) -> Vec<str> {
     if language.is_empty() {
         split(text, true, true)
