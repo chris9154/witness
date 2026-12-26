@@ -52,7 +52,6 @@ You need a Mac with Apple silicon and macOS 15 or later, or an Intel or AMD PC f
 - **Fast.** Five seconds of speech take 1.2 seconds on an M4 Pro. Chatterbox takes 17 seconds, or about 6 once it's loaded.
 - **Private.** Your text, your voice and your recordings stay on your computer. No account, no key.
 - **Small.** The download is under 10 MB, and you don't need Python, PyTorch or CUDA. Chatterbox comes with 285 MB of packages on a Mac and 3.3 GB on Linux. The voice model is extra [for both](docs/speed.md#size).
-- **Your voice.** Record ten seconds of clear speech, and Witness can read in your voice.
 - **True to Chatterbox.** With `--exact`, the built-in voice gives you the same bytes as our run of Chatterbox in PyTorch. [Check it yourself](docs/manual.md#examples).
 
 ## Use
