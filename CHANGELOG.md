@@ -2,7 +2,7 @@
 
 The form is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.1.0] - 2026-12-24
+## [0.1.0] - 2026-12-25
 
 The first version.
 
