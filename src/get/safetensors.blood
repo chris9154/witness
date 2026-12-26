@@ -204,3 +204,9 @@ pub fn Safe.matrix(s: Safe, name: str, rows: u64, columns: u64) -> Vec<f32>
     }
     s.f32(name)?
 }
+
+pub fn Safe.copy_tensor(s: Safe, name: str, mut to: Out) -> () needs { std.sys.Fs } fails { Failed } {
+    let p = s.piece(name)?
+    to.begin(name, std.text.lower(p.dtype), p.shape)
+    to.put_u8(s.u8(name)?)?
+}

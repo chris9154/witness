@@ -36,7 +36,7 @@ witness serve
 
 If the terminal doesn't know `witness` yet, open a new window and try again.
 
-**3. Press Download** on the page that opens in your browser. You do this once. The voice model is 3.3 GB. Allow 7 GB of free disk space.
+**3. Press Download** on the page that opens in your browser. You do this once. The voice model is 3.2 GB if Witness can use your GPU, or 4.8 GB if it runs on the processor. It comes from [our page on Hugging Face](https://huggingface.co/Chrissstopher/witness), was made by Resemble AI, and is ready to use.
 
 Then type something and press Speak.
 

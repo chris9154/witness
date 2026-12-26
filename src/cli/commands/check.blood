@@ -114,7 +114,7 @@ priv fn require_sums(models: Models, model: str, opened: Vec<str>) -> ()
     }
     if changed.is_empty() { return () }
     fail Stop {
-        msg: "${std.text.join(changed, " and ")} ${if changed.len() == 1 { "is" } else { "are" }} not as `witness get` makes them. This makes them again: ${models.command_for(model)}",
+        msg: "${std.text.join(changed, " and ")} ${if changed.len() == 1 { "is" } else { "are" }} not as `witness get` left them. This restores them: ${models.command_for(model)}",
     }
 }
 

@@ -1,4 +1,4 @@
-namespace witness.get.lang
+namespace packs.lang
 
 const FEATURES: str = "features.msgpack"
 const WEIGHTS: str = "weights.npz"
@@ -101,11 +101,11 @@ pub fn chinese(mut o: witness.get.file.Out, cangjie: [u8], ontonotes: [u8], pack
     needs { std.sys.Fs }
     fails { witness.get.file.Failed }
 {
-    let features = read_features(witness.get.archive.unzip(ontonotes, FEATURES)?)?
-    let arrays = witness.get.archive.unzip(ontonotes, WEIGHTS)?
-    put_weights(mut o, features, witness.get.archive.unzip(arrays, "w.npy")?)?
+    let features = read_features(packs.archive.unzip(ontonotes, FEATURES)?)?
+    let arrays = packs.archive.unzip(ontonotes, WEIGHTS)?
+    put_weights(mut o, features, packs.archive.unzip(arrays, "w.npy")?)?
     let _ = put_key_table(mut o, "zh.word", without_repeats(features.words))?
-    let words = pickled_words(witness.get.archive.untar(
+    let words = pickled_words(packs.archive.untar(
         package,
         "spacy_pkuseg-1.0.2/spacy_pkuseg/dicts/${WORD_LIST}",
     )?)?

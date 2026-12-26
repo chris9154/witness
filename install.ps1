@@ -118,7 +118,7 @@ function Install-Witness {
         Write-Host 'Now type this:'
         Write-Host '  witness serve'
         Write-Host ''
-        Write-Host 'It opens a page. Download the voice model there (3.3 GB, only once), type a text and press Speak.'
+        Write-Host 'It opens a page. Download the voice model there (3.2 GB for a GPU, 4.8 GB for the processor, only once), type a text and press Speak.'
         $global:LASTEXITCODE = 0
     } catch {
         Write-Host "install: $($_.Exception.Message)" -ForegroundColor Red

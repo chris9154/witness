@@ -1,0 +1,5 @@
+Package {
+    name: "packs",
+    entry: "packs.main",
+    ffi: Ffi { symbols: [] },
+}

@@ -3,103 +3,69 @@ namespace witness.get
 const STDERR: i32 = 2
 const PROGRESS_FROM_BYTES: u64 = 10000000
 
-fn original(id: str) -> witness.get.list.File fails { witness.get.file.Failed } {
-    for f in witness.get.list.files() {
-        if f.id == id { return f.clone() }
-    }
-    fail stop("There is no file ${id}")
+fn work_folder(folder: str) -> str { "${folder}/.get" }
+
+fn part_of(p: witness.get.list.Pack, folder: str) -> str {
+    "${work_folder(folder)}/${p.name.replace("/", "-")}.part"
 }
 
-fn cached(f: witness.get.list.File, near: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
-    let places: Vec<str> = []
-    if !near.is_empty() { places.push("${near}/${f.name}") }
-    for place in places_in_cache(f, witness.os.places.hugging_face_cache()) {
-        places.push(place.clone())
-    }
-    [p.clone() for p in places if length(p) == f.bytes]
+fn left_to_load(p: witness.get.list.Pack, folder: str) -> u64 needs { std.sys.Fs } {
+    p.bytes.saturating_sub(length(part_of(p, folder)))
 }
 
-fn places_in_cache(f: witness.get.list.File, cache: str) -> Vec<str> {
-    if f.revision.is_empty() { return [] }
-    let model = "${cache}/models--ResembleAI--${f.home}"
-    ["${model}/blobs/${f.sum}", "${model}/snapshots/${f.revision}/${f.name}"]
-}
-
-fn find(f: witness.get.list.File, work: str, near: str) -> Option<str>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
-{
-    let path = "${work}/${f.id}"
-    if witness.get.file.is(path, f.bytes, f.sum) { return .Some(path) }
-    for place in cached(f, near) {
-        let what = if !near.is_empty() && place.starts_with("${near}/") {
-            place.clone()
-        } else {
-            "${f.name}, which Hugging Face's library has loaded before"
-        }
-        std.sys.Stdio.eprintln("Checking ${what}")
-        if witness.get.file.is(place, f.bytes, f.sum) { return .Some(place.clone()) }
-    }
-    .None
-}
-
-fn left_to_load(f: witness.get.list.File, work: str) -> u64 needs { std.sys.Fs } {
-    f.bytes.saturating_sub(length("${work}/${f.id}.part"))
-}
-
-fn load(f: witness.get.list.File, work: str) -> str
+fn load(p: witness.get.list.Pack, folder: str) -> ()
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
     fails { witness.get.file.Failed }
 {
-    let path = "${work}/${f.id}"
-    let part = "${path}.part"
-    if length(part) > f.bytes { remove(part) }
+    make_folder(work_folder(folder))?
+    let path = "${folder}/${p.place()}"
+    let part = part_of(p, folder)
+    if length(part) > p.bytes { remove(part) }
     let resumed = length(part) > 0
-    if length(part) < f.bytes { load_rest(f, part, path)? }
+    if length(part) < p.bytes { load_rest(p, part, path)? }
     let (sum, bytes) = witness.get.file.sum(part)?
-    if resumed && (sum != f.sum || bytes != f.bytes) {
+    if resumed && (sum != p.sum || bytes != p.bytes) {
         remove(part)
-        load_rest(f, part, path)?
+        load_rest(p, part, path)?
         let again = witness.get.file.sum(part)?
         sum = again.0
         bytes = again.1
     }
-    check_loaded(f, part, sum, bytes)?
-    remove(path)
+    check_loaded(p, part, sum, bytes)?
     move_to(part, path)?
-    path
 }
 
-fn load_rest(f: witness.get.list.File, part: str, path: str) -> ()
+fn load_rest(p: witness.get.list.Pack, part: str, path: str) -> ()
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
     fails { witness.get.file.Failed }
 {
     let offline = std.text.upper(std.sys.Env.var("HF_HUB_OFFLINE") ?? "")
     if "1 ON YES TRUE".split(" ").contains(offline) {
-        fail stop("${f.name} has to be loaded, and HF_HUB_OFFLINE forbids it")
+        fail stop("${p.name} has to be loaded, and HF_HUB_OFFLINE forbids it")
     }
     let loaded = length(part)
     let there = if loaded > 0 { ", of which ${size(loaded)} are there" } else { "" }
-    std.sys.Stdio.eprintln("Loading ${f.name}, ${size(f.bytes)}${there}")
-    curl(f, part, path)?
+    std.sys.Stdio.eprintln("Loading ${p.name}, ${size(p.bytes)}${there}")
+    curl(p, part, path)?
 }
 
-fn check_loaded(f: witness.get.list.File, part: str, sum: str, bytes: u64) -> ()
+fn check_loaded(p: witness.get.list.Pack, part: str, sum: str, bytes: u64) -> ()
     needs { std.sys.Fs }
     fails { witness.get.file.Failed }
 {
-    if bytes == f.bytes && sum == f.sum { return }
+    if bytes == p.bytes && sum == p.sum { return }
     remove(part)
-    if bytes < f.bytes {
+    if bytes < p.bytes {
         fail stop(
-            "What arrived as ${f.name} is too short: ${bytes} bytes, not ${f.bytes}. It was deleted. Does this network want you to sign in on a page first?",
+            "What arrived as ${p.name} is too short: ${bytes} bytes, not ${p.bytes}. It was deleted. Does this network want you to sign in on a page first?",
         )
     }
     fail stop(
-        "What arrived as ${f.name} is not the file this program was made for (SHA-256 ${sum}, not ${f.sum}). It was deleted",
+        "What arrived as ${p.name} is not the file this program was made for (SHA-256 ${sum}, not ${p.sum}). It was deleted",
     )
 }
 
-fn curl(f: witness.get.list.File, part: str, path: str) -> ()
+fn curl(p: witness.get.list.Pack, part: str, path: str) -> ()
     needs { std.sys.Process, std.sys.Env, std.sys.Stdio }
     fails { witness.get.file.Failed }
 {
@@ -109,7 +75,7 @@ fn curl(f: witness.get.list.File, part: str, path: str) -> ()
         witness.os.places.curl(),
         "--disable",
         "--max-filesize",
-        "${f.bytes}",
+        "${p.bytes}",
         "--fail",
         "--location",
         "--proto",
@@ -126,11 +92,11 @@ fn curl(f: witness.get.list.File, part: str, path: str) -> ()
         "60",
         "--continue-at",
         "-",
-        if is_watched && f.bytes > PROGRESS_FROM_BYTES { "--progress-bar" } else { "--silent" },
+        if is_watched && p.bytes > PROGRESS_FROM_BYTES { "--progress-bar" } else { "--silent" },
         "--show-error",
         "--output",
         part.clone(),
-        f.url(),
+        p.url(),
     ] {
         argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a)))
     }
@@ -146,7 +112,7 @@ fn curl(f: witness.get.list.File, part: str, path: str) -> ()
     } catch {
         std.sys.IoError { kind, .. } => fail stop(
             if kind == .NotFound {
-                "The program curl is not installed, and it loads the files. Install it, or load this one in another way, from ${f.url()}, save it as ${path} and give the same command again"
+                "The program curl is not installed, and it loads the files. Install it, or load this one in another way, from ${p.url()}, save it as ${path} and give the same command again"
             } else {
                 "Cannot start curl"
             },
@@ -156,5 +122,5 @@ fn curl(f: witness.get.list.File, part: str, path: str) -> ()
         .Code { code } => if code == 0 { return } else { " (its error ${code})" },
         _ => "",
     }
-    fail stop("curl could not load ${f.url()}${reason}. The same command goes on where it stopped")
+    fail stop("curl could not load ${p.url()}${reason}. The same command goes on where it stopped")
 }

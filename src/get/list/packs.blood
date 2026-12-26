@@ -8,6 +8,12 @@ pub struct Pack {
     pub small: Vec<str>,
 }
 
+const REVISION: str = "f1d3825c34876db5c1496d07dc36e2a760682d05"
+
+pub fn Pack.url(p: Pack) -> str {
+    "https://huggingface.co/Chrissstopher/witness/resolve/${REVISION}/${p.name}"
+}
+
 fn words(s: str) -> Vec<str> { [w.clone() for w in s.split(" ") if !w.is_empty()] }
 
 fn made(name: str, bytes: u64, sum: str, large: str, small: str) -> Pack {
@@ -275,4 +281,33 @@ pub fn packs() -> Vec<Pack> {
             "conds_turbo",
         ),
     ]
+}
+
+pub fn vocabularies() -> Vec<Pack> {
+    [
+        made(
+            "from/tokenizer.json",
+            25470,
+            "d71e3a44eabb1784df9a68e9f95b251ecbf1a7af6a9f50835856b2ca9d8c14a5",
+            "",
+            "tokenizer",
+        ),
+        made(
+            "from/grapheme_mtl_merged_expanded_v1.json",
+            69989,
+            "69632f47220a788a52ce2661d096453c5655e9bf25289d89a8d832c46ee07dbf",
+            "",
+            "graphemes",
+        ),
+    ]
+}
+
+pub fn notice() -> Pack {
+    made(
+        "LICENSES.txt",
+        30740,
+        "33e2c5589e869bb7094e5c3e8f5760e7d314193acea8f6f23f7836d747658cab",
+        "",
+        "",
+    )
 }

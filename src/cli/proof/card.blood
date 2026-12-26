@@ -88,8 +88,8 @@ priv fn compare_card(
     let t3 = t3_packs(short, draft_of(short, p.kind(), false), p.kind())
     if !known.wrong.is_empty() {
         if changed_pack(short, t3) is .Some(path) {
-            let why = "${path} is not the file that `witness get` makes, so the sound is not the original's"
-            let way = "This makes it again: witness get ${witness.get.list.short(sample.model)}"
+            let why = "${path} is not the file that `witness get` brings, so the sound is not the original's"
+            let way = "This restores it: witness get ${witness.get.list.short(sample.model)}"
             if r.mode.promises_original() {
                 fail Stop { msg: "${why}, and --exact is refused. ${way}" }
             }

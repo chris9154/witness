@@ -137,7 +137,7 @@ priv fn missing_pack(r: Request, path: str, msg: str) -> Stop needs { std.sys.Fs
 priv fn bring(file: str, dir: str, there: bool, path: str, msg: str, get: str) -> Stop {
     Stop {
         msg: if there {
-            "${path}: ${msg}. If the file is damaged, this makes it again: witness get ${get}"
+            "${path}: ${msg}. If the file is damaged, this restores it: witness get ${get}"
         } else {
             "${file} is not in ${dir}. This downloads it: witness get ${get}"
         },

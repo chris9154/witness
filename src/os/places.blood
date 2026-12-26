@@ -26,14 +26,6 @@ pub fn voices() -> str needs { std.sys.Env } { named_or("WITNESS_VOICES", "voice
 
 pub fn page() -> str needs { std.sys.Env } { named_or("WITNESS_PAGE", "page") }
 
-pub fn hugging_face_cache() -> str needs { std.sys.Env } {
-    let folder = std.sys.Env.var("HF_HUB_CACHE") ?? match std.sys.Env.var("HF_HOME") {
-        .Some(hugging_face_home) => "${hugging_face_home}/hub",
-        .None => "${home()}/.cache/huggingface/hub",
-    }
-    witness.os.slashes(folder)
-}
-
 pub fn cache() -> str needs { witness.os.Machine } {
     if std.os.target() is .Windows {
         let local = witness.os.Machine.env("LOCALAPPDATA")

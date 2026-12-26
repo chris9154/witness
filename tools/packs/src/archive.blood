@@ -1,4 +1,4 @@
-namespace witness.get.archive
+namespace packs.archive
 
 priv const MOST_FILE_BYTES: u64 = 268435456
 

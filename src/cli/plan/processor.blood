@@ -47,7 +47,7 @@ priv fn plan_processor(job: Job, mut p: Plan, lines: u64) -> ()
             p.lines_after_first = 0
             if !is_quiet {
                 witness.os.Notices.say(
-                    "This speaks from the full weights, because ${why}. This makes it again: ${processor_command(r)}",
+                    "This speaks from the full weights, because ${why}. This restores it: ${processor_command(r)}",
                 )
             }
         }
@@ -150,7 +150,7 @@ priv fn require_exact_pack(r: Request, p: Plan) -> () needs { std.sys.Fs } fails
         return ()
     }
     fail Stop {
-        msg: "The processor needs ${exact}, and that is not there. ${split}.cbw is for a graphics card. This makes the other one: ${processor_command(r)}",
+        msg: "The processor needs ${exact}, and that is not there. ${split}.cbw is for a graphics card. This downloads the other one: ${processor_command(r)}",
     }
 }
 

@@ -1,0 +1,59 @@
+namespace packs
+
+const USAGE: str = "usage, in the folder of the repository:
+  packs originals                 the files that the packs are made from: SHA-256, bytes, address, place in a folder
+  packs make FOLDER OUT [PACK]... makes the packs from a folder with the originals and compares their SHA-256
+  packs list                      what belongs on the page: place, bytes, SHA-256, models
+  packs check FOLDER              whether a folder holds exactly that"
+
+pub bundle Making = {
+    witness.device.Drivers,
+    witness.os.Io,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Process,
+    std.tasks.Tasks,
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            std.tasks.PoolTasks,
+            witness.device.Drivers,
+            witness.os.Io,
+        } {
+            run(std.os.args())
+        }
+    }
+}
+
+fn run(args: [str]) -> u8 needs { Making } {
+    if args == ["originals"] {
+        return say(lines_of_originals())
+    }
+    if args == ["list"] {
+        return say(list())
+    }
+    if args.len() == 2 && args[0] == "check" { return end_of(check(args[1])) }
+    if args.len() >= 3 && args[0] == "make" {
+        return end_of(make_all(args[1], args[2], args[3..args.len()].to_vec()))
+    }
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}
+
+fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+fn end_of(faults: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    for fault in faults { std.sys.Stdio.eprintln(fault) }
+    if faults.is_empty() { 0 } else { 1 }
+}

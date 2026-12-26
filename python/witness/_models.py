@@ -38,7 +38,7 @@ def open_folder(folder, packs, model, device, checkpoint, is_custom=False):
     if missing:
         raise FileNotFoundError(
             f"{folder} lacks {', '.join(missing)}. "
-            f"This downloads and makes them: {_get_command(model, device)}"
+            f"This downloads them: {_get_command(model, device)}"
         )
     last_opened = folder
     return folder

@@ -8,7 +8,7 @@ priv const USAGE: str = "usage: witness TEXT -o OUT.wav [options]               
        witness voice RECORDING|NAME -o VOICE.pt [--model MODEL] [--exaggeration 0.5]
                                                a voice file that Chatterbox reads too
        witness watermark RECORDING             1.0 if Perth's detector finds its watermark, else 0.0, and nan for silence
-       witness get MODEL ... [--fast]          downloads models and prepares them for this computer
+       witness get MODEL ... [--fast]          downloads the files that this computer needs
        witness get MODEL --from FOLDER         the same with files you have, also fine-tuned ones
        witness serve [--port 7860] [--no-open]                a page in your browser, for this computer only
        witness devices                         which devices this computer has, and which one would speak

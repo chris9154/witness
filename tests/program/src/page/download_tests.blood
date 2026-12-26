@@ -23,7 +23,6 @@ priv fn around(d: str) -> Vec<(str, str)> needs { program_tests.stage.Machine } 
     [
         ("PATH", "${d}/tools:${std.sys.Env.var("PATH") ?? ""}"),
         ("WITNESS_MODELS", "${d}/models"),
-        ("HF_HUB_CACHE", "${d}/hub"),
         ("STANDIN_ALONE", "1"),
         ("HF_HUB_OFFLINE", "0"),
         ("D", d.clone()),
@@ -73,10 +72,10 @@ test "page: a model is downloaded, one at a time, and goes on after a stop" {
     provide { program_tests.stage.Host } {
         let d = place("download")?
         let p = open("download", around(d))?
-        let part = "${d}/models/.get/tokenizer.part"
+        let part = "${d}/models/.get/t3.cbw.part"
         let english = "/api/download?model=english"
         let (left, bytes) = to_load(p, "english")?
-        assert left == bytes && bytes > 3000000000
+        assert left == bytes && bytes > 2000000000
         for wrong in ["toaster", "", "../x"] {
             assert ask(p, "POST", "/api/download?model=${wrong}", [])?.status == 404
         }

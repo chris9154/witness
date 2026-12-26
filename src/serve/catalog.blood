@@ -1,7 +1,7 @@
 namespace witness.serve
 
 @derive(Copy, std.Json)
-struct ToLoad { left: u64, bytes: u64 }
+struct ToLoad { left: u64, bytes: u64, fast: u64 = 0 }
 
 @derive(std.Json)
 struct Model {
@@ -80,12 +80,20 @@ fn Config.can_convert(s: Config) -> bool needs { std.sys.Fs } {
 }
 
 fn Config.arrival(s: Config, id: str) -> witness.get.Arrival needs { std.sys.Fs } {
-    witness.get.arrival(witness.get.list.short(id), s.kind, s.models, s.cache)
+    witness.get.arrival(witness.get.list.short(id), s.kind, s.models)
 }
 
 fn Config.to_load(s: Config, id: str) -> ToLoad needs { std.sys.Fs } {
     let a = s.arrival(id)
-    ToLoad { left: a.bytes() - a.loaded(), bytes: a.bytes() }
+    ToLoad {
+        left: a.bytes() - a.loaded(),
+        bytes: a.bytes(),
+        fast: if s.kind == .Cpu && witness.get.list.light(id) {
+            witness.get.list.light_bytes()
+        } else {
+            0
+        },
+    }
 }
 
 fn Config.catalog(s: Config) -> Catalog needs { std.sys.Fs } {

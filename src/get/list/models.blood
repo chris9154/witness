@@ -11,6 +11,17 @@ pub fn light_said() -> str {
 
 pub fn light(model: str) -> bool { short(model) == "v3" }
 
+pub const ONLY_EXACT: str = "t3-v3.cbw"
+
+pub fn light_bytes() -> u64 {
+    let names = of("v3", .Cpu, true) ?? []
+    let bytes = 0u64
+    for p in packs() {
+        if names.contains(p.name) { bytes += p.bytes }
+    }
+    bytes
+}
+
 const SHARED: str = "watermark.cbw detector.cbw positions.cbw voice.cbw"
 pub const TWO_STEPS: str = "flow_turbo.cbw"
 
@@ -40,7 +51,7 @@ pub fn of(model: str, device: witness.device.Kind, light: bool = false) -> Optio
         },
     }
     let all = words("${own} ${SHARED}")
-    .Some(if light && device == .Cpu { [p.clone() for p in all if p != "t3-v3.cbw"] } else { all })
+    .Some(if light && device == .Cpu { [p.clone() for p in all if p != ONLY_EXACT] } else { all })
 }
 
 pub fn sixteen(pack: str) -> str { "${pack.replace(".cbw", "")}-16.cbw" }

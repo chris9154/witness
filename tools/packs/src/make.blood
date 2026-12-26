@@ -1,0 +1,156 @@
+namespace packs
+
+const PERTH_WEIGHTS: str = "perth/perth_net/pretrained/implicit/perth_net_250000.pth.tar"
+
+const MADE_HERE: str = "positions.cbw zh.cbw ja.cbw watermark.cbw detector.cbw"
+
+fn stop(msg: str) -> witness.get.file.Failed { witness.get.file.stop(msg) }
+
+pub fn make_all(folder: str, out: str, names: Vec<str>) -> Vec<str> needs { Making } {
+    let faults: Vec<str> = []
+    let checked: Map<str, str> = Map.new()
+    for p in witness.get.list.packs() {
+        if !names.is_empty() && !names.contains(p.name) { continue }
+        try {
+            make(p, folder, out, mut checked)?
+            std.sys.Stdio.eprintln("${p.name} is made, with the SHA-256 of the list")
+        } catch {
+            witness.get.file.Failed { msg } => faults.push("${p.name}: ${msg}"),
+        }
+    }
+    for name in names {
+        if ![p.name.clone() for p in witness.get.list.packs()].contains(name) {
+            faults.push("There is no pack ${name}")
+        }
+    }
+    faults
+}
+
+fn make(p: witness.get.list.Pack, folder: str, out: str, mut checked: Map<str, str>) -> ()
+    needs { Making }
+    fails { witness.get.file.Failed }
+{
+    let path = "${out}/${p.name}"
+    let part = "${path}.part"
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? out) ?? fail stop("Cannot write into ${out}")
+    if p.of_voice() {
+        write_past(p, out, part)?
+    } else {
+        for id in p.small { find(id, folder, mut checked)? }
+        write(p, large_of(p, folder, mut checked)?, checked, part)?
+    }
+    let (sum, bytes) = witness.get.file.sum(part)?
+    if sum != p.sum || bytes != p.bytes {
+        fail stop("${part} has ${bytes} bytes and the SHA-256 ${sum}, not ${p.bytes} and ${p.sum}")
+    }
+    std.sys.Fs.rename(part, path) ?? fail stop("Cannot write ${path}")
+}
+
+fn find(id: str, folder: str, mut checked: Map<str, str>) -> str
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { witness.get.file.Failed }
+{
+    if checked.get_cloned(id) is .Some(path) { return path }
+    for f in originals() {
+        if f.id != id { continue }
+        let path = "${folder}/${f.place}"
+        if !(std.sys.Fs.exists(path) ?? false) { fail stop("${path} is missing. It is ${f.url}") }
+        std.sys.Stdio.eprintln("Checking ${path}")
+        if !witness.get.file.is(path, f.bytes, f.sum) { fail stop("${path} is not the original") }
+        checked.insert(id.clone(), path.clone())
+        return path
+    }
+    fail stop("There is no original ${id}")
+}
+
+fn large_of(p: witness.get.list.Pack, folder: str, mut checked: Map<str, str>) -> str
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { witness.get.file.Failed }
+{
+    if p.large.is_empty() { return "" }
+    find(p.large[0], folder, mut checked)?
+}
+
+fn write_past(p: witness.get.list.Pack, out: str, part: str) -> ()
+    needs { Making }
+    fails { witness.get.file.Failed }
+{
+    let model = p.name.replace("voices/turbo/default.", "").replace(".past", "")
+    let file = try { built_in_voice(model, out)? } catch {
+        witness.pack.PackError { path, msg } => fail stop("${path}: ${msg}"),
+        witness.device.Error { op, code, msg, kind } => fail stop(
+            witness.device.Error.format(witness.device.Error { op, code, msg, kind })
+        ),
+    }
+    witness.get.file.whole(part, file.view_of())?
+}
+
+fn write(p: witness.get.list.Pack, large: str, small: Map<str, str>, part: str) -> ()
+    needs { Making }
+    fails { witness.get.file.Failed }
+{
+    if !MADE_HERE.split(" ").contains(p.name) {
+        let s = witness.get.Sources { large: large.clone(), small: small.clone() }
+        return witness.get.write(p, s, part)?
+    }
+    let o = witness.get.file.out(part)?
+    try { fill(p, large, small, mut o)? } catch {
+        witness.get.file.Failed { msg } => {
+            o.close()
+            fail stop(msg)
+        },
+    }
+    o.seal()?
+}
+
+fn fill(
+    p: witness.get.list.Pack,
+    large: str,
+    small: Map<str, str>,
+    mut o: witness.get.file.Out,
+) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    match p.name {
+        "positions.cbw" => {
+            o.begin("positions", "f32", [FAR * 1024])
+            witness.get.flow.positions(mut o, FAR)?
+        },
+        "zh.cbw" => packs.lang.chinese(
+            mut o, read(small, "cangjie")?, read(small, "ontonotes")?, read(small, "pkuseg")?
+        )?,
+        "ja.cbw" => packs.lang.japanese(mut o, read(small, "ipadic")?)?,
+        _ => fill_watermark(p, large, mut o)?,
+    }
+}
+
+const FAR: u64 = 8064
+
+fn read(small: Map<str, str>, id: str) -> Vec<u8>
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    witness.get.file.read(small.get_cloned(id) ?? fail stop("${id} is missing"))?
+}
+
+fn fill_watermark(p: witness.get.list.Pack, large: str, mut o: witness.get.file.Out) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let archive = witness.get.file.read(large)?
+    let weights = packs.archive.unzip(archive, PERTH_WEIGHTS)?
+    try {
+        let t = witness.speech.voice.conds.tensors(weights, "model")?
+        if p.name == "watermark.cbw" {
+            packs.watermark.pack(t, mut o)?
+        } else {
+            packs.watermark.detector(t, mut o)?
+        }
+    } catch {
+        witness.speech.voice.conds.CondsError { msg } => fail stop(
+            "The watermark's weights are ${msg}"
+        ),
+        witness.get.file.Failed { msg } => fail stop(msg),
+    }
+}

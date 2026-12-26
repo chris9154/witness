@@ -114,7 +114,7 @@ silence.
 The detector can also print 1.0 for a recording without the watermark.
 A recording shorter than about 33 milliseconds is refused.
 .It Cm get
-Download a model and prepare it for this program.
+Download a model.
 See
 .Sx MODELS .
 .It Cm serve
@@ -431,7 +431,7 @@ Needs neither a text nor
 .Ss Options of get
 .Bl -tag -width Ds
 .It Fl Fl device Ar device
-Prepare the files for this device instead of the one that would speak.
+Download the files for this device instead of the one that would speak.
 .Cm v3
 needs different files for the processor and for a GPU.
 .It Fl Fl fast
@@ -458,19 +458,19 @@ Do not open the browser.
 The device to use unless the page or a request names another.
 .El
 .Sh MODELS
-.Bl -column "es-mx-latam" "English, small, with tags" "download" -compact
-.It Sy Name Ta Sy Speaks Ta Sy Download
-.It v3 Ta 23 languages, the default Ta 3.3 GB
-.It v2 Ta 23 languages Ta 3.3 GB
-.It english Ta English Ta 3.2 GB
-.It turbo Ta English, with tags Ta 3.0 GB
-.It nano Ta English, with tags, smallest Ta 2.0 GB
-.It zh-cmn Ta Mandarin Chinese Ta 3.3 GB
-.It hi Ta Hindi Ta 3.2 GB
-.It es-es Ta Spanish of Spain Ta 3.2 GB
-.It es-mx-latam Ta Spanish of Latin America Ta 3.2 GB
-.It pt-br Ta Portuguese of Brazil Ta 3.2 GB
-.It pt-pt Ta Portuguese of Portugal Ta 3.2 GB
+.Bl -column "es-mx-latam" "English, with tags, smallest" "For a GPU" "For the processor" -compact
+.It Sy Name Ta Sy Speaks Ta Sy "For a GPU" Ta Sy "For the processor"
+.It v3 Ta 23 languages, the default Ta 3.19 GB Ta 4.80 GB
+.It v2 Ta 23 languages Ta 3.33 GB Ta 3.33 GB
+.It english Ta English Ta 2.20 GB Ta 2.62 GB
+.It turbo Ta English, with tags Ta 2.64 GB Ta 2.96 GB
+.It nano Ta English, with tags, smallest Ta 1.70 GB Ta 1.80 GB
+.It zh-cmn Ta Mandarin Chinese Ta 3.31 GB Ta 3.31 GB
+.It hi Ta Hindi Ta 3.26 GB Ta 3.26 GB
+.It es-es Ta Spanish of Spain Ta 3.26 GB Ta 3.26 GB
+.It es-mx-latam Ta Spanish of Latin America Ta 3.26 GB Ta 3.26 GB
+.It pt-br Ta Portuguese of Brazil Ta 3.26 GB Ta 3.26 GB
+.It pt-pt Ta Portuguese of Portugal Ta 3.26 GB Ta 3.26 GB
 .El
 .Pp
 .Fl Fl model
@@ -489,21 +489,23 @@ which downloads only what
 needs, and the name of a single file.
 .Pp
 .Cm get
-downloads from Hugging Face, PyPI and GitHub with
-.Xr curl 1 ,
-says first how much it will download, and compares every file with a known
-SHA-256.
-Files that are already in the cache of Hugging Face's library are used from
-there.
-Before it starts, it prints how much disk space it needs while it works, and
-stops if less than that and 200 MB more are free.
-.Cm v3
-needs 4.5 GB in all for a graphics card, 5.6 GB for a Mac's GPU and 6.1 GB for
-the processor.
+downloads the finished files from
+.Lk https://huggingface.co/Chrissstopher/witness
+with
+.Xr curl 1 .
+They are made from the models of Resemble AI, and that page says how.
+Nothing is converted on this computer: the download is as large as the files are
+on the disk.
+.Cm get
+says first how much it will download, stops if the disk has not that much and
+200 MB more free, and compares every file with a known SHA-256.
+For the processor,
+.Ql witness get v3 --device cpu --fast
+makes it 2.68 GB instead of 4.80 GB, and then only the fast way is there.
 A Mac that lacks the GPU kernels, or whose GPU fails the check at the end, gets
-the files for the processor as well, which takes about 9.2 GB.
+the files for the processor as well, 3.59 GB more.
 .Ql witness get v3 --device cpu
-avoids that.
+loads only those.
 After an interruption the same command continues.
 .Ev HF_HUB_OFFLINE
 forbids downloads.
@@ -882,10 +884,6 @@ The path of another Vulkan loader instead of the system's.
 The card is checked in the same way.
 .It Ev WITNESS
 The path of the program, for the Python package.
-.It Ev HF_HUB_CACHE , HF_HOME
-Where Hugging Face's library keeps its files.
-.Cm get
-uses what it finds there.
 .It Ev HF_HUB_OFFLINE
 .Cm 1 ,
 .Cm on ,

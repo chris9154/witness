@@ -1,7 +1,6 @@
 namespace witness.get.flow
 
 pub const NEAR: u64 = 2560
-pub const FAR: u64 = 8064
 
 pub fn blocks(w: [f32], m: u64) -> Vec<f32> {
     let k = w.len() / m
@@ -147,15 +146,7 @@ pub fn pack(s: witness.get.file.Safe, mut o: witness.get.file.Out) -> ()
     o.count(4)
 }
 
-pub fn far(mut o: witness.get.file.Out) -> ()
-    needs { std.sys.Fs }
-    fails { witness.get.file.Failed }
-{
-    o.begin("positions", "f32", [FAR * 1024])
-    positions(mut o, FAR)?
-}
-
-fn positions(mut o: witness.get.file.Out, reach: u64) -> ()
+pub fn positions(mut o: witness.get.file.Out, reach: u64) -> ()
     needs { std.sys.Fs }
     fails { witness.get.file.Failed }
 {

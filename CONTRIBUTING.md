@@ -53,6 +53,7 @@ WITNESS_TEST_GPU=1 WITNESS_KERNELS=../kernels blood test --tag gpu --skip-tag mo
 - `src/**/*_tests.blood` stand beside the code they test. Their longer inputs and expected values are in `tests/data`.
 - `tests/program` starts the whole program with tiny made-up models. It needs neither a graphics card nor a download, because the packages in `tests/standins` play the part of Vulkan, Metal and the system's signals.
 - `tests/program/work.txt` holds the work of each way to speak: launches, operations, and bytes read and written. The test fails if a change makes it more or less, and writes a new list. Put that in place only if the change is meant.
+- `tools/packs` has the tests that compare the list of the program with the page of the models.
 - `tests/golden` compares whole WAV files by their SHA-256. Run `tools/build.sh`, then `blood test` in that folder, with `models` and `gpu` as above.
 - `tests/standins/vulkan` and `python/tests` have tests of their own, and `tests/install` tries the installers without the network. [checks.yml](.github/workflows/checks.yml) shows how all of them are started.
 
@@ -65,6 +66,22 @@ The sums in `tests/golden/cases` for `--exact` at the usual pace come from Chatt
 - `--exact` keeps its bytes. A change that is faster but alters the bytes belongs in `--fast`.
 - `src/serve/page.blood` is made from the files in `src/serve/page` by `tools/page.sh`, and `docs/manual.md` from `man/witness.1` by `tools/manual.sh`. Commit both sides.
 - Code that follows another project is named in [licenses/NOTICE.md](licenses/NOTICE.md).
+
+## The model files
+
+`witness get` loads finished files from [one page](https://huggingface.co/Chrissstopher/witness), at the revision that `src/get/list/packs.blood` names. `tools/packs` makes them from the originals of Resemble AI and the others, so anyone can check where they come from:
+
+```sh
+blood build packs.main --release -o build/packs
+build/packs originals | while read -r sum bytes url place; do
+  curl --fail --location --create-dirs --output "originals/$place" "$url"
+done
+build/packs make originals made
+```
+
+`make` compares each file with the SHA-256 in the list, and takes names of files if you only want some. All originals together are about 25 GB. `build/packs check made` compares a whole folder with what belongs on the page. `tools/packs/packs.txt` is that list, written by `build/packs list`, and the text of the page is in `tools/packs/page`.
+
+If a file changes, upload it first. Then set its size and SHA-256 and the page's new revision in `src/get/list/packs.blood`, and write `packs.txt` and the table of the page again.
 
 ## Releases
 
@@ -81,7 +98,7 @@ T3 is Chatterbox's language model. It turns text into speech tokens, 25 for each
 |---|---|
 | `cli` | reads the command line, plans the work, and writes the file |
 | `serve` | the page and the speech endpoint. Each speech is a run of the program itself |
-| `get` | downloads the published models and makes this program's files from them |
+| `get` | downloads the models, and makes files of the same form from fine-tuned ones |
 | `speech` | the networks, step by step, the same for every device: `text` and `lang` (sentences and tokens), `voice`, `t3`, `draft`, `turbo` (Turbo and Nano), `flow`, `vocoder`, `watermark`, and `long` for several sentences at once |
 | `sound` | reads and writes sound files |
 | `device` | one interface for the three backends, the choice between them, and the checks before a file or a card is used |
@@ -92,7 +109,7 @@ T3 is Chatterbox's language model. It turns text into speech tokens, 25 for each
 
 Two names occur often:
 
-- **t3**: `speech/t3` runs the model, `cpu/t3` and `kernels/net/t3` are its arithmetic for processors and graphics cards. `t3_first_pass` takes in the text and the voice, and `t3_many` speaks several sentences at once. `get/t3.blood` makes its files. `speech/draft` lets small weights write the tokens and the exact ones check them.
+- **t3**: `speech/t3` runs the model, `cpu/t3` and `kernels/net/t3` are its arithmetic for processors and graphics cards. `t3_first_pass` takes in the text and the voice, and `t3_many` speaks several sentences at once. `get/t3.blood` writes its files. `speech/draft` lets small weights write the tokens and the exact ones check them.
 - **proof**: a graphics card has to show that it calculates like the original before `--exact` uses it. `device/proof.blood` compares sums of its arithmetic, `speech/t3/proof.blood` and `speech/flow/proof.blood` compute some of them, and `cli/proof` speaks a sample sentence, decides, and keeps the answer.
 
 ### From the command line to the WAV file

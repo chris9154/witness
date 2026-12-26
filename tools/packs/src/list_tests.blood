@@ -1,0 +1,52 @@
+namespace packs
+
+test "packs.txt is the list of the program" {
+    provide { std.sys.Host } { assert std.sys.Fs.read_text("tools/packs/packs.txt")? == list() }
+}
+
+test "the page names every file with its size and SHA-256" {
+    provide { std.sys.Host } {
+        let page = std.sys.Fs.read_text("tools/packs/page/README.md")?
+        let rows = [l.replace(",", "") for l in page.lines()]
+        for p in of_the_page() {
+            if p.name == witness.get.list.notice().name { continue }
+            assert rows.contains("| `${p.name}` | ${p.bytes} | `${p.sum}` |")
+            assert rows.any({ row => row.starts_with("| `${p.name}` | ") && row.ends_with(" |") })
+        }
+    }
+}
+
+test "the licenses are those that the program loads" {
+    provide { std.sys.Host } {
+        let p = witness.get.list.notice()
+        assert witness.get.file.is("tools/packs/page/${p.name}", p.bytes, p.sum)
+    }
+}
+
+test "every pack is loaded by a model and made from known files" {
+    let known = [f.id.clone() for f in originals()]
+    for p in witness.get.list.packs() {
+        assert !models_of(p).is_empty() && witness.get.list.models_with(p.place()).len() > 0
+        for id in p.large { assert known.contains(id) }
+        for id in p.small { assert known.contains(id) }
+    }
+    for o in witness.get.list.originals() { assert known.contains(o.id) }
+}
+
+test "a folder is compared with the list" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let folder = dir.path()
+        std.sys.Fs.make_dir_all("${folder}/voices")?
+        let licenses = std.sys.Fs.read("tools/packs/page/LICENSES.txt")?
+        std.sys.Fs.write("${folder}/LICENSES.txt", licenses)?
+        std.sys.Fs.write("${folder}/voices/default.cbv", [1])?
+        std.sys.Fs.write("${folder}/voices/mine.cbv", [1])?
+        let faults = check(folder)
+        assert faults.contains("t3.cbw is missing")
+            && faults.contains("voices/default.cbv is not the file of the list")
+            && faults.contains("voices/mine.cbv does not belong there")
+            && !faults.any({ f => f.starts_with("LICENSES.txt") })
+    }
+}

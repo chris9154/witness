@@ -96,7 +96,7 @@ The commands are:
   A recording shorter than about 33 milliseconds is refused.
 
 - `get`<br>
-  Download a model and prepare it for this program.
+  Download a model.
   See
   [Models](#models).
 
@@ -442,7 +442,7 @@ as in Chatterbox.
 ### Options of get
 
 - `--device` *device*<br>
-  Prepare the files for this device instead of the one that would speak.
+  Download the files for this device instead of the one that would speak.
   `v3`
   needs different files for the processor and for a GPU.
 
@@ -474,19 +474,19 @@ as in Chatterbox.
 
 ## Models
 
-| Name | Speaks | Download |
-|---|---|---|
-| v3 | 23 languages, the default | 3.3 GB |
-| v2 | 23 languages | 3.3 GB |
-| english | English | 3.2 GB |
-| turbo | English, with tags | 3.0 GB |
-| nano | English, with tags, smallest | 2.0 GB |
-| zh-cmn | Mandarin Chinese | 3.3 GB |
-| hi | Hindi | 3.2 GB |
-| es-es | Spanish of Spain | 3.2 GB |
-| es-mx-latam | Spanish of Latin America | 3.2 GB |
-| pt-br | Portuguese of Brazil | 3.2 GB |
-| pt-pt | Portuguese of Portugal | 3.2 GB |
+| Name | Speaks | For a GPU | For the processor |
+|---|---|---|---|
+| v3 | 23 languages, the default | 3.19 GB | 4.80 GB |
+| v2 | 23 languages | 3.33 GB | 3.33 GB |
+| english | English | 2.20 GB | 2.62 GB |
+| turbo | English, with tags | 2.64 GB | 2.96 GB |
+| nano | English, with tags, smallest | 1.70 GB | 1.80 GB |
+| zh-cmn | Mandarin Chinese | 3.31 GB | 3.31 GB |
+| hi | Hindi | 3.26 GB | 3.26 GB |
+| es-es | Spanish of Spain | 3.26 GB | 3.26 GB |
+| es-mx-latam | Spanish of Latin America | 3.26 GB | 3.26 GB |
+| pt-br | Portuguese of Brazil | 3.26 GB | 3.26 GB |
+| pt-pt | Portuguese of Portugal | 3.26 GB | 3.26 GB |
 
 `--model`
 also takes Chatterbox's names
@@ -504,21 +504,23 @@ which downloads only what
 needs, and the name of a single file.
 
 `get`
-downloads from Hugging Face, PyPI and GitHub with
-`curl`,
-says first how much it will download, and compares every file with a known
-SHA-256.
-Files that are already in the cache of Hugging Face's library are used from
-there.
-Before it starts, it prints how much disk space it needs while it works, and
-stops if less than that and 200 MB more are free.
-`v3`
-needs 4.5 GB in all for a graphics card, 5.6 GB for a Mac's GPU and 6.1 GB for
-the processor.
+downloads the finished files from
+<https://huggingface.co/Chrissstopher/witness>
+with
+`curl`.
+They are made from the models of Resemble AI, and that page says how.
+Nothing is converted on this computer: the download is as large as the files are
+on the disk.
+`get`
+says first how much it will download, stops if the disk has not that much and
+200 MB more free, and compares every file with a known SHA-256.
+For the processor,
+`witness get v3 --device cpu --fast`
+makes it 2.68 GB instead of 4.80 GB, and then only the fast way is there.
 A Mac that lacks the GPU kernels, or whose GPU fails the check at the end, gets
-the files for the processor as well, which takes about 9.2 GB.
+the files for the processor as well, 3.59 GB more.
 `witness get v3 --device cpu`
-avoids that.
+loads only those.
 After an interruption the same command continues.
 `HF_HUB_OFFLINE`
 forbids downloads.
@@ -913,11 +915,6 @@ Options override these variables.
 
 - `WITNESS`<br>
   The path of the program, for the Python package.
-
-- `HF_HUB_CACHE`, `HF_HOME`<br>
-  Where Hugging Face's library keeps its files.
-  `get`
-  uses what it finds there.
 
 - `HF_HUB_OFFLINE`<br>
   `1`,

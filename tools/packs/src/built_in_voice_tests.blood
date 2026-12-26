@@ -1,0 +1,32 @@
+namespace packs
+
+@tag("models") @timeout(secs: 3600)
+test "the kept voices are made as listed" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            std.os.Libc,
+            std.tasks.PoolTasks,
+            witness.device.Drivers,
+            witness.os.Io,
+        } {
+            if !witness.device.has_weights([
+                "nano.cbw", "nano_words.cbw", "turbo.cbw", "turbo_words.cbw",
+                "voices/turbo/default.cbv",
+            ]) {
+                return ()
+            }
+            let home = witness.os.places.models()
+            for model in ["nano", "turbo"] {
+                let file = built_in_voice(model, home)?
+                let all = witness.device.guard.sha256_hex(file.view_of())
+                assert [
+                    p.sum.clone()
+                    for p in witness.get.list.packs()
+                    if p.name == witness.speech.turbo.voice_cache.name(model) && p.bytes == file.len()
+                ]
+                    == [all]
+            }
+        }
+    }
+}

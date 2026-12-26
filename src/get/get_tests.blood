@@ -91,12 +91,6 @@ test "the list for --fast alone" {
     for p in witness.get.list.packs() {
         if p.is_sixteen() { assert !p.is_small() && !p.speaks() }
     }
-    for p in witness.get.list.packs() {
-        if p.of_voice() {
-            assert [q.name.clone() for q in witness.get.list.packs() if q.name == exact_of(p)].len()
-                == 1
-        }
-    }
 }
 
 test "the kept voice is for processors" {
@@ -151,21 +145,6 @@ test "every model has one decoder" {
         }
     }
     assert witness.get.list.of("flow_turbo", .Cpu) == .Some([witness.get.list.TWO_STEPS.clone()])
-}
-
-test "small packs are made with their large file" {
-    let packs = witness.get.list.packs()
-    assert names_along(packs, "flow_turbo") == ["voice_turbo.cbw"]
-    for m in ["v3", "english", "pt-br", "turbo"] { assert names_along(packs, m).is_empty() }
-}
-
-fn names_along(packs: Vec<witness.get.list.Pack>, model: str) -> Vec<str> {
-    let missing = named(packs, witness.get.list.of(model, .Cpu) ?? [])
-    [p.name.clone() for p in along(packs, missing)]
-}
-
-fn named(packs: Vec<witness.get.list.Pack>, names: Vec<str>) -> Vec<witness.get.list.Pack> {
-    [p.clone() for p in packs if names.contains(p.name)]
 }
 
 test "what turns speech into another voice needs no T3" {
@@ -330,30 +309,11 @@ test "own weights have folders of their own" {
     let packs = witness.get.list.packs()
     let voice: Vec<Other> = [Other { id: "conds", path: "/a/conds.pt", sum: "00" }]
     let other: Vec<Other> = [Other { id: "conds", path: "/a/conds.pt", sum: "01" }]
-    let english = named(packs, witness.get.list.of("english", .Cpu) ?? [])
-    let v2 = named(packs, witness.get.list.of("v2", .Cpu) ?? [])
+    let english = those(packs, witness.get.list.of("english", .Cpu) ?? [])
+    let v2 = those(packs, witness.get.list.of("v2", .Cpu) ?? [])
     assert name_of(english, voice) != name_of(v2, voice)
         && name_of(english, voice) != name_of(english, other)
         && name_of(english, voice).len() == 16
-}
-
-test "cleaning keeps what another request has half loaded" {
-    provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.new()?
-        defer dir.close_quiet()
-        let work = "${dir.path()}/.get"
-        std.sys.Fs.make_dir_all(work)?
-        for name in ["t3_v3.part", "t3_cfg", "pack.part"] {
-            std.sys.Fs.write("${work}/${name}", [1])?
-        }
-        clean(work, ["t3_cfg"])
-        assert exists("${work}/t3_v3.part")
-            && !exists("${work}/t3_cfg")
-            && !exists("${work}/pack.part")
-        remove("${work}/t3_v3.part")
-        clean(work, [])
-        assert !exists(work)
-    }
 }
 
 test "the list of own packs tells made ones from published ones" {
@@ -409,28 +369,33 @@ test "what is loaded in part counts as loaded" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close_quiet()
-        let f = original("t3_cfg")?
-        assert left_to_load(f, dir.path()) == f.bytes
-        std.sys.Fs.write("${dir.path()}/${f.id}.part", [1, 2, 3])?
-        assert left_to_load(f, dir.path()) == f.bytes - 3
-        f.bytes = 3
-        assert left_to_load(f, dir.path()) == 0
-        f.bytes = 2
-        assert left_to_load(f, dir.path()) == 0
+        let folder = dir.path()
+        let p = witness.get.list.packs()[1]
+        assert p.name == "metal/t3-v3-split.cbw" && left_to_load(p, folder) == p.bytes
+        make_folder(work_folder(folder))?
+        assert part_of(p, folder) == "${folder}/.get/metal-t3-v3-split.cbw.part"
+        std.sys.Fs.write(part_of(p, folder), [1, 2, 3])?
+        assert left_to_load(p, folder) == p.bytes - 3
+        p.bytes = 2
+        assert left_to_load(p, folder) == 0
     }
 }
 
-test "a pack made only for a voice is cleaned away" {
-    provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.new()?
-        defer dir.close_quiet()
-        let voices = [p.clone() for p in witness.get.list.packs() if p.of_voice()]
-        assert !voices.is_empty()
-        for voice in voices {
-            let plan = plan_for([voice.clone()], Set.new(), dir.path(), "", false)?
-            assert plan.files_in_work().contains(exact_of(voice))
-        }
-    }
+test "only what is missing in somebody's folder comes from the published files" {
+    let packs = witness.get.list.packs()
+    let files: Map<str, str> = Map.new()
+    let words = those(packs, ["turbo_words.cbw"])[0].clone()
+    let voice = those(packs, ["voice.cbw"])[0].clone()
+    for id in ["t3_turbo", "vocab", "merges"] { files.insert(id.clone(), "/a/${id}") }
+    assert takes_from_published(words, files) && takes_from_published(voice, files)
+    files.insert("tags", "/a/tags")
+    files.insert("ve", "/a/ve")
+    assert !takes_from_published(words, files) && !takes_from_published(voice, files)
+    assert !takes_from_published(those(packs, ["turbo.cbw"])[0], files)
+}
+
+fn those(packs: Vec<witness.get.list.Pack>, names: Vec<str>) -> Vec<witness.get.list.Pack> {
+    [p.clone() for p in packs if names.contains(p.name)]
 }
 
 test "weights in three parts" {

@@ -258,7 +258,7 @@ pub fn detector(p: witness.pack.Pack) -> () fails { witness.pack.PackError } {
 }
 
 pub fn watermark(p: witness.pack.Pack) -> () fails { witness.pack.PackError } {
-    need(p, "perth", "f32", [witness.get.watermark.FLOATS])?
+    need(p, "perth", "f32", [witness.speech.watermark.FLOATS])?
 }
 
 priv fn finite(p: witness.pack.Pack, name: str) -> ()

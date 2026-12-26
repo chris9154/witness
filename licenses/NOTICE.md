@@ -64,4 +64,4 @@ These parts are written in Blood after the source of the other project, or add a
 
 ## Downloaded by `witness get`
 
-The models and the watermark are by Resemble AI, and the Chinese word lists by the authors of spacy-pkuseg and Cangjie5. All are under the MIT License. The Japanese dictionary is IPADIC, under [its own license](IPADIC.txt). `witness get` writes `LICENSES.txt` with these notices beside the files.
+The files come from [huggingface.co/Chrissstopher/witness](https://huggingface.co/Chrissstopher/witness). That page names for each file whose work it is, what was changed, and the license: the models, voices and watermark are by Resemble AI, the vocabulary of Turbo and Nano is that of GPT-2 by OpenAI, the Chinese word lists are by the authors of spacy-pkuseg and Cangjie5, and the Japanese dictionary is [IPADIC](IPADIC.txt). `witness get` puts all these licenses beside the files, as `LICENSES.txt`.

@@ -1,5 +1,7 @@
 namespace witness.speech.watermark
 
+pub const FLOATS: u64 = 2375298
+
 const SHORT: u64 = 1024
 const LONG: u64 = 4096
 

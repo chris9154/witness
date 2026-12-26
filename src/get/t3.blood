@@ -78,7 +78,6 @@ pub fn front(s: witness.get.file.Safe, mut o: witness.get.file.Out, half: bool) 
     needs { std.sys.Fs }
     fails { witness.get.file.Failed }
 {
-    if s.has("t3.layer.0") { return front_of_pack(s, mut o)? }
     let kind = if half { "f16" } else { "f32" }
     let (words, _) = s.matrix_shape("text_emb.weight")?
     o.begin("t3.speech_emb", kind, [SPEECH_TOKENS, WIDTH])
@@ -102,17 +101,6 @@ pub fn front(s: witness.get.file.Safe, mut o: witness.get.file.Out, half: bool) 
     o.put(witness.get.file.table(witness.get.tables.ROPE, 32))?
 }
 
-fn front_of_pack(s: witness.get.file.Safe, mut o: witness.get.file.Out) -> ()
-    needs { std.sys.Fs }
-    fails { witness.get.file.Failed }
-{
-    for name in s.names {
-        if name == "t3.layer.0" { break }
-        o.begin(name, "f32", s.shape(name)?)
-        o.put(s.f32(name)?)?
-    }
-}
-
 fn perceiver(s: witness.get.file.Safe, mut o: witness.get.file.Out, kind: str, half: bool) -> ()
     needs { std.sys.Fs }
     fails { witness.get.file.Failed }
@@ -133,15 +121,6 @@ pub fn layer(s: witness.get.file.Safe, i: u64) -> Vec<Vec<f32>>
     needs { std.sys.Fs }
     fails { witness.get.file.Failed }
 {
-    if s.has("t3.layer.${i}") {
-        return cut(s.values("t3.layer.${i}", LAYER)?, [
-            2 * WIDTH,
-            3 * WIDTH * WIDTH,
-            WIDTH * WIDTH,
-            2 * HIDDEN * WIDTH,
-            WIDTH * HIDDEN,
-        ])
-    }
     let p = "tfmr.layers.${i}."
     let norms = s.values("${p}input_layernorm.weight", WIDTH)?
     norms.append_move(s.values("${p}post_attention_layernorm.weight", WIDTH)?)
@@ -165,9 +144,6 @@ pub fn head(s: witness.get.file.Safe) -> Vec<Vec<f32>>
     needs { std.sys.Fs }
     fails { witness.get.file.Failed }
 {
-    if s.has("t3.head") {
-        return cut(s.values("t3.head", HEAD)?, [2 * WIDTH, TILED_TOKENS * WIDTH, 2 * WIDTH])
-    }
     let norm = s.values("tfmr.norm.weight", WIDTH)?
     norm.append_move(std.Vec.filled(2 * WIDTH - norm.len(), 0.0))
     let h = s.matrix("speech_head.weight", SPEECH_TOKENS, WIDTH)?
@@ -179,16 +155,6 @@ pub fn last_two_rows(head: [f32]) -> Vec<f32> {
     for i in 0..WIDTH {
         out.push(head[TILED_TOKENS * WIDTH + i])
         out.push(head[(TILED_TOKENS + 1) * WIDTH + i])
-    }
-    out
-}
-
-fn cut(all: Vec<f32>, sizes: [u64]) -> Vec<Vec<f32>> {
-    let out: Vec<Vec<f32>> = []
-    let at = 0u64
-    for n in sizes {
-        out.push(all.view_of()[at..at + n].to_vec())
-        at += n
     }
     out
 }

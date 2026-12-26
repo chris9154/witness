@@ -1,0 +1,118 @@
+namespace packs
+
+pub struct File { pub id: str, pub url: str, pub place: str, pub bytes: u64, pub sum: str }
+
+const MAIN: str = "5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18"
+const TURBO: str = "749d1c1a46eb10492095d68fbcf55691ccf137cd"
+const NANO: str = "71ccd1d0081b430592cea481f4307e764e07bc64"
+const ZH_CMN: str = "2432cb141088d54f666894996d959294a74a13ce"
+const PT_BR: str = "b3952f18bc2eaa72b9bd7c17d2c4653bcad4770d"
+const HI: str = "82ca71273cc2a9ab19efdf8315f865c1a5af0ee7"
+const ES_ES: str = "7262b364e3222ba9446c9289e7485eadc47ed902"
+const ES_MX_LATAM: str = "27e595bf2fe7be0533ca299d9afafcde08b7cca7"
+const PT_PT: str = "d728f1a01d7d2c634462ae33e8dd16fe56f6d874"
+
+fn hub(id: str, model: str, revision: str, name: str, bytes: u64, sum: str) -> File {
+    File {
+        id: id.clone(),
+        url: "https://huggingface.co/ResembleAI/${model}/resolve/${revision}/${name}",
+        place: "ResembleAI/${model}/${revision}/${name}",
+        bytes,
+        sum: sum.clone(),
+    }
+}
+
+fn elsewhere(id: str, url: str, folder: str, name: str, bytes: u64, sum: str) -> File {
+    File {
+        id: id.clone(),
+        url: "${url}${name}",
+        place: "${folder}/${name}",
+        bytes,
+        sum: sum.clone(),
+    }
+}
+
+fn of_the_models() -> Vec<File> {
+    let files: Vec<File> = []
+    for (id, model, revision, bytes) in [
+        ("t3_cfg", "chatterbox", MAIN, 2129653744u64),
+        ("t3_v2", "chatterbox", MAIN, 2143989752u64),
+        ("t3_v3", "chatterbox", MAIN, 2143989928u64),
+        ("t3_turbo", "chatterbox-turbo", TURBO, 1915480052u64),
+        ("t3_nano", "chatterbox-nano", NANO, 869899204u64),
+        ("t3_zh_cmn", "Chatterbox-Multilingual-zh-cmn", ZH_CMN, 2143989880u64),
+        ("t3_pt_br", "Chatterbox-Multilingual-pt-br", PT_BR, 2143990296u64),
+        ("t3_hi", "Chatterbox-Multilingual-hi", HI, 2143990224u64),
+        ("t3_es_es", "Chatterbox-Multilingual-es-es", ES_ES, 2143990264u64),
+        ("t3_es_mx_latam", "Chatterbox-Multilingual-es-mx-latam", ES_MX_LATAM, 2143990280u64),
+        ("t3_pt_pt", "Chatterbox-Multilingual-pt-pt", PT_PT, 2143990296u64),
+        ("s3gen", "chatterbox", MAIN, 1056484620u64),
+        ("s3gen_v3", "chatterbox", MAIN, 1056381804u64),
+        ("s3gen_turbo", "chatterbox-turbo", TURBO, 1064875036u64),
+        ("ve", "chatterbox", MAIN, 5695784u64),
+        ("tokenizer", "chatterbox", MAIN, 25470u64),
+        ("graphemes", "chatterbox", MAIN, 69989u64),
+        ("conds", "chatterbox", MAIN, 107374u64),
+        ("conds_turbo", "chatterbox-turbo", TURBO, 169454u64),
+        ("conds_zh_cmn", "Chatterbox-Multilingual-zh-cmn", ZH_CMN, 73006u64),
+        ("vocab", "chatterbox-turbo", TURBO, 999186u64),
+        ("merges", "chatterbox-turbo", TURBO, 456318u64),
+        ("tags", "chatterbox-turbo", TURBO, 3878u64),
+    ] {
+        for o in witness.get.list.originals() {
+            if o.id == id { files.push(hub(id, model, revision, o.name, bytes, o.sum)) }
+        }
+    }
+    files
+}
+
+fn of_others() -> Vec<File> {
+    [
+        hub(
+            "cangjie",
+            "chatterbox",
+            MAIN,
+            "Cangjie5_TC.json",
+            1920163,
+            "7073fd9de919443ae88e0bd2449917a65fe54898a4413ed1edcc4b67f28bce8c",
+        ),
+        elsewhere(
+            "perth",
+            "https://files.pythonhosted.org/packages/77/cc/73226dd776f8e9c2975f64f4efc22988fb37e5b185ba5cccd6f2e7196954/",
+            "PyPI",
+            "resemble_perth-1.0.1-py3-none-any.whl",
+            34404578,
+            "65e9c37531b1a128a4a56226b75dece4521683cf3611b0b2a5ffe234f00c9342",
+        ),
+        elsewhere(
+            "ontonotes",
+            "https://github.com/explosion/spacy-pkuseg/releases/download/v0.0.26/",
+            "GitHub/explosion/spacy-pkuseg/v0.0.26",
+            "spacy_ontonotes.zip",
+            34567143,
+            "b216e7f92de7ae285aeab8feba2faa8ea8216e5995ff6fb3d391cc8356db1bfe",
+        ),
+        elsewhere(
+            "pkuseg",
+            "https://files.pythonhosted.org/packages/da/55/9e9cd1063425bb9237196093b0586e221d307247a8dc25d2121882d65d73/",
+            "PyPI",
+            "spacy_pkuseg-1.0.2.tar.gz",
+            2206160,
+            "20aea9aaece9fcba8e8f295b55b463bf80cd930039a8b600a51346fa73a58697",
+        ),
+        elsewhere(
+            "ipadic",
+            "https://files.pythonhosted.org/packages/e7/4e/c459f94d62a0bef89f866857bc51b9105aff236b83928618315b41a26b7b/",
+            "PyPI",
+            "ipadic-1.0.0.tar.gz",
+            13413189,
+            "f5923d31eca6131acaaf18ed28d8998665b1347b640d3a6476f64650e9a71c07",
+        ),
+    ]
+}
+
+pub fn originals() -> Vec<File> {
+    let files = of_the_models()
+    files.append_move(of_others())
+    files
+}

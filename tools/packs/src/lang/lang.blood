@@ -1,4 +1,4 @@
-namespace witness.get.lang
+namespace packs.lang
 
 fn bad(what: str) -> witness.get.file.Failed { witness.get.file.stop("${what} is damaged") }
 

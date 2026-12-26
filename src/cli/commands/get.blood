@@ -34,13 +34,11 @@ priv fn run_get(args: Vec<str>) -> () needs { Commands } fails { Stop, witness.d
     let published = r.models.published()
     let tries_here = kind == .Metal && std.os.macos()
     let replaced = if tries_here { witness.get.list.apart(names, kind) } else { [] }
-    let loaded = try {
-        witness.get.run(names, kind, published, !replaced.is_empty(), is_light)?
-    } catch {
+    if !replaced.is_empty() { witness.get.tell_processor_files(names, published) }
+    try { witness.get.run(names, kind, published, is_light)? } catch {
         witness.get.file.Failed { msg } => fail Stop { msg },
     }
     if tries_here { look_at_chip_now(r, on, names, replaced)? }
-    if !replaced.is_empty() { witness.get.done(published, loaded) }
 }
 
 priv fn look_at_chip_now(
@@ -125,7 +123,7 @@ priv fn why_not(r: Request, on: witness.device.choice.Seen, held: witness.os.Hel
 priv fn get_processor_files(model: str, models: Models) -> () needs { Getting } fails { Stop } {
     std.sys.Stdio.eprintln("The processor needs files of its own for that")
     try {
-        let _ = witness.get.run([model.clone()], .Cpu, models.published())?
+        witness.get.run([model.clone()], .Cpu, models.published())?
     } catch {
         witness.get.file.Failed { msg } => fail Stop { msg },
     }

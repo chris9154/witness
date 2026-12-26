@@ -262,7 +262,7 @@ priv fn chip_fast_sound(r: Request, held: witness.os.Held) -> witness.device.pro
         },
     }
     fail Stop {
-        msg: "With ${r.models.flow()} the processor, too, makes another sound than it should. If the file is damaged, this makes it again: witness get flow",
+        msg: "With ${r.models.flow()} the processor, too, makes another sound than it should. If the file is damaged, this restores it: witness get flow",
     }
 }
 
@@ -303,6 +303,6 @@ priv fn chip_words(
     }
     if processor_is_right { return wrong(OTHER_SENTENCE) }
     fail Stop {
-        msg: "With the files in ${r.models.folder} the processor, too, says a sentence differently than the original. This checks which one is damaged and makes it again: witness get ${witness.get.list.short(sample.model)}",
+        msg: "With the files in ${r.models.folder} the processor, too, says a sentence differently than the original. This checks which one is damaged and restores it: witness get ${witness.get.list.short(sample.model)}",
     }
 }

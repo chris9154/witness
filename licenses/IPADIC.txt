@@ -1,4 +1,4 @@
-The Japanese dictionary in ja.cbw (src/get/lang.blood makes it) is a modified form of IPADIC 2.7.0: its words, costs and readings in
+The Japanese dictionary in ja.cbw (tools/packs/src/lang makes it) is a modified form of IPADIC 2.7.0: its words, costs and readings in
 another file format. Its notice, which has to go with every copy:
 
 Copyright 2000, 2001, 2002, 2003 Nara Institute of Science

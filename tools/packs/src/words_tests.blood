@@ -1,0 +1,39 @@
+namespace packs
+
+fn safetensors(name: str, shape: [u64], bytes: [u8]) -> std.bytes.Bytes {
+    let head =
+        "{\"${name}\":{\"dtype\":\"F32\",\"shape\":[${shape[0]},${shape[1]}],\"data_offsets\":[0,${bytes.len()}]}}"
+    let file = std.bytes.Bytes.with_capacity(bytes.len() + head.len() + 8)
+    file.push_u64_le(head.len())
+    file.push_str(head)
+    file.push_bytes(bytes)
+    file
+}
+
+@tag("models") @timeout(secs: 600)
+test "words made with the published vocabulary are the published words" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, witness.os.Io } {
+            if !witness.device.has_weights(["nano_words.cbw"]) { return () }
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let base = "${witness.os.places.models()}/nano_words.cbw"
+            let pack = witness.pack.open(base)?
+            let shapes = [t.shape.clone() for t in pack.tensors if t.name == "t3.text_emb"]
+            let large = "${dir.path()}/t3_nano_v1.safetensors"
+            std.sys.Fs.write(
+                large,
+                safetensors(
+                    "text_emb.weight", shapes[0], pack.read_bytes("t3.text_emb")?.view_of()
+                ).view_of().to_vec(),
+            )?
+            pack.close()
+            let words = [p.clone() for p in witness.get.list.packs() if p.name == "nano_words.cbw"]
+            let made = "${dir.path()}/made"
+            witness.get.write(
+                words[0], witness.get.Sources { large, small: Map.new(), base }, made
+            )?
+            assert witness.get.file.is(made, words[0].bytes, words[0].sum)
+        }
+    }
+}

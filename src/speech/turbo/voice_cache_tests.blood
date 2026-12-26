@@ -78,36 +78,3 @@ test "voice cache: mark of voice and weights" {
         }
     }
 }
-
-@tag("models") @timeout(secs: 3600)
-test "voice cache: made as listed" {
-    provide { std.Unsafe } {
-        provide {
-            std.sys.Host,
-            std.os.Libc,
-            std.tasks.PoolTasks,
-            witness.device.Drivers,
-            witness.os.Io,
-        } {
-            if !witness.device.has_weights([
-                "nano.cbw", "nano_words.cbw", "turbo.cbw", "turbo_words.cbw",
-                "voices/turbo/default.cbv",
-            ]) {
-                return ()
-            }
-            let home = witness.os.places.models()
-            for model in ["nano", "turbo"] {
-                let file = make(model, home, home)?
-                let own = witness.device.guard.sha256_hex(file.view_of()[HEAD..file.len()])
-                let all = witness.device.guard.sha256_hex(file.view_of())
-                assert own == numbers(model)
-                assert [
-                    p.sum.clone()
-                    for p in witness.get.list.packs()
-                    if p.name == name(model) && p.bytes == file.len()
-                ]
-                    == [all]
-            }
-        }
-    }
-}

@@ -232,7 +232,7 @@ test "watermark: prints the original's numbers without a card" {
         )])?
         assert r.code == 1
             && r.last_line().starts_with("${empty}/watermark.cbw: ")
-            && r.last_line().ends_with(" makes it again: witness get watermark")
+            && r.last_line().ends_with(" restores it: witness get watermark")
         program_tests.packs.write_detector("${m}/detector.cbw", 0.25)?
         let r = program_tests.program.run("mark-no", ["watermark", sound.clone()], [(
             "WITNESS_MODELS",

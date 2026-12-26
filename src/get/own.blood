@@ -34,8 +34,13 @@ pub fn from(model: str, device: witness.device.Kind, path: str, folder: str) -> 
     let given = given_files(model, packs, path, own)?
     let mine = [p.clone() for p in packs if given.changes(p)]
     let shared = [p.clone() for p in packs if !given.changes(p)]
+    check_complete(mine, given)?
     let what = if mine.is_empty() { model.clone() } else { "What ${model} needs besides" }
-    bring_missing(shared, what, folder, given.dir)?
+    let published = shared.clone()
+    for p in mine {
+        if takes_from_published(p, given.files) { published.push(p.clone()) }
+    }
+    bring_missing(published, what, folder)?
     if mine.is_empty() { return folder.clone() }
 
     let lock = wait_for_lock(own)?
@@ -49,16 +54,13 @@ pub fn from(model: str, device: witness.device.Kind, path: str, folder: str) -> 
     home
 }
 
-fn bring_missing(packs: Vec<witness.get.list.Pack>, what: str, folder: str, near: str) -> ()
+fn bring_missing(packs: Vec<witness.get.list.Pack>, what: str, folder: str) -> ()
     needs {
         witness.device.Drivers,
-        witness.os.Io,
         std.sys.Fs,
-        std.tasks.Tasks,
         std.sys.Env,
         std.sys.Process,
         std.sys.Stdio,
-        std.sys.Clock,
     }
     fails { witness.get.file.Failed }
 {
@@ -66,7 +68,39 @@ fn bring_missing(packs: Vec<witness.get.list.Pack>, what: str, folder: str, near
     for p in packs {
         if !leads_to_file("${folder}/${p.place()}") { let _ = missing.insert(p.name.clone()) }
     }
-    if !missing.is_empty() { let _ = bring(missing, what, folder, near)? }
+    if !missing.is_empty() { bring(missing, what, folder)? }
+}
+
+const WORDS: [str; 3] = ["vocab", "merges", "tags"]
+
+fn is_of_words(id: str) -> bool { WORDS.any({ one => one == id }) }
+
+fn takes_from_published(p: witness.get.list.Pack, files: Map<str, str>) -> bool {
+    match p.name {
+        "voice.cbw" => !files.contains("ve"),
+        "turbo_words.cbw" | "nano_words.cbw" => WORDS.any({ id => !files.contains(id) }),
+        _ => false,
+    }
+}
+
+fn check_complete(mine: Vec<witness.get.list.Pack>, given: Given) -> ()
+    fails { witness.get.file.Failed }
+{
+    for p in mine {
+        if !p.large.is_empty() && large_of(p, given.files).is_empty() {
+            fail lacks(given, p.large[0])
+        }
+    }
+    if !given.others.any({ o => is_of_words(o.id) }) { return () }
+    for id in WORDS {
+        if !given.files.contains(id) { fail lacks(given, id) }
+    }
+}
+
+fn lacks(given: Given, id: str) -> witness.get.file.Failed {
+    let name = [o.name.clone() for o in witness.get.list.originals() if o.id == id]
+    let there = std.text.join([o.path.clone() for o in given.others], ", ")
+    stop("${given.dir} lacks ${name[0]}, which is needed together with ${there}")
 }
 
 fn given_files(model: str, packs: Vec<witness.get.list.Pack>, path: str, own: str) -> Given
@@ -79,7 +113,7 @@ fn given_files(model: str, packs: Vec<witness.get.list.Pack>, path: str, own: st
     if dir.is_empty() { dir = "." }
     let t3 = t3_of(packs)
     let files: Map<str, str> = Map.new()
-    for f in witness.get.list.files() {
+    for f in witness.get.list.originals() {
         let at = if is_one_file && f.id == t3 { path.clone() } else { "${dir}/${f.name}" }
         if exists(at) { files.insert(f.id.clone(), at) }
     }
@@ -92,10 +126,17 @@ fn given_files(model: str, packs: Vec<witness.get.list.Pack>, path: str, own: st
             if !seen.insert(id.clone()) { continue }
             let at = files.get_cloned(id) ?? continue
             let sum = remembered_sum(at, own)?
-            if sum != original(id)?.sum { others.push(Other { id: id.clone(), path: at, sum }) }
+            if sum != sum_of(id) { others.push(Other { id: id.clone(), path: at, sum }) }
         }
     }
     Given { dir, files, others }
+}
+
+fn sum_of(id: str) -> str {
+    for o in witness.get.list.originals() {
+        if o.id == id { return o.sum.clone() }
+    }
+    ""
 }
 
 fn Given.changes(g: Given, p: witness.get.list.Pack) -> bool {
@@ -186,13 +227,16 @@ fn make_own(
     make_folder(part)?
     make_folder(work)?
     let inputs = given.files.clone()
-    for p in mine { find_missing(p, mut inputs, work, given.dir)? }
-    check_room(model, mine, given, inputs, home, work)?
+    check_room(model, mine, given, home)?
+    for p in mine {
+        if vocabulary_of(p) is .Some(v) && !inputs.contains(v.small[0]) {
+            inputs.insert(v.small[0].clone(), bring_vocabulary(v, folder)?)
+        }
+    }
     let sums = std.text.join(["${PUBLISHED} ${p.place()}\n" for p in shared], "")
     for p in mine {
-        load_missing(p, mut inputs, work)?
         std.sys.Stdio.eprintln("Making ${p.name}")
-        write_own(p, inputs, made)?
+        write_own(p, inputs, folder, made)?
         let (sum, _) = witness.get.file.sum(made)?
         if sum == p.sum {
             share(p, made, folder)?
@@ -217,52 +261,60 @@ fn check_room(
     model: str,
     mine: Vec<witness.get.list.Pack>,
     given: Given,
-    inputs: Map<str, str>,
     home: str,
-    work: str,
 ) -> ()
-    needs { witness.device.Drivers, std.sys.Fs, std.sys.Stdio }
+    needs { witness.device.Drivers, std.sys.Stdio }
     fails { witness.get.file.Failed }
 {
     let need = 0u64
     for p in mine {
         need += if p.name == "t3.cbw" { 2 * p.bytes } else { p.bytes }
     }
-    let counted: Set<str> = Set.new()
-    for p in mine {
-        for id in missing_inputs(p, inputs) {
-            if counted.insert(id.clone()) { need += left_to_load(original(id)?, work) }
-        }
-    }
     let files = std.text.join([o.path.clone() for o in given.others], ", ")
     std.sys.Stdio.eprintln("${model} with ${files}: makes up to ${size(need)} in ${home}")
     for p in mine {
-        if p.is_small() { tell_small(p) }
+        if p.is_small() {
+            std.sys.Stdio.eprintln(witness.get.small.told(p.name, size(p.bytes)))
+        }
     }
     let free = free_bytes(std.path.parent(home) ?? home)?
     if !enough(free, need) { fail stop("That is not enough room: ${size(free)} are free") }
 }
 
-fn find_missing(p: witness.get.list.Pack, mut inputs: Map<str, str>, work: str, near: str) -> ()
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
-    fails { witness.get.file.Failed }
-{
-    for id in missing_inputs(p, inputs) {
-        if find(original(id)?, work, near) is .Some(path) { inputs.insert(id.clone(), path) }
+fn vocabulary_of(p: witness.get.list.Pack) -> Option<witness.get.list.Pack> {
+    for v in witness.get.list.vocabularies() {
+        if p.small.contains(v.small[0]) { return .Some(v.clone()) }
     }
+    .None
 }
 
-fn load_missing(p: witness.get.list.Pack, mut inputs: Map<str, str>, work: str) -> ()
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+fn bring_vocabulary(v: witness.get.list.Pack, folder: str) -> str
+    needs { witness.os.Io, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
     fails { witness.get.file.Failed }
 {
-    for id in missing_inputs(p, inputs) { inputs.insert(id.clone(), load(original(id)?, work)?) }
+    let path = "${folder}/${v.place()}"
+    if witness.get.file.is(path, v.bytes, v.sum) { return path }
+    let lock = wait_for_lock(folder)?
+    defer std.sys.Fs.close_quiet(move lock)
+    for p in witness.get.list.packs() {
+        if p.small != v.small || !leads_to_file("${folder}/${p.place()}") { continue }
+        let words = vocabulary_in("${folder}/${p.place()}") ?? continue
+        make_folder(std.path.parent(path) ?? folder)?
+        witness.get.file.whole(path, words)?
+        if witness.get.file.is(path, v.bytes, v.sum) { return path }
+    }
+    load(v, folder)?
+    remove_if_empty(work_folder(folder))
+    path
 }
 
-fn missing_inputs(p: witness.get.list.Pack, inputs: Map<str, str>) -> Vec<str> {
-    let missing: Vec<str> = [id.clone() for id in p.small if !inputs.contains(id)]
-    if !p.large.is_empty() && large_of(p, inputs).is_empty() { missing.push(p.large[0].clone()) }
-    missing
+fn vocabulary_in(path: str) -> Vec<u8>
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let p = witness.pack.open(path)?
+    defer p.close()
+    p.read_bytes("tokenizer.json")?.view_of().to_vec()
 }
 
 fn large_of(p: witness.get.list.Pack, inputs: Map<str, str>) -> str {
@@ -272,15 +324,20 @@ fn large_of(p: witness.get.list.Pack, inputs: Map<str, str>) -> str {
     ""
 }
 
-fn write_own(p: witness.get.list.Pack, inputs: Map<str, str>, made: str) -> ()
+fn write_own(p: witness.get.list.Pack, inputs: Map<str, str>, folder: str, made: str) -> ()
     needs { witness.os.Io, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock }
     fails { witness.get.file.Failed }
 {
-    let large = large_of(p, inputs)
-    try { write(p, large, inputs, made, true)? } catch {
+    let s = Sources {
+        large: large_of(p, inputs),
+        small: inputs.clone(),
+        base: if takes_from_published(p, inputs) { "${folder}/${p.place()}" } else { "" },
+    }
+    try { write(p, s, made)? } catch {
         witness.get.file.Failed { msg } => {
             if !msg.ends_with(witness.get.file.INEXACT) { fail stop(msg) }
-            write(p, large, inputs, made, false)?
+            s.english_in_half = false
+            write(p, s, made)?
         },
     }
 }
@@ -422,7 +479,7 @@ fn without(model: str, t3: str, dir: str) -> str needs { std.sys.Fs } {
     if exists(adapter) { return "${adapter} ${LORA}" }
     let name = ""
     let others: Vec<str> = []
-    for f in witness.get.list.files() {
+    for f in witness.get.list.originals() {
         if f.id == t3 {
             name = f.name.clone()
         } else if f.id.starts_with("t3_") && exists("${dir}/${f.name}") {

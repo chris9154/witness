@@ -120,7 +120,7 @@ test "default model: --check looks at V3" {
         let r = went("default-check-broken", d, ["--check"], [])?
         assert r.code == 1
             && r.last_line().starts_with("${d}/t3-v3-split.cbw: ")
-            && r.last_line().ends_with(" makes it again: witness get v3")
+            && r.last_line().ends_with(" restores it: witness get v3")
         assert went("default-check-fine", d, ["--check", "--model", "english"], [])?.code == 0
     }
 }

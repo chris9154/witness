@@ -1,25 +1,15 @@
 namespace witness.get
 
-pub fn run(
-    models: Vec<str>,
-    device: witness.device.Kind,
-    folder: str,
-    keep: bool = false,
-    light: bool = false,
-) -> Vec<str>
+pub fn run(models: Vec<str>, device: witness.device.Kind, folder: str, light: bool = false) -> ()
     needs {
         witness.device.Drivers,
-        witness.os.Io,
         std.sys.Fs,
-        std.tasks.Tasks,
         std.sys.Env,
         std.sys.Process,
         std.sys.Stdio,
-        std.sys.Clock,
     }
     fails { witness.get.file.Failed }
 {
-    if keep { tell_processor_files(models, folder) }
     let wanted: Set<str> = Set.new()
     for m in models {
         let packs = witness.get.list.of(m, device, light && witness.get.list.light(m)) ?? fail stop(
@@ -27,10 +17,12 @@ pub fn run(
         )
         for p in packs { let _ = wanted.insert(p.clone()) }
     }
-    bring(wanted, std.text.join(models, ", "), folder, "", keep)?
+    bring(wanted, std.text.join(models, ", "), folder)?
 }
 
-fn tell_processor_files(models: Vec<str>, folder: str) -> () needs { std.sys.Fs, std.sys.Stdio } {
+pub fn tell_processor_files(models: Vec<str>, folder: str) -> ()
+    needs { std.sys.Fs, std.sys.Stdio }
+{
     let names: Set<str> = Set.new()
     for m in models {
         for name in witness.get.list.of(m, .Cpu) ?? [] { let _ = names.insert(name.clone()) }
@@ -42,38 +34,18 @@ fn tell_processor_files(models: Vec<str>, folder: str) -> () needs { std.sys.Fs,
     }
     if bytes > 0 {
         std.sys.Stdio.eprintln(
-            "If this Mac's GPU cannot speak, the processor gets files of its own: ${size(bytes)} more. With --device cpu only those are made",
+            "If this Mac's GPU cannot speak, the processor gets files of its own: ${size(bytes)} more. With --device cpu only those are loaded",
         )
     }
 }
 
-pub fn done(folder: str, loaded: Vec<str>) -> () needs { std.sys.Fs } {
-    let lock = lock_or_stop(folder) ?? return
-    defer std.sys.Fs.close_quiet(move lock)
-    clean(work_folder(folder), loaded)
-}
-
-fn work_folder(folder: str) -> str { "${folder}/.get" }
-
-fn clean(work: str, names: Vec<str>) -> () needs { std.sys.Fs } {
-    for name in names { remove("${work}/${name}") }
-    remove("${work}/pack.part")
-    let empty = try { std.sys.Fs.list(work)?.is_empty() } catch { std.sys.IoError { .. } => false }
-    if empty { remove_tree(work) }
-}
-
-fn remove_tree(path: str) -> () needs { std.sys.Fs } { std.sys.Fs.remove_tree(path) ?? () }
-
-fn bring(wanted: Set<str>, what: str, folder: str, near: str, keep: bool = false) -> Vec<str>
+fn bring(wanted: Set<str>, what: str, folder: str) -> ()
     needs {
         witness.device.Drivers,
-        witness.os.Io,
         std.sys.Fs,
-        std.tasks.Tasks,
         std.sys.Env,
         std.sys.Process,
         std.sys.Stdio,
-        std.sys.Clock,
     }
     fails { witness.get.file.Failed }
 {
@@ -83,24 +55,16 @@ fn bring(wanted: Set<str>, what: str, folder: str, near: str, keep: bool = false
     let missing = missing_packs(wanted, folder)?
     if missing.is_empty() {
         std.sys.Stdio.eprintln("Everything is there: ${folder}")
-        if !keep { clean(work_folder(folder), []) }
-        return []
+        return ()
     }
-    make_folder(work_folder(folder))?
-    let plan = plan_for(missing, wanted, folder, near, keep)?
-    plan.tell(what)
-    let free = free_bytes(folder)?
-    let most = plan.most_bytes_on_disk()
-    let room = "While it works it needs ${size(most)} of the disk; ${size(free)} are free"
-    if !enough(free, most) { fail stop("${room}. That is not enough room. Nothing was loaded") }
-    std.sys.Stdio.eprintln(room)
-    plan.load_small()?
-    for large in plan.order { plan.make_all_of(large)? }
-    plan.make_voices()
-    write_licenses(folder)?
-    if !keep { clean(plan.work, plan.files_in_work()) }
+    tell(missing, what, folder)?
+    for p in missing { load(p, folder)? }
+    let notice = witness.get.list.notice()
+    if !witness.get.file.is("${folder}/${notice.name}", notice.bytes, notice.sum) {
+        load(notice, folder)?
+    }
+    remove_if_empty(work_folder(folder))
     std.sys.Stdio.eprintln("Done: ${folder}")
-    plan.files_in_work()
 }
 
 fn missing_packs(wanted: Set<str>, folder: str) -> Vec<witness.get.list.Pack>
@@ -114,17 +78,38 @@ fn missing_packs(wanted: Set<str>, folder: str) -> Vec<witness.get.list.Pack>
         if exists(path) {
             std.sys.Stdio.eprintln("Checking ${p.name}")
             if witness.get.file.sum(path)?.0 == p.sum { continue }
-            std.sys.Stdio.eprintln("${p.name} is of another version and is made again")
+            std.sys.Stdio.eprintln(
+                "${p.name} is damaged or of another version and is loaded again"
+            )
         }
         missing.push(p.clone())
     }
     missing
 }
 
-fn write_licenses(folder: str) -> () needs { std.sys.Fs } fails { witness.get.file.Failed } {
-    try {
-        std.sys.Fs.write("${folder}/LICENSES.txt", std.bytes.of_str(witness.get.notice.TEXT))?
-    } catch {
-        std.sys.IoError { .. } => fail cannot_write(folder),
+fn tell(missing: Vec<witness.get.list.Pack>, what: str, folder: str) -> ()
+    needs { witness.device.Drivers, std.sys.Fs, std.sys.Stdio }
+    fails { witness.get.file.Failed }
+{
+    let left = 0u64
+    for p in missing { left += left_to_load(p, folder) }
+    std.sys.Stdio.eprintln("${what}: loads ${size(left)} into ${folder}")
+    if missing.any({ p => p.name == witness.get.list.ONLY_EXACT }) {
+        std.sys.Stdio.eprintln(
+            "With --fast it is ${size(witness.get.list.light_bytes())} in all, and then only the fast way is there",
+        )
     }
+    let free = free_bytes(folder)?
+    let room = "The disk has ${size(free)} free"
+    if !enough(free, left) { fail stop("${room}. That is not enough room. Nothing was loaded") }
+    std.sys.Stdio.eprintln(room)
 }
+
+fn remove_if_empty(folder: str) -> () needs { std.sys.Fs } {
+    let empty = try { std.sys.Fs.list(folder)?.is_empty() } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if empty { remove_tree(folder) }
+}
+
+fn remove_tree(path: str) -> () needs { std.sys.Fs } { std.sys.Fs.remove_tree(path) ?? () }

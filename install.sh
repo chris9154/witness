@@ -242,7 +242,7 @@ main() {
     say "$next"
     say "  witness serve"
     say ""
-    say "It opens a page. Download the voice model there (3.3 GB, only once), type a text and press Speak."
+    say "It opens a page. Download the voice model there (3.2 GB for a GPU, 4.8 GB for the processor, only once), type a text and press Speak."
 }
 
 main < /dev/null

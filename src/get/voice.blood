@@ -14,7 +14,6 @@ fn table(mut o: witness.get.file.Out, name: str, runs: [u32], shape: [u64]) -> (
 
 pub fn pack(
     s: witness.get.file.Safe,
-    encoder: witness.get.file.Safe,
     mut o: witness.get.file.Out,
 ) -> ()
     needs { std.sys.Fs }
@@ -35,9 +34,15 @@ pub fn pack(
         table(mut o, "s3._mel_filters", witness.get.tables.S3_MEL, [128, 201])?
     }
     network(s, mut o, "tokenizer.", "s3.")?
-    for n in encoder.names {
+}
+
+pub fn encoder(s: witness.get.file.Safe, mut o: witness.get.file.Out) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    for n in s.names {
         if n.starts_with("lstm") || n.starts_with("proj") {
-            tensor(encoder, mut o, n, "ve.${n}", encoder.shape(n)?.len() == 2)?
+            tensor(s, mut o, n, "ve.${n}", s.shape(n)?.len() == 2)?
         }
     }
 }

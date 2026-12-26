@@ -1,4 +1,4 @@
-namespace witness.get.archive
+namespace packs.archive
 
 priv const DATA: str = "twelve bytes"
 

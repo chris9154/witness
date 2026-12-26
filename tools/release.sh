@@ -41,6 +41,8 @@ check_sources() {
         || die "package.blood, version.blood and the Python package name different versions"
     check_install_version "$source/docs/install.md"
     check_no_open_marks "$source/README.md" "$source/CHANGELOG.md"
+    grep -qE '^const REVISION: str = "[0-9a-f]{40}"$' "$source/src/get/list/packs.blood" \
+        || die "src/get/list/packs.blood names no revision of the page with the models"
     cmp "$source/LICENSE" "$source/python/LICENSE"
     cmp "$source/licenses/Chatterbox.txt" "$source/python/licenses/Chatterbox.txt"
     cp "$source/src/serve/page.blood" "$work/page.blood"

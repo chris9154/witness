@@ -1769,12 +1769,13 @@ function missingFiles() {
 }
 
 function textAboutMissing({ name, loads }) {
-  if (!loads?.left) {
-    return `$${name} set up yet. What it needs is already on this computer.`;
+  if (loads.left < loads.bytes) {
+    return `$${name} all here yet. $${sizeText(loads.left)} to go.`;
   }
-  return loads.left < loads.bytes
-    ? `$${name} all here yet. $${sizeText(loads.left)} to go.`
-    : `$${name} on this computer yet. The download is $${sizeText(loads.bytes)}.`;
+  const only = loads.fast
+    ? ` For the fast way alone it is $${sizeText(loads.fast)}: witness get v3 --device cpu --fast`
+    : \"\";
+  return `$${name} on this computer yet. The download is $${sizeText(loads.bytes)}.$${only}`;
 }
 
 function minutesLeft() {
@@ -1791,7 +1792,7 @@ function minutesLeft() {
 function textAboutDownload() {
   const name =
     catalog.models.find((m) => m.id === download.model)?.name ?? \"What changing a voice needs\";
-  return shareLoaded() < 1 ? `$${name} is coming in.$${minutesLeft()}` : `$${name} is being set up.`;
+  return shareLoaded() < 1 ? `$${name} is coming in.$${minutesLeft()}` : `$${name} is being checked.`;
 }
 
 function showFilling() {
@@ -1802,9 +1803,9 @@ function showFilling() {
     bytes < 1e9
       ? `$${Math.floor(loaded / 1e6)} of $${sizeText(bytes)}`
       : `$${gigabytes(loaded, 2)} of $${gigabytes(bytes, 2)} GB`;
-  setText(filling.firstElementChild, isLoaded ? \"Setting up\" : amount);
+  setText(filling.firstElementChild, isLoaded ? \"Checking\" : amount);
   filling.setAttribute(\"aria-valuenow\", Math.floor(100 * shareLoaded()));
-  filling.setAttribute(\"aria-valuetext\", isLoaded ? \"Setting up\" : amount);
+  filling.setAttribute(\"aria-valuetext\", isLoaded ? \"Checking\" : amount);
   if (liquid) {
     liquid.wake();
   } else {
@@ -1829,7 +1830,6 @@ function showWhatIsMissing() {
     showFilling();
   } else if (missing) {
     setText(byId(\"missing-text\"), textAboutMissing(missing));
-    setText(byId(\"download-button\").firstElementChild, missing.loads?.left ? \"Download\" : \"Set up\");
   }
   if (primaryButton() !== shown) {
     placeLiquid();

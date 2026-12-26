@@ -217,7 +217,7 @@ test "start: missing or damaged weights are named" {
                 } else {
                     r.last_line().starts_with("${m}/${file}: ${said}")
                         && r.last_line().ends_with(
-                            ". If the file is damaged, this makes it again: witness get english",
+                            ". If the file is damaged, this restores it: witness get english",
                         )
                 }
             }

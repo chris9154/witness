@@ -182,7 +182,6 @@ fn put_i32(mut o: witness.get.file.Out, name: str, x: [i32]) -> ()
 }
 
 pub fn words(
-    s: witness.get.file.Safe,
     mut o: witness.get.file.Out,
     vocab: [u8],
     merges: str,
@@ -202,6 +201,12 @@ pub fn words(
     let tags = added_tokens(config)?
     o.begin("bpe.tags", "u8", [tags.len()])
     o.put_u8(std.bytes.of_str(tags))?
+}
+
+pub fn meanings(s: witness.get.file.Safe, mut o: witness.get.file.Out) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
     let (tokens, dim) = s.matrix_shape("text_emb.weight")?
     o.begin("t3.text_emb", "f32", [tokens, dim])
     o.put(s.f32("text_emb.weight")?)?

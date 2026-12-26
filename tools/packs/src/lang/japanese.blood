@@ -1,4 +1,4 @@
-namespace witness.get.lang
+namespace packs.lang
 
 const IPADIC: str = "IPADIC"
 const MECAB_MAGIC: u32 = 4017196919
@@ -271,16 +271,16 @@ pub fn japanese(mut o: witness.get.file.Out, package: [u8]) -> ()
     fails { witness.get.file.Failed }
 {
     let folder = "ipadic-1.0.0/ipadic/dicdir"
-    let words = dictionary(witness.get.archive.untar(package, "${folder}/sys.dic")?)?
+    let words = dictionary(packs.archive.untar(package, "${folder}/sys.dic")?)?
     put_lone_characters(mut o, words)?
     let longest = put_words(mut o, words)?
-    let matrix = witness.get.archive.untar(package, "${folder}/matrix.bin")?
+    let matrix = packs.archive.untar(package, "${folder}/matrix.bin")?
     let _ = checked(matrix, 0, 4, "matrix.bin")?
     let (left, right) = (word16(matrix, 0), word16(matrix, 2))
     if matrix.len() != 4 + left * right * 2 { fail bad("matrix.bin") }
     put_u8(mut o, "ja.matrix", [matrix.len() - 4], matrix.view_of()[4..matrix.len()])?
-    let kinds = witness.get.archive.untar(package, "${folder}/char.bin")?
-    let unknown = dictionary(witness.get.archive.untar(package, "${folder}/unk.dic")?)?
+    let kinds = packs.archive.untar(package, "${folder}/char.bin")?
+    let unknown = dictionary(packs.archive.untar(package, "${folder}/unk.dic")?)?
     put_kinds(mut o, kinds, unknown)?
     put_i32(mut o, "ja.size", [left.to_i32(), right.to_i32(), longest.to_i32()])?
 }

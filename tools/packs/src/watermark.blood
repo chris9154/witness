@@ -1,6 +1,4 @@
-namespace witness.get.watermark
-
-pub const FLOATS: u64 = 2375298
+namespace packs.watermark
 
 fn blocked(w: [f32], out: u64, ins: u64) -> Vec<f32> {
     let k = w.len() / out / ins
@@ -48,7 +46,7 @@ pub fn pack(t: witness.speech.voice.conds.Tensors, mut o: witness.get.file.Out) 
     needs { std.sys.Fs }
     fails { witness.get.file.Failed, witness.speech.voice.conds.CondsError }
 {
-    o.begin("perth", "f32", [FLOATS])
+    o.begin("perth", "f32", [witness.speech.watermark.FLOATS])
     o.put(witness.speech.watermark.numbers())?
     o.put(witness.get.file.table(witness.get.tables.TWIDDLES, 2048))?
     o.put(t.f32("ap.spectrogram.window")?)?

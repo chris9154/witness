@@ -5,6 +5,8 @@ for a in \"$$@\"; do [ \"$$last\" != --output ] || part=$$a; last=$$a; done
 case $$WAY in
 cut) head -c 1000 /dev/zero >> \"$$part\"; code=18;;
 page) echo 'Please sign in' >> \"$$part\"; code=0;;
+good) : >> \"$$part\"; have=$$(wc -c < \"$$part\")
+    tail -c +$$((have + 1)) \"$$D/page/$${last#*/resolve/*/}\" >> \"$$part\"; code=$$?;;
 other) : >> \"$$part\"; head -c $$((BYTES - $$(wc -c < \"$$part\"))) /dev/zero >> \"$$part\"; code=0;;
 slow) printf x >> \"$$part\"; code=0;;
 *) code=22;;
@@ -13,14 +15,16 @@ echo \"$$*\" >> \"$$D/asked\"
 [ \"$$WAY\" != slow ] || while [ ! -e \"$$D/enough\" ]; do sleep 0.05; done
 exit $$code
 "
-priv const VOCABULARY: u64 = 25470
-priv const VOCABULARY_SUM: str = "d71e3a44eabb1784df9a68e9f95b251ecbf1a7af6a9f50835856b2ca9d8c14a5"
-priv const VOCABULARY_URL: str = "https://huggingface.co/ResembleAI/chatterbox/resolve/5bb1f6ee58e50c3b8d408bc82a6d3740c2db6e18/tokenizer.json"
+priv const FILE: str = "positions.cbw"
+priv const FILE_BYTES: u64 = 33034240
+priv const FILE_SUM: str = "5502d40b016e54850bbcde1827d6d46a788caf2efb468ad55b48c16a193f43d5"
+priv const POSITIONS: u64 = 8064
+priv const PAGE: str = "https://huggingface.co/Chrissstopher/witness/resolve/"
 
 priv fn place(name: str) -> str needs { program_tests.stage.Machine } fails { std.sys.IoError } {
     let d = "${program_tests.stage.dir()}/get-${name}"
     std.sys.Fs.make_dir_all("${d}/tools")?
-    program_tests.stage.write("${d}/tools/curl", CURL.replace("BYTES", "${VOCABULARY}"))?
+    program_tests.stage.write("${d}/tools/curl", CURL.replace("BYTES", "${FILE_BYTES}"))?
     program_tests.proc.chmod("${d}/tools/curl", 493)
     d
 }
@@ -41,7 +45,6 @@ priv fn around(d: str, way: str) -> Vec<(str, str)> needs { program_tests.stage.
         ),
         ("STANDIN_ALONE", "1"),
         ("XDG_RUNTIME_DIR", d.clone()),
-        ("HF_HUB_CACHE", "${d}/hub"),
         ("HF_HUB_OFFLINE", "0"),
         ("D", d.clone()),
         ("WAY", way.clone()),
@@ -76,64 +79,107 @@ priv fn length(path: str) -> u64 needs { std.sys.Fs } {
     try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
 }
 
-test "get: a computed pack is right, made once and repaired" {
+priv fn write_page(d: str) -> ()
+    needs { program_tests.stage.Machine }
+    fails { std.sys.IoError, witness.get.file.Failed }
+{
+    std.sys.Fs.make_dir_all("${d}/page")?
+    let o = witness.get.file.out("${d}/page/${FILE}")?
+    o.begin("positions", "f32", [POSITIONS * 1024])
+    witness.get.flow.positions(mut o, POSITIONS)?
+    o.seal()?
+    std.sys.Fs.write(
+        "${d}/page/LICENSES.txt",
+        std.sys.Fs.read("${program_tests.stage.repo()}/tools/packs/page/LICENSES.txt")?,
+    )?
+}
+
+test "get: a pack arrives once, as it is on the page, and a damaged one again" {
     provide { program_tests.stage.Host } {
-        let d = place("positions")?
-        let pack = "${d}/models/positions.cbw"
-        let right = "5502d40b016e54850bbcde1827d6d46a788caf2efb468ad55b48c16a193f43d5"
-        let r = get(d, "positions", "")?
+        let d = place("whole")?
+        write_page(d)?
+        let pack = "${d}/models/${FILE}"
+        let r = get(d, "positions", "good")?
         assert r.code == 0
             && r.out.is_empty()
-            && r.err.contains("positions: makes 34 MB in ${d}/models. Nothing has to be loaded\n")
+            && r.err.contains("positions: loads 34 MB into ${d}/models\n")
+            && r.err.contains("Loading positions.cbw, 34 MB\n")
             && r.err.contains("Done: ${d}/models")
-        assert program_tests.stage.sha256(std.sys.Fs.read(pack)?) == right && asked(d).is_empty()
-        assert packs(d) == ["LICENSES.txt", "positions.cbw"]
+        assert program_tests.stage.sha256(std.sys.Fs.read(pack)?) == FILE_SUM
+        assert packs(d) == ["LICENSES.txt", FILE]
+            && !program_tests.stage.exists("${d}/models/.get")
             && program_tests.proc.text("${d}/models/LICENSES.txt").contains("Resemble AI")
-        let r = get(d, "positions", "")?
-        assert r.code == 0 && r.err.contains("Everything is there") && !r.err.contains("Making")
+        let r = get(d, "positions", "good")?
+        assert r.code == 0 && r.err.contains("Everything is there") && asked(d).is_empty()
         let wrong = std.sys.Fs.read(pack)?
         wrong[5000] = wrong[5000] ^ 1
         std.sys.Fs.write(pack, wrong)?
-        let r = get(d, "positions", "")?
+        let r = get(d, "positions", "good")?
         assert r.code == 0
-            && r.err.contains("positions.cbw is of another version and is made again")
-            && program_tests.stage.sha256(std.sys.Fs.read(pack)?) == right
+            && r.err.contains(
+                "positions.cbw is damaged or of another version and is loaded again\n"
+            )
+            && !asked(d).contains("LICENSES.txt")
+            && program_tests.stage.sha256(std.sys.Fs.read(pack)?) == FILE_SUM
+    }
+}
+
+test "get: an interrupted load goes on, and starts again if its beginning was wrong" {
+    provide { program_tests.stage.Host } {
+        let d = place("resumed")?
+        write_page(d)?
+        let part = "${d}/models/.get/${FILE}.part"
+        let whole = std.sys.Fs.read("${d}/page/${FILE}")?
+        std.sys.Fs.make_dir_all("${d}/models/.get")?
+        for (beginning, times) in [(whole[0..5000].to_vec(), 1u64), (Vec.filled(5000, 7), 2)] {
+            std.sys.Fs.write(part, beginning)?
+            let r = get(d, "positions", "good")?
+            let loads = [l.clone() for l in asked(d).lines() if l.contains(FILE)]
+            assert r.code == 0 && loads.len() == times
+            assert std.sys.Fs.read("${d}/models/${FILE}")? == whole
+            program_tests.proc.remove("${d}/models/${FILE}")
+            std.sys.Fs.make_dir_all("${d}/models/.get")?
+        }
     }
 }
 
 test "get: tells sizes before loading" {
     provide { program_tests.stage.Host } {
         let d = place("room")?
-        let r = get(d, "v3 --device cpu", "cut")?
+        let r = get(d, "v3 --device cpu", "")?
         assert r.code == 1
-            && r.err.contains("v3: loads 3.")
-            && !r.err.contains("flow_turbo")
-            && r.err.contains(" GB of it in ${d}/models\n")
-            && r.err.contains("0.36 GB of that are t3-v3-small.cbw")
-            && r.err.contains("1.11 GB of that are t3-v3-16.cbw")
-        assert r.err.contains("While it works it needs 5.")
-        assert r.err.contains(" GB of the disk; ")
-            && r.err.contains(" GB are free\n")
+            && r.err.contains("v3: loads 4.80 GB into ${d}/models\n")
+            && r.err.contains(
+                "With --fast it is 2.68 GB in all, and then only the fast way is there\n"
+            )
+            && r.err.contains("The disk has ")
             && packs(d).is_empty()
+        let r = get(d, "v3 --device cpu --fast", "")?
+        assert r.err.contains("v3: loads 2.68 GB into") && !r.err.contains("With --fast")
+        let r = get(d, "v3 --device vulkan", "")?
+        assert r.err.contains("v3: loads 3.19 GB into") && !r.err.contains("With --fast")
     }
 }
 
 test "get: continues a partial load and refuses a second one" {
     provide { program_tests.stage.Host } {
         let d = place("cut")?
-        let part = "${d}/models/.get/tokenizer.part"
-        let r = get(d, "english", "cut")?
+        let part = "${d}/models/.get/${FILE}.part"
+        let r = get(d, "positions", "cut")?
         assert r.code == 1
-            && r.err.contains("Loading tokenizer.json, 1 MB\n")
+            && r.err.contains("Loading positions.cbw, 34 MB\n")
             && r.err.contains("The same command goes on where it stopped")
             && length(part) == 1000
-        assert asked(d)
-            == "--disable --max-filesize ${VOCABULARY} --fail --location --proto =https --proto-redir =https --retry 5 --connect-timeout 30 --speed-limit 1000 --speed-time 60 --continue-at - --silent --show-error --output ${part} ${VOCABULARY_URL}\n"
-        let r = get(d, "english", "cut")?
+        let line = asked(d)
+        assert line.starts_with(
+            "--disable --max-filesize ${FILE_BYTES} --fail --location --proto =https --proto-redir =https --retry 5 --connect-timeout 30 --speed-limit 1000 --speed-time 60 --continue-at - --silent --show-error --output ${part} ${PAGE}"
+        )
+            && line.ends_with("/${FILE}\n")
+        let r = get(d, "positions", "cut")?
         assert r.code == 1 && r.err.contains(", of which 1 MB are there\n") && length(part) == 2000
         program_tests.proc.remove("${d}/asked")
         let c = program_tests.proc.start(program_tests.proc.Start {
-            argv: command(d, "english"),
+            argv: command(d, "positions"),
             env: around(d, "slow"),
             out: "${d}/slow.out",
             err: "${d}/slow.err",
@@ -150,7 +196,7 @@ test "get: continues a partial load and refuses a second one" {
         assert other.code == 1
             && other.err.contains("Another `witness get` is at work in ${d}/models")
         assert c.code() != 0 && packs(d).is_empty() && length(part) == 2001
-        let r = get(d, "english", "cut")?
+        let r = get(d, "positions", "cut")?
         assert r.code == 1 && r.err.contains(", of which 1 MB are there\n") && length(part) == 3001
     }
 }
@@ -177,37 +223,20 @@ test "get: curl does not load the stand-ins" {
 test "get: wrong files are never used" {
     provide { program_tests.stage.Host } {
         let d = place("wrong")?
-        let r = get(d, "english", "other")?
+        let r = get(d, "positions", "other")?
         assert r.code == 1
             && r.err.contains(
-                "What arrived as tokenizer.json is not the file this program was made for (SHA-256 ",
+                "What arrived as positions.cbw is not the file this program was made for (SHA-256 ",
             )
-            && r.err.contains(", not ${VOCABULARY_SUM}). It was deleted")
+            && r.err.contains(", not ${FILE_SUM}). It was deleted")
         assert program_tests.stage.names_in("${d}/models/.get").is_empty()
-        let r = get(d, "english", "page")?
+        let r = get(d, "positions", "page")?
         assert r.code == 1
             && r.err.contains(
-                "What arrived as tokenizer.json is too short: 15 bytes, not ${VOCABULARY}. It was deleted",
+                "What arrived as positions.cbw is too short: 15 bytes, not ${FILE_BYTES}. It was deleted",
             )
             && program_tests.stage.names_in("${d}/models/.get").is_empty()
-        program_tests.stage.write("${d}/models/.get/tokenizer", "not it")?
-        let r = get(d, "english", "")?
-        assert r.code == 1
-            && !asked(d).is_empty()
-            && program_tests.proc.text("${d}/models/.get/tokenizer") == "not it"
             && packs(d).is_empty()
-        let blobs = "${d}/hub/models--ResembleAI--chatterbox/blobs"
-        std.sys.Fs.make_dir_all(blobs)?
-        std.sys.Fs.write("${d}/elsewhere", Vec.filled(VOCABULARY, 0))?
-        std.os.symlink("${d}/elsewhere", "${blobs}/${VOCABULARY_SUM}")?
-        let r = get(d, "english", "")?
-        assert r.code == 1
-            && r.err.contains(
-                "Checking tokenizer.json, which Hugging Face's library has loaded before\n"
-            )
-            && r.err.contains("Loading tokenizer.json, 1 MB\n")
-            && length("${d}/elsewhere") == VOCABULARY
-        assert packs(d).is_empty()
     }
 }
 
@@ -237,7 +266,7 @@ test "get: wrong options and missing curl" {
         assert r.code == 1
             && r.err.contains("The program curl is not installed")
             && r.err.contains("from https://")
-            && r.err.contains("/.get/")
+            && r.err.contains("save it as ${d}/models/")
     }
 }
 
@@ -290,15 +319,15 @@ test "get: --from makes a folder for somebody's own weights" {
         std.sys.Fs.make_dir_all("${d}/empty")?
         let r = get(d, "convert --from @/empty --device cpu", "")?
         assert r.code == 0 && r.out.trim() == "${d}/models"
-        program_tests.proc.remove("${d}/models/positions.cbw")
+        write_page(d)?
         let r = program_tests.proc.run(
             command(d, "positions"),
-            program_tests.stage.with(around(d, ""), "WITNESS_MODELS", home),
+            program_tests.stage.with(around(d, "good"), "WITNESS_MODELS", home),
             "",
             d,
             120000,
         )?
-        assert r.code == 0 && length("${d}/models/positions.cbw") == 33034240
+        assert r.code == 0 && length("${d}/models/${FILE}") == FILE_BYTES
     }
 }
 
@@ -368,6 +397,58 @@ test "get: --from with incomplete or wrong files" {
         ] {
             weight(d, "other/mine.safetensors", tensor, kind, bytes)?
             let r = get(d, "english --from @/other/mine.safetensors", "cut")?
+            assert r.code == 1 && r.err.contains(said) && r.out.is_empty() && asked(d).is_empty()
+        }
+    }
+}
+
+priv fn vocabulary(words: str) -> program_tests.packs.Tensor {
+    let t = program_tests.packs.hole("tokenizer.json", "u8", [words.len()])
+    t.data.push_str(words)
+    t
+}
+
+test "get: --from takes the right vocabulary from a model that is there, or loads it" {
+    provide { program_tests.stage.Host } {
+        let d = place("own-words")?
+        rest(d)?
+        std.sys.Fs.make_dir_all("${d}/models/voices")?
+        program_tests.stage.write("${d}/models/voices/default.cbv", "x")?
+        weight(d, "other/mine.safetensors", "text_emb.weight", "F32", 4)?
+        let mine = "english --from @/other/mine.safetensors --device vulkan"
+        let r = get(d, mine, "cut")?
+        assert r.code == 1
+            && r.err.contains("Loading from/tokenizer.json, 1 MB\n")
+            && asked(d).contains("/from/tokenizer.json\n")
+        let right = program_tests.proc.text(
+            "${program_tests.stage.repo()}/tests/data/tokenizer.json"
+        )
+        for (words, loads) in [("{}", true), (right, false)] {
+            program_tests.packs.write_pack("${d}/models/t3.cbw", [vocabulary(words)])?
+            let r = get(d, mine, "cut")?
+            assert r.code == 1 && asked(d).contains("/from/tokenizer.json\n") == loads
+        }
+    }
+}
+
+test "get: --from says which files belong together" {
+    provide { program_tests.stage.Host } {
+        let d = place("own-alone")?
+        rest(d)?
+        weight(d, "encoder/ve.safetensors", "proj.bias", "F32", 4)?
+        weight(d, "words/t3_turbo_v1.safetensors", "text_emb.weight", "F32", 4)?
+        program_tests.stage.write("${d}/words/vocab.json", "{}")?
+        for (args, said) in [
+            (
+                "convert --from @/encoder",
+                "${d}/encoder lacks s3gen.safetensors, which is needed together with ${d}/encoder/ve.safetensors",
+            ),
+            (
+                "turbo --from @/words",
+                "${d}/words lacks merges.txt, which is needed together with ",
+            ),
+        ] {
+            let r = get(d, "${args} --device cpu", "cut")?
             assert r.code == 1 && r.err.contains(said) && r.out.is_empty() && asked(d).is_empty()
         }
     }
