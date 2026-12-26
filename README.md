@@ -97,9 +97,9 @@ Seconds from starting the program to the finished file, on an Apple M4 Pro with 
 
 | Speech | Chatterbox | Exact | Fast |
 |---|---:|---:|---:|
-| 5 s | 17.0 | 1.4 | **1.2** |
-| 25 s | 83.4 | 8.7 | **3.3** |
-| 5 s, without the GPU | 24.5 | 2.1 | **1.3** |
+| 5 s | 17.0 | 1.5 | **1.2** |
+| 25 s | 83.4 | 8.9 | **3.4** |
+| 5 s, without the GPU | 24.5 | 2.2 | **1.3** |
 
 English is spoken the fast way unless you ask for `--exact`. Chatterbox's times include loading its model. With Chatterbox already loaded, five seconds of speech take it about 6 s. Witness takes about 1 s. [How we measured](docs/speed.md)
 

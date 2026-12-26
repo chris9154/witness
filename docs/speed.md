@@ -4,14 +4,14 @@ Seconds from starting the program to the finished WAV, on an Apple M4 Pro with `
 
 | Device | Length of the speech | Chatterbox | `--exact` | `--fast` |
 |---|---|---:|---:|---:|
-| GPU | about 5 s | 17.0 | 1.43 | 1.19 |
-| | about 25 s | 83.4 | 8.67 | 3.31 |
-| | 61 s | – | 7.46 | 5.43 |
-| Processor | about 5 s | 24.5 | 2.12 | 1.30 |
-| | about 25 s | not measured | 8.49 | 5.21 |
-| | 61 s | – | 17.9 | 9.04 |
+| GPU | about 5 s | 17.0 | 1.47 | 1.20 |
+| | about 25 s | 83.4 | 8.87 | 3.35 |
+| | 61 s | – | 7.66 | 5.52 |
+| Processor | about 5 s | 24.5 | 2.16 | 1.32 |
+| | about 25 s | not measured | 8.80 | 5.34 |
+| | 61 s | – | 18.1 | 9.23 |
 
-These are medians of three runs on 24 December 2026, except for the 83.4, which is a single run. No model file was in memory at the start. The first time Witness uses a GPU, it also runs a check, which isn't included here.
+These are medians of three runs, except for the 83.4, which is a single run. We measured Witness on 25 December 2026 and Chatterbox the day before. No model file was in memory at the start. The first time Witness uses a GPU, it also runs a check, which isn't included here.
 
 Chatterbox's times include starting Python and loading the model. We used the fastest setup we found for it: PyTorch 2.9.1 on the GPU, and 2.6.0 with 8 threads on the processor. It stops after 40 seconds of speech, so there is no time for 61 seconds.
 
@@ -28,7 +28,7 @@ What you download before the voice model, which both need:
 | System | Chatterbox | Witness |
 |---|---:|---:|
 | Linux | 3,325 MB | 5 MB |
-| Windows | 442 MB | 5 MB |
-| Mac | 285 MB | 7 MB |
+| Windows | 442 MB | 6 MB |
+| Mac | 285 MB | 8 MB |
 
 Chatterbox is `pip install chatterbox-tts` on 25 December 2026, with the 123 packages it asks for. Python itself isn't counted. On Linux, PyTorch is 767 MB of this, and NVIDIA's libraries for it are about 2,031 MB. On Windows, pip gets a PyTorch without them.
