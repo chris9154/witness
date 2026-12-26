@@ -109,7 +109,7 @@ Modified MIT License
 
 Software Copyright (c) 2019 OpenAI
 
-We don't claim ownership of the content you create with GPT-2, so it is yours to do with as you please.
+We don’t claim ownership of the content you create with GPT-2, so it is yours to do with as you please.
 We only ask that you use GPT-2 responsibly and clearly indicate your content was created using GPT-2.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
@@ -124,17 +124,19 @@ The above copyright notice and this permission notice need not be included
 with content created by the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
-INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
-WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
-USE OR OTHER DEALINGS IN THE SOFTWARE.
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 4. spacy-pkuseg: the Chinese words and their weights
 ==============================================================================
 
 zh.cbw. https://github.com/explosion/spacy-pkuseg, version 1.0.2, and its model spacy_ontonotes of release v0.0.26.
-The archive of that model has no license text of its own. This is the license of the project that publishes it.
+The archive of that model has no license text in it. This is the license of the project, which publishes it. Explosion publishes
+its Chinese models trained on the corpus OntoNotes 5 under the MIT License and states that it holds a license for that corpus.
 
 MIT License
 

@@ -72,11 +72,11 @@ No model was trained for this page. The letters in brackets are explained below.
 | `t3.cbw` | language model of the English Chatterbox | `t3_cfg.safetensors`, `tokenizer.json` [A] | stored in 16 bits, which loses nothing here | MIT |
 | `t3-v2.cbw` | language model of v2, 23 languages | `t3_mtl23ls_v2.safetensors`, `grapheme_mtl_merged_expanded_v1.json` [A] | other order of the numbers, same values | MIT |
 | `t3-v3.cbw` | language model of v3, 23 languages | `t3_mtl23ls_v3.safetensors`, `grapheme_mtl_merged_expanded_v1.json` [A] | other order of the numbers, same values | MIT |
-| `t3-zh-cmn.cbw` | language model for Mandarin | `t3_zh_cmn.safetensors` [zh-cmn], `grapheme_mtl_merged_expanded_v1.json` [A] | other order of the numbers, same values | MIT (TO CONFIRM) |
-| `t3-pt-br.cbw` | language model for Brazilian Portuguese | `t3_pt_br.safetensors` [pt-br], `grapheme_mtl_merged_expanded_v1.json` [A] | other order of the numbers, same values | MIT (TO CONFIRM) |
+| `t3-zh-cmn.cbw` | language model for Mandarin | `t3_zh_cmn.safetensors` [zh-cmn], `grapheme_mtl_merged_expanded_v1.json` [A] | other order of the numbers, same values | MIT |
+| `t3-pt-br.cbw` | language model for Brazilian Portuguese | `t3_pt_br.safetensors` [pt-br], `grapheme_mtl_merged_expanded_v1.json` [A] | other order of the numbers, same values | MIT |
 | `t3-hi.cbw` | language model for Hindi | `t3_hi.safetensors` [hi], `grapheme_mtl_merged_expanded_v1.json` [A] | other order of the numbers, same values | MIT |
-| `t3-es-es.cbw` | language model for Spanish of Spain | `t3_es_es.safetensors` [es-es], `grapheme_mtl_merged_expanded_v1.json` [A] | other order of the numbers, same values | MIT (TO CONFIRM) |
-| `t3-es-mx-latam.cbw` | language model for Spanish of Latin America | `t3_es_mx_latam.safetensors` [es-mx-latam], `grapheme_mtl_merged_expanded_v1.json` [A] | other order of the numbers, same values | MIT (TO CONFIRM) |
+| `t3-es-es.cbw` | language model for Spanish of Spain | `t3_es_es.safetensors` [es-es], `grapheme_mtl_merged_expanded_v1.json` [A] | other order of the numbers, same values | MIT |
+| `t3-es-mx-latam.cbw` | language model for Spanish of Latin America | `t3_es_mx_latam.safetensors` [es-mx-latam], `grapheme_mtl_merged_expanded_v1.json` [A] | other order of the numbers, same values | MIT |
 | `t3-pt-pt.cbw` | language model for Portuguese of Portugal | `t3_pt_pt.safetensors` [pt-pt], `grapheme_mtl_merged_expanded_v1.json` [A] | other order of the numbers, same values | MIT |
 | `turbo.cbw` | language model of Turbo | `t3_turbo_v1.safetensors` [B] | other order of the numbers, same values | MIT |
 | `turbo_words.cbw` | vocabulary of Turbo, and what its text tokens mean | `t3_turbo_v1.safetensors` [B]; `vocab.json`, `merges.txt`, `tokenizer_config.json` [B] | tables sorted for reading | MIT; Modified MIT for the vocabulary [E] |
@@ -91,7 +91,7 @@ No model was trained for this page. The letters in brackets are explained below.
 | `watermark.cbw` | Perth's encoder, which puts the watermark in | resemble-perth 1.0.1 [P] | same values, other order; tables for the Fourier transform and the change of the sample rate added | MIT |
 | `detector.cbw` | Perth's decoder, which finds the watermark | resemble-perth 1.0.1 [P] | other order of the numbers, same values | MIT |
 | `positions.cbw` | sines and cosines that the flow needs for long texts | no file: calculated by a formula | calculated | MIT |
-| `zh.cbw` | cuts Chinese into words and gives the codes of its characters | `spacy_ontonotes.zip`, spacy-pkuseg 1.0.2, `Cangjie5_TC.json` [Z] | lists and weights put into sorted tables; the bigram list and what is not needed left out | MIT, but see [Z] |
+| `zh.cbw` | cuts Chinese into words and gives the codes of its characters | `spacy_ontonotes.zip`, spacy-pkuseg 1.0.2, `Cangjie5_TC.json` [Z] | lists and weights put into sorted tables; the bigram list and what is not needed left out | MIT [Z] |
 | `ja.cbw` | dictionary that gives the reading of Japanese | ipadic 1.0.0, which is IPADIC 2.7.0 [J] | words, costs and readings put into other tables | IPADIC [J] |
 | `t3-v3-16.cbw` | language model of v3 with 16 bits a weight, for processors | `t3_mtl23ls_v3.safetensors`, `grapheme_mtl_merged_expanded_v1.json` [A] | weights of the layers rounded to 16 bits | MIT |
 | `t3-v3-small.cbw` | language model of v3 with fewer bits, for processors | `t3_mtl23ls_v3.safetensors` [A] | weights rounded to 4, 5 or 8 bits and corrected with sentences spoken by the model [F] | MIT; CC BY 4.0 [F] |
@@ -101,7 +101,7 @@ No model was trained for this page. The letters in brackets are explained below.
 | `voices/turbo/default.turbo.past` | what Turbo makes of its built-in voice before the first word | calculated from `turbo.cbw`, `turbo_words.cbw` and `voices/turbo/default.cbv` | calculated | MIT |
 | `voices/turbo/default.nano.past` | what Nano makes of its built-in voice before the first word | calculated from `nano.cbw`, `nano_words.cbw` and `voices/turbo/default.cbv` | calculated | MIT |
 | `voices/default.cbv` | built-in voice | `conds.pt` [A] | other format | MIT |
-| `voices/zh-cmn.cbv` | built-in voice of the Mandarin model | `conds.pt` [zh-cmn] | other format | MIT (TO CONFIRM) |
+| `voices/zh-cmn.cbv` | built-in voice of the Mandarin model | `conds.pt` [zh-cmn] | other format | MIT |
 | `voices/turbo/default.cbv` | built-in voice of Turbo and Nano | `conds.pt` [B] | other format | MIT |
 | `from/tokenizer.json` | letters of the English model, for fine-tuned ones | `tokenizer.json` [A] | unchanged | MIT |
 | `from/grapheme_mtl_merged_expanded_v1.json` | letters of the models with 23 languages, for fine-tuned ones | `grapheme_mtl_merged_expanded_v1.json` [A] | unchanged | MIT |
@@ -129,7 +129,7 @@ By others:
 - **[E]** The vocabulary of Turbo and Nano is that of GPT-2 by OpenAI, with Resemble AI's tags added. Modified MIT License.
 - **[F]** The small weights were corrected with sentences that Chatterbox had spoken, some of them in the voices of sixteen readers of [LibriSpeech](https://www.openslr.org/31) by Vassil Panayotov, Guoguo Chen, Daniel Povey and Sanjeev Khudanpur, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). No recording is in the files.
 - **[T]** Tables calculated as librosa, torchaudio and SciPy do. ISC and BSD licenses.
-- **[Z]** The list of words and the segmentation model `spacy_ontonotes` of [spacy-pkuseg](https://github.com/explosion/spacy-pkuseg) by Explosion and the authors of pkuseg, and the character codes of [Cangjie5](https://github.com/Jackchows/Cangjie5), from the copy in [A]. Both projects are under the MIT License. The archive of `spacy_ontonotes` (release v0.0.26) has no license text of its own; its name says that it was trained on OntoNotes 5, a corpus of the Linguistic Data Consortium.
+- **[Z]** The list of words and the segmentation model `spacy_ontonotes` of [spacy-pkuseg](https://github.com/explosion/spacy-pkuseg) by Explosion and the authors of pkuseg, and the character codes of [Cangjie5](https://github.com/Jackchows/Cangjie5), from the copy in [A]. Both projects are under the MIT License. The archive of `spacy_ontonotes` (release v0.0.26) has no license text in it; Explosion publishes its Chinese models trained on the corpus OntoNotes 5 under the MIT License and states that it holds a license for that corpus.
 - **[J]** [ipadic](https://pypi.org/project/ipadic/) 1.0.0, packed by Paul O'Leary McCann: the dictionary IPADIC of the Nara Institute of Science and Technology, partly from ICOT Free Software. It has a license of its own, which has to go with every copy.
 
 [LICENSES.txt](LICENSES.txt) has the notices and the full texts.
