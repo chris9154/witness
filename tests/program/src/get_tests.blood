@@ -199,6 +199,10 @@ test "get: continues a partial load and refuses a second one" {
         let _ = program_tests.proc.C.kill(-c.pid, program_tests.proc.INT)
         program_tests.stage.write("${d}/enough", "")?
         c.end(60000)?
+        let ended = program_tests.proc.now_ms()
+        while program_tests.proc.is_alive(-c.pid) && program_tests.proc.now_ms() - ended < 60000 {
+            program_tests.proc.sleep_ms(5)
+        }
         assert other.code == 1
             && other.err.contains("Another `witness get` is at work in ${d}/models")
         assert c.code() != 0 && packs(d).is_empty() && length(part) == 2001
