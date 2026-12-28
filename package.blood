@@ -1,6 +1,6 @@
 Package {
     name: "witness",
-    version: "0.1.0",
+    version: "0.2.0",
     entry: "witness.main",
     deps: [Dep { name: "flac", source: .Blood }],
     ffi: Ffi {

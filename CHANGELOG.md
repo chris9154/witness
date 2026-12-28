@@ -2,7 +2,7 @@
 
 The form is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-28
 
 ### Added
 
@@ -10,6 +10,19 @@ The form is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `voices` shows Phonon's voices, and `--voice` takes one by its name. Phonon cannot copy a recording.
 - Phonon's speech has no watermark.
 - If Phonon's model does not find the end of a text, Witness speaks that part again with other random numbers. The original keeps the broken take.
+
+### Changed
+
+- Times under a second are shown with two decimals.
+
+### Verified
+
+The 61 reference cases of Phonon passed on the processor of an Apple M4 Pro and on an x86-64 processor with Linux.
+
+### Known limits
+
+- Phonon hasn't been measured on an M1, M2 or M3.
+- On Windows, Phonon hasn't been tested yet.
 
 ## [0.1.0] - 2026-12-26
 
@@ -46,4 +59,5 @@ Metal has fewer cases because it does not run `convert`.
 - No NVIDIA graphics card has been tested.
 - Of Intel's graphics, only the chip in one laptop has been tested, with Linux and five cases with `--exact`. They passed, but the laptop's processor was about three times faster.
 
+[0.2.0]: https://github.com/chris9154/witness/releases/tag/v0.2.0
 [0.1.0]: https://github.com/chris9154/witness/releases/tag/v0.1.0

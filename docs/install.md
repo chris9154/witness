@@ -45,16 +45,16 @@ Download the archive for your system and `SHA256SUMS` from [Releases](https://gi
 
 | System | Archive |
 |---|---|
-| macOS | `witness-0.1.0-macos-arm64.tar.gz` |
-| Linux | `witness-0.1.0-linux-x86_64.tar.gz` |
-| Windows | `witness-0.1.0-windows-x86_64.zip` |
+| macOS | `witness-0.2.0-macos-arm64.tar.gz` |
+| Linux | `witness-0.2.0-linux-x86_64.tar.gz` |
+| Windows | `witness-0.2.0-windows-x86_64.zip` |
 
 On a Mac, run this in the folder you downloaded them to:
 
 ```sh
 shasum -a 256 --ignore-missing -c SHA256SUMS
-tar -xzf witness-0.1.0-macos-arm64.tar.gz
-cd witness-0.1.0-macos-arm64
+tar -xzf witness-0.2.0-macos-arm64.tar.gz
+cd witness-0.2.0-macos-arm64
 xattr -d com.apple.quarantine witness
 ./witness get v3
 ./witness serve
@@ -62,11 +62,11 @@ xattr -d com.apple.quarantine witness
 
 macOS blocks programs downloaded with a browser unless they are notarized, and this one isn't. The `xattr` line lifts that block. If it prints `No such xattr`, there was nothing to lift. Keep the `kernels` folder next to the program, because the GPU needs it.
 
-On Linux, use the Linux archive, replace `shasum -a 256` with `sha256sum`, and skip the `xattr` line. On Windows, compare the output of `Get-FileHash witness-0.1.0-windows-x86_64.zip` with `SHA256SUMS`, unpack the archive, and run `.\witness get v3` in its folder. The program isn't signed, so Windows may say "Windows protected your PC". In that case, select **More info** and then **Run anyway**.
+On Linux, use the Linux archive, replace `shasum -a 256` with `sha256sum`, and skip the `xattr` line. On Windows, compare the output of `Get-FileHash witness-0.2.0-windows-x86_64.zip` with `SHA256SUMS`, unpack the archive, and run `.\witness get v3` in its folder. The program isn't signed, so Windows may say "Windows protected your PC". In that case, select **More info** and then **Run anyway**.
 
 `./witness` only works in that folder. To type just `witness` anywhere, add the folder to your `PATH`.
 
-To install a specific version with the script: `curl -fsSL --retry 5 --retry-all-errors https://raw.githubusercontent.com/chris9154/witness/main/install.sh | WITNESS_VERSION=0.1.0 sh`.
+To install a specific version with the script: `curl -fsSL --retry 5 --retry-all-errors https://raw.githubusercontent.com/chris9154/witness/main/install.sh | WITNESS_VERSION=0.2.0 sh`.
 
 ## If something goes wrong
 
