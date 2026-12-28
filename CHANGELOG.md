@@ -2,6 +2,15 @@
 
 The form is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Phonon by Gradium: English in 42 voices, from one file of 0.11 GB. Speak with `--model phonon`. It runs on the processor and gives the same bytes on Apple silicon and on x86-64, with any number of threads.
+- `voices` shows Phonon's voices, and `--voice` takes one by its name. Phonon cannot copy a recording.
+- Phonon's speech has no watermark.
+- If Phonon's model does not find the end of a text, Witness speaks that part again with other random numbers. The original keeps the broken take.
+
 ## [0.1.0] - 2026-12-26
 
 The first version.
