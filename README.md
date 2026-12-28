@@ -106,10 +106,17 @@ English is spoken the fast way unless you ask for `--exact`. Chatterbox's times 
 
 `v3` is the default. `turbo` and `nano` are smaller and understand tags such as `[laugh]`. To try one, run `witness get turbo` and add `--model turbo`. The manual lists [all models](docs/manual.md#models) and shows how to use one you've fine-tuned.
 
+`phonon`, made by Gradium, is the fastest by far. It speaks English in 42 voices of its own, needs no graphics card, and its file is only 0.11 GB. On the processor of an M4 Pro, a minute of speech takes 0.3 seconds. It can't copy a voice.
+
+```sh
+witness get phonon
+witness --model phonon --voice Maeve "Good morning." -o maeve.wav
+```
+
 ## Good to know
 
 - Witness is new. We've tested it on Macs with Apple silicon, on Linux and on Windows. We haven't tested NVIDIA graphics cards, or any graphics card on Windows. Of Intel's graphics, we've only tried the chip in one laptop, on Linux. It worked, but the laptop's processor was about three times faster. Witness uses such a chip only if you ask for it. [Tell us](https://github.com/chris9154/witness/issues) how yours does.
-- As in Chatterbox, all speech carries Resemble AI's inaudible watermark.
+- As in Chatterbox, all speech made with its models carries Resemble AI's inaudible watermark. Phonon's speech has none.
 - To build it yourself or change something, start with [CONTRIBUTING](https://github.com/chris9154/witness/blob/main/CONTRIBUTING.md).
 
-[MIT License](LICENSE). The models are the work of [Resemble AI](https://www.resemble.ai), who made Chatterbox. This project is not affiliated with them. [Thanks to everyone else](licenses/NOTICE.md) whose work is used here.
+[MIT License](LICENSE). The models are the work of [Resemble AI](https://www.resemble.ai), who made Chatterbox, and [Gradium](https://huggingface.co/gradium), who made Phonon. This project is not affiliated with either. [Thanks to everyone else](licenses/NOTICE.md) whose work is used here.
