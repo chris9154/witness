@@ -12,7 +12,7 @@ priv struct Entry { name: str, dtype: str, shape: Vec<u64>, offset: u64, bytes: 
 priv fn Entry.has_right_size(e: Entry) -> bool {
     let bytes = match e.dtype {
         "f32" | "i32" => 4,
-        "f16" => 2,
+        "f16" | "bf16" => 2,
         _ => 1u64,
     }
     for d in e.shape { bytes = bytes.saturating_mul(d) }

@@ -3,10 +3,12 @@ namespace witness.cpu.phonon
 pub const FIRST_KERNEL: u64 = 448
 
 @derive(Copy)
-enum Kernel { Rows, Attend, Raise, Dots }
+enum Kernel { Dots, Raise, Even, Wide, Listen, Stretch, Frame, Carry, Pack, Strips, Heads }
 
-priv const KERNELS: [(str, Kernel); 4] = [
-    ("rows", .Rows), ("attend", .Attend), ("raise", .Raise), ("dots", .Dots),
+priv const KERNELS: [(str, Kernel); 11] = [
+    ("dots", .Dots), ("raise", .Raise), ("even", .Even), ("wide", .Wide), ("listen", .Listen),
+    ("stretch", .Stretch), ("frame", .Frame), ("carry", .Carry), ("pack", .Pack),
+    ("strips", .Strips), ("heads", .Heads),
 ]
 
 pub fn find(name: str) -> Option<u64> {
@@ -20,10 +22,12 @@ fn kernel_of(j: witness.cpu.kernels.Job) -> Kernel { KERNELS[j.kernel - FIRST_KE
 
 pub fn units(j: witness.cpu.kernels.Job) -> u64 needs { witness.cpu.kernels.Kernels } {
     match kernel_of(j) {
-        .Rows => rows_of(witness.cpu.raw.words(j.args)).units(),
-        .Attend => HEADS,
-        .Raise => j.x,
+        .Heads | .Listen => HEADS,
+        .Raise | .Even | .Stretch | .Frame | .Carry => j.x,
+        .Wide => wide_of(witness.cpu.raw.words(j.args)).units(),
         .Dots => (j.x + DOTS_IN_A_UNIT - 1) / DOTS_IN_A_UNIT,
+        .Pack => (j.x + BLOCK - 1) / BLOCK,
+        .Strips => (rows_of(witness.cpu.raw.words(j.args)).strips() + 1) / STRIPS_IN_A_UNIT,
     }
 }
 
@@ -32,16 +36,22 @@ pub fn run(j: witness.cpu.kernels.Job, unit: u64, room: u64) -> ()
 {
     let a = witness.cpu.raw.words(j.args)
     match kernel_of(j) {
-        .Rows => rows_of(a).run(unit, room),
-        .Attend => attend(a, unit, room),
-        .Raise => raise(a, unit),
+        .Raise => raise(a, unit, room),
+        .Even => even(a, unit),
+        .Wide => wide_of(a).run(unit, room),
+        .Listen => listen(a, unit, room),
+        .Stretch => first_stretch(a, unit, room),
+        .Frame => frame(a, unit, room),
+        .Carry => carry(a),
         .Dots => dots(rows_of(a), unit, room),
+        .Pack => rows_of(a).pack(unit, room),
+        .Strips => rows_of(a).by_strips(unit, room),
+        .Heads => heads(a, unit, room),
     }
 }
 
 priv const NOTHING: std.ffi.CSize = witness.cpu.raw.NOTHING
 priv const SCRATCH_AT: u64 = 65536
-priv const PACKED_AT: u64 = 1048576
 
 @inline(always)
 fn write(at: u64, n: u64) -> witness.cpu.raw.Loop { witness.cpu.raw.write(at, n) }

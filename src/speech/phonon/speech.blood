@@ -7,16 +7,11 @@ pub const VOICE: str = "speaker_wavs"
 pub fn voice_tensor(name: str) -> str { "${VOICE}.${name}" }
 
 pub const TOKENIZER: str = "tokenizer.model"
-priv const FADE: u64 = 480
 priv const QUIET_START: [f32; 32] = [
     0.26, -0.33, 1.33, -0.03, -0.12, -0.05, 0.42, 0.13, 0.62, -0.25, 0.44,
     -0.55, -0.06, 0.02, 0.14, -0.48, -8.52, 0.81, -0.07, 0.48, -0.38, 0.06,
     0.27, 0.64, 0.20, 0.02, 0.94, -0.56, -1.06, 0.14, 0.36, -0.50,
 ]
-
-pub struct Phonon { priv words: Words, priv decoder: Decoder }
-
-pub fn bytes(r: Room) -> u64 { words_bytes(r) + decoder_bytes() }
 
 pub fn tokenizer(p: witness.pack.Pack) -> witness.speech.phonon.text.Tokenizer
     needs { witness.os.Io }
@@ -31,73 +26,88 @@ pub fn tokenizer(p: witness.pack.Pack) -> witness.speech.phonon.text.Tokenizer
     }
 }
 
-pub fn prepare(
-    cpu: witness.device.Device,
-    pack: witness.pack.Pack,
-    voice: Vec<f32>,
-    room: Room,
-) -> Phonon
-    needs { witness.device.Drivers, witness.os.Io }
-    fails { witness.device.Error, witness.pack.PackError }
-{
-    Phonon { words: words(cpu, pack, voice, room)?, decoder: decoder(cpu, pack)? }
+pub struct Speech {
+    priv words: Words,
+    priv seed: u64,
+    priv spread: f32,
+    priv first_alone: bool,
+    priv speaking: Vec<Speaking> = [],
+    priv latents: Vec<Vec<f32>> = [],
+    priv ends: Vec<u64> = [],
+    priv has_ended: Vec<bool> = [],
+    priv first: u64 = 0,
+    priv next: u64 = 0,
 }
 
-pub fn Phonon.speak(
-    mut p: Phonon,
+pub fn speech(move words: Words, seed: u64, temperature: f64, first_alone: bool) -> Speech {
+    Speech {
+        words: move words,
+        seed: seed,
+        spread: std.f64.to_f32(std.f64.sqrt(temperature)),
+        first_alone: first_alone,
+    }
+}
+
+pub struct Heard { pub piece: u64, pub latent: Vec<f32>, pub is_last: bool }
+
+priv fn Speech.frames(s: Speech, i: u64) -> u64 { s.latents[i].len() / LATENT }
+
+pub fn Speech.step(
+    mut s: Speech,
     cpu: witness.device.Device,
-    piece: witness.speech.phonon.text.Piece,
-    seed: u64,
-    temperature: f64,
-) -> Vec<f32>
+    pieces: [witness.speech.phonon.text.Piece],
+) -> Vec<Heard>
     needs { witness.device.Drivers }
     fails { witness.device.Error }
 {
-    let latents = p.latents(cpu, piece, seed, temperature)?
-    let samples: Vec<f32> = Vec.with_capacity(latents.len() / LATENT * SAMPLES_PER_FRAME)
-    p.decoder.begin(cpu)?
-    let from = 0u64
-    while from < latents.len() {
-        let to = std.num.min(from + FRAMES_AT_ONCE * LATENT, latents.len())
-        p.decoder.sound(cpu, latents.view_of()[from..to], mut samples)?
-        from = to
+    s.speaking = [p for p in s.speaking if s.frames(p.piece) < s.ends[p.piece]]
+    if s.speaking.is_empty() {
+        if s.next == pieces.len() { return [] }
+        return s.begin(cpu, pieces)?
     }
-    for i in 0..FADE {
-        let turn = 3.141592653589793 * i.to_f64() / FADE.to_f64()
-        samples[i] *= std.f64.to_f32(0.5 - 0.5 * std.f64.cos(turn))
+    let (noise, last): (Vec<f32>, Vec<f32>) = ([], [])
+    for p in s.speaking {
+        let own = s.seed.wrapping_add(s.first + p.piece)
+        let all: view Vec<f32> = s.latents[p.piece]
+        for n in witness.cpu.math.noise.normals(own, 0, all.len()) { noise.push(n * s.spread) }
+        for v in all.view_of()[all.len() - LATENT..all.len()] { last.push(v) }
     }
-    samples
-}
-
-priv fn Phonon.latents(
-    mut p: Phonon,
-    cpu: witness.device.Device,
-    piece: witness.speech.phonon.text.Piece,
-    seed: u64,
-    temperature: f64,
-) -> Vec<f32>
-    needs { witness.device.Drivers }
-    fails { witness.device.Error }
-{
-    let spread = std.f64.to_f32(std.f64.sqrt(temperature))
-    let latents: Vec<f32> = Vec.with_capacity(piece.most_frames * LATENT)
-    let latent = QUIET_START
-    for v in latent { latents.push(v) }
-    p.words.hear(cpu, piece.ids.view_of())?
-    p.words.begin_with(cpu, latent)?
-    let head = p.words.head()
-    let left: Option<u64> = .None
-    for frame in 1..piece.most_frames {
-        p.words.next(cpu)?
-        let noise = witness.cpu.math.noise.normals(seed, 0, frame * LATENT)
-        for n in mut noise { n = n * spread }
-        let score = head.latent(cpu, noise, mut latent)?
-        for v in latent { latents.push(v) }
-        if left is .None && score > END_THRESHOLD { left = .Some(piece.frames_after_end) }
-        if left is .Some(n) {
-            if n == 0 { break }
-            left = .Some(n - 1)
+    let scores = s.words.next(cpu, s.speaking, noise, mut last)?
+    let heard: Vec<Heard> = []
+    for r in 0..s.speaking.len() {
+        let i = s.speaking[r].piece
+        let latent = last.view_of()[r * LATENT..(r + 1) * LATENT].to_vec()
+        s.latents[i].append_copy(latent)
+        s.speaking[r].position += 1
+        if !s.has_ended[i] && scores[r] > END_THRESHOLD {
+            s.has_ended[i] = true
+            s.ends[i] = std.num.min(
+                s.ends[i], s.frames(i) + pieces[s.first + i].frames_after_end
+            )
         }
+        heard.push(Heard { piece: s.first + i, latent, is_last: s.frames(i) >= s.ends[i] })
     }
-    latents
+    heard
+}
+
+priv fn Speech.begin(
+    mut s: Speech,
+    cpu: witness.device.Device,
+    pieces: [witness.speech.phonon.text.Piece],
+) -> Vec<Heard>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let at_once = if s.next == 0 && s.first_alone { 1 } else { s.words.desk.pieces }
+    s.first = s.next
+    s.next = std.num.min(s.first + at_once, pieces.len())
+    let own = pieces[s.first..s.next]
+    s.speaking = s.words.hear(cpu, own)?
+    s.ends = [p.most_frames for p in own]
+    s.has_ended = [false for _ in own]
+    s.latents = [QUIET_START.to_vec() for _ in own]
+    [
+        Heard { piece: s.first + i, latent: QUIET_START.to_vec(), is_last: s.ends[i] <= 1 }
+        for i in 0..own.len()
+    ]
 }

@@ -41,6 +41,8 @@ pub fn strips(x: [f32], inputs: u64) -> Vec<f32> {
     y
 }
 
+pub fn upper_halves(x: Vec<f32>) -> Vec<u16> { [(v.to_bits() >> 16).to_u16() for v in x] }
+
 struct Making {
     dice: Dice,
     pack: witness.get.file.Out,
@@ -71,8 +73,14 @@ fn Making.matrix(mut m: Making, name: str, inputs: u64, outputs: u64, has_bias: 
     fails { witness.get.file.Failed }
 {
     let x = m.numbers(inputs * outputs, 1.7 / std.f32.sqrt(inputs.to_f32()))
-    m.pack.begin("${name}.weight", "f32", [outputs / 32, inputs, 32])
-    m.pack.put(strips(x, inputs))?
+    let shape = [outputs / 32, inputs, 32]
+    if m.upper_halves {
+        m.pack.begin("${name}.weight", "bf16", shape)
+        m.pack.put_u16(upper_halves(strips(x, inputs)))?
+    } else {
+        m.pack.begin("${name}.weight", "f32", shape)
+        m.pack.put(strips(x, inputs))?
+    }
     m.tables.insert("${name}.weight", move x)
     if has_bias { m.row("${name}.bias", outputs, 0.2)? }
 }
@@ -103,11 +111,22 @@ fn Making.layers(mut m: Making, name: str, count: u64) -> ()
 fn Making.words(mut m: Making) -> () needs { std.sys.Fs } fails { witness.get.file.Failed } {
     let (lm, head) = ("flow_lm", "flow_lm.flow_net")
     let conditions = "${lm}.condition_provider.conditioners"
-    m.row("${conditions}.transcript_in_segment.embed.weight", TOKENS * 512, 1.0)?
+    let meanings = m.numbers(TOKENS * 512, 1.0)
+    m.pack.begin(witness.speech.phonon.EMBEDDING, "bf16", [TOKENS, 512])
+    m.pack.put_u16(upper_halves(meanings))?
+    m.tables.insert(witness.speech.phonon.EMBEDDING.clone(), move meanings)
     m.matrix("${conditions}.speaker_wavs.output_proj", 512, 512, false)?
     m.matrix("${lm}.input_linear", 32, 512, false)?
     m.row("${lm}.condition", 512, 0.3)?
     m.row("${lm}.bos_emb", 32, 1.0)?
+    let first = witness.get.phonon.in_order(
+        m.tables.get_cloned("${lm}.input_linear.weight") ?? [],
+        m.tables.get_cloned("${lm}.bos_emb") ?? [],
+    )
+    let condition = m.tables.get_cloned("${lm}.condition") ?? []
+    let ready = [first[i] + condition[i] for i in 0..512]
+    m.pack.begin(witness.speech.phonon.FIRST, "f32", [512])
+    m.pack.put(ready)?
     m.norm("${lm}.out_norm")?
     m.row("${lm}.out_eos.weight", 512, 0.2)?
     m.row("${lm}.out_eos.bias", 1, 1.0)?

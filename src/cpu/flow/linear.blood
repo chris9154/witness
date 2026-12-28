@@ -46,6 +46,10 @@ fn linear(
     }
 }
 
+pub fn gelus(y: u64, sums: u64, n: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    activate(y, sums, n, none(), none(), GELU)
+}
+
 fn activate(
     y: u64,
     sums: u64,

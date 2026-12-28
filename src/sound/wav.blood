@@ -15,7 +15,34 @@ pub fn sample(x: f32) -> i16 {
 }
 
 pub fn put_samples(mut out: std.bytes.Bytes, xs: [f32]) -> () {
-    for x in xs { out.push_u16_le(sample(x).to_u16()) }
+    for i in 0..xs.len() / 8 {
+        let v = eight_samples(std.simd.f32x8.load_slice(xs, i * 8)).to_array()
+        for l in 0..2 {
+            let four = 0u64
+            for k in 0..4 { four |= (v[l * 4 + k] & 65535).to_u64() << (16 * k).to_u32() }
+            out.push_u64_le(four)
+        }
+    }
+    for x in xs[xs.len() / 8 * 8..] { out.push_u16_le(sample(x).to_u16()) }
+}
+
+@inline(always)
+fn c(x: f32) -> simd<f32, 8> { witness.cpu.math.c(x) }
+
+@inline(always)
+fn eight_samples(x: simd<f32, 8>) -> simd<u32, 8> {
+    let (halves, wholes) = (c(8388608.0), c(12582912.0))
+    let v = x * c(2147483648.0)
+    let size = witness.cpu.math.magnitude(v)
+    let near = witness.cpu.math.with_sign_of((size + halves) - halves, v)
+    let y = witness.cpu.math.pick(size < halves, near, v) * c(0.0000152587890625)
+    let low = witness.cpu.math.pick(y > c(-32768.0), y, c(-32768.0))
+    let z = witness.cpu.math.pick(low < c(32767.0), low, c(32767.0))
+    let k = z + wholes
+    let one_less = std.simd.u32x8.select(
+        k - wholes > z, std.simd.u32x8.splat(1), std.simd.u32x8.splat(0)
+    )
+    witness.cpu.math.sub(witness.cpu.math.bits(k), one_less)
 }
 
 pub fn put_floats(mut out: std.bytes.Bytes, xs: [f32]) -> () {

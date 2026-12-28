@@ -1,38 +1,325 @@
 namespace witness.cpu.phonon
 
 pub const RAISED: u64 = 16
-priv const DOTS_IN_A_UNIT: u64 = 480
+pub const SAMPLES_PER_FRAME: u64 = 1920
+pub const RATIOS: [u64; 3] = [6, 5, 4]
+pub const STRETCHED: u64 = 256
+pub const STRETCHED_BEFORE: u64 = 4
+priv const ROWS_OF_A_FRAME: u64 = 96
+priv const LEAD: u64 = 2
+priv const TAPS: u64 = 3
 
-fn raise(a: witness.cpu.raw.Words, row: u64) -> () needs { witness.cpu.kernels.Kernels } {
-    let (output, input, weights, columns) = (a.ptr(0), a.ptr(2), a.ptr(4), a.int(6))
-    let n = RAISED * columns
-    write(output + row * n * 4, n)
-        .read(input + row * columns * 4, 2 * columns)
-        .read(weights, 2 * n)
-        .run(witness.cpu.raw.Raw.entry(raise_body, b"\0", NOTHING), [columns])
+fn raise(a: witness.cpu.raw.Words, frame: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let (output, input, weights) = (a.ptr(0), a.ptr(2), a.ptr(4))
+    let (columns, pitch, input_pitch) = (a.int(10), a.int(11), a.int(12))
+    write(room, RAISED * columns)
+        .read(input + frame * 4, (columns - 1) * input_pitch + 2)
+        .read(weights, 2 * RAISED * columns)
+        .run(witness.cpu.raw.Raw.entry(raise_body, b"\0", NOTHING), [columns, input_pitch])
+    cross(output + frame * RAISED * 4, pitch, room, columns, RAISED, columns)
+    let first = witness.cpu.raw.read_u32(a.ptr(6)).to_u64()
+    turn_angles(a.ptr(8) + frame * RAISED * 4, first + frame * RAISED, RAISED)
 }
 
 @overflow(wrap)
 fn raise_body(mut out: [f32], x: [f32], w: [f32], b: [f32], d: [f32], p: [u64]) -> () {
     let columns = p[0]
     let later = RAISED * columns
+    let (before, now) = ([0.0f32; 512], [0.0f32; 512])
+    for i in 0..columns {
+        before[i] = x[i * p[1]]
+        now[i] = x[i * p[1] + 1]
+    }
     for r in 0..RAISED {
         for i in 0..columns / 8 {
             let k = r * columns + i * 8
-            fma(at(x, i * 8), at(w, k), at(x, columns + i * 8) * at(w, later + k)).store_slice(
+            fma(at(before, i * 8), at(w, k), at(now, i * 8) * at(w, later + k)).store_slice(
                 mut out, k
             )
         }
     }
 }
 
+@derive(Copy)
+priv struct Conv { weights: u64, bias: u64, columns: u64, taps: u64, outputs: u64 }
+
+priv fn conv(a: witness.cpu.raw.Words, i: u64, columns: u64, taps: u64, outputs: u64) -> Conv {
+    Conv {
+        weights: a.ptr(i),
+        bias: a.ptr(i + 2),
+        columns: columns,
+        taps: taps,
+        outputs: outputs,
+    }
+}
+
+fn first_stretch(a: witness.cpu.raw.Words, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let (rows, columns) = (a.int(12), a.int(13))
+    let c = conv(a, 6, columns, 2, RATIOS[0] * STRETCHED)
+    let to = Stretched { raw: a.ptr(0), bent: a.ptr(2), pitch: a.int(10) }
+    c.stretch(unit, a.ptr(4), a.int(11), rows, RATIOS[0], to, room)
+}
+
+@derive(Copy)
+priv struct Stretched { raw: u64, bent: u64, pitch: u64 }
+
+priv fn Conv.stretch(
+    c: Conv,
+    strip: u64,
+    from: u64,
+    pitch: u64,
+    rows: u64,
+    ratio: u64,
+    to: Stretched,
+    room: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let hop = STRIP * c.columns * c.taps
+    let panels = panels_of(rows)
+    witness.cpu.product.by_columns(
+        witness.cpu.product.ByColumns {
+            sums: room,
+            inputs: from,
+            weights: c.weights + strip * hop * 4,
+            input_pitch: pitch,
+            columns: c.columns,
+            taps: c.taps,
+            strips: ratio,
+            rows: rows,
+            sum_pitch: panels * PANEL,
+            hop: hop * (c.outputs / ratio / STRIP),
+        },
+        room + FALLBACK_AT,
+    )
+    let place = strip * STRIP * to.pitch * 4
+    let far = (to.bent - to.raw) / 4
+    write(to.raw + place, far + (STRIP - 1) * to.pitch + rows * ratio)
+        .read(room, ratio * STRIP * panels * PANEL)
+        .read(c.bias + strip * STRIP * 4, c.outputs - strip * STRIP)
+        .run(witness.cpu.raw.Raw.entry(stretch_body, b"\0", NOTHING), [
+            to.pitch, far, rows, ratio, panels * PANEL, c.outputs / ratio,
+        ])
+}
+
+@overflow(wrap)
+fn stretch_body(mut out: [f32], sums: [f32], bias: [f32], a: [f32], b: [f32], p: [u64]) -> () {
+    let (pitch, far, rows, ratio) = (p[0], p[1], p[2], p[3])
+    let (sum_pitch, apart) = (p[4], p[5])
+    for o in 0..STRIP {
+        let to = o * pitch
+        for r in 0..rows / 4 {
+            let v = [[0.0f32; 4]; 6]
+            for j in 0..ratio {
+                let x = std.simd.f32x4.load_slice(sums, (j * STRIP + o) * sum_pitch + r * 4)
+                v[j] = (x + std.simd.f32x4.splat(bias[j * apart + o])).to_array()
+            }
+            for l in 0..4 {
+                let row = to + (r * 4 + l) * ratio
+                std.simd.f32x4.from_array([v[0][l], v[1][l], v[2][l], v[3][l]]).store_slice(
+                    mut out, row
+                )
+                for j in 4..ratio { out[row + j] = v[j][l] }
+            }
+        }
+        for r in rows / 4 * 4..rows {
+            for j in 0..ratio {
+                let x = sums[(j * STRIP + o) * sum_pitch + r]
+                out[to + r * ratio + j] = x + bias[j * apart + o]
+            }
+        }
+        let n = rows * ratio
+        for i in 0..n / 8 {
+            elu(at(out, to + i * 8)).store_slice(mut out, far + to + i * 8)
+        }
+        if n % 8 > 0 {
+            let last = [0.0f32; 8]
+            for i in 0..n % 8 { last[i] = out[to + n / 8 * 8 + i] }
+            let bent = elu(at(last, 0)).to_array()
+            for i in 0..n % 8 { out[far + to + n / 8 * 8 + i] = bent[i] }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Stage {
+    rows: u64,
+    columns: u64,
+    pitch: u64,
+    raw: u64,
+    bent: u64,
+}
+
+fn frame(a: witness.cpu.raw.Words, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let begins = unit == 0 && witness.cpu.raw.read_u32(a.ptr(6)) == 0
+    let lead = if begins { 0 } else { LEAD }
+    let free = room + FREE_AT
+    let parts = a.int(9)
+    let samples = SAMPLES_PER_FRAME / parts
+    let place = (STRETCHED_BEFORE + unit * ROWS_OF_A_FRAME / parts) * 4
+    let s = Stage {
+        rows: ROWS_OF_A_FRAME / parts,
+        columns: STRETCHED,
+        pitch: a.int(8),
+        raw: a.ptr(0) + place,
+        bent: a.ptr(2) + place,
+    }
+    let narrow = take(mut free, STRETCHED / 2, NARROW_PITCH)
+    for i in 0..RATIOS.len() {
+        let half = s.columns / 2
+        let rows = s.rows + lead
+        let narrow_pitch = panels_of(rows) * PANEL
+        conv(a, 18 + i * 4, s.columns, TAPS, half).multiply(
+            s.bent - (lead + TAPS - 1) * 4, s.pitch, rows, narrow, narrow_pitch, room
+        )
+        let bent = Columns { at: narrow, pitch: narrow_pitch, columns: half, rows: rows }
+        bent.settle(a.ptr(20 + i * 4), .Nothing, true)
+        let widen = conv(a, 30 + i * 4, half, 1, s.columns)
+        let (out, out_pitch) = if i == 0 {
+            (take(mut free, STRETCHED, OUT_PITCH) + LEAD * 4, OUT_PITCH)
+        } else {
+            (s.raw, s.pitch)
+        }
+        let to = Columns { at: out - lead * 4, pitch: out_pitch, columns: s.columns, rows: rows }
+        if i == 0 {
+            widen.multiply(narrow, narrow_pitch, rows, to.at, out_pitch, room)
+            let raw = Columns { at: s.raw - lead * 4, pitch: s.pitch, ..to }
+            to.settle(widen.bias, .Residual { of: raw }, true)
+        } else {
+            widen.multiply(narrow, narrow_pitch, rows, room, narrow_pitch, room)
+            let sums = Columns { at: room, pitch: narrow_pitch, ..to }
+            to.settle(widen.bias, .Sums { of: sums }, true)
+        }
+        if begins { clear_before(out, out_pitch, s.columns) }
+        if i + 1 == RATIOS.len() {
+            let last = conv(a, 42, s.columns, TAPS, 1)
+            write(a.ptr(4) + unit * samples * 4, samples)
+                .read(
+                    out - (TAPS - 1) * 4,
+                    (s.columns - 1) * out_pitch + samples + TAPS - 1,
+                )
+                .read(last.weights, TAPS * s.columns)
+                .read(last.bias, 1)
+                .run(witness.cpu.raw.Raw.entry(samples_body, b"\0", NOTHING), [
+                    out_pitch, s.columns,
+                ])
+            return
+        }
+        let ratio = RATIOS[i + 1]
+        let pitch = PITCHES[i]
+        let raw = take(mut free, half, pitch) + ratio * 4
+        let bent = take(mut free, half, pitch) + ratio * 4
+        if begins { clear_before(bent, pitch, half) }
+        let earlier = lead / 2
+        for strip in 0..half / STRIP {
+            conv(a, 10 + i * 4, s.columns, 2, ratio * half).stretch(
+                strip,
+                out - (earlier + 1) * 4,
+                out_pitch,
+                s.rows + earlier,
+                ratio,
+                Stretched {
+                    raw: raw - earlier * ratio * 4, bent: bent - earlier * ratio * 4, pitch: pitch,
+                },
+                room,
+            )
+        }
+        s = Stage {
+            rows: s.rows * ratio, columns: half, pitch: pitch, raw: raw, bent: bent,
+        }
+    }
+}
+
+priv const FREE_AT: u64 = 1310720
+priv const NARROW_PITCH: u64 = 520
+priv const OUT_PITCH: u64 = 136
+priv const PITCHES: [u64; 2] = [520, 1960]
+
+priv fn take(mut free: u64, columns: u64, pitch: u64) -> u64 {
+    let at = free
+    free += columns * pitch * 4
+    at
+}
+
+priv fn clear_before(at: u64, pitch: u64, columns: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    for i in 0..columns { witness.cpu.raw.clear(at + i * pitch * 4 - LEAD * 4, LEAD) }
+}
+
+priv fn Conv.multiply(
+    c: Conv,
+    from: u64,
+    pitch: u64,
+    rows: u64,
+    sums: u64,
+    sum_pitch: u64,
+    room: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    witness.cpu.product.by_columns(
+        witness.cpu.product.ByColumns {
+            sums: sums,
+            inputs: from,
+            weights: c.weights,
+            input_pitch: pitch,
+            columns: c.columns,
+            taps: c.taps,
+            strips: c.outputs / STRIP,
+            rows: rows,
+            sum_pitch: sum_pitch,
+            hop: STRIP * c.columns * c.taps,
+        },
+        room + FALLBACK_AT,
+    )
+}
+
+@overflow(wrap)
+fn samples_body(mut out: [f32], x: [f32], w: [f32], bias: [f32], d: [f32], p: [u64]) -> () {
+    let (pitch, columns) = (p[0], p[1])
+    for r in 0..out.len() / 8 {
+        let s = [c(0.0); 32]
+        for l in 0..32 {
+            let sum = c(0.0)
+            for i in 0..w.len() / 32 {
+                let k = i * 32 + l
+                sum = fma(at(x, k % columns * pitch + k / columns + r * 8), c(w[k]), sum)
+            }
+            s[l] = sum
+        }
+        (in_order(s) + c(bias[0])).store_slice(mut out, r * 8)
+    }
+}
+
+fn carry(a: witness.cpu.raw.Words) -> () needs { witness.cpu.kernels.Kernels } {
+    let (columns, pitch, before, rows) = (a.int(2), a.int(3), a.int(4), a.int(5))
+    write(a.ptr(0), (columns - 1) * pitch + before + rows)
+        .run(witness.cpu.raw.Raw.entry(carry_body, b"\0", NOTHING), [columns, pitch, before, rows])
+}
+
+@overflow(wrap)
+fn carry_body(mut x: [f32], a: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..p[0] {
+        for l in 0..p[2] { x[i * p[1] + l] = x[i * p[1] + p[3] + l] }
+    }
+}
+
+priv const DOTS_IN_A_UNIT: u64 = 480
+
 fn dots(r: Rows, unit: u64, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
     let first = unit * DOTS_IN_A_UNIT
     let rows = std.num.min(r.rows - first, DOTS_IN_A_UNIT)
     let x = r.prepared(first, rows, room + SCRATCH_AT)
     write(r.output + first * 4, rows)
-        .read(x, (rows + r.taps - 1) * r.columns)
-        .read(r.weights, r.inputs())
+        .read(x, rows * r.columns)
+        .read(r.weights, r.columns)
         .read(r.bias, 1)
         .run(witness.cpu.raw.Raw.entry(dots_body, b"\0", NOTHING), [r.columns])
 }

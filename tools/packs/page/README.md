@@ -105,7 +105,7 @@ No model was trained for this page. The letters in brackets are explained below.
 | `voices/default.cbv` | built-in voice | `conds.pt` [A] | other format | MIT |
 | `voices/zh-cmn.cbv` | built-in voice of the Mandarin model | `conds.pt` [zh-cmn] | other format | MIT |
 | `voices/turbo/default.cbv` | built-in voice of Turbo and Nano | `conds.pt` [B] | other format | MIT |
-| `phonon.cbw` | the model Phonon with 42 English voices, for processors | `model.safetensors`, `tokenizer.model` [G]; 42 files of `voices` [H] | other order of the numbers and 32 bits each; some weights multiplied, added up or calculated in advance | Apache 2.0 |
+| `phonon.cbw` | the model Phonon with 42 English voices, for processors | `model.safetensors`, `tokenizer.model` [G]; 42 files of `voices` [H] | other order of the numbers; some weights multiplied, added up or calculated in advance | Apache 2.0 |
 | `from/tokenizer.json` | letters of the English model, for fine-tuned ones | `tokenizer.json` [A] | unchanged | MIT |
 | `from/grapheme_mtl_merged_expanded_v1.json` | letters of the models with 23 languages, for fine-tuned ones | `grapheme_mtl_merged_expanded_v1.json` [A] | unchanged | MIT |
 
@@ -182,6 +182,6 @@ By others:
 | `voices/default.cbv` | 131,072 | `0667854ee440554dbd92686f6eb964818d915bb0b2dd90f179fb6f88b7ed7a0a` |
 | `voices/zh-cmn.cbv` | 98,304 | `62ce437fa4f59b4d66f62a8f92b8b0a35bda72efcdab247e4421c9a4716f2648` |
 | `voices/turbo/default.cbv` | 192,512 | `d38c35ae0773e26a7179f2e0314e5bce48b07055fbe810aff5c6cc88b6113c94` |
-| `phonon.cbw` | 172,040,192 | `9eaf1a68ce59d921c1593a4601cbba58d2c519bc9db7b4e37eeff78c676d37c7` |
+| `phonon.cbw` | 111,747,072 | `0746833670abdc86a6e8172f792b56db3e73cb0ff5be31e306124ae01ca3958a` |
 | `from/tokenizer.json` | 25,470 | `d71e3a44eabb1784df9a68e9f95b251ecbf1a7af6a9f50835856b2ca9d8c14a5` |
 | `from/grapheme_mtl_merged_expanded_v1.json` | 69,989 | `69632f47220a788a52ce2661d096453c5655e9bf25289d89a8d832c46ee07dbf` |

@@ -64,6 +64,8 @@ priv fn Cpu.run_claimed(c: Cpu, thread: u64, mine: u64, room: u64) -> ()
         c.joined.work(c, c.launch_at + JOB_BYTES, thread, room, c.slow_threads)
     } else if j.kernel == WHOLE_LIST_OF_CONVOLUTIONS {
         c.chains.work(c, c.launch_at + JOB_BYTES, thread, c.threads, room)
+    } else if j.kernel == WHOLE_LIST_IN_ROUNDS {
+        c.rounds.work(c, c.launch_at + JOB_BYTES, thread, c.threads, room)
     } else {
         let before = witness.cpu.kernels.after(j, next_unit(mine))
         if before > 0 { c.wait_for(before, j, mine, room) }

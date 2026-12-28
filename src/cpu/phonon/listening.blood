@@ -1,0 +1,198 @@
+namespace witness.cpu.phonon
+
+pub const ROWS_AT_ONCE: u64 = 128
+priv const HALF_WIDTH: u64 = 32
+
+fn turn_angles(to: u64, first: u64, rows: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    write(to, (WIDTH - 1) * ROWS_AT_ONCE + rows)
+        .run(witness.cpu.raw.Raw.entry(angles_body, b"\0", NOTHING), [first, rows])
+}
+
+@overflow(wrap)
+fn angles_body(mut out: [f32], a: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for r in 0..p[1] / 8 {
+        let positions = [0.0f32; 8]
+        for l in 0..8 { positions[l] = (p[0] + r * 8 + l).to_f32() }
+        for i in 0..HALF_WIDTH {
+            let angle = at(positions, 0) * c(FREQUENCIES[i])
+            witness.cpu.math.sin(angle).store_slice(mut out, i * ROWS_AT_ONCE + r * 8)
+            witness.cpu.math.cos(angle).store_slice(
+                mut out, (HALF_WIDTH + i) * ROWS_AT_ONCE + r * 8
+            )
+        }
+    }
+}
+
+fn listen(a: witness.cpu.raw.Words, head: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let (heard, made, angles) = (a.ptr(0), a.ptr(2), a.ptr(12))
+    let (slots, window) = (a.int(8), a.int(9))
+    let (first, rows) = (witness.cpu.raw.read_u32(a.ptr(10)).to_u64(), a.int(14))
+    let panels = panels_of(rows)
+    let pitch = panels * PANEL
+    let keys = a.ptr(4) + head * slots * WIDTH * 4
+    let values = a.ptr(6) + head * slots * WIDTH * 4
+    let query = made + head * WIDTH * pitch * 4
+    let key = query + HEADS * WIDTH * pitch * 4
+    let value = key + HEADS * WIDTH * pitch * 4
+    let whole = (WIDTH - 1) * pitch + rows
+    for part in [query, key] {
+        write(part, whole)
+            .read(angles, WIDTH * ROWS_AT_ONCE)
+            .run(witness.cpu.raw.Raw.entry(turn_all_body, b"\0", NOTHING), [
+                rows, pitch,
+            ])
+    }
+    for r in 0..rows / RAISED {
+        let slot = (first + r * RAISED) % slots
+        let block = slot / SLOTS_IN_A_BLOCK * SLOTS_IN_A_BLOCK
+        write(
+            keys + (block * WIDTH + slot % SLOTS_IN_A_BLOCK) * 4,
+            (WIDTH - 1) * SLOTS_IN_A_BLOCK + RAISED,
+        )
+            .read(key + r * RAISED * 4, (WIDTH - 1) * pitch + RAISED)
+            .run(witness.cpu.raw.Raw.entry(keep_keys_body, b"\0", NOTHING), [pitch])
+        cross(
+            values + slot * WIDTH * 4,
+            WIDTH,
+            value + r * RAISED * 4,
+            pitch,
+            WIDTH,
+            RAISED,
+        )
+    }
+    let used = std.num.min(first + rows, slots)
+    let blocks = (used + SLOTS_IN_A_BLOCK - 1) / SLOTS_IN_A_BLOCK
+    witness.cpu.product.by_columns(
+        witness.cpu.product.ByColumns {
+            sums: room,
+            inputs: query,
+            weights: keys,
+            input_pitch: pitch,
+            columns: WIDTH,
+            strips: blocks,
+            rows: rows,
+            sum_pitch: pitch,
+            hop: SLOTS_IN_A_BLOCK * WIDTH,
+        },
+        room + FALLBACK_AT,
+    )
+    let own = write(room, used * pitch)
+    let scope_of = [first, rows, slots, window, pitch]
+    own.run(witness.cpu.raw.Raw.entry(lower_body, b"\0", NOTHING), scope_of)
+    witness.cpu.native.exps(room, used * pitch)
+    own.run(witness.cpu.raw.Raw.entry(share_body, b"\0", NOTHING), scope_of)
+    witness.cpu.product.by_columns(
+        witness.cpu.product.ByColumns {
+            sums: heard + head * WIDTH * pitch * 4,
+            inputs: room,
+            weights: values,
+            input_pitch: pitch,
+            columns: used,
+            strips: WIDTH / STRIP,
+            rows: rows,
+            sum_pitch: pitch,
+            line: WIDTH,
+            hop: STRIP,
+        },
+        room + FALLBACK_AT,
+    )
+}
+
+@overflow(wrap)
+fn turn_all_body(mut x: [f32], angles: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..HALF_WIDTH {
+        let (even, odd) = (2 * i * p[1], (2 * i + 1) * p[1])
+        for r in 0..p[0] / 8 {
+            let sine = at(angles, i * ROWS_AT_ONCE + r * 8)
+            let cosine = at(angles, (HALF_WIDTH + i) * ROWS_AT_ONCE + r * 8)
+            let (u, v) = (at(x, even + r * 8), at(x, odd + r * 8))
+            (u * cosine - v * sine).store_slice(mut x, even + r * 8)
+            (u * sine + v * cosine).store_slice(mut x, odd + r * 8)
+        }
+    }
+}
+
+@overflow(wrap)
+fn keep_keys_body(mut out: [f32], k: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..WIDTH {
+        for l in 0..RAISED / 8 {
+            (at(k, i * p[0] + l * 8) * c(0.125)).store_slice(
+                mut out, i * SLOTS_IN_A_BLOCK + l * 8
+            )
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn listeners(slot: u64, p: [u64]) -> (u64, u64) {
+    let (first, rows, slots, window) = (p[0], p[1], p[2], p[3])
+    let last = first + rows - 1
+    if slot > last { return (0, 0) }
+    let held = last - (last - slot) % slots
+    if held + window <= first { return (0, 0) }
+    (std.num.max(held, first) - first, std.num.min(held + window - first, rows))
+}
+
+priv const RAMP: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+
+@inline(always) @overflow(wrap)
+fn where_heard(
+    r: u64,
+    from: u64,
+    to: u64,
+    v: simd<f32, 8>,
+    other: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let row = at(RAMP, 0) + c((r * 8).to_f32())
+    witness.cpu.math.pick(
+        row < c(from.to_f32()), other, witness.cpu.math.pick(row < c(to.to_f32()), v, other)
+    )
+}
+
+@overflow(wrap)
+fn lower_body(mut e: [f32], a: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let pitch = p[4]
+    let most = [c(std.f32.NEG_INFINITY); 16]
+    for i in 0..e.len() / pitch {
+        let (from, to) = listeners(i, p)
+        for r in 0..pitch / 8 {
+            let v = where_heard(r, from, to, at(e, i * pitch + r * 8), c(std.f32.NEG_INFINITY))
+            most[r] = witness.cpu.math.pick(most[r] > v, most[r], v)
+        }
+    }
+    for i in 0..e.len() / pitch {
+        let (from, to) = listeners(i, p)
+        for r in 0..pitch / 8 {
+            let v = at(e, i * pitch + r * 8) - most[r]
+            where_heard(r, from, to, v, c(-1.0)).store_slice(mut e, i * pitch + r * 8)
+        }
+    }
+}
+
+@overflow(wrap)
+fn share_body(mut e: [f32], a: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    let pitch = p[4]
+    let sums = [c(0.0); 512]
+    for i in 0..e.len() / pitch {
+        let (from, to) = listeners(i, p)
+        for r in 0..pitch / 8 {
+            let (s, v) = (
+                r * 32 + i % 32, where_heard(r, from, to, at(e, i * pitch + r * 8), c(0.0))
+            )
+            sums[s] = sums[s] + v
+            v.store_slice(mut e, i * pitch + r * 8)
+        }
+    }
+    for r in 0..pitch / 8 {
+        let n = 16u64
+        while n > 0 {
+            for i in 0..n { sums[r * 32 + i] = sums[r * 32 + i] + sums[r * 32 + i + n] }
+            n = n / 2
+        }
+        for i in 0..e.len() / pitch {
+            (at(e, i * pitch + r * 8) / sums[r * 32]).store_slice(mut e, i * pitch + r * 8)
+        }
+    }
+}

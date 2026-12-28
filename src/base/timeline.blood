@@ -19,14 +19,15 @@ pub const JUDGED: u64 = 15
 pub const VOICE: u64 = 16
 pub const HELPER: u64 = 17
 pub const SPEECH: u64 = 18
-priv const STAGES: u64 = 19
+pub const WORDS: u64 = 19
+priv const STAGES: u64 = 20
 priv const MOST_TOKENS: u64 = 1024
 
-priv const NAMES: [str; 19] = [
+priv const NAMES: [str; 20] = [
     "arguments", "files tested", "device started", "code objects", "t3", "weights awaited",
     "sound enqueued", "flow+vocoder", "watermark", "wav", "GPU given back", "t3 in memory",
     "flow in memory", "vocoder in memory", "exact t3 in memory", "draft judged", "new voice",
-    "processor helped", "speech",
+    "processor helped", "speech", "words",
 ]
 
 priv struct Counter { value: std.sync.Atomic<u64> }

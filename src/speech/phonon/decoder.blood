@@ -1,30 +1,48 @@
 namespace witness.speech.phonon
 
-priv const SAMPLES_PER_FRAME: u64 = 1920
-pub const FRAMES_AT_ONCE: u64 = 8
+priv const SAMPLES_PER_FRAME: u64 = witness.cpu.phonon.SAMPLES_PER_FRAME
+pub const FRAMES_AT_ONCE: u64 = witness.cpu.phonon.ROWS_AT_ONCE / RAISED
 priv const DECODER_LAYERS: u64 = 2
 priv const WINDOW: u64 = 250
 priv const SLOTS: u64 = 384
 priv const RAISED: u64 = witness.cpu.phonon.RAISED
-priv const RATIOS: [u64; 3] = [6, 5, 4]
+priv const RATIOS: [u64; 3] = witness.cpu.phonon.RATIOS
+priv const STRETCHED: u64 = witness.cpu.phonon.STRETCHED
 priv const FIRST_TAPS: u64 = 7
 priv const TAPS: u64 = 3
+priv const MOST_PARTS: u64 = 3
 priv const DECODER: str = "mimi.decoder.model"
 
 @derive(Copy)
-priv struct Track { at: witness.device.DevPtr, before: u64, columns: u64 }
-
-priv fn track(mut s: witness.device.Space, before: u64, columns: u64, rows: u64) -> Track {
-    Track { at: s.take((before + rows) * columns * 4), before: before, columns: columns }
+priv struct Track {
+    at: witness.device.DevPtr,
+    before: u64,
+    columns: u64,
+    pitch: u64,
+    rows_in_a_frame: u64,
 }
 
-priv fn Track.rows(t: Track) -> witness.device.DevPtr { floats(t.at, t.before * t.columns) }
+priv fn track(
+    mut s: witness.device.Space,
+    before: u64,
+    columns: u64,
+    rows_in_a_frame: u64,
+) -> Track {
+    let rows = before + FRAMES_AT_ONCE * rows_in_a_frame
+    let pitch = witness.device.round_up(rows, 8) + witness.cpu.phonon.PANEL
+    Track {
+        at: s.take(pitch * columns * 4),
+        before: before,
+        columns: columns,
+        pitch: pitch,
+        rows_in_a_frame: rows_in_a_frame,
+    }
+}
+
+priv fn Track.rows(t: Track) -> witness.device.DevPtr { floats(t.at, t.before) }
 
 @derive(Copy)
-priv struct Stage { stretch: Matrix, narrow: Matrix, widen: Matrix, ratio: u64 }
-
-@derive(Copy)
-priv struct StageRoom { stretched: Track, narrow: witness.device.DevPtr, out: Track }
+priv struct Stage { stretch: Matrix, narrow: Matrix, widen: Matrix }
 
 priv struct Bench {
     memory: Memory,
@@ -32,37 +50,36 @@ priv struct Bench {
     low: Track,
     raised: Track,
     first: Track,
-    stages: Vec<StageRoom>,
+    stretched: Track,
+    bent: Track,
+    angles: witness.device.DevPtr,
+    evened: witness.device.DevPtr,
     samples: witness.device.DevPtr,
+    lists: Vec<Vec<Launch>>,
+    position: u64 = 0,
 }
 
 priv fn bench(mut s: witness.device.Space) -> Bench {
-    let rows = FRAMES_AT_ONCE * RAISED
-    let b = Bench {
+    let rows = witness.cpu.phonon.ROWS_AT_ONCE
+    let before = witness.cpu.phonon.STRETCHED_BEFORE
+    Bench {
         memory: memory(mut s, DECODER_LAYERS, SLOTS, WINDOW, rows),
-        latents: s.take(FRAMES_AT_ONCE * LATENT * 4),
-        low: track(mut s, 1, DIM, FRAMES_AT_ONCE),
-        raised: track(mut s, FIRST_TAPS - 1, DIM, rows),
-        first: track(mut s, 1, DIM, rows),
-        stages: [],
+        latents: s.take(witness.cpu.phonon.PANEL * LATENT * 4),
+        low: track(mut s, 1, DIM, 1),
+        raised: track(mut s, FIRST_TAPS - 1, DIM, RAISED),
+        first: track(mut s, 1, DIM, RAISED),
+        stretched: track(mut s, before, STRETCHED, RAISED * RATIOS[0]),
+        bent: track(mut s, before, STRETCHED, RAISED * RATIOS[0]),
+        angles: s.take(witness.cpu.phonon.WIDTH * rows * 4),
+        evened: s.take(DIM * rows * 4),
         samples: s.take(FRAMES_AT_ONCE * SAMPLES_PER_FRAME * 4),
+        lists: [[] for _ in 0..FRAMES_AT_ONCE],
     }
-    let columns = DIM
-    for i in 0..RATIOS.len() {
-        rows *= RATIOS[i]
-        columns = columns / 2
-        b.stages.push(StageRoom {
-            stretched: track(mut s, TAPS - 1, columns, rows),
-            narrow: s.take(rows * columns / 2 * 4),
-            out: track(mut s, if i + 1 < RATIOS.len() { 1 } else { TAPS - 1 }, columns, rows),
-        })
-    }
-    b
 }
 
-pub fn decoder_bytes() -> u64 {
+pub fn decoder_bytes(pieces: u64) -> u64 {
     let s = witness.device.Space.counting()
-    let _ = bench(mut s)
+    for _ in 0..pieces { let _ = bench(mut s) }
     s.used
 }
 
@@ -76,17 +93,15 @@ pub struct Decoder {
     priv first: Matrix,
     priv stages: Vec<Stage>,
     priv last: Matrix,
-    priv bench: Bench,
-    priv position: u64 = 0,
-    priv list: Vec<Launch> = [],
-    priv planned: u64 = 0,
+    priv benches: Vec<Bench>,
+    priv helpers: u64,
 }
 
-pub fn decoder(cpu: witness.device.Device, p: witness.pack.Pack) -> Decoder
+pub fn decoder(cpu: witness.device.Device, p: witness.pack.Pack, pieces: u64 = 1) -> Decoder
     needs { witness.device.Drivers, witness.os.Io }
     fails { witness.device.Error, witness.pack.PackError }
 {
-    let s = witness.device.Space.at(cpu.alloc(decoder_bytes())?)
+    let s = witness.device.Space.at(cpu.alloc(decoder_bytes(pieces))?)
     let stages: Vec<Stage> = []
     let columns = DIM
     for i in 0..RATIOS.len() {
@@ -96,7 +111,6 @@ pub fn decoder(cpu: witness.device.Device, p: witness.pack.Pack) -> Decoder
             stretch: matrix(p, up, columns, RATIOS[i] * half, 2)?,
             narrow: matrix(p, "${block}.1.conv", half, half / 2, TAPS)?,
             widen: matrix(p, "${block}.3.conv", half / 2, half)?,
-            ratio: RATIOS[i],
         })
         columns = half
     }
@@ -110,107 +124,180 @@ pub fn decoder(cpu: witness.device.Device, p: witness.pack.Pack) -> Decoder
         first: matrix(p, "${DECODER}.0.conv", DIM, DIM, FIRST_TAPS)?,
         stages: stages,
         last: matrix(p, "${DECODER}.11.conv", columns, 1, TAPS)?,
-        bench: bench(mut s),
+        benches: [bench(mut s) for _ in 0..pieces],
+        helpers: if witness.cpu.has_matrix_unit() { 1 } else { cpu.crew() },
     }
 }
 
-priv fn Bench.tracks(b: Bench) -> Vec<Track> {
-    let all = [b.low, b.raised, b.first]
-    for s in b.stages {
-        all.push(s.stretched)
-        all.push(s.out)
-    }
-    all
-}
+priv fn Bench.tracks(b: Bench) -> [Track; 5] { [b.low, b.raised, b.first, b.stretched, b.bent] }
 
-pub fn Decoder.begin(mut d: Decoder, cpu: witness.device.Device) -> ()
+pub fn Decoder.begin(mut d: Decoder, cpu: witness.device.Device, place: u64 = 0) -> ()
     needs { witness.device.Drivers }
     fails { witness.device.Error }
 {
-    d.position = 0
-    for t in d.bench.tracks() {
-        let zeros: Vec<f32> = Vec.filled(t.before * t.columns, 0.0)
-        cpu.upload_f32(t.at, zeros.view_of())?
-    }
+    d.benches[place].position = 0
+    for t in d.benches[place].tracks() { cpu.zero(t.at, t.pitch * t.columns * 4)? }
 }
 
-priv fn Decoder.plan(d: Decoder, frames: u64) -> Vec<Launch> {
+priv fn Decoder.plan(d: Decoder, place: u64, frames: u64) -> Vec<Launch> {
     let k = d.kernels
-    let b: view Bench = d.bench
+    let b: view Bench = d.benches[place]
     let rows = frames * RAISED
     let list: Vec<Launch> = []
-    multiply(k, mut list, b.low.rows(), b.latents, frames, d.widen)
-    let a = witness.device.Args.with_capacity(28)
-    a.ptr(b.raised.rows())
-    a.ptr(b.low.at)
-    a.ptr(d.raise)
-    a.int(DIM)
+    wide(
+        k, mut list,
+        b.low.rows(), b.low.pitch, b.latents, witness.cpu.phonon.PANEL, frames, d.widen, KEPT
+    )
+    let a = witness.device.Args.with_capacity(52)
+    for p in [b.raised.rows(), b.low.at, d.raise, b.memory.position, b.angles] { a.ptr(p) }
+    for n in [DIM, b.raised.pitch, b.low.pitch] { a.int(n) }
     list.push(Launch { kernel: k.raise, units: frames, args: a })
-    transform(k, mut list, d.layers, b.memory, b.raised.rows(), rows)
-    multiply(k, mut list, b.first.rows(), b.raised.at, rows, d.first)
-    let from = b.first
-    for i in 0..d.stages.len() {
-        let (s, r) = (d.stages[i], b.stages[i])
-        multiply(k, mut list, r.stretched.rows(), from.at, rows, s.stretch, ELU)
-        rows *= s.ratio
-        multiply(k, mut list, r.narrow, r.stretched.at, rows, s.narrow, ELU)
-        multiply(k, mut list, r.out.rows(), r.narrow, rows, s.widen, ELU, After {
-            residual: r.stretched.rows(),
-        })
-        from = r.out
-    }
+    for i in 0..d.layers.len() { d.transform(b, mut list, i, rows) }
+    wide(
+        k, mut list,
+        b.first.rows(), b.first.pitch, b.raised.at, b.raised.pitch, rows, d.first, ELU
+    )
+    let s = d.stages[0].stretch
+    let a = witness.device.Args.with_capacity(56)
+    for p in [b.stretched.rows(), b.bent.rows(), b.first.at, s.weights, s.bias] { a.ptr(p) }
+    for n in [b.stretched.pitch, b.first.pitch, rows, DIM] { a.int(n) }
     list.push(Launch {
-        kernel: k.dots,
-        units: rows,
-        args: args_of(b.samples, from.at, rows, d.last, ELU, KEPT),
+        kernel: k.stretch, units: STRETCHED / witness.cpu.phonon.PANEL, args: a,
     })
+    let a = witness.device.Args.with_capacity(184)
+    for p in [b.stretched.at, b.bent.at, b.samples, b.memory.position] { a.ptr(p) }
+    let parts = std.num.clamp((d.helpers + frames - 1) / frames, 1, MOST_PARTS)
+    for n in [b.stretched.pitch, parts] { a.int(n) }
+    let matrices: Vec<Matrix> = [d.stages[1].stretch, d.stages[2].stretch]
+    for s in d.stages { matrices.push(s.narrow) }
+    for s in d.stages { matrices.push(s.widen) }
+    matrices.push(d.last)
+    for m in matrices {
+        a.ptr(m.weights)
+        a.ptr(m.bias)
+    }
+    list.push(Launch { kernel: k.frame, units: frames * parts, args: a })
+    let tracks = b.tracks()
+    for i in 0..tracks.len() {
+        let t = tracks[i]
+        let a = witness.device.Args.with_capacity(24)
+        a.ptr(t.at)
+        for n in [t.columns, t.pitch, t.before, frames * t.rows_in_a_frame] { a.int(n) }
+        list.push(Launch { kernel: k.carry, units: 1, args: a, joins: i > 0 })
+    }
     list
 }
+
+priv const ELU: After = After { kind: witness.cpu.phonon.ELU }
+
+priv fn wide(
+    k: Kernels,
+    mut list: Vec<Launch>,
+    to: witness.device.DevPtr,
+    to_pitch: u64,
+    from: witness.device.DevPtr,
+    from_pitch: u64,
+    rows: u64,
+    m: Matrix,
+    after: After = KEPT,
+) -> () {
+    let a = witness.device.Args.with_capacity(64)
+    for p in [to, from, m.weights, m.bias] { a.ptr(p) }
+    let adds = if after.residual.raw == 0 { 0u64 } else { 1 }
+    for n in [from_pitch, to_pitch, m.columns, m.taps, m.outputs, rows, after.kind, adds] {
+        a.int(n)
+    }
+    list.push(Launch { kernel: k.wide, units: rows, args: a })
+}
+
+priv fn even(
+    k: Kernels,
+    mut list: Vec<Launch>,
+    to: witness.device.DevPtr,
+    from: witness.device.DevPtr,
+    norm: Before,
+    columns: u64,
+    rows: u64,
+    to_pitch: u64,
+    from_pitch: u64,
+) -> () {
+    let a = witness.device.Args.with_capacity(48)
+    for p in [to, from, norm.norm, norm.norm_bias] { a.ptr(p) }
+    for n in [to_pitch, from_pitch, columns] { a.int(n) }
+    a.f32(norm.epsilon)
+    list.push(Launch { kernel: k.even, units: witness.cpu.phonon.panels_of(rows), args: a })
+}
+
+priv fn Decoder.transform(
+    d: Decoder,
+    b: Bench,
+    mut list: Vec<Launch>,
+    layer: u64,
+    rows: u64,
+) -> () {
+    let (k, l, m, x) = (d.kernels, d.layers[layer], b.memory, b.raised.rows())
+    let pitch = witness.cpu.phonon.panels_of(rows) * witness.cpu.phonon.PANEL
+    let adds = After { residual: x }
+    even(k, mut list, b.evened, x, l.norm1, DIM, rows, pitch, b.raised.pitch)
+    wide(k, mut list, m.made, pitch, b.evened, pitch, rows, l.qkv)
+    let a = witness.device.Args.with_capacity(64)
+    a.ptr(m.heard)
+    a.ptr(m.made)
+    a.ptr(floats(m.keys, layer * m.slots * DIM))
+    a.ptr(floats(m.values, layer * m.slots * DIM))
+    a.int(m.slots)
+    a.int(m.window)
+    a.ptr(m.position)
+    a.ptr(b.angles)
+    a.int(rows)
+    list.push(Launch { kernel: d.kernels.listen, units: rows, args: a })
+    wide(k, mut list, x, b.raised.pitch, m.heard, pitch, rows, l.out, adds)
+    even(k, mut list, b.evened, x, l.norm2, DIM, rows, pitch, b.raised.pitch)
+    let bends = After { kind: witness.cpu.phonon.GELU }
+    wide(k, mut list, m.wide, pitch, b.evened, pitch, rows, l.up, bends)
+    wide(k, mut list, x, b.raised.pitch, m.wide, pitch, rows, l.down, adds)
+}
+
+@derive(Copy)
+pub struct Part { pub place: u64, pub latents: [f32; 256], pub frames: u64 }
 
 pub fn Decoder.sound(
     mut d: Decoder,
     cpu: witness.device.Device,
-    latents: [f32],
-    mut to: Vec<f32>,
-) -> ()
+    parts: Vec<Part>,
+) -> Vec<Vec<f32>>
     needs { witness.device.Drivers }
     fails { witness.device.Error }
 {
-    let frames = latents.len() / LATENT
-    assert frames <= FRAMES_AT_ONCE
-    if frames != d.planned {
-        d.list = d.plan(frames)
-        d.planned = frames
+    for p in parts {
+        assert p.frames > 0 && p.frames <= FRAMES_AT_ONCE
+        if d.benches[p.place].lists[p.frames - 1].is_empty() {
+            d.benches[p.place].lists[p.frames - 1] = d.plan(p.place, p.frames)
+        }
+        let b: view Bench = d.benches[p.place]
+        let spread: Vec<f32> = Vec.filled(witness.cpu.phonon.PANEL * LATENT, 0.0)
+        for i in 0..p.frames * LATENT {
+            let (c, frame) = (i % LATENT, i / LATENT)
+            let to = c * witness.cpu.phonon.PANEL + frame
+            spread[to] = p.latents[i] * d.spread[c] + d.mean[c]
+        }
+        cpu.upload_f32(b.latents, spread)?
+        cpu.upload_i32(b.memory.position, [b.position.to_i32()])?
     }
-    let spread = [
-        latents[i] * d.spread[i % LATENT] + d.mean[i % LATENT]
-        for i in 0..latents.len()
-    ]
-    cpu.upload_f32(d.bench.latents, spread.view_of())?
-    cpu.upload_i32(d.bench.memory.position, [d.position.to_i32()])?
-    run(cpu, d.list)?
-    d.position += frames * RAISED
-    let from = to.len()
-    for _ in 0..frames * SAMPLES_PER_FRAME { to.push(0.0) }
-    cpu.download_f32(
-        mut to.items.slice_mut(from, from + frames * SAMPLES_PER_FRAME), d.bench.samples
-    )?
-    d.keep_ends(cpu, frames)?
-}
-
-priv fn Decoder.keep_ends(d: Decoder, cpu: witness.device.Device, frames: u64) -> ()
-    needs { witness.device.Drivers }
-    fails { witness.device.Error }
-{
-    let rows: Vec<u64> = [frames, frames * RAISED, frames * RAISED]
-    for r in RATIOS {
-        let more = rows[rows.len() - 1] * r
-        rows.push(more)
-        rows.push(more)
+    for i in 0..d.benches[parts[0].place].lists[parts[0].frames - 1].len() {
+        for n in 0..parts.len() {
+            let l: view Launch = d.benches[parts[n].place].lists[parts[n].frames - 1][i]
+            start(l, cpu, l.joins || n > 0)?
+        }
     }
-    let tracks = d.bench.tracks()
-    for i in 0..tracks.len() {
-        let t = tracks[i]
-        cpu.upload_raw(t.at, floats(t.at, rows[i] * t.columns).raw, t.before * t.columns * 4)?
+    cpu.sync()?
+    let sounds: Vec<Vec<f32>> = []
+    for p in parts {
+        let n = p.frames * SAMPLES_PER_FRAME
+        let sound: Vec<f32> = Vec.filled(n, 0.0)
+        cpu.download_f32(mut sound.items.slice_mut(0, n), d.benches[p.place].samples)?
+        sounds.push(move sound)
+        d.benches[p.place].position += p.frames * RAISED
     }
+    sounds
 }

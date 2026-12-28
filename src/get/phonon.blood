@@ -66,17 +66,24 @@ pub fn write(given: witness.get.Sources, path: str) -> ()
     to.put_u8(words)?
     let s = witness.get.file.safe(given.path("phonon")?)?
     let m = Making { from: s, to: move to }
+    let speaker = try m.from.reals("${CONDITIONS}.speaker_wavs.output_proj.weight")
     let written = try m.model()
     let Making { to, .. } = move m
     s.close()
     written?
+    let speaker = speaker?
     for v in witness.get.list.phonon_voices() {
-        write_voice(v.name, given.path(v.original)?, mut to)?
+        write_voice(v.name, given.path(v.original)?, speaker, mut to)?
     }
     to.seal()?
 }
 
-fn write_voice(name: str, original: str, mut o: witness.get.file.Out) -> ()
+fn write_voice(
+    name: str,
+    original: str,
+    speaker: Vec<f32>,
+    mut o: witness.get.file.Out,
+) -> ()
     needs { Files }
     fails { witness.get.file.Failed }
 {
@@ -85,7 +92,16 @@ fn write_voice(name: str, original: str, mut o: witness.get.file.Out) -> ()
     let shape = s.shape(VOICE)?
     let (columns, rows) = (shape[1], shape[2])
     o.begin(witness.speech.phonon.voice_tensor(name), "f32", [rows, columns])
-    o.put(turned(s.reals(VOICE)?, columns, rows))?
+    let voice = turned(s.reals(VOICE)?, columns, rows)
+    for r in 0..rows { o.put(in_order(speaker, voice[r * columns..(r + 1) * columns]))? }
+}
+
+fn in_order(w: Vec<f32>, x: [f32]) -> Vec<f32> {
+    let (k, sums) = (x.len(), Vec.filled(w.len() / x.len(), 0.0f32))
+    for i in 0..k {
+        for n in 0..sums.len() { sums[n] = std.f32.fma(x[i], w[n * k + i], sums[n]) }
+    }
+    sums
 }
 
 fn turned(x: Vec<f32>, rows: u64, columns: u64) -> Vec<f32> {
@@ -126,20 +142,33 @@ fn Making.strips(
     needs { Files }
     fails { witness.get.file.Failed }
 {
+    m.to.begin(name, "f32", [outputs / STRIP, inputs, STRIP])
+    m.to.put(strips_of(outputs, inputs, weight))?
+}
+
+fn strips_of(outputs: u64, inputs: u64, weight: |u64, u64| -> f32) -> Vec<f32> {
     let x: Vec<f32> = Vec.with_capacity(outputs * inputs)
     for s in 0..outputs / STRIP {
         for k in 0..inputs {
             for l in 0..STRIP { x.push(weight(s * STRIP + l, k)) }
         }
     }
-    m.to.begin(name, "f32", [outputs / STRIP, inputs, STRIP])
-    m.to.put(x)?
+    x
 }
 
 fn Making.matrix(mut m: Making, name: str) -> () needs { Files } fails { witness.get.file.Failed } {
     let (outputs, inputs) = m.from.matrix_shape(name)?
     let w = m.from.reals(name)?
-    m.strips(name, outputs, inputs, |n, k| w[n * inputs + k])?
+    if m.from.dtype(name) == "BF16" {
+        let x = [
+            (std.f32.to_bits(v) >> 16).to_u16()
+            for v in strips_of(outputs, inputs, |n, k| w[n * inputs + k])
+        ]
+        m.to.begin(name, "bf16", [outputs / STRIP, inputs, STRIP])
+        m.to.put_u16(x)?
+    } else {
+        m.strips(name, outputs, inputs, |n, k| w[n * inputs + k])?
+    }
 }
 
 fn Making.scaled(mut m: Making, name: str, scale: str) -> ()
@@ -179,12 +208,16 @@ fn Making.layer(mut m: Making, name: str, is_scaled: bool) -> ()
 }
 
 fn Making.prefix(mut m: Making) -> () needs { Files } fails { witness.get.file.Failed } {
-    m.plain("${CONDITIONS}.transcript_in_segment.embed.weight")?
-    m.matrix("${CONDITIONS}.speaker_wavs.output_proj.weight")?
+    let embedding = witness.speech.phonon.EMBEDDING
+    m.to.begin(embedding, "bf16", m.from.shape(embedding)?)
+    m.to.put_u8(m.from.u8(embedding)?)?
     m.matrix("${LM}.input_linear.weight")?
     let condition = m.condition()?
+    let first = in_order(
+        m.from.reals("${LM}.input_linear.weight")?, m.from.reals("${LM}.bos_emb")?
+    )
+    m.write(witness.speech.phonon.FIRST, [first[n] + condition[n] for n in 0..first.len()])?
     m.write("${LM}.condition", condition)?
-    m.plain("${LM}.bos_emb")?
     m.plain("${LM}.emb_mean")?
     m.plain("${LM}.emb_std")?
     m.norm("${LM}.out_norm")?

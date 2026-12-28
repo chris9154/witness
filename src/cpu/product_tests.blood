@@ -189,3 +189,78 @@ test "the matrix unit takes weights from their place" {
         }
     }
 }
+
+test "products by columns are the plain chains, with vectors and on the matrix unit" {
+    provide { std.Unsafe } {
+        provide {
+            std.sys.Host,
+            witness.cpu.raw.Raw,
+            witness.cpu.product.Matrix,
+            witness.cpu.Memory,
+            witness.cpu.arm.mac.Chip.Asked,
+        } {
+            let first = ""
+            for (columns, taps, strips, panels) in [
+                (32u64, 1u64, 1u64, 1u64), (64, 3, 1, 3), (32, 7, 2, 1), (128, 2, 3, 2),
+                (64, 1, 4, 4), (32, 3, 5, 5), (256, 1, 7, 1), (96, 2, 8, 3), (32, 1, 9, 7),
+                (256, 1, 2, 3),
+            ] {
+                for (more, transposed) in [(0u64, false), (8, false), (40, true)] {
+                    if transposed && strips != 2 { continue }
+                    let k = columns * taps
+                    let rows = panels * 32 - (columns + more) % 5 * 7
+                    let input_pitch = panels * 32 + taps - 1 + more
+                    let sum_pitch = panels * 32 + more
+                    let (line, hop) = if transposed { (64u64, 32u64) } else { (32u64, 32 * k) }
+                    let x = numbers(columns * input_pitch, 5)
+                    defer witness.cpu.raw.keep(x.view_of())
+                    let w = numbers(strips * 32 * k, 6)
+                    defer witness.cpu.raw.keep(w.view_of())
+                    let room: Vec<f32> = Vec.filled(strips * 1024 + k * 32, 0.0)
+                    defer witness.cpu.raw.keep(room.view_of())
+                    let sums: Vec<f32> = Vec.filled(strips * 32 * sum_pitch, 7.0)
+                    defer witness.cpu.raw.keep(sums.view_of())
+                    let p = witness.cpu.product.ByColumns {
+                        sums: witness.cpu.raw.address_of(sums.view_of()),
+                        inputs: witness.cpu.raw.address_of(x.view_of()),
+                        weights: witness.cpu.raw.address_of(w.view_of()),
+                        input_pitch: input_pitch,
+                        columns: columns,
+                        taps: taps,
+                        strips: strips,
+                        rows: rows,
+                        sum_pitch: sum_pitch,
+                        line: line,
+                        hop: hop,
+                    }
+                    let scratch = witness.cpu.raw.address_of(room.view_of())
+                    for by_vectors in [true, false] {
+                        for v in mut sums { v = 7.0 }
+                        if by_vectors {
+                            witness.cpu.product.by_columns_in_vectors(p, scratch)
+                        } else {
+                            witness.cpu.product.by_columns(p, scratch)
+                        }
+                        for n in 0..sums.len() {
+                            let (o, r) = (n / sum_pitch, n % sum_pitch)
+                            if r >= rows && r < panels * 32 { continue }
+                            let want = 7.0f32
+                            if r < panels * 32 {
+                                want = 0.0
+                                for i in 0..k {
+                                    let v = x[i % columns * input_pitch + i / columns + r]
+                                    want = std.f32.fma(v, w[o / 32 * hop + i * line + o % 32], want)
+                                }
+                            }
+                            if std.f32.to_bits(sums[n]) != std.f32.to_bits(want) && first == "" {
+                                let of = "${columns} by ${taps}, ${strips} strips, ${rows} rows"
+                                first = "${of}, output ${o}, row ${r}: ${sums[n]}, not ${want}"
+                            }
+                        }
+                    }
+                }
+            }
+            assert first == ""
+        }
+    }
+}

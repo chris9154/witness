@@ -1,0 +1,98 @@
+namespace witness.speech.phonon
+
+priv const LEAST_FRAMES: u64 = 4
+priv const FADE: u64 = 480
+
+priv struct Piece {
+    latents: Vec<f32> = [],
+    decoded: u64 = 0,
+    is_whole: bool = false,
+    samples: Vec<f32> = [],
+}
+
+pub struct Sounds {
+    priv decoder: Decoder,
+    priv pieces: Vec<Piece>,
+    priv places: Vec<Option<u64>>,
+    priv next_begun: u64 = 0,
+    priv next_given: u64 = 0,
+}
+
+priv const MOST_THREADS_IN_TURNS: u64 = 4
+priv const MOST_THREADS_FOR_WORDS: u64 = 6
+
+pub fn are_side_by_side(cpu: witness.device.Device) -> bool { cpu.crew() > MOST_THREADS_IN_TURNS }
+
+pub fn threads_for_words(cpu: witness.device.Device) -> u64 {
+    std.num.min(cpu.crew() / 2, MOST_THREADS_FOR_WORDS)
+}
+
+pub fn sounds(
+    cpu: witness.device.Device,
+    pack: witness.pack.Pack,
+    pieces: u64,
+    at_once: u64,
+) -> Sounds
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    Sounds {
+        decoder: decoder(cpu, pack, at_once)?,
+        pieces: [Piece {} for _ in 0..pieces],
+        places: [.None for _ in 0..at_once],
+    }
+}
+
+pub fn Sounds.take(mut s: Sounds, heard: Vec<Heard>) -> () {
+    for h in heard {
+        s.pieces[h.piece].latents.append_copy(h.latent)
+        if h.is_last { s.pieces[h.piece].is_whole = true }
+    }
+}
+
+priv fn Piece.left(p: Piece) -> u64 { p.latents.len() / LATENT - p.decoded }
+
+pub fn Sounds.make(mut s: Sounds, cpu: witness.device.Device) -> bool
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let least = if are_side_by_side(cpu) { LEAST_FRAMES } else { FRAMES_AT_ONCE }
+    let (parts, who, is_time): (Vec<Part>, Vec<u64>, bool) = ([], [], false)
+    for place in 0..s.places.len() {
+        if s.places[place] is .None && s.next_begun < s.pieces.len() {
+            s.decoder.begin(cpu, place)?
+            s.places[place] = .Some(s.next_begun)
+            s.next_begun += 1
+        }
+        let .Some(i) = s.places[place] else { continue }
+        let p: view Piece = s.pieces[i]
+        let frames = std.num.min(p.left(), FRAMES_AT_ONCE)
+        if frames == 0 { continue }
+        if p.is_whole || frames >= least { is_time = true }
+        let part = Part { place: place, latents: [0.0; 256], frames: frames }
+        for k in 0..frames * LATENT { part.latents[k] = p.latents[p.decoded * LATENT + k] }
+        parts.push(part)
+        who.push(i)
+    }
+    if !is_time { return false }
+    let made = s.decoder.sound(cpu, parts)?
+    for n in 0..parts.len() {
+        let i = who[n]
+        s.pieces[i].samples.append_copy(made[n])
+        s.pieces[i].decoded += parts[n].frames
+        if s.pieces[i].is_whole && s.pieces[i].left() == 0 { s.places[parts[n].place] = .None }
+    }
+    true
+}
+
+pub fn Sounds.next(mut s: Sounds) -> Option<Vec<f32>> {
+    let p: view Piece = s.pieces[s.next_given]
+    if !p.is_whole || p.left() > 0 { return .None }
+    let samples = std.mem.replace(mut s.pieces[s.next_given].samples, [])
+    s.next_given += 1
+    for i in 0..FADE {
+        let turn = 3.141592653589793 * i.to_f64() / FADE.to_f64()
+        samples[i] *= std.f64.to_f32(0.5 - 0.5 * std.f64.cos(turn))
+    }
+    .Some(move samples)
+}

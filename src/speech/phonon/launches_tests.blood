@@ -79,9 +79,31 @@ pub struct Product {
     beside: Vec<f32>,
 }
 
-pub fn product_from(seed: u64) -> Product {
+pub fn columns_from(seed: u64) -> Product {
     let d = made_up.Dice { x: seed }
     let s = shape_from(mut d)
+    s.rows = 1 + (s.rows - 1) % witness.cpu.phonon.ROWS_AT_ONCE
+    s.before = std.num.min(s.before, witness.cpu.phonon.NORMED)
+    s.affine = s.before == witness.cpu.phonon.NORMED
+    s.shifted = false
+    s.gated = false
+    if s.after == witness.cpu.phonon.SILU { s.after = witness.cpu.phonon.ELU }
+    if s.residual is .Beside { s.residual = .InPlace }
+    if s.after != witness.cpu.phonon.LINEAR { s.residual = .None }
+    product_of(mut d, s)
+}
+
+pub fn strips_from(seed: u64) -> Product {
+    let d = made_up.Dice { x: seed }
+    let s = shape_from(mut d)
+    s.taps = 1
+    s.before = std.num.min(s.before, witness.cpu.phonon.NORMED)
+    let p = product_of(mut d, s)
+    for w in mut p.weights { w = std.f32.from_bits(w.to_bits() & 4294901760) }
+    p
+}
+
+priv fn product_of(mut d: made_up.Dice, s: Shape) -> Product {
     let made = s.rows * s.outputs
     Product {
         shape: s,
@@ -135,7 +157,6 @@ pub fn every_weight(row: u64) -> Product {
 
 priv fn Product.prepared(p: Product) -> Vec<f32> {
     let s = p.shape
-    if s.before == witness.cpu.phonon.ELU { return [witness.cpu.phonon.plain.elu(v) for v in p.x] }
     if s.before == witness.cpu.phonon.AS_IT_IS { return p.x.clone() }
     let y: Vec<f32> = []
     for r in 0..p.x.len() / s.columns {
@@ -162,6 +183,7 @@ pub fn Product.plain(p: Product) -> Vec<f32> needs { std.tasks.Tasks } {
         _ => .None,
     }
     let y = witness.cpu.phonon.plain.product(p.prepared(), s.columns, table, curve)
+    if s.after == witness.cpu.phonon.ELU { y = [witness.cpu.phonon.plain.elu(v) for v in y] }
     if s.gated { y = witness.cpu.phonon.plain.gated(y, p.gate) }
     match s.residual {
         .None => (),
@@ -172,70 +194,147 @@ pub fn Product.plain(p: Product) -> Vec<f32> needs { std.tasks.Tasks } {
     y
 }
 
+priv fn Product.before(p: Product, cpu: witness.device.Device) -> Before
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let s = p.shape
+    Before {
+        kind: s.before,
+        norm: if s.affine { put(cpu, p.norm)? } else { NONE },
+        norm_bias: if s.affine { put(cpu, p.norm_bias)? } else { NONE },
+        shift: if s.shifted { put(cpu, p.shift)? } else { NONE },
+    }
+}
+
+priv fn Product.after(p: Product, cpu: witness.device.Device, to: witness.device.DevPtr) -> After
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let s = p.shape
+    After {
+        kind: s.after,
+        residual: match s.residual {
+            .None => NONE,
+            .InPlace => to,
+            .Beside => put(cpu, p.beside)?,
+        },
+        gate: if s.gated { put(cpu, p.gate)? } else { NONE },
+    }
+}
+
+priv fn Product.matrix(
+    p: Product,
+    cpu: witness.device.Device,
+    weights: witness.device.DevPtr,
+) -> Matrix
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let s = p.shape
+    Matrix {
+        weights: weights,
+        bias: if s.biased { put(cpu, p.bias)? } else { NONE },
+        columns: s.columns,
+        taps: s.taps,
+        outputs: s.outputs,
+    }
+}
+
+priv fn turned(x: [f32], columns: u64, pitch: u64) -> Vec<f32> {
+    let y: Vec<f32> = Vec.filled(columns * pitch, 0.0)
+    for i in 0..x.len() / columns * columns { y[i % columns * pitch + i / columns] = x[i] }
+    y
+}
+
+priv fn turned_back(y: [f32], columns: u64, pitch: u64, rows: u64) -> Vec<f32> {
+    [y[i % columns * pitch + i / columns] for i in 0..rows * columns]
+}
+
+priv fn panels(rows: u64) -> u64 { witness.device.round_up(rows, witness.cpu.phonon.PANEL) }
+
 pub fn Product.fast(p: Product, cpu: witness.device.Device) -> Vec<f32>
     needs { witness.device.Drivers }
     fails { witness.device.Error }
 {
     let s = p.shape
-    let to = put(cpu, p.there)?
+    let k = kernels(cpu)?
     let list: Vec<Launch> = []
-    multiply(
-        kernels(cpu)?,
-        mut list,
-        to,
-        put(cpu, p.x)?,
-        s.rows,
-        Matrix {
-            weights: put(cpu, made_up.strips(p.weights, s.columns * s.taps))?,
-            bias: if s.biased { put(cpu, p.bias)? } else { NONE },
-            columns: s.columns,
-            taps: s.taps,
-            outputs: s.outputs,
-        },
-        Before {
-            kind: s.before,
-            norm: if s.affine { put(cpu, p.norm)? } else { NONE },
-            norm_bias: if s.affine { put(cpu, p.norm_bias)? } else { NONE },
-            shift: if s.shifted { put(cpu, p.shift)? } else { NONE },
-        },
-        After {
-            kind: s.after,
-            residual: match s.residual {
-                .None => NONE,
-                .InPlace => to,
-                .Beside => put(cpu, p.beside)?,
-            },
-            gate: if s.gated { put(cpu, p.gate)? } else { NONE },
-        },
+    let from_pitch = panels(s.rows + s.taps - 1) + s.taps / 2 * 8
+    let numbers = turned(p.x, s.columns, from_pitch)
+    let x = put(cpu, numbers)?
+    if s.before == witness.cpu.phonon.NORMED {
+        let (from, rows) = (x, s.rows + s.taps - 1)
+        x = put(cpu, numbers)?
+        even(k, mut list, x, from, p.before(cpu)?, s.columns, rows, from_pitch, from_pitch)
+    }
+    let bends = s.after == witness.cpu.phonon.GELU
+    let to_pitch = panels(s.rows) + if bends { 0 } else { s.columns % 5 * 8 }
+    let there = turned(p.there.view_of()[0..s.rows * s.outputs], s.outputs, to_pitch)
+    there.append_copy(p.there.slice(s.rows * s.outputs, p.there.len()))
+    let to = put(cpu, there)?
+    let weights = put(cpu, made_up.strips(p.weights, s.columns * s.taps))?
+    wide(
+        k, mut list, to, to_pitch, x, from_pitch, s.rows, p.matrix(cpu, weights)?, p.after(cpu, to)?
     )
     run(cpu, list)?
+    let got = got(cpu, to, there.len())?
+    let y = turned_back(got, s.outputs, to_pitch, s.rows)
+    y.append_copy(got.slice(s.outputs * to_pitch, got.len()))
+    y
+}
+
+pub fn Product.fast_in_strips(p: Product, cpu: witness.device.Device) -> Vec<f32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let s = p.shape
+    let to = put(cpu, p.there)?
+    let halves = std.bytes.Bytes.new()
+    for h in made_up.upper_halves(made_up.strips(p.weights, s.columns)) { halves.push_u16_le(h) }
+    let weights = cpu.alloc(halves.len())?
+    cpu.upload(weights, halves.view_of())?
+    let ready = cpu.alloc(witness.device.round_up(s.rows, PIECES_AT_ONCE) * s.columns * 4)?
+    let plan = Plan { kernels: kernels(cpu)?, rows: s.rows, list: [] }
+    let x = plan.packed(put(cpu, p.x)?, s.columns, p.before(cpu)?, ready)
+    plan.multiply(to, x, p.matrix(cpu, weights)?, p.after(cpu, to)?)
+    run(cpu, plan.list)?
     got(cpu, to, p.there.len())?
 }
 
-pub struct Dots { columns: u64, x: Vec<f32>, weights: Vec<f32>, bias: f32, has_elu: bool }
+pub struct Dots { columns: u64, x: Vec<f32>, weights: Vec<f32>, bias: f32, is_normed: bool }
 
 pub fn dots_from(seed: u64) -> Dots {
     let d = made_up.Dice { x: seed }
     let columns = (1 + d.below(4)) * 32
-    let taps = 1 + d.below(5)
     let rows = [1u64, 2, 479, 480, 481, 960, 961, 1 + d.below(1900)][d.below(8)]
     let size = made_up.SIZES[d.below(made_up.SIZES.len())]
     Dots {
         columns: columns,
-        x: d.mixed((rows + taps - 1) * columns, size),
-        weights: d.many(columns * taps, 1.0),
+        x: d.mixed(rows * columns, size),
+        weights: d.many(columns, 1.0),
         bias: d.one(size),
-        has_elu: d.below(2) == 1,
+        is_normed: d.below(2) == 1,
     }
 }
 
-priv fn Dots.rows(p: Dots) -> u64 { (p.x.len() - p.weights.len()) / p.columns + 1 }
+priv fn Dots.rows(p: Dots) -> u64 { p.x.len() / p.columns }
+
+priv fn Dots.normed(p: Dots) -> Vec<f32> {
+    let y: Vec<f32> = []
+    for r in 0..p.x.len() / p.columns {
+        y.append_copy(witness.cpu.phonon.plain.norm(
+            p.x.view_of()[r * p.columns..(r + 1) * p.columns], EPSILON
+        ))
+    }
+    y
+}
 
 pub fn Dots.plain(p: Dots) -> Vec<f32> {
-    let x = if p.has_elu { [witness.cpu.phonon.plain.elu(v) for v in p.x] } else { p.x.clone() }
+    let x = if p.is_normed { p.normed() } else { p.x.clone() }
     [
         witness.cpu.phonon.plain.dot(
-            x.view_of()[r * p.columns..r * p.columns + p.weights.len()], p.weights, p.bias
+            x.view_of()[r * p.columns..(r + 1) * p.columns], p.weights, p.bias
         )
         for r in 0..p.rows()
     ]
@@ -250,10 +349,9 @@ pub fn Dots.fast(p: Dots, cpu: witness.device.Device) -> Vec<f32>
         weights: put(cpu, p.weights)?,
         bias: put(cpu, [p.bias])?,
         columns: p.columns,
-        taps: p.weights.len() / p.columns,
         outputs: 1,
     }
-    let before = if p.has_elu { ELU } else { PLAIN }
+    let before = if p.is_normed { Before { kind: witness.cpu.phonon.NORMED } } else { PLAIN }
     run(cpu, [
         Launch {
             kernel: kernels(cpu)?.dots,
@@ -282,12 +380,37 @@ pub fn Raise.fast(p: Raise, cpu: witness.device.Device) -> Vec<f32>
     fails { witness.device.Error }
 {
     let frames = p.x.len() / DIM - 1
-    let to = cpu.alloc(frames * RAISED * DIM * 4)?
-    let a = witness.device.Args.with_capacity(28)
-    for q in [to, put(cpu, p.x)?, put(cpu, p.weights)?] { a.ptr(q) }
-    a.int(DIM)
+    let (rows, pitch) = (frames * RAISED, panels(frames * RAISED) + frames % 3 * 8)
+    let from_pitch = frames + 1 + frames % 4
+    let to = cpu.alloc(DIM * pitch * 4)?
+    raised(
+        cpu, to, pitch, put(cpu, turned(p.x, DIM, from_pitch))?, from_pitch, put(cpu, p.weights)?,
+        frames, 0,
+    )?
+    turned_back(got(cpu, to, DIM * pitch)?, DIM, pitch, rows)
+}
+
+priv fn raised(
+    cpu: witness.device.Device,
+    to: witness.device.DevPtr,
+    pitch: u64,
+    from: witness.device.DevPtr,
+    from_pitch: u64,
+    weights: witness.device.DevPtr,
+    frames: u64,
+    first: u64,
+) -> (witness.device.DevPtr, witness.device.DevPtr)
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let position = cpu.alloc(4)?
+    cpu.upload_i32(position, [first.to_i32()])?
+    let angles = cpu.alloc(witness.cpu.phonon.WIDTH * witness.cpu.phonon.ROWS_AT_ONCE * 4)?
+    let a = witness.device.Args.with_capacity(52)
+    for q in [to, from, weights, position, angles] { a.ptr(q) }
+    for n in [DIM, pitch, from_pitch] { a.int(n) }
     run(cpu, [Launch { kernel: kernels(cpu)?.raise, units: frames, args: a }])?
-    got(cpu, to, frames * RAISED * DIM)?
+    (position, angles)
 }
 
 pub struct Attention { slots: u64, window: u64, first: u64, groups: Vec<Vec<f32>> }
@@ -297,26 +420,11 @@ priv const NEAR_BORDERS: [u64; 8] = [0, 144, 208, 240, 352, 368, 736, 3808]
 pub fn attention_from(seed: u64) -> Attention {
     let d = made_up.Dice { x: seed }
     let size = made_up.SIZES[d.below(4)]
-    if d.below(3) == 0 {
-        let rows = [1 + d.below(200), 1, 1, 1]
-        return Attention {
-            slots: 224,
-            window: 224,
-            first: 0,
-            groups: [d.mixed(n * MADE, size) for n in rows],
-        }
-    }
     Attention {
         slots: 384,
-        window: 250,
-        first: NEAR_BORDERS[d.below(8)] + d.below(2) * d.below(40),
-        groups: [
-            {
-                let rows = if i % 2 == 0 { RAISED * (1 + d.below(8)) } else { 1 + d.below(5) }
-                d.mixed(rows * MADE, size)
-            }
-            for i in 0..4
-        ],
+        window: 249 + d.below(8),
+        first: NEAR_BORDERS[d.below(8)] + d.below(2) * d.below(3) * RAISED,
+        groups: [d.mixed(RAISED * (1 + d.below(8)) * MADE, size) for _ in 0..4],
     }
 }
 
@@ -335,21 +443,46 @@ pub fn Attention.fast(p: Attention, cpu: witness.device.Device) -> Vec<f32>
     fails { witness.device.Error }
 {
     let zeros: Vec<f32> = Vec.filled(p.slots * DIM, 0.0)
-    let (keys, values, position) = (put(cpu, zeros)?, put(cpu, zeros)?, cpu.alloc(4)?)
+    let (keys, values) = (put(cpu, zeros)?, put(cpu, zeros)?)
+    let nothing = put(cpu, zeros.view_of()[0..2 * RAISED * DIM])?
+    let raw = cpu.alloc(DIM * witness.cpu.phonon.ROWS_AT_ONCE * 4)?
     let (all, at): (Vec<f32>, u64) = ([], p.first)
     for x in p.groups {
         let rows = x.len() / MADE
-        let heard = cpu.alloc(rows * DIM * 4)?
-        cpu.upload_i32(position, [at.to_i32()])?
-        let a = witness.device.Args.with_capacity(52)
-        for q in [heard, put(cpu, x)?, keys, values] { a.ptr(q) }
-        a.int(p.slots)
-        a.int(p.window)
-        a.ptr(position)
+        let pitch = panels(rows)
+        let (position, angles) = raised(
+            cpu, raw, pitch, nothing, FRAMES_AT_ONCE + 1, nothing, rows / RAISED, at
+        )?
+        let heard = cpu.alloc(DIM * pitch * 4)?
+        let a = witness.device.Args.with_capacity(64)
+        for q in [heard, put(cpu, turned(x, MADE, pitch))?, keys, values] { a.ptr(q) }
+        for n in [p.slots, p.window] { a.int(n) }
+        for q in [position, angles] { a.ptr(q) }
         a.int(rows)
-        run(cpu, [Launch { kernel: kernels(cpu)?.attend, units: rows, args: a }])?
-        all.append_copy(got(cpu, heard, rows * DIM)?)
+        run(cpu, [Launch { kernel: kernels(cpu)?.listen, units: rows, args: a }])?
+        all.append_copy(turned_back(got(cpu, heard, DIM * pitch)?, DIM, pitch, rows))
         at += rows
     }
     all
+}
+
+pub fn voice_ready(
+    cpu: witness.device.Device,
+    pack: witness.pack.Pack,
+    voice: Vec<f32>,
+) -> witness.device.DevPtr
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let speaker = matrix(
+        pack, "flow_lm.condition_provider.conditioners.speaker_wavs.output_proj", DIM, DIM
+    )?
+    let rows = voice.len() / DIM
+    let to = cpu.alloc(voice.len() * 4)?
+    let ready = cpu.alloc(witness.device.round_up(rows, PIECES_AT_ONCE) * DIM * 4)?
+    let plan = Plan { kernels: kernels(cpu)?, rows: rows, list: [] }
+    let x = plan.packed(put(cpu, voice)?, DIM, PLAIN, ready)
+    plan.multiply(to, x, speaker, KEPT)
+    run(cpu, plan.list)?
+    to
 }

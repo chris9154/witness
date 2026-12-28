@@ -87,6 +87,7 @@ pub struct Cpu {
     pub silence: witness.device.guard.Silence,
     pub joined: witness.cpu.launch_list.Joined,
     pub chains: witness.cpu.vocoder.conv_chains.Chains,
+    pub rounds: witness.cpu.rounds.Rounds,
 }
 
 priv const JOB_BYTES: u64 = 4096
@@ -95,6 +96,7 @@ priv const LIST_BYTES: u64 =
     witness.cpu.launch_list.MOST_LAUNCHES * witness.cpu.launch_list.LAUNCH_BYTES
 priv const WHOLE_LIST: u64 = 4294967295
 priv const WHOLE_LIST_OF_CONVOLUTIONS: u64 = 4294967294
+priv const WHOLE_LIST_IN_ROUNDS: u64 = 4294967293
 priv const CACHE_LINE_WORDS: u64 = 16
 priv const WAKE_WORD_BYTES: u64 = 4096
 priv const CANCELLED: i32 = -1
@@ -136,6 +138,7 @@ priv fn made(
         silence: witness.device.guard.silence(),
         joined: witness.cpu.launch_list.new(),
         chains: witness.cpu.vocoder.conv_chains.new(),
+        rounds: witness.cpu.rounds.new(),
     }
 }
 
@@ -329,7 +332,7 @@ pub fn Cpu.launch(
     needs { witness.device.Processor }
     fails { witness.device.Error }
 {
-    witness.device.go_on(c.held)?
+    if c.rounds.count.load(IN_ORDER) == 0 { witness.device.go_on(c.held)? }
     if c.cancelled.load(IN_ORDER) {
         fail witness.device.refused("The processor was told to stop", CANCELLED)
     }
@@ -366,6 +369,11 @@ pub fn Cpu.launch(
         return
     }
     if c.joins_a_chain(f.raw % QUICK, head, args) { return }
+    if witness.cpu.kernels.goes_in_rounds(f.raw % QUICK) {
+        if c.rounds.count.load(IN_ORDER) == witness.cpu.launch_list.MOST_LAUNCHES { c.finish() }
+        c.write_down(c.rounds.count.fetch_add(1, IN_ORDER), head, args)
+        return
+    }
     c.finish()
     let _ = Memory.put_u64(c.launch_at, head, size(HEAD_BYTES))
     let _ = Memory.put(c.launch_at + HEAD_BYTES, args, size(args.len()))
@@ -426,6 +434,12 @@ pub fn Cpu.finish(c: Cpu) -> () needs { witness.device.Processor } {
         )
         c.run_units(c.threads)
         c.chains.count.store(0, IN_ORDER)
+    }
+    if c.rounds.count.load(IN_ORDER) > 0 {
+        c.rounds.arrange(c.launch_at + JOB_BYTES, c.threads)
+        let _ = Memory.put_u64(c.launch_at, [WHOLE_LIST_IN_ROUNDS, 0, 0, 0, 0], size(HEAD_BYTES))
+        c.run_units(c.threads)
+        c.rounds.count.store(0, IN_ORDER)
     }
     if c.joined.count.load(IN_ORDER) == 0 { return }
     c.put_list()

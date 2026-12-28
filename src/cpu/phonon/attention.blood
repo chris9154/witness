@@ -1,10 +1,9 @@
 namespace witness.cpu.phonon
 
 priv const HEADS: u64 = 8
-priv const WIDTH: u64 = 64
+pub const WIDTH: u64 = 64
 pub const SLOTS_IN_A_BLOCK: u64 = 32
 priv const RATIO_OF_FREQUENCIES: f64 = 0.7498942093324559
-priv const HEARD_AT: u64 = 1024
 
 fn frequencies() -> [f32; 32] {
     let (f, x) = ([0.0f32; 32], 1.0f64)
@@ -17,41 +16,18 @@ fn frequencies() -> [f32; 32] {
 
 priv const FREQUENCIES: [f32; 32] = frequencies()
 
-fn attend(a: witness.cpu.raw.Words, head: u64, room: u64) -> ()
+fn turn(part: u64, position: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    write(part, WIDTH).run(witness.cpu.raw.Raw.entry(turn_body, b"\0", NOTHING), [position])
+}
+
+fn keep(keys: u64, values: u64, slot: u64, key: u64, value: u64) -> ()
     needs { witness.cpu.kernels.Kernels }
 {
-    let (heard, made) = (a.ptr(0), a.ptr(2))
-    let (slots, window) = (a.int(8), a.int(9))
-    let (first, rows) = (witness.cpu.raw.read_u32(a.ptr(10)).to_u64(), a.int(12))
-    let keys = a.ptr(4) + head * slots * WIDTH * 4
-    let values = a.ptr(6) + head * slots * WIDTH * 4
-    for r in 0..rows {
-        let position = first + r
-        let slot = position % slots
-        let own = made + (r * 3 * HEADS + head) * WIDTH * 4
-        for part in [own, own + HEADS * WIDTH * 4] {
-            write(part, WIDTH).run(witness.cpu.raw.Raw.entry(turn_body, b"\0", NOTHING), [position])
-        }
-        let block = slot / SLOTS_IN_A_BLOCK * SLOTS_IN_A_BLOCK
-        write(keys + (block * WIDTH + slot % SLOTS_IN_A_BLOCK) * 4, 63 * SLOTS_IN_A_BLOCK + 1)
-            .read(own + HEADS * WIDTH * 4, WIDTH)
-            .run(witness.cpu.raw.Raw.entry(key_body, b"\0", NOTHING), [])
-        witness.cpu.raw.copy(values + slot * WIDTH * 4, own + 2 * HEADS * WIDTH * 4, WIDTH)
-    }
-    for r in 0..rows {
-        let position = first + r
-        let seen = std.num.min(position + 1, window)
-        let used = std.num.min(position + 1, slots)
-        let n = (used + SLOTS_IN_A_BLOCK - 1) / SLOTS_IN_A_BLOCK * SLOTS_IN_A_BLOCK
-        write(room + HEARD_AT, n)
-            .read(keys, n * WIDTH)
-            .read(made + (r * 3 * HEADS + head) * WIDTH * 4, WIDTH)
-            .run(witness.cpu.raw.Raw.entry(shares_body, b"\0", NOTHING), [position, seen, slots])
-        write(heard + (r * HEADS + head) * WIDTH * 4, WIDTH)
-            .read(room + HEARD_AT, n)
-            .read(values, used * WIDTH)
-            .run(witness.cpu.raw.Raw.entry(hear_body, b"\0", NOTHING), [])
-    }
+    let block = slot / SLOTS_IN_A_BLOCK * SLOTS_IN_A_BLOCK
+    write(keys + (block * WIDTH + slot % SLOTS_IN_A_BLOCK) * 4, 63 * SLOTS_IN_A_BLOCK + 1)
+        .read(key, WIDTH)
+        .run(witness.cpu.raw.Raw.entry(key_body, b"\0", NOTHING), [])
+    witness.cpu.raw.copy(values + slot * WIDTH * 4, value, WIDTH)
 }
 
 @overflow(wrap)
@@ -75,22 +51,3 @@ fn key_body(mut out: [f32], k: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -
     for i in 0..64 { out[i * SLOTS_IN_A_BLOCK] = k[i] * 0.125 }
 }
 
-@overflow(wrap)
-fn shares_body(mut e: [f32], k: [f32], q: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
-    let (position, seen, slots) = (p[0], p[1], p[2])
-    witness.cpu.math.attention.scores(mut e, k, q)
-    for i in 0..e.len() {
-        if (position + slots - i) % slots >= seen { e[i] = std.f32.NEG_INFINITY }
-    }
-    witness.cpu.math.attention.shares(mut e, e.len() - 1)
-}
-
-@overflow(wrap)
-fn hear_body(mut out: [f32], e: [f32], v: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
-    let s: [simd<f32, 8>; 8] = [c(0.0); 8]
-    for i in 0..v.len() / 64 {
-        let (x, row) = (c(e[i]), v[i * 64..i * 64 + 64])
-        for l in 0..8 { s[l] = fma(x, at(row, l * 8), s[l]) }
-    }
-    for l in 0..8 { s[l].store_slice(mut out, l * 8) }
-}

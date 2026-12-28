@@ -1,0 +1,276 @@
+namespace witness.cpu.phonon
+
+priv const STRIPS_IN_A_UNIT: u64 = 2
+priv const BLOCKS_AT_ONCE: u64 = 8
+priv const LINES_AT: u64 = 589824
+priv const OWN_AT: u64 = 1048576
+pub const EVERY_PIECE: u64 = 2147483647
+
+fn Rows.pack(r: Rows, block: u64, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let first = block * BLOCK
+    let own = std.num.min(r.rows - first, BLOCK)
+    for i in 0..own {
+        let to = room + i * r.columns * 4
+        let from = r.of(first + i).prepared(first + i, 1, to)
+        if from != to { witness.cpu.raw.copy(to, from, r.columns) }
+    }
+    pack_block(r.output + block * r.columns * BLOCK * 4, room, r.columns, own)
+}
+
+fn pack_block(to: u64, from: u64, columns: u64, rows: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    write(to, columns * BLOCK)
+        .read(from, rows * columns)
+        .run(witness.cpu.raw.Raw.entry(packed_body, b"\0", NOTHING), [columns, rows])
+}
+
+fn Rows.of(r: Rows, row: u64) -> Rows {
+    let own = r
+    if r.shift != 0 { own.shift = r.shift + row * r.apart * 4 }
+    if r.gate != 0 { own.gate = r.gate + row * r.apart * 4 }
+    own
+}
+
+fn Rows.by_strips(r: Rows, unit: u64, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let first = unit * STRIPS_IN_A_UNIT
+    let strips = std.num.min(r.strips() - first, STRIPS_IN_A_UNIT)
+    if r.rows == 1 {
+        let x = r.prepared(0, 1, room + SCRATCH_AT)
+        r.one_row(x, first, strips, room)
+        for s in 0..strips { r.finish(room + s * STRIP * 4, 0, 1, first + s) }
+        return
+    }
+    r.each_block(first, strips, room, { s, b, rows, sums =>
+        if r.is_packed {
+            let own = Rows { output: room + LINES_AT, outputs: STRIP, ..r }
+            if r.bias != 0 { own.bias = r.bias + s * STRIP * 4 }
+            own.finish(sums, 0, rows, 0)
+            pack_block(r.output + (b * r.outputs + s * STRIP) * BLOCK * 4, own.output, STRIP, rows)
+        } else if r.gate == 0 {
+            r.finish(sums, b * BLOCK, rows, s)
+        } else {
+            for i in 0..rows {
+                let row = b * BLOCK + i
+                r.of(row).finish(sums + i * STRIP * 4, row, 1, s)
+            }
+        }
+    })
+}
+
+fn Rows.one_row(r: Rows, x: u64, first: u64, strips: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let k = r.columns
+    write(room, strips * STRIP)
+        .read(r.weights + first * STRIP * k * 2, strips * STRIP * k)
+        .read(x, k)
+        .run(
+            if strips == 2 {
+                witness.cpu.raw.Raw.entry_half(two_strips_body, b"\0", NOTHING)
+            } else {
+                witness.cpu.raw.Raw.entry_half(one_strip_body, b"\0", NOTHING)
+            },
+            [],
+        )
+}
+
+fn Rows.each_block(
+    r: Rows,
+    first: u64,
+    strips: u64,
+    room: u64,
+    then: |u64, u64, u64, u64| -> (),
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let from = 0u64
+    while from < r.rows {
+        let rows = std.num.min(r.rows - from, BLOCKS_AT_ONCE * BLOCK)
+        let blocks = (rows + BLOCK - 1) / BLOCK
+        r.products(first, strips, r.input + from * r.columns * 4, blocks, rows, room)
+        for b in 0..blocks {
+            for s in 0..strips {
+                then(
+                    first + s,
+                    from / BLOCK + b,
+                    std.num.min(rows - b * BLOCK, BLOCK),
+                    room + (b * strips + s) * BLOCK * STRIP * 4,
+                )
+            }
+        }
+        from += rows
+    }
+}
+
+fn Rows.products(
+    r: Rows,
+    first: u64,
+    strips: u64,
+    packed: u64,
+    blocks: u64,
+    rows: u64,
+    room: u64,
+) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let (k, n) = (r.columns, r.columns * STRIP)
+    let weights = r.weights + first * n * 2
+    if witness.cpu.native.is_arm() && strips == 2 {
+        if witness.cpu.arm.mac.strips(room, packed, weights, k, blocks) { return }
+    }
+    let widened = room + SCRATCH_AT
+    let order = witness.cpu.product.Order { k: k, start: 0, main: k }
+    for s in 0..strips {
+        write(widened, n)
+            .read(weights + s * n * 2, n)
+            .run(witness.cpu.raw.Raw.entry_half(widen_body, b"\0", NOTHING), [])
+        for b in 0..blocks {
+            witness.cpu.product.columns(
+                room + (b * strips + s) * BLOCK * STRIP * 4,
+                widened,
+                packed + b * k * BLOCK * 4,
+                std.num.min(rows - b * BLOCK, BLOCK),
+                order,
+            )
+        }
+    }
+}
+
+@inline(always)
+fn widened(w: [f16], i: u64) -> simd<f32, 8> {
+    let v = std.simd.f16x8.load_slice(w, i).to_array()
+    let x = [0.0f32; 8]
+    for l in 0..8 { x[l] = std.f32.from_bits(std.f16.to_bits(v[l]).to_u32() << 16) }
+    std.simd.f32x8.from_array(x)
+}
+
+@overflow(wrap)
+fn widen_body(mut out: [f32], w: [f16], a: [f32], b: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..w.len() / 8 { widened(w, i * 8).store_slice(mut out, i * 8) }
+}
+
+@overflow(wrap)
+fn two_strips_body(mut out: [f32], w: [f16], x: [f32], a: [f32], b: [f32], p: [u64]) -> () {
+    let k = x.len()
+    let (first, second) = (w[0..k * 32], w[k * 32..k * 64])
+    let sums = [c(0.0); 8]
+    for i in 0..k {
+        let v = c(x[i])
+        let (u, z) = (first[i * 32..i * 32 + 32], second[i * 32..i * 32 + 32])
+        for l in 0..4 {
+            sums[l] = fma(v, widened(u, l * 8), sums[l])
+            sums[4 + l] = fma(v, widened(z, l * 8), sums[4 + l])
+        }
+    }
+    for l in 0..8 { sums[l].store_slice(mut out, l * 8) }
+}
+
+@overflow(wrap)
+fn one_strip_body(mut out: [f32], w: [f16], x: [f32], a: [f32], b: [f32], p: [u64]) -> () {
+    let sums = [c(0.0); 4]
+    for i in 0..x.len() {
+        let v = c(x[i])
+        let u = w[i * 32..i * 32 + 32]
+        for l in 0..4 { sums[l] = fma(v, widened(u, l * 8), sums[l]) }
+    }
+    for l in 0..4 { sums[l].store_slice(mut out, l * 8) }
+}
+
+fn heads(a: witness.cpu.raw.Words, head: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let r = rows_of(a)
+    let (keys, values, places) = (a.ptr(26), a.ptr(28), a.ptr(30))
+    let (slots, apart, pieces, shared) = (a.int(32), a.int(33), a.int(34), a.int(35))
+    let own = room + OWN_AT
+    let x = if r.rows == 1 { r.prepared(0, 1, room + SCRATCH_AT) } else { 0 }
+    let only_keeps = r.output == 0
+    let made = Rows { output: own, outputs: 3 * WIDTH, residual: 0, ..r }
+    let from = if only_keeps { 1u64 } else { 0 }
+    for part in from..3 {
+        let first = (part * HEADS + head) * WIDTH / STRIP
+        if r.rows == 1 {
+            r.one_row(x, first, 2, own + part * WIDTH * 4)
+            continue
+        }
+        r.each_block(first, 2, room, { s, b, rows, sums =>
+            made.finish(sums, b * BLOCK, rows, part * 2 + s - first)
+        })
+    }
+    let at = head * slots * WIDTH * 4
+    for i in 0..r.rows {
+        let (piece, position) = place_of(places, i)
+        let q = own + i * 3 * WIDTH * 4
+        if !only_keeps { turn(q, position) }
+        turn(q + WIDTH * 4, position)
+        let (first, last) = if piece != EVERY_PIECE {
+            (piece, piece)
+        } else {
+            (0u64, if position < shared { 0u64 } else { pieces - 1 })
+        }
+        for p in first..last + 1 {
+            let to = p * apart * 4 + at
+            keep(keys + to, values + to, position, q + WIDTH * 4, q + 2 * WIDTH * 4)
+        }
+    }
+    if only_keeps { return }
+    let (e, heard) = (room, room + LINES_AT)
+    for i in 0..r.rows {
+        let (piece, position) = place_of(places, i)
+        let from = if piece == EVERY_PIECE { at } else { piece * apart * 4 + at }
+        let n = (position + SLOTS_IN_A_BLOCK) / SLOTS_IN_A_BLOCK * SLOTS_IN_A_BLOCK
+        let common = std.num.min(n, shared)
+        for (slot, count, keys) in [(0u64, common, keys + at), (common, n - common, keys + from)] {
+            write(e + slot * 4, count)
+                .read(keys + slot * WIDTH * 4, count * WIDTH)
+                .read(own + i * 3 * WIDTH * 4, WIDTH)
+                .run(witness.cpu.raw.Raw.entry(scores_body, b"\0", NOTHING), [])
+        }
+        write(e, n).run(witness.cpu.raw.Raw.entry(shares_until_body, b"\0", NOTHING), [position])
+        let seen = std.num.min(position + 1, common)
+        write(heard + i % BLOCK * WIDTH * 4, WIDTH)
+            .read(e, n)
+            .read(values + at, seen * WIDTH)
+            .read(values + from + seen * WIDTH * 4, (position + 1 - seen) * WIDTH)
+            .run(witness.cpu.raw.Raw.entry(hear_both_body, b"\0", NOTHING), [])
+        if r.rows == 1 {
+            witness.cpu.raw.copy(r.output + head * WIDTH * 4, heard, WIDTH)
+        } else if i % BLOCK == BLOCK - 1 || i == r.rows - 1 {
+            let block = i / BLOCK
+            pack_block(
+                r.output + (block * HEADS + head) * WIDTH * BLOCK * 4, heard, WIDTH, i % BLOCK + 1
+            )
+        }
+    }
+}
+
+fn place_of(places: u64, row: u64) -> (u64, u64) needs { witness.cpu.kernels.Kernels } {
+    (
+        witness.cpu.raw.read_u32(places + row * 8).to_u64(),
+        witness.cpu.raw.read_u32(places + row * 8 + 4).to_u64(),
+    )
+}
+
+@overflow(wrap)
+fn scores_body(mut e: [f32], k: [f32], q: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    witness.cpu.math.attention.scores(mut e, k, q)
+}
+
+@overflow(wrap)
+fn shares_until_body(mut e: [f32], a: [f32], b: [f32], c0: [f32], d: [f32], p: [u64]) -> () {
+    witness.cpu.math.attention.shares(mut e, p[0])
+}
+
+@overflow(wrap)
+fn hear_both_body(mut out: [f32], e: [f32], v: [f32], more: [f32], d: [f32], p: [u64]) -> () {
+    let (s, first): ([simd<f32, 8>; 8], u64) = ([c(0.0); 8], 0)
+    for part in [v, more] {
+        for i in 0..part.len() / 64 {
+            let (x, row) = (c(e[first + i]), part[i * 64..i * 64 + 64])
+            for l in 0..8 { s[l] = fma(x, at(row, l * 8), s[l]) }
+        }
+        first += part.len() / 64
+    }
+    for l in 0..8 { s[l].store_slice(mut out, l * 8) }
+}

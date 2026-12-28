@@ -1,7 +1,6 @@
 namespace witness.cli
 
 priv struct Lecture {
-    voice: Vec<f32>,
     pieces: Vec<witness.speech.phonon.text.Piece>,
     room: witness.speech.phonon.Room,
 }
@@ -23,7 +22,6 @@ priv fn run_phonon(asked: Request, tl: witness.base.timeline.Timeline) -> ()
     let at = tl.now()
     let pack = witness.pack.open(r.models.pack(r.model))?
     defer pack.close()
-    let voice = pack.read_f32(witness.speech.phonon.voice_tensor(r.voice))?
     let pieces = witness.speech.phonon.text.pieces(witness.speech.phonon.tokenizer(pack)?, r.text)
     if r.command == .Speak && pieces.is_empty() {
         fail Stop { msg: "Provide some text to speak" }
@@ -31,14 +29,26 @@ priv fn run_phonon(asked: Request, tl: witness.base.timeline.Timeline) -> ()
     r = seeded(r)
     seeds_fit(r.seed, pieces.len())?
     tl.add(witness.base.timeline.FILES, at)
+    let voice = pack.tensors[pack.find(witness.speech.phonon.voice_tensor(r.voice))?].shape[0]
     let room = witness.speech.phonon.room_for(voice, pieces)
-    let lecture = Lecture { voice, pieces, room }
+    if witness.device.memory.free() is .Some(free) {
+        room = room.within(free.saturating_sub(witness.device.memory.OWN))
+    }
+    let lecture = Lecture { pieces, room }
     let held = witness.device.hold()?
     if speak_lecture(r, pack, lecture, held, tl) is .Err(stop) {
         let_signals_after(held, stop)
         fail stop.clone()
     }
     witness.os.Machine.let_signals(held)
+}
+
+priv bundle Sounding = {
+    witness.device.Drivers,
+    witness.os.Io,
+    std.sys.Fs,
+    std.sys.Stdio,
+    Report,
 }
 
 priv fn speak_lecture(
@@ -52,75 +62,173 @@ priv fn speak_lecture(
 {
     try {
         let at = tl.now()
-        let bytes = witness.speech.phonon.bytes(lecture.room)
-        let cpu = witness.device.open_processor(held, bytes, r.threads)?
+        let words = witness.speech.phonon.words_bytes(lecture.room)
+        let sounds = witness.speech.phonon.decoder_bytes(lecture.room.pieces)
+        let cpu = witness.device.open_processor(held, words + sounds, r.threads)?
+        let beside = witness.speech.phonon.are_side_by_side(cpu) && r.command == .Speak
+        if beside { cpu.add_beside(held, sounds, r.threads)? }
+        pack.place(cpu)?
+        if lecture.pieces.len() > 1 { let _ = witness.device.awake.stay() }
+        let part = if r.command == .Speak { reserve_part(r.output)? } else { "" }
+        defer remove(part)
         tl.add(witness.base.timeline.DEVICE, at)
         let ahead = witness.pack.ahead.none()
-        let ended: Result<(), Stop> = scope {
+        let news: std.sync.Channel<Vec<witness.speech.phonon.Heard>> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move news)
+        let ended: Result<u64, Stop> = scope {
+            let sound = fork {
+                let written: Result<u64, Stop> = if beside {
+                    write_sounds(cpu.beside[0], part, r, pack, lecture, [], news, tl)
+                } else {
+                    .Ok(0)
+                }
+                written
+            }
             let helpers = fork {
-                std.tasks.parallel_for(cpu.helpers(), { i => cpu.worker_loop(i, ahead) })
+                let others = if beside { 1 } else { 0 }
+                std.tasks.parallel_for(cpu.helpers() - others, { i => cpu.worker_loop(i, ahead) })
             }
-            let ended: Result<(), Stop> = try { .Ok(speak_pieces(cpu, r, pack, lecture, held, tl)?) } catch {
-                Stop { msg, code, reason, option } => .Err(Stop { msg, code, reason, option }),
-                witness.device.Error { op, code, msg, kind } => .Err(
-                    device_stop(op, code, msg, kind)
-                ),
-                witness.pack.PackError { path, msg } => .Err(pack_stop(path, msg)),
-                std.sys.IoError { .. } => .Err(no_room(r.output)),
-            }
+            let ended = speak_words(cpu, part, r, pack, lecture, beside, news, tl)
+            if ended is .Err(_) { let _ = std.sync.Channel.send(news, []) }
+            std.sync.Channel.close(news)
+            if beside { cpu.share(1) }
+            let written = std.tasks.Task.join_ok(move sound)
             cpu.stop_workers()
             let _ = std.tasks.Task.join(move helpers)
-            ended
+            if beside && ended is .Ok(_) { written } else { ended }
         }
         let _ = cpu.end()
-        ended
+        let samples = match ended {
+            .Ok(n) => n,
+            .Err(stop) => return .Err(stop.clone()),
+        }
+        if r.command == .Speak {
+            publish_part(part, r.output)?
+            say_finished(r.output, samples, tl)
+        }
+        .Ok(())
     } catch {
+        Stop { msg, code, reason, option } => .Err(Stop { msg, code, reason, option }),
         witness.device.Error { op, code, msg, kind } => .Err(device_stop(op, code, msg, kind)),
     }
 }
 
-priv fn speak_pieces(
+priv fn speak_words(
     cpu: witness.device.Device,
+    part: str,
     r: Request,
     pack: witness.pack.Pack,
     lecture: Lecture,
-    held: witness.os.Held,
+    beside: bool,
+    news: std.sync.Channel<Vec<witness.speech.phonon.Heard>>,
     tl: witness.base.timeline.Timeline,
-) -> ()
-    needs { Commands }
+) -> Result<u64, Stop>
+    needs { Sounding }
+{
+    try {
+        let at = tl.now()
+        let voice = pack.tensor(witness.speech.phonon.voice_tensor(r.voice))?
+        let words = witness.speech.phonon.words(cpu, pack, voice, lecture.room)?
+        tl.add(witness.base.timeline.PREPARE, at)
+        if r.command == .Load { return .Ok(0) }
+        let speech = witness.speech.phonon.speech(
+            move words, r.seed.value, r.settings.temperature, r.wants_first_soon
+        )
+        if !beside {
+            return write_sounds(cpu, part, r, pack, lecture, [move speech], news, tl)
+        }
+        cpu.share(witness.speech.phonon.threads_for_words(cpu))
+        let at = tl.now()
+        while true {
+            let heard = speech.step(cpu, lecture.pieces.view_of())?
+            if heard.is_empty() { break }
+            if std.sync.Channel.send(news, move heard) is .Err(_) { break }
+        }
+        tl.add(witness.base.timeline.WORDS, at)
+        .Ok(0)
+    } catch {
+        witness.device.Error { op, code, msg, kind } => .Err(device_stop(op, code, msg, kind)),
+        witness.pack.PackError { path, msg } => .Err(pack_stop(path, msg)),
+    }
+}
+
+priv fn write_sounds(
+    cpu: witness.device.Device,
+    part: str,
+    r: Request,
+    pack: witness.pack.Pack,
+    lecture: Lecture,
+    move speech: Vec<witness.speech.phonon.Speech>,
+    news: std.sync.Channel<Vec<witness.speech.phonon.Heard>>,
+    tl: witness.base.timeline.Timeline,
+) -> Result<u64, Stop>
+    needs { Sounding }
+{
+    defer std.sync.Channel.close(news)
+    try { .Ok(write_pieces(cpu, part, r, pack, lecture, move speech, news, tl)?) } catch {
+        Stop { msg, code, reason, option } => .Err(Stop { msg, code, reason, option }),
+        witness.device.Error { op, code, msg, kind } => .Err(device_stop(op, code, msg, kind)),
+        witness.pack.PackError { path, msg } => .Err(pack_stop(path, msg)),
+        std.sys.IoError { .. } => .Err(no_room(r.output)),
+    }
+}
+
+priv fn next_sounds(
+    cpu: witness.device.Device,
+    lecture: Lecture,
+    mut speech: Vec<witness.speech.phonon.Speech>,
+    news: std.sync.Channel<Vec<witness.speech.phonon.Heard>>,
+) -> Vec<witness.speech.phonon.Heard>
+    needs { Sounding }
+    fails { witness.device.Error }
+{
+    if !speech.is_empty() { return speech[0].step(cpu, lecture.pieces.view_of())? }
+    try { news.recv()? } catch { std.sync.ChannelClosed { .. } => [] }
+}
+
+priv fn write_pieces(
+    cpu: witness.device.Device,
+    part: str,
+    r: Request,
+    pack: witness.pack.Pack,
+    lecture: Lecture,
+    move speech: Vec<witness.speech.phonon.Speech>,
+    news: std.sync.Channel<Vec<witness.speech.phonon.Heard>>,
+    tl: witness.base.timeline.Timeline,
+) -> u64
+    needs { Sounding }
     fails { Stop, witness.device.Error, witness.pack.PackError, std.sys.IoError }
 {
-    let at = tl.now()
-    pack.place(cpu)?
-    let model = witness.speech.phonon.prepare(cpu, pack, lecture.voice, lecture.room)?
-    tl.add(witness.base.timeline.PREPARE, at)
-    if r.command == .Load { return () }
     let count = lecture.pieces.len()
-    if count > 1 { let _ = witness.device.awake.stay() }
-    let part = reserve_part(r.output)?
-    defer remove(part)
+    let sounds = witness.speech.phonon.sounds(cpu, pack, count, lecture.room.pieces)?
     let (samples, written) = (0u64, 0u64)
     {
         let fd = std.sys.Fs.open(part, std.sys.OpenHow.Truncate)?
         defer std.sys.Fs.close(move fd)?
         for i in 0..count {
-            witness.device.go_on(held)?
             Report.tell(witness.base.Event {
                 event: "sentence",
                 message: "Speaking ${i + 1}/${count}",
                 line: .Some(i + 1),
             })
             let at = tl.now()
-            let seed = r.seed.value.wrapping_add(i)
             let sound = Vec.filled(pause_before(lecture.pieces[i]), 0.0f32)
-            for x in model.speak(cpu, lecture.pieces[i], seed, r.settings.temperature)? { sound.push(x) }
+            loop {
+                if sounds.next() is .Some(samples) {
+                    sound.append_copy(samples)
+                    break
+                }
+                if news.len() == 0 && sounds.make(cpu)? { continue }
+                let heard = next_sounds(cpu, lecture, mut speech, news)?
+                if heard.is_empty() { return samples }
+                sounds.take(heard)
+            }
             tl.add(witness.base.timeline.SPEECH, at)
             if !r.is_raw() && samples + sound.len() > witness.sound.wav.MOST { fail too_long() }
             let at = tl.now()
-            let bytes = if r.is_raw() || samples > 0 {
-                std.bytes.Bytes.new()
-            } else {
-                witness.sound.wav.header(0)
+            let bytes = std.bytes.Bytes.with_capacity(witness.sound.wav.HEADER + 4 * sound.len())
+            if !r.is_raw() && samples == 0 {
+                bytes.push_bytes(witness.sound.wav.header(0).view_of())
             }
             if r.is_raw() {
                 witness.sound.wav.put_floats(mut bytes, sound.view_of())
@@ -137,8 +245,7 @@ priv fn speak_pieces(
             let _ = std.sys.Fs.write_at(fd, 0, witness.sound.wav.header(samples).view_of())?
         }
     }
-    publish_part(part, r.output)?
-    say_finished(r.output, samples, tl)
+    samples
 }
 
 priv fn pause_before(piece: witness.speech.phonon.text.Piece) -> u64 {

@@ -97,6 +97,8 @@ pub enum Op {
     AllH,
     LdZ,
     LdZAt,
+    LdrZ,
+    WidenZ,
     StZ,
     Ld2,
     Ld2At,
@@ -281,6 +283,8 @@ fn form(op: Op) -> Form {
         Op.AllH => f(627079184, UNUSED, UNUSED, UNUSED, UNUSED),
         Op.LdZ => f(2772475904, RESULT, FIRST_SOURCE, p(16, 4, 1), UNUSED),
         Op.LdZAt => f(2772451328, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
+        Op.LdrZ => f(2239774720, RESULT, FIRST_SOURCE, UNUSED, UNUSED),
+        Op.WidenZ => f(3244348384, RESULT, SECOND_SOURCE, UNUSED, UNUSED),
         Op.StZ => f(3846234112, RESULT, FIRST_SOURCE, p(16, 4, 1), UNUSED),
         Op.Ld2 => f(2705343488, RESULT, FIRST_SOURCE, p(16, 4, 2), UNUSED),
         Op.Ld2At => f(2701149184, RESULT, FIRST_SOURCE, SECOND_SOURCE, UNUSED),
@@ -374,7 +378,7 @@ fn word(i: Ins, here: u64, aims: [u64; 512]) -> u32 {
 
 pub struct Code {
     pub n: u64,
-    pub ins: [Ins; 4352],
+    pub ins: [Ins; 4608],
     pub places: u32,
     pub functions: u64,
     pub entry: [u64; 24],
@@ -383,7 +387,7 @@ pub struct Code {
 pub fn empty() -> Code {
     Code {
         n: 0,
-        ins: [Ins { op: Op.Ret, n: [0; 4] }; 4352],
+        ins: [Ins { op: Op.Ret, n: [0; 4] }; 4608],
         places: 0,
         functions: 0,
         entry: [0; 24],
@@ -411,11 +415,11 @@ pub fn Code.here(mut c: Code) -> u32 {
     l
 }
 
-pub struct Words { pub w: [u32; 4352], pub entry: [u64; 24], pub n: u64 }
+pub struct Words { pub w: [u32; 4608], pub entry: [u64; 24], pub n: u64 }
 
 pub fn words(c: Code) -> Words {
     let aims = [NOT_PLACED; 512]
-    let o = Words { w: [3558866944; 4352], entry: [0; 24], n: 0 }
+    let o = Words { w: [3558866944; 4608], entry: [0; 24], n: 0 }
     let functions = 0u64
     for i in 0..c.n {
         if functions < c.functions && c.entry[functions] == i {

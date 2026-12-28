@@ -2,10 +2,17 @@ namespace witness.speech.phonon
 
 @derive(Copy)
 priv struct Kernels {
-    rows: witness.device.Function,
-    attend: witness.device.Function,
     raise: witness.device.Function,
     dots: witness.device.Function,
+    even: witness.device.Function,
+    wide: witness.device.Function,
+    listen: witness.device.Function,
+    stretch: witness.device.Function,
+    frame: witness.device.Function,
+    carry: witness.device.Function,
+    pack: witness.device.Function,
+    strips: witness.device.Function,
+    heads: witness.device.Function,
 }
 
 priv fn kernels(cpu: witness.device.Device) -> Kernels
@@ -14,10 +21,17 @@ priv fn kernels(cpu: witness.device.Device) -> Kernels
 {
     let m = cpu.load_kernels("phonon")?
     Kernels {
-        rows: cpu.function(m, "rows")?,
-        attend: cpu.function(m, "attend")?,
         raise: cpu.function(m, "raise")?,
         dots: cpu.function(m, "dots")?,
+        even: cpu.function(m, "even")?,
+        wide: cpu.function(m, "wide")?,
+        listen: cpu.function(m, "listen")?,
+        stretch: cpu.function(m, "stretch")?,
+        frame: cpu.function(m, "frame")?,
+        carry: cpu.function(m, "carry")?,
+        pack: cpu.function(m, "pack")?,
+        strips: cpu.function(m, "strips")?,
+        heads: cpu.function(m, "heads")?,
     }
 }
 
@@ -25,20 +39,28 @@ priv struct Launch {
     kernel: witness.device.Function,
     units: u64,
     args: witness.device.Args,
+    joins: bool = false,
+}
+
+priv fn start(l: Launch, cpu: witness.device.Device, joins: bool) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    cpu.launch(
+        l.kernel,
+        witness.device.Dim3.d2(
+            l.units.to_u32(), if joins { witness.cpu.kernels.JOINS_THE_ROUND.to_u32() } else { 1 }
+        ),
+        witness.device.Dim3.d1(1),
+        l.args.bytes(),
+    )?
 }
 
 priv fn run(cpu: witness.device.Device, list: Vec<Launch>) -> ()
     needs { witness.device.Drivers }
     fails { witness.device.Error }
 {
-    for l in list {
-        cpu.launch(
-            l.kernel,
-            witness.device.Dim3.d1(l.units.to_u32()),
-            witness.device.Dim3.d1(1),
-            l.args.bytes(),
-        )?
-    }
+    for l in list { start(l, cpu, l.joins)? }
     cpu.sync()?
 }
 
@@ -61,6 +83,7 @@ priv struct Before {
     norm: witness.device.DevPtr = NONE,
     norm_bias: witness.device.DevPtr = NONE,
     shift: witness.device.DevPtr = NONE,
+    apart: u64 = 0,
     epsilon: f32 = EPSILON,
 }
 
@@ -69,11 +92,12 @@ priv struct After {
     kind: u64 = witness.cpu.phonon.LINEAR,
     residual: witness.device.DevPtr = NONE,
     gate: witness.device.DevPtr = NONE,
+    apart: u64 = 0,
+    is_packed: bool = false,
 }
 
 priv const PLAIN: Before = Before {}
 priv const KEPT: After = After {}
-priv const ELU: Before = Before { kind: witness.cpu.phonon.ELU }
 
 priv fn args_of(
     to: witness.device.DevPtr,
@@ -83,7 +107,7 @@ priv fn args_of(
     before: Before,
     after: After,
 ) -> witness.device.Args {
-    let a = witness.device.Args.with_capacity(104)
+    let a = witness.device.Args.with_capacity(144)
     for p in [
         to,
         from,
@@ -97,25 +121,52 @@ priv fn args_of(
     ] {
         a.ptr(p)
     }
-    for n in [m.columns, m.taps, m.outputs, rows, before.kind, after.kind] { a.int(n) }
+    for n in [m.columns, m.outputs, rows, before.kind, after.kind] { a.int(n) }
     a.f32(before.epsilon)
+    a.int(before.apart + after.apart)
+    a.int(if after.is_packed { 1 } else { 0 })
     a
 }
 
-priv fn multiply(
-    k: Kernels,
-    mut list: Vec<Launch>,
-    to: witness.device.DevPtr,
+struct Plan { kernels: Kernels, rows: u64, list: Vec<Launch> }
+
+@derive(Copy)
+struct Input { at: witness.device.DevPtr, before: Before }
+
+priv fn between(at: witness.device.DevPtr) -> Input { Input { at: at, before: PLAIN } }
+
+fn Plan.packed(
+    mut p: Plan,
     from: witness.device.DevPtr,
-    rows: u64,
+    columns: u64,
+    before: Before,
+    to: witness.device.DevPtr,
+    joins: bool = false,
+) -> Input {
+    if p.rows == 1 { return Input { at: from, before: before } }
+    let m = Matrix { weights: NONE, columns: columns, outputs: 0 }
+    p.list.push(Launch {
+        kernel: p.kernels.pack,
+        units: p.rows,
+        args: args_of(to, from, p.rows, m, before, KEPT),
+        joins: joins,
+    })
+    between(to)
+}
+
+fn Plan.multiply(
+    mut p: Plan,
+    to: witness.device.DevPtr,
+    from: Input,
     m: Matrix,
-    before: Before = PLAIN,
-    after: After = KEPT,
+    after: After,
+    joins: bool = false,
 ) -> () {
-    list.push(Launch {
-        kernel: k.rows,
-        units: rows,
-        args: args_of(to, from, rows, m, before, after),
+    p.list.push(Launch {
+        kernel: p.kernels.strips,
+        units: p.rows,
+        args: args_of(to, from.at, p.rows, m, from.before, after),
+        joins: joins,
     })
 }
 

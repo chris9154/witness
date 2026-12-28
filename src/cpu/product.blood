@@ -236,7 +236,8 @@ fn all_of(
         for (from, to) in [(p[1], p[2]), (0, p[1]), (p[2], p[0])] {
             if to == from { continue }
             let weights = w[q / panels * p[6] + q % panels * p[5] + from * ws..]
-            for l in [0u64, 16] {
+            for half in 0..p[7] {
+                let l = half * 16
                 let inputs = x[from * 32 + l..]
                 five(inputs, weights, to - from, on, mut acc[q * 512 + l..])
                 five(inputs, weights[5..], to - from, on, mut acc[q * 512 + 160 + l..])
@@ -288,6 +289,7 @@ pub fn by_vectors(
     times: u64,
     hop: u64,
     o: Order,
+    halves: u64 = 2,
 ) -> ()
     needs { witness.cpu.raw.Raw }
 {
@@ -302,7 +304,7 @@ pub fn by_vectors(
     witness.cpu.raw.write(acc, times * panels * 512)
         .read(x, o.k * 32)
         .read(w, far)
-        .run(f, [o.k, o.start, o.main, panels, times, panel, hop])
+        .run(f, [o.k, o.start, o.main, panels, times, panel, hop, halves])
 }
 
 pub fn product(acc: u64, x: u64, w: u64, ws: u64, panel: u64, panels: u64, o: Order) -> ()
@@ -326,4 +328,63 @@ pub fn columns_by_vectors(acc: u64, x: u64, w: u64, count: u64, o: Order) -> ()
         .run(witness.cpu.raw.Raw.entry(wanted, b"\0", witness.cpu.raw.NOTHING), [
             o.k, o.start, o.main, count,
         ])
+}
+
+@derive(Copy)
+pub struct ByColumns {
+    pub sums: u64,
+    pub inputs: u64,
+    pub weights: u64,
+    pub input_pitch: u64,
+    pub columns: u64,
+    pub taps: u64 = 1,
+    pub strips: u64,
+    pub rows: u64,
+    pub sum_pitch: u64,
+    pub line: u64 = 32,
+    pub hop: u64,
+}
+
+pub fn ByColumns.panels(p: ByColumns) -> u64 { (p.rows + 31) / 32 }
+
+pub fn by_columns(p: ByColumns, room: u64) -> ()
+    needs { witness.cpu.raw.Raw, Matrix, witness.cpu.arm.mac.Chip }
+{
+    if unit() {
+        witness.cpu.arm.mac.by_columns(p)
+    } else {
+        by_columns_in_vectors(p, room)
+    }
+}
+
+pub fn by_columns_in_vectors(p: ByColumns, room: u64) -> () needs { witness.cpu.raw.Raw } {
+    let k = p.columns * p.taps
+    let packed = room + p.strips * 4096
+    for q in 0..p.panels() {
+        for t in 0..p.taps {
+            witness.cpu.raw.write(packed + t * p.columns * 128, p.columns * 32)
+                .read(p.inputs + (q * 32 + t) * 4, (p.columns - 1) * p.input_pitch + 32)
+                .run(witness.cpu.raw.Raw.entry(lines_of_32, b"\0", witness.cpu.raw.NOTHING), [
+                    p.input_pitch, 32,
+                ])
+        }
+        by_vectors(room, packed, p.weights, p.line, 16, 2, p.strips, p.hop, Order {
+            k: k,
+            start: 0,
+            main: k,
+        }, if p.rows - q * 32 > 16 { 2 } else { 1 })
+        witness.cpu.raw.write(p.sums + q * 128, (p.strips * 32 - 1) * p.sum_pitch + 32)
+            .read(room, p.strips * 1024)
+            .run(witness.cpu.raw.Raw.entry(lines_of_32, b"\0", witness.cpu.raw.NOTHING), [
+                32, p.sum_pitch,
+            ])
+    }
+}
+
+@overflow(wrap)
+fn lines_of_32(mut out: [f32], x: [f32], a: [f32], b: [f32], c: [f32], p: [u64]) -> () {
+    let (from, to) = (p[0], p[1])
+    for i in 0..(x.len() - 32) / from + 1 {
+        for l in 0..4 { at(x, i * from + l * 8).store_slice(mut out, i * to + l * 8) }
+    }
 }

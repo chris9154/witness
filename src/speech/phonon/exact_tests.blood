@@ -4,27 +4,33 @@ bundle Work = { witness.device.Drivers, witness.os.Io, std.tasks.Tasks }
 
 @derive(Copy, std.Show)
 enum Case {
-    Words { seed: u64, voice: u64, tokens: u64, steps: u64 },
+    Words { seed: u64, voice: u64, tokens: u64, steps: u64, pieces: u64 = 1 },
     Decoder { seed: u64, groups: u64 },
+    Beside { seed: u64, pieces: u64 },
     Product { seed: u64 },
     Dots { seed: u64 },
     Raise { seed: u64 },
     Attention { seed: u64 },
+    Strips { seed: u64 },
     Weights { row: u64 },
     Speech { seed: u64, pieces: u64, frames: u64 },
 }
 
 const ROOM_OF_A_LAUNCH: u64 = 67108864
+const ROOM_OF_A_VOICE: u64 = 1048576
 
 fn Case.bytes(c: Case) -> u64 {
     match c {
-        .Words { voice, tokens, steps, .. } => witness.speech.phonon.words_bytes(
-            witness.speech.phonon.Room { voice: voice, tokens: tokens, frames: steps }
-        ),
-        .Decoder { .. } => witness.speech.phonon.decoder_bytes(),
+        .Words { seed, voice, tokens, steps, pieces } => witness.speech.phonon.words_bytes(
+            room_of(talks(seed, voice, tokens, steps, pieces))
+        ) + ROOM_OF_A_VOICE,
+        .Decoder { .. } => witness.speech.phonon.decoder_bytes(1),
+        .Beside { pieces, .. } => witness.speech.phonon.decoder_bytes(pieces),
         .Speech { seed, pieces, frames } => {
             let t = lecture(seed, pieces, frames)
-            witness.speech.phonon.bytes(witness.speech.phonon.room_for(t.voice, t.pieces))
+            let room = witness.speech.phonon.room_for(t.voice.len() / 512, t.pieces)
+            witness.speech.phonon.words_bytes(room) + witness.speech.phonon.decoder_bytes(pieces)
+                + ROOM_OF_A_VOICE
         },
         _ => ROOM_OF_A_LAUNCH,
     }
@@ -34,12 +40,18 @@ fn Case.plain(c: Case, m: witness.speech.phonon.plain.Model) -> Vec<f32>
     needs { std.tasks.Tasks }
 {
     match c {
-        .Words { seed, voice, tokens, steps } => plain_words(m, talk(seed, voice, tokens, steps)),
+        .Words { seed, voice, tokens, steps, pieces } => plain_words(
+            m, talks(seed, voice, tokens, steps, pieces)
+        ),
         .Decoder { seed, groups } => plain_sound(m, frames_of(seed, groups)),
-        .Product { seed } => witness.speech.phonon.product_from(seed).plain(),
+        .Beside { seed, pieces } => plain_beside(m, latents_from(seed, pieces)),
+        .Product { seed } => witness.speech.phonon.columns_from(seed).plain(),
         .Dots { seed } => witness.speech.phonon.dots_from(seed).plain(),
         .Raise { seed } => witness.speech.phonon.raise_from(seed).plain(),
-        .Attention { seed } => witness.speech.phonon.attention_from(seed).plain(),
+        .Attention { seed } => zeros_alike(
+            witness.speech.phonon.attention_from(seed).plain()
+        ),
+        .Strips { seed } => witness.speech.phonon.strips_from(seed).plain(),
         .Weights { row } => witness.speech.phonon.every_weight(row).plain(),
         .Speech { seed, pieces, frames } => plain_speech(m, seed, lecture(seed, pieces, frames)),
     }
@@ -50,20 +62,26 @@ fn Case.fast(c: Case, cpu: witness.device.Device, pack: witness.pack.Pack) -> Ve
     fails { witness.device.Error, witness.pack.PackError }
 {
     match c {
-        .Words { seed, voice, tokens, steps } => fast_words(
-            cpu, pack, talk(seed, voice, tokens, steps)
+        .Words { seed, voice, tokens, steps, pieces } => fast_words(
+            cpu, pack, talks(seed, voice, tokens, steps, pieces)
         )?,
         .Decoder { seed, groups } => fast_sound(cpu, pack, frames_of(seed, groups))?,
-        .Product { seed } => witness.speech.phonon.product_from(seed).fast(cpu)?,
+        .Beside { seed, pieces } => fast_beside(cpu, pack, seed, latents_from(seed, pieces))?,
+        .Product { seed } => witness.speech.phonon.columns_from(seed).fast(cpu)?,
         .Dots { seed } => witness.speech.phonon.dots_from(seed).fast(cpu)?,
         .Raise { seed } => witness.speech.phonon.raise_from(seed).fast(cpu)?,
-        .Attention { seed } => witness.speech.phonon.attention_from(seed).fast(cpu)?,
-        .Weights { row } => witness.speech.phonon.every_weight(row).fast(cpu)?,
+        .Attention { seed } => zeros_alike(
+            witness.speech.phonon.attention_from(seed).fast(cpu)?
+        ),
+        .Strips { seed } => witness.speech.phonon.strips_from(seed).fast_in_strips(cpu)?,
+        .Weights { row } => witness.speech.phonon.every_weight(row).fast_in_strips(cpu)?,
         .Speech { seed, pieces, frames } => fast_speech(
             cpu, pack, seed, lecture(seed, pieces, frames)
         )?,
     }
 }
+
+fn zeros_alike(x: Vec<f32>) -> Vec<f32> { [v + 0.0 for v in x] }
 
 struct Talk {
     voice: Vec<f32>,
@@ -82,43 +100,83 @@ fn talk(seed: u64, voice: u64, tokens: u64, steps: u64) -> Talk {
     }
 }
 
-fn plain_words(m: witness.speech.phonon.plain.Model, t: Talk) -> Vec<f32>
-    needs { std.tasks.Tasks }
-{
-    let all: Vec<f32> = []
-    let words = m.hear(t.voice, t.ids)
-    let latent = t.latent.clone()
-    for noise in t.noise {
-        words.next(m, latent)
-        let (made, score) = words.latent(m, noise)
-        latent = made
-        all.append_copy(latent)
-        all.push(score)
+fn talks(seed: u64, voice: u64, tokens: u64, steps: u64, pieces: u64) -> Vec<Talk> {
+    let all = [talk(seed, voice, tokens, steps)]
+    for i in 1..pieces {
+        let t = talk(seed + i, voice, tokens + i * 7 % 5, steps - i % steps)
+        t.voice = all[0].voice.clone()
+        all.push(t)
     }
     all
 }
 
-fn fast_words(cpu: witness.device.Device, pack: witness.pack.Pack, t: Talk) -> Vec<f32>
+fn room_of(talks: Vec<Talk>) -> witness.speech.phonon.Room {
+    let r = witness.speech.phonon.Room {
+        voice: talks[0].voice.len() / 512,
+        pieces: talks.len(),
+        tokens: 0,
+        frames: 0,
+    }
+    for t in talks {
+        r.tokens = std.num.max(r.tokens, t.ids.len())
+        r.frames = std.num.max(r.frames, t.noise.len())
+    }
+    r
+}
+
+fn plain_words(m: witness.speech.phonon.plain.Model, talks: Vec<Talk>) -> Vec<f32>
+    needs { std.tasks.Tasks }
+{
+    let all: Vec<f32> = []
+    for t in talks {
+        let words = m.hear(t.voice, t.ids)
+        let latent = t.latent.clone()
+        for noise in t.noise {
+            words.next(m, latent)
+            let (made, score) = words.latent(m, noise)
+            latent = made
+            all.append_copy(latent)
+            all.push(score)
+        }
+    }
+    all
+}
+
+fn fast_words(cpu: witness.device.Device, pack: witness.pack.Pack, talks: Vec<Talk>) -> Vec<f32>
     needs { Work }
     fails { witness.device.Error, witness.pack.PackError }
 {
+    let voice = witness.speech.phonon.voice_ready(cpu, pack, talks[0].voice)?
+    let words = witness.speech.phonon.words(cpu, pack, voice, room_of(talks))?
+    let pieces = [
+        witness.speech.phonon.text.Piece {
+            ids: t.ids.clone(),
+            frames_after_end: 0,
+            most_frames: 0,
+        }
+        for t in talks
+    ]
+    let speaking = words.hear(cpu, pieces)?
+    let made: Vec<Vec<f32>> = [[] for _ in talks]
+    let latents = [t.latent.clone() for t in talks]
+    for step in 0..talks[0].noise.len() {
+        speaking = [s for s in speaking if step < talks[s.piece].noise.len()]
+        let (noise, some): (Vec<f32>, Vec<f32>) = ([], [])
+        for s in speaking {
+            noise.append_copy(talks[s.piece].noise[step])
+            some.append_copy(latents[s.piece])
+        }
+        let scores = words.next(cpu, speaking, noise, mut some)?
+        for r in 0..speaking.len() {
+            let i = speaking[r].piece
+            latents[i] = some.slice(r * 32, (r + 1) * 32)
+            made[i].append_copy(latents[i])
+            made[i].push(scores[r])
+            speaking[r].position += 1
+        }
+    }
     let all: Vec<f32> = []
-    let room = witness.speech.phonon.Room {
-        voice: t.voice.len() / 512,
-        tokens: t.ids.len(),
-        frames: t.noise.len(),
-    }
-    let words = witness.speech.phonon.words(cpu, pack, t.voice, room)?
-    words.hear(cpu, t.ids.view_of())?
-    words.begin_with(cpu, t.latent.view_of())?
-    let head = words.head()
-    let latent = [0.0f32; 32]
-    for noise in t.noise {
-        words.next(cpu)?
-        let score = head.latent(cpu, noise, mut latent)?
-        for v in latent { all.push(v) }
-        all.push(score)
-    }
+    for m in made { all.append_copy(m) }
     all
 }
 
@@ -158,7 +216,11 @@ fn fast_sound(
     decoder.begin(cpu)?
     for latents in groups {
         if latents.is_empty() { decoder.begin(cpu)? }
-        if !latents.is_empty() { decoder.sound(cpu, latents, mut all)? }
+        let part = witness.speech.phonon.Part {
+            place: 0, latents: [0.0; 256], frames: latents.len() / 32,
+        }
+        for i in 0..latents.len() { part.latents[i] = latents[i] }
+        if part.frames > 0 { all.append_copy(decoder.sound(cpu, [part])?[0]) }
     }
     all
 }
@@ -210,10 +272,78 @@ fn fast_speech(
     fails { witness.device.Error, witness.pack.PackError }
 {
     let all: Vec<f32> = []
-    let room = witness.speech.phonon.room_for(t.voice, t.pieces)
-    let model = witness.speech.phonon.prepare(cpu, pack, t.voice, room)?
-    for i in 0..t.pieces.len() {
-        all.append_copy(model.speak(cpu, t.pieces[i], seed + i, t.temperature)?)
+    let room = witness.speech.phonon.room_for(t.voice.len() / 512, t.pieces)
+    room.pieces = std.num.min(room.pieces, 1 + seed / 4 % 4)
+    let voice = witness.speech.phonon.voice_ready(cpu, pack, t.voice)?
+    let words = witness.speech.phonon.words(cpu, pack, voice, room)?
+    let speech = witness.speech.phonon.speech(move words, seed, t.temperature, seed % 2 == 1)
+    let sounds = witness.speech.phonon.sounds(cpu, pack, t.pieces.len(), room.pieces)?
+    let d = witness.speech.phonon.made_up.Dice { x: seed }
+    for _ in 0..t.pieces.len() {
+        loop {
+            if sounds.next() is .Some(samples) {
+                all.append_copy(samples)
+                break
+            }
+            if sounds.make(cpu)? { continue }
+            for _ in 0..1 + d.below(6) { sounds.take(speech.step(cpu, t.pieces)?) }
+        }
+    }
+    all
+}
+
+fn latents_from(seed: u64, pieces: u64) -> Vec<Vec<f32>> {
+    let d = witness.speech.phonon.made_up.Dice { x: seed }
+    [d.many((1 + d.below(20)) * 32, 2.0) for _ in 0..pieces]
+}
+
+fn plain_beside(m: witness.speech.phonon.plain.Model, pieces: Vec<Vec<f32>>) -> Vec<f32>
+    needs { std.tasks.Tasks }
+{
+    let all: Vec<f32> = []
+    for p in pieces {
+        let samples = plain_sound(m, [p.clone()])
+        for i in 0..480 {
+            let turn = 3.141592653589793 * i.to_f64() / 480.0
+            samples[i] = samples[i] * std.f64.to_f32(0.5 - 0.5 * std.f64.cos(turn))
+        }
+        all.append_copy(samples)
+    }
+    all
+}
+
+fn fast_beside(
+    cpu: witness.device.Device,
+    pack: witness.pack.Pack,
+    seed: u64,
+    pieces: Vec<Vec<f32>>,
+) -> Vec<f32>
+    needs { Work }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let sounds = witness.speech.phonon.sounds(cpu, pack, pieces.len(), 1 + seed % pieces.len())?
+    let d = witness.speech.phonon.made_up.Dice { x: seed }
+    let given = [0u64 for _ in pieces]
+    let all: Vec<f32> = []
+    for _ in pieces {
+        loop {
+            if sounds.next() is .Some(samples) {
+                all.append_copy(samples)
+                break
+            }
+            if sounds.make(cpu)? { continue }
+            for i in 0..pieces.len() {
+                for _ in 0..d.below(12) {
+                    if given[i] == pieces[i].len() { break }
+                    sounds.take([witness.speech.phonon.Heard {
+                        piece: i,
+                        latent: pieces[i].slice(given[i], given[i] + 32),
+                        is_last: given[i] + 32 == pieces[i].len(),
+                    }])
+                    given[i] += 32
+                }
+            }
+        }
     }
     all
 }
@@ -292,6 +422,12 @@ fn sum_of(all: Vec<Vec<f32>>) -> u64 {
     witness.cpu.testing.checksum_of_words(bits)
 }
 
+layer FirstMac: witness.cpu.arm.mac.Chip {
+    fn unit() -> bool { false }
+    fn eights() -> bool { false }
+    fn memory() -> u64 { 8589934592 }
+}
+
 fn check(threads: [u64], cases: Vec<Case>, sum: u64) -> str
     needs { Work, std.sys.Fs, std.sys.Env }
     fails {
@@ -305,13 +441,18 @@ fn check(threads: [u64], cases: Vec<Case>, sum: u64) -> str
     defer folder.close_quiet()
     let path = "${folder.path()}/made-up.cbw"
     let words = cases.any({ c => c is .Words { .. } | .Speech { .. } })
-    let decoder = cases.any({ c => c is .Decoder { .. } | .Speech { .. } })
+    let decoder = cases.any({ c => c is .Decoder { .. } | .Beside { .. } | .Speech { .. } })
     let model = witness.speech.phonon.made_up.model(path, SEED, words, decoder)?
     let wants = std.tasks.par_map_dynamic(cases, 1, { c => c.plain(model) })
     if sum_of(wants) != sum { return "the plain loops give the sum ${sum_of(wants)}, not ${sum}" }
     for n in threads {
         let wrong = check_on(n, path, cases, wants)?
         if wrong != "" { return "${n} threads, ${wrong}" }
+        if !witness.cpu.has_matrix_unit() { continue }
+        let without = provide { FirstMac } {
+            if witness.cpu.has_matrix_unit() { "it is still there" } else { check_on(n, path, cases, wants)? }
+        }
+        if without != "" { return "${n} threads without the matrix unit, ${without}" }
     }
     ""
 }
@@ -341,14 +482,29 @@ fn every_neighbour_of(frames: u64) -> u64 {
 const FEW: [u64; 3] = [1, 3, 0]
 const MANY: [u64; 6] = [1, 2, 3, 4, 7, 0]
 
+@timeout(secs: 120)
 test "each launch gives the numbers of the plain loops" {
     provide { std.Unsafe } {
         provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
-            assert check(FEW, launches(0, 19), 12775703146109676824)? == ""
+            assert check(FEW, launches(0, 19), 12688091332744315343)? == ""
         }
     }
 }
 
+fn strips(first: u64, count: u64) -> Vec<Case> {
+    [.Strips { seed: i } for i in first..first + count]
+}
+
+@timeout(secs: 120)
+test "the strips of 16-bit weights give the numbers of the plain loops" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
+            assert check(FEW, strips(0, 48), 8655746323291674791)? == ""
+        }
+    }
+}
+
+@timeout(secs: 120)
 test "every weight of 16 bits arrives in the product" {
     provide { std.Unsafe } {
         provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
@@ -358,6 +514,7 @@ test "every weight of 16 bits arrives in the product" {
     }
 }
 
+@timeout(secs: 120)
 test "the words get the latents and scores of the plain loops" {
     provide { std.Unsafe } {
         provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
@@ -370,6 +527,20 @@ test "the words get the latents and scores of the plain loops" {
     }
 }
 
+@timeout(secs: 120)
+test "several pieces in one pass get the latents and scores of the plain loops" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
+            let cases: Vec<Case> = [
+                .Words { seed: 3, voice: 3, tokens: 2, steps: 3, pieces: 2 },
+                .Words { seed: 5, voice: 2, tokens: 1, steps: 2, pieces: 16 },
+            ]
+            assert check([1, 2, 0], cases, 1146085139069378843)? == ""
+        }
+    }
+}
+
+@timeout(secs: 120)
 test "the decoder makes the samples of the plain loops" {
     provide { std.Unsafe } {
         provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
@@ -379,6 +550,16 @@ test "the decoder makes the samples of the plain loops" {
     }
 }
 
+@timeout(secs: 120)
+test "pieces side by side sound like the plain loops one by one" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
+            assert check([1, 3, 0], [.Beside { seed: 1, pieces: 3 }], 9498702552014133346)? == ""
+        }
+    }
+}
+
+@timeout(secs: 120)
 test "two pieces after each other sound like the plain loops" {
     provide { std.Unsafe } {
         provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
@@ -392,7 +573,7 @@ test "two pieces after each other sound like the plain loops" {
 test "thousands of launches give the numbers of the plain loops" {
     provide { std.Unsafe } {
         provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
-            assert check(MANY, launches(100, 1500), 30584354701661482)? == ""
+            assert check(MANY, launches(100, 1500), 12243101699794002869)? == ""
         }
     }
 }
@@ -430,6 +611,28 @@ test "texts after a whole voice get the latents of the plain loops" {
 }
 
 @tag("slow") @timeout(secs: 7200)
+test "thousands of strips of 16-bit weights give the numbers of the plain loops" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
+            assert check(MANY, strips(100, 3000), 4137250456482356916)? == ""
+        }
+    }
+}
+
+@tag("slow") @timeout(secs: 7200)
+test "2 to 16 pieces in one pass get the latents of the plain loops" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
+            let cases: Vec<Case> = [
+                .Words { seed: i, voice: 125 - i % 2 * 61, tokens: i, steps: 4, pieces: i }
+                for i in 2..17
+            ]
+            assert check(MANY, cases, 1261047931748784929)? == ""
+        }
+    }
+}
+
+@tag("slow") @timeout(secs: 7200)
 test "groups of frames in every order sound like the plain loops" {
     provide { std.Unsafe } {
         provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
@@ -438,6 +641,16 @@ test "groups of frames in every order sound like the plain loops" {
                 for a in 1..9
             ]
             assert check(MANY, cases, 6846776449365890413)? == ""
+        }
+    }
+}
+
+@tag("slow") @timeout(secs: 7200)
+test "up to 12 pieces side by side sound like the plain loops one by one" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
+            let cases: Vec<Case> = [.Beside { seed: 100 + i, pieces: i } for i in 1..13]
+            assert check(MANY, cases, 2625286349089200849)? == ""
         }
     }
 }

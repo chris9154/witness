@@ -1,0 +1,245 @@
+namespace witness.cpu.phonon
+
+pub const PANEL: u64 = 32
+priv const PRODUCTS_FOR_THE_MATRIX_UNIT: u64 = 8388608
+priv const PRODUCTS_FOR_VECTORS: u64 = 2097152
+priv const FALLBACK_AT: u64 = 1048576
+
+@derive(Copy)
+struct Wide {
+    output: u64,
+    input: u64,
+    weights: u64,
+    bias: u64,
+    input_pitch: u64,
+    output_pitch: u64,
+    columns: u64,
+    taps: u64,
+    outputs: u64,
+    rows: u64,
+    after: u64,
+    adds: bool,
+}
+
+fn wide_of(a: witness.cpu.raw.Words) -> Wide {
+    Wide {
+        output: a.ptr(0),
+        input: a.ptr(2),
+        weights: a.ptr(4),
+        bias: a.ptr(6),
+        input_pitch: a.int(8),
+        output_pitch: a.int(9),
+        columns: a.int(10),
+        taps: a.int(11),
+        outputs: a.int(12),
+        rows: a.int(13),
+        after: a.int(14),
+        adds: a.int(15) > 0,
+    }
+}
+
+pub fn panels_of(rows: u64) -> u64 { (rows + PANEL - 1) / PANEL }
+
+fn Wide.strips_in_a_unit(w: Wide) -> u64 needs { witness.cpu.kernels.Kernels } {
+    let products = panels_of(w.rows) * PANEL * STRIP * w.columns * w.taps
+    let most = if witness.cpu.has_matrix_unit() {
+        PRODUCTS_FOR_THE_MATRIX_UNIT
+    } else {
+        PRODUCTS_FOR_VECTORS
+    }
+    std.num.clamp(most / products, 1, w.outputs / STRIP)
+}
+
+fn Wide.units(w: Wide) -> u64 needs { witness.cpu.kernels.Kernels } {
+    let n = w.strips_in_a_unit()
+    (w.outputs / STRIP + n - 1) / n
+}
+
+fn Wide.run(w: Wide, unit: u64, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let first = unit * w.strips_in_a_unit()
+    let strips = std.num.min(w.strips_in_a_unit(), w.outputs / STRIP - first)
+    let hop = STRIP * w.columns * w.taps
+    let own_pitch = panels_of(w.rows) * PANEL
+    let bias = if w.bias == 0 { 0 } else { w.bias + first * STRIP * 4 }
+    let to = Columns {
+        at: w.output + first * STRIP * w.output_pitch * 4,
+        pitch: w.output_pitch,
+        columns: strips * STRIP,
+        rows: w.rows,
+    }
+    let sums = if w.adds || w.after == GELU {
+        Columns { at: room, pitch: own_pitch, ..to }
+    } else {
+        to
+    }
+    witness.cpu.product.by_columns(
+        witness.cpu.product.ByColumns {
+            sums: sums.at,
+            inputs: w.input,
+            weights: w.weights + first * hop * 4,
+            input_pitch: w.input_pitch,
+            columns: w.columns,
+            taps: w.taps,
+            strips: strips,
+            rows: w.rows,
+            sum_pitch: sums.pitch,
+            hop: hop,
+        },
+        room + FALLBACK_AT,
+    )
+    if w.after == GELU {
+        assert w.output_pitch == own_pitch
+        sums.settle(bias, .Nothing)
+        let block = PANEL * own_pitch
+        for i in 0..strips {
+            let place = (strips - 1 - i) * block * 4
+            witness.cpu.flow.gelus(to.at + place, room + place, block)
+        }
+    } else {
+        to.settle(bias, if w.adds { .Sums { of: sums } } else { .Nothing }, w.after == ELU)
+    }
+}
+
+@derive(Copy)
+struct Columns { at: u64, pitch: u64, columns: u64, rows: u64 }
+
+fn Columns.numbers(c: Columns) -> u64 {
+    (c.columns - 1) * c.pitch + witness.device.round_up(c.rows, 8)
+}
+
+@derive(Copy)
+enum Beside { Nothing, Sums { of: Columns }, Residual { of: Columns } }
+
+fn Columns.settle(to: Columns, bias: u64, beside: Beside, bends: bool = false) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let (other, kind) = match beside {
+        .Nothing => (Columns { at: 0, ..to }, 0u64),
+        .Sums { of } => (of, 1u64),
+        .Residual { of } => (of, 2u64),
+    }
+    if kind == 0 && bias == 0 && !bends { return }
+    write(to.at, to.numbers())
+        .read(other.at, if kind == 0 { 0 } else { other.numbers() })
+        .read(bias, if bias == 0 { 0 } else { to.columns })
+        .run(witness.cpu.raw.Raw.entry(settle_body, b"\0", NOTHING), [
+            to.pitch, to.columns, to.rows, other.pitch, kind, if bends { 1 } else { 0 },
+        ])
+}
+
+@overflow(wrap)
+fn settle_body(mut out: [f32], other: [f32], bias: [f32], a: [f32], b: [f32], p: [u64]) -> () {
+    let n = (p[2] + 7) / 8 * 8
+    for o in 0..p[1] {
+        let from = o * p[0]
+        let beside = if other.len() > 0 { other[o * p[3]..o * p[3] + n] } else { other }
+        let more = c(if bias.len() > 0 { bias[o] } else { -0.0 })
+        match p[4] * 2 + p[5] {
+            0 => settle_column(mut out[from..from + n], beside, more, 0, false),
+            1 => settle_column(mut out[from..from + n], beside, more, 0, true),
+            2 => settle_column(mut out[from..from + n], beside, more, 1, false),
+            3 => settle_column(mut out[from..from + n], beside, more, 1, true),
+            _ => settle_column(mut out[from..from + n], beside, more, 2, true),
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn settle_column(mut out: [f32], other: [f32], b: simd<f32, 8>, kind: u64, bends: bool) -> () {
+    for i in 0..out.len() / 8 {
+        let y = match kind {
+            0 => at(out, i * 8) + b,
+            1 => at(other, i * 8) + b + at(out, i * 8),
+            _ => at(out, i * 8) + b + at(other, i * 8),
+        }
+        (if bends { elu(y) } else { y }).store_slice(mut out, i * 8)
+    }
+}
+
+fn even(a: witness.cpu.raw.Words, unit: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let (output, input) = (a.ptr(0), a.ptr(2))
+    let (output_pitch, input_pitch, columns) = (a.int(8), a.int(9), a.int(10))
+    let place = unit * PANEL * 4
+    write(output + place, (columns - 1) * output_pitch + PANEL)
+        .read(input + place, (columns - 1) * input_pitch + PANEL)
+        .read(a.ptr(4), columns)
+        .read(a.ptr(6), columns)
+        .run(witness.cpu.raw.Raw.entry(even_body, b"\0", NOTHING), [
+            output_pitch, input_pitch, a.w[11].to_u64(),
+        ])
+}
+
+@overflow(wrap)
+fn even_body(mut out: [f32], x: [f32], weight: [f32], bias: [f32], d: [f32], p: [u64]) -> () {
+    let (to, from, epsilon) = (p[0], p[1], std.f32.from_bits(p[2].to_u32()))
+    let n = weight.len()
+    let by = c(1.0 / n.to_f32())
+    for r in 0..4 {
+        let row = x[r * 8..]
+        let mean = sum_of_lanes(row, from, n, c(0.0), false) * by
+        let spread = sum_of_lanes(row, from, n, mean, true) * by
+        let scale = c(1.0) / witness.cpu.math.root(spread + c(epsilon))
+        for i in 0..n {
+            let v = (at(row, i * from) - mean) * scale
+            fma(v, c(weight[i]), c(bias[i])).store_slice(mut out, i * to + r * 8)
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn sum_of_lanes(
+    x: [f32],
+    pitch: u64,
+    n: u64,
+    less: simd<f32, 8>,
+    squared: bool,
+) -> simd<f32, 8> {
+    let s = [c(0.0); 32]
+    for i in 0..n / 32 {
+        for l in 0..32 {
+            let v = at(x, (i * 32 + l) * pitch)
+            if squared {
+                let d = v - less
+                s[l] = fma(d, d, s[l])
+            } else {
+                s[l] = s[l] + v
+            }
+        }
+    }
+    in_order(s)
+}
+
+@inline(always) @overflow(wrap)
+fn in_order(s: [simd<f32, 8>; 32]) -> simd<f32, 8> {
+    let sum = (s[0] + s[8]) + (s[16] + s[24])
+    for l in 1..8 { sum = sum + ((s[l] + s[8 + l]) + (s[16 + l] + s[24 + l])) }
+    sum
+}
+
+fn cross(to: u64, to_pitch: u64, from: u64, from_pitch: u64, lines: u64, length: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    write(to, (length - 1) * to_pitch + lines)
+        .read(from, (lines - 1) * from_pitch + length)
+        .run(witness.cpu.raw.Raw.entry(cross_body, b"\0", NOTHING), [
+            to_pitch, from_pitch, lines, length,
+        ])
+}
+
+@overflow(wrap)
+fn cross_body(mut out: [f32], x: [f32], a: [f32], b: [f32], d: [f32], p: [u64]) -> () {
+    let (to, from, lines, length) = (p[0], p[1], p[2], p[3])
+    for q in 0..lines / 4 {
+        for i in 0..length / 4 {
+            let v = [[0.0f32; 4]; 4]
+            for l in 0..4 {
+                v[l] = std.simd.f32x4.load_slice(x, (q * 4 + l) * from + i * 4).to_array()
+            }
+            for l in 0..4 {
+                std.simd.f32x4.from_array([v[0][l], v[1][l], v[2][l], v[3][l]]).store_slice(
+                    mut out, (i * 4 + l) * to + q * 4
+                )
+            }
+        }
+    }
+}

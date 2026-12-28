@@ -11,12 +11,13 @@ priv const MOST_INDEX_BYTES: u64 = 16777216
 
 pub struct PackError { pub path: str, pub msg: str }
 
-pub enum DType { F32, F16, I32, U8 }
+pub enum DType { F32, F16, Bf16, I32, U8 }
 
 pub fn DType.name(d: DType) -> str {
     match d {
         .F32 => "f32",
         .F16 => "f16",
+        .Bf16 => "bf16",
         .I32 => "i32",
         .U8 => "u8",
     }
@@ -25,7 +26,7 @@ pub fn DType.name(d: DType) -> str {
 priv fn DType.width(d: DType) -> u64 {
     match d {
         .F32 | .I32 => 4,
-        .F16 => 2,
+        .F16 | .Bf16 => 2,
         .U8 => 1,
     }
 }
@@ -186,6 +187,7 @@ priv fn dtype_named(name: str) -> Option<DType> {
     match name {
         "f32" => .Some(.F32),
         "f16" => .Some(.F16),
+        "bf16" => .Some(.Bf16),
         "i32" => .Some(.I32),
         "u8" => .Some(.U8),
         _ => .None,

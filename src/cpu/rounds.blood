@@ -1,0 +1,128 @@
+namespace witness.cpu.rounds
+
+priv const ONE_ROUND: u64 = 4294967296
+priv const CACHE_LINE_WORDS: u64 = 16
+
+pub struct Rounds {
+    pub count: std.sync.Atomic<u64>,
+    priv rounds: std.sync.Atomic<u64>,
+    priv first_launch: Vec<std.sync.Atomic<u64>>,
+    priv units_until: Vec<std.sync.Atomic<u64>>,
+    priv round: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    priv next_units: Vec<std.sync.Atomic<u64>>,
+    priv units_done: std.sync.CachePadded<std.sync.Atomic<u64>>,
+}
+
+pub fn new() -> Rounds {
+    Rounds {
+        count: std.sync.Atomic.new(0),
+        rounds: std.sync.Atomic.new(0),
+        first_launch: std.Vec.zeroed_atomic_u64(witness.cpu.launch_list.MOST_LAUNCHES + 1),
+        units_until: std.Vec.zeroed_atomic_u64(witness.cpu.launch_list.MOST_LAUNCHES),
+        round: std.sync.CachePadded.new(std.sync.Atomic.new(0)),
+        next_units: std.Vec.zeroed_atomic_u64(witness.cpu.MOST_THREADS * CACHE_LINE_WORDS),
+        units_done: std.sync.CachePadded.new(std.sync.Atomic.new(0)),
+    }
+}
+
+priv fn load(a: std.sync.Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Relaxed) }
+
+priv fn store(a: std.sync.Atomic<u64>, v: u64) -> () { a.store(v, std.sync.Ordering.Relaxed) }
+
+pub fn Rounds.arrange(r: Rounds, at: u64, threads: u64) -> ()
+    needs { witness.cpu.kernels.Kernels, witness.cpu.Memory }
+{
+    let (n, rounds, units) = (load(r.count), 0u64, 0u64)
+    for i in 0..n {
+        let j = witness.cpu.job_at(at + i * witness.cpu.launch_list.LAUNCH_BYTES)
+        if i == 0 || !witness.cpu.kernels.joins_the_round(j) {
+            store(r.first_launch[rounds], i)
+            rounds += 1
+            units = 0
+        }
+        units += witness.cpu.kernels.units(j)
+        store(r.units_until[i], units)
+    }
+    store(r.first_launch[rounds], n)
+    store(r.rounds, rounds)
+    store(r.round.value, 0)
+    for share in 0..threads { store(r.next_units[share * CACHE_LINE_WORDS], 0) }
+}
+
+priv fn Rounds.units_in(r: Rounds, round: u64) -> u64 {
+    load(r.units_until[load(r.first_launch[round + 1]) - 1])
+}
+
+pub fn Rounds.work(
+    r: Rounds,
+    c: witness.cpu.Cpu,
+    at: u64,
+    thread: u64,
+    threads: u64,
+    room: u64,
+) -> ()
+    needs { witness.device.Processor }
+{
+    let w = witness.cpu.waiting()
+    while true {
+        let round = r.round.value.load(std.sync.Ordering.Acquire)
+        if round >= load(r.rounds) { break }
+        let units = r.units_in(round)
+        for i in 0..threads {
+            let share = (thread + i) % threads
+            let (from, end) = (units * share / threads, units * (share + 1) / threads)
+            while r.take(round, share, from, end) is .Some(unit) {
+                c.record_working(thread, true)
+                r.run(c, at, thread, round, unit, room)
+                w.looks = 0
+            }
+        }
+        while load(r.round.value) == round { c.wait_in_list(thread, mut w) }
+    }
+    c.record_working(thread, false)
+}
+
+priv fn Rounds.take(r: Rounds, round: u64, share: u64, from: u64, end: u64) -> Option<u64> {
+    let place = share * CACHE_LINE_WORDS
+    let seen = load(r.next_units[place])
+    while true {
+        let unit = std.num.max(seen, round * ONE_ROUND + from)
+        if unit >= round * ONE_ROUND + end { return .None }
+        let (now, is_mine) = exchange(r.next_units[place], seen, unit + 1)
+        if is_mine { return .Some(unit % ONE_ROUND) }
+        seen = now
+    }
+    .None
+}
+
+priv fn exchange(a: std.sync.Atomic<u64>, from: u64, to: u64) -> (u64, bool) {
+    a.compare_exchange(from, to, std.sync.Ordering.AcqRel, std.sync.Ordering.Relaxed)
+}
+
+priv fn Rounds.run(
+    r: Rounds,
+    c: witness.cpu.Cpu,
+    at: u64,
+    thread: u64,
+    round: u64,
+    unit: u64,
+    room: u64,
+) -> ()
+    needs { witness.device.Processor }
+{
+    let (i, before) = (load(r.first_launch[round]), 0u64)
+    while load(r.units_until[i]) <= unit {
+        before = load(r.units_until[i])
+        i += 1
+    }
+    if !c.is_stopped(thread) {
+        witness.cpu.kernels.run(
+            witness.cpu.job_at(at + i * witness.cpu.launch_list.LAUNCH_BYTES), unit - before, room
+        )
+    }
+    if r.units_done.value.fetch_add(1, std.sync.Ordering.AcqRel) + 1 == r.units_in(round) {
+        store(r.units_done.value, 0)
+        r.round.value.store(round + 1, std.sync.Ordering.Release)
+        c.notify_waiters()
+    }
+}

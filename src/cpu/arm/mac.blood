@@ -41,6 +41,8 @@ pub fn list() -> witness.cpu.arm.Code {
     wake_instructions(mut c)
     sleep_instructions(mut c)
     vector_width_instructions(mut c)
+    witness.cpu.arm.strips_of(mut c)
+    witness.cpu.arm.columns_of(mut c)
     c
 }
 
@@ -52,6 +54,8 @@ const BLOCKS: u64 = 16
 const NOTIFY: u64 = 17
 const PAUSE: u64 = 18
 const WIDTH: u64 = 19
+const STRIPS: u64 = 20
+const COLUMNS: u64 = 21
 const MADE: witness.cpu.arm.Words = witness.cpu.arm.words(list())
 pub const CODE: Vec<u32> = MADE.w.to_vec()
 const ENTRY: [u64; 24] = MADE.entry
@@ -206,6 +210,33 @@ pub fn blocks(sums: u64, x: u64, w: u64, panel: u64, panels: u64, k: u64) -> boo
     if !Chip.unit() { return false }
     run(BLOCKS, sums, x, w, panel, panels, k, 0, 0, 0, 0, 0)
     true
+}
+
+pub fn strips(sums: u64, x: u64, w: u64, k: u64, blocks: u64) -> bool
+    needs { witness.cpu.product.Matrix, Chip, witness.cpu.raw.Raw }
+{
+    if !Chip.unit() { return false }
+    run(STRIPS, sums, x, w, k, blocks, 0, 0, 0, 0, 0, 0)
+    true
+}
+
+pub fn by_columns(p: witness.cpu.product.ByColumns) -> ()
+    needs { witness.cpu.product.Matrix, witness.cpu.raw.Raw }
+{
+    run(
+        COLUMNS,
+        p.sums,
+        p.inputs,
+        p.weights,
+        p.input_pitch,
+        p.columns,
+        p.taps,
+        p.strips,
+        p.panels(),
+        p.sum_pitch,
+        p.line,
+        p.hop,
+    )
 }
 
 pub fn rows(out: u64, apart: u64, w: u64, groups: u64, bits: u64, pairs: u64, n: u64) -> ()

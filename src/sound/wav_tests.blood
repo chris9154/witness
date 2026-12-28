@@ -84,3 +84,30 @@ test "rounding and clipping of samples" {
     assert sample(2.5 * lsb) == 2
     assert sample(-2.5 * lsb) == -3
 }
+
+priv fn differs(first: u64, step: u64, count: u64) -> bool {
+    let xs = [std.f32.from_bits((first + i * step).to_u32()) for i in 0..count]
+    let out = std.bytes.Bytes.with_capacity(2 * count)
+    put_samples(mut out, xs)
+    let made = out.view_of()
+    for i in 0..count {
+        if std.bytes.load_u16_le(made, 2 * i) != sample(xs[i]).to_u16() { return true }
+    }
+    made.len() != 2 * count
+}
+
+test "eight samples at once are the samples one by one" {
+    for n in 0..20 { assert !differs(1065353000, 7, n) }
+    for n in 0..4096u64 { assert !differs(n * 1048576, 1021, 1027) }
+    for n in 0..4096u64 { assert !differs(n * 1048576 + 1048576 - 600, 1, 600) }
+}
+
+@tag("slow") @timeout(secs: 3600)
+test "eight samples at once are the samples one by one for every number there is" {
+    provide { std.tasks.PoolTasks } {
+        let wrong = std.tasks.par_map_dynamic(
+            [n for n in 0..4096u64], 1, { n => differs(n * 1048576, 1, 1048576) }
+        )
+        assert !wrong.any({ w => w })
+    }
+}

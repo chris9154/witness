@@ -86,33 +86,3 @@ priv fn memory(
     }
 }
 
-priv fn transform(
-    k: Kernels,
-    mut list: Vec<Launch>,
-    layers: Vec<Layer>,
-    m: Memory,
-    x: witness.device.DevPtr,
-    rows: u64,
-) -> () {
-    let adds = After { residual: x }
-    for i in 0..layers.len() {
-        let l = layers[i]
-        multiply(k, mut list, m.made, x, rows, l.qkv, l.norm1)
-        let a = witness.device.Args.with_capacity(52)
-        a.ptr(m.heard)
-        a.ptr(m.made)
-        a.ptr(floats(m.keys, i * m.slots * DIM))
-        a.ptr(floats(m.values, i * m.slots * DIM))
-        a.int(m.slots)
-        a.int(m.window)
-        a.ptr(m.position)
-        a.int(rows)
-        list.push(Launch { kernel: k.attend, units: rows, args: a })
-        multiply(k, mut list, x, m.heard, rows, l.out, PLAIN, adds)
-        multiply(
-            k,
-            mut list, m.wide, x, rows, l.up, l.norm2, After { kind: witness.cpu.phonon.GELU }
-        )
-        multiply(k, mut list, x, m.wide, rows, l.down, PLAIN, adds)
-    }
-}

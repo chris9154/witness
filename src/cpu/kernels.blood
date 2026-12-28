@@ -64,6 +64,12 @@ pub fn convolves(kernel: u64) -> bool {
         || kernel >= witness.cpu.vocoder.IN_BLOCKS
 }
 
+pub fn goes_in_rounds(kernel: u64) -> bool { family(kernel) is .Phonon }
+
+pub fn joins_the_round(j: Job) -> bool { j.y == JOINS_THE_ROUND }
+
+pub const JOINS_THE_ROUND: u64 = 2
+
 @derive(Copy)
 enum Family { Flow, Vocoder, T3, Voice, Turbo, Phonon }
 

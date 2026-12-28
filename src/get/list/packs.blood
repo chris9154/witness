@@ -282,8 +282,8 @@ pub fn packs() -> Vec<Pack> {
         ),
         made(
             "phonon.cbw",
-            172040192,
-            "9eaf1a68ce59d921c1593a4601cbba58d2c519bc9db7b4e37eeff78c676d37c7",
+            111747072,
+            "0746833670abdc86a6e8172f792b56db3e73cb0ff5be31e306124ae01ca3958a",
             "",
             "phonon phonon_words ${std.text.join([v.original.clone() for v in phonon_voices()], " ")}",
         ),

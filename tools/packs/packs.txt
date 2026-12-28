@@ -34,7 +34,7 @@ voices/turbo/default.nano.past  28315648  4d8311c84b34cf43defefe7e00fc43a683f499
 voices/default.cbv  131072  0667854ee440554dbd92686f6eb964818d915bb0b2dd90f179fb6f88b7ed7a0a  v3,english,v2,hi,es-es,es-mx-latam,pt-br,pt-pt
 voices/zh-cmn.cbv  98304  62ce437fa4f59b4d66f62a8f92b8b0a35bda72efcdab247e4421c9a4716f2648  zh-cmn
 voices/turbo/default.cbv  192512  d38c35ae0773e26a7179f2e0314e5bce48b07055fbe810aff5c6cc88b6113c94  turbo,nano
-phonon.cbw  172040192  9eaf1a68ce59d921c1593a4601cbba58d2c519bc9db7b4e37eeff78c676d37c7  phonon
+phonon.cbw  111747072  0746833670abdc86a6e8172f792b56db3e73cb0ff5be31e306124ae01ca3958a  phonon
 from/tokenizer.json  25470  d71e3a44eabb1784df9a68e9f95b251ecbf1a7af6a9f50835856b2ca9d8c14a5  --from
 from/grapheme_mtl_merged_expanded_v1.json  69989  69632f47220a788a52ce2661d096453c5655e9bf25289d89a8d832c46ee07dbf  --from
 LICENSES.txt  31593  b78048b206e0ee09f6d8e23dbdb7c13badb7feea2b390d990a763b001150006a  all
