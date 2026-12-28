@@ -109,6 +109,7 @@ test "the last line for people" {
     assert summary(witness.sound.wav.seconds(120480), 1840000000)
         == "5.02 seconds of speech in 1.8 s"
     assert summary(0.996, 62960000000) == "1.00 seconds of speech in 63.0 s"
+    assert summary(5.68, 56000000) == "5.68 seconds of speech in 0.06 s"
 }
 
 test "the end names what stopped a sentence from being spoken again" {

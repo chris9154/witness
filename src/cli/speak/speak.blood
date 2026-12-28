@@ -184,12 +184,12 @@ priv fn say_finished(path: str, samples: u64, tl: witness.base.timeline.Timeline
     needs { std.sys.Stdio, Report }
 {
     let seconds = witness.sound.wav.seconds(samples)
-    let took = tl.now()
+    let ns = tl.now()
     Report.tell(witness.base.Event {
         event: "finished",
         text: fixed(seconds, 2),
-        took: fixed(took.to_f64() / 1e9, 1),
-        message: summary(seconds, took),
+        took: took(ns),
+        message: summary(seconds, ns),
     })
     let _ = say_result(path)
 }

@@ -148,6 +148,11 @@ priv fn too_long() -> Stop {
 
 priv fn fixed(x: f64, digits: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, digits) }
 
+priv fn took(ns: u64) -> str {
+    let seconds = ns.to_f64() / 1e9
+    fixed(seconds, if seconds < 1.0 { 2 } else { 1 })
+}
+
 priv fn summary(seconds: f64, ns: u64) -> str {
-    "${fixed(seconds, 2)} seconds of speech in ${fixed(ns.to_f64() / 1e9, 1)} s"
+    "${fixed(seconds, 2)} seconds of speech in ${took(ns)} s"
 }
