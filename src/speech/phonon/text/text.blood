@@ -17,26 +17,14 @@ const WORDS_IN_A_SHORT_TEXT: u64 = 4
 const FRAMES_AFTER_A_SHORT_TEXT: u64 = 3
 const FRAMES_AFTER_A_TEXT: u64 = 1
 
-pub fn pieces(tok: Tokenizer, raw: str, first_soon: bool) -> Vec<Piece> {
+pub fn pieces(tok: Tokenizer, raw: str) -> Vec<Piece> {
     let out: Vec<Piece> = []
     for paragraph in paragraphs(raw) {
         let first = out.len()
-        let parts: Vec<str> = [normalized(paragraph)]
-        if first_soon && first == 0 { parts = first_sentence_alone(parts[0]) }
-        for part in parts {
-            for text in sentences_together(tok, part) { push_fitting(tok, text, mut out) }
-        }
+        for text in sentences_together(tok, normalized(paragraph)) { push_fitting(tok, text, mut out) }
         if first > 0 && first < out.len() { out[first].begins_paragraph = true }
     }
     out
-}
-
-fn first_sentence_alone(text: str) -> Vec<str> {
-    let words = words_of(text)
-    if words.is_empty() { return [] }
-    let s = prompt(words)
-    let end = witness.speech.text.sentences.split(s, true)[0].len()
-    [s[0..end].clone(), s[end..].clone()]
 }
 
 fn words_of(s: str) -> Vec<str> { [w.clone() for w in s.split(" ") if !w.is_empty()] }

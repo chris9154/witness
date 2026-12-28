@@ -24,9 +24,7 @@ priv fn run_phonon(asked: Request, tl: witness.base.timeline.Timeline) -> ()
     let pack = witness.pack.open(r.models.pack(r.model))?
     defer pack.close()
     let voice = pack.read_f32(witness.speech.phonon.voice_tensor(r.voice))?
-    let pieces = witness.speech.phonon.text.pieces(
-        witness.speech.phonon.tokenizer(pack)?, r.text, r.wants_first_soon
-    )
+    let pieces = witness.speech.phonon.text.pieces(witness.speech.phonon.tokenizer(pack)?, r.text)
     if r.command == .Speak && pieces.is_empty() {
         fail Stop { msg: "Provide some text to speak" }
     }

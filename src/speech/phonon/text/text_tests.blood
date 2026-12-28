@@ -9,12 +9,12 @@ test "Phonon text: the pieces, tokens and lengths of the original" {
         let rows = std.json.decode<Vec<Row>>(std.sys.Fs.read_text("tests/data/phonon_text.json")?)?
         assert rows.len() > 80
         for r in rows {
-            if std.json.encode(pieces(tok, r.text, false)) != std.json.encode(r.pieces) {
+            if std.json.encode(pieces(tok, r.text)) != std.json.encode(r.pieces) {
                 std.sys.Stdio.eprintln("not as the original: ${r.text}")
                 assert false
             }
         }
-        assert pieces(tok, " 👍\n", false).is_empty()
+        assert pieces(tok, " 👍\n").is_empty()
     }
 }
 
@@ -42,21 +42,7 @@ test "Phonon text: read as a person would, where the original does not" {
     }
     provide { std.sys.Host } {
         let tok = parse(std.sys.Fs.read("tests/data/phonon_tokenizer.model")?)?
-        let starts = [p.begins_paragraph for p in pieces(tok, "Hi Tom,\n\nThanks.\nAnna", false)]
+        let starts = [p.begins_paragraph for p in pieces(tok, "Hi Tom,\n\nThanks.\nAnna")]
         assert starts == [false, true]
-    }
-}
-
-test "the first sentence goes alone if it is wanted soon" {
-    provide { std.sys.Host } {
-        let model = std.sys.Fs.read("tests/data/phonon_tokenizer.model")?
-        let tok = parse(model)?
-        let first = "Mr. Lee arrived at 5 p.m. today."
-        let rest = "He sat down. Nobody spoke."
-        let soon = pieces(tok, "${first} ${rest}", true)
-        assert soon.len() == 2
-            && soon[0].ids == pieces(tok, first, false)[0].ids
-            && soon[1].ids == pieces(tok, rest, false)[0].ids
-        assert pieces(tok, "${first} ${rest}", false).len() == 1 && pieces(tok, " ", true).is_empty()
     }
 }
