@@ -64,8 +64,10 @@ priv fn speak_lecture(
         let at = tl.now()
         let words = witness.speech.phonon.words_bytes(lecture.room)
         let sounds = witness.speech.phonon.decoder_bytes(lecture.room.pieces)
-        let cpu = witness.device.open_processor(held, words + sounds, r.threads)?
-        let beside = witness.speech.phonon.are_side_by_side(cpu) && r.command == .Speak
+        let threads = witness.cpu.cores(r.threads, 1).0
+        let beside = witness.speech.phonon.are_side_by_side(threads) && r.command == .Speak
+        let own = if beside { words } else { words + sounds }
+        let cpu = witness.device.open_processor(held, own, r.threads)?
         if beside { cpu.add_beside(held, sounds, r.threads)? }
         pack.place(cpu)?
         if lecture.pieces.len() > 1 { let _ = witness.device.awake.stay() }

@@ -87,7 +87,7 @@ pub struct Words {
     priv condition: Matrix,
     priv noise: Matrix,
     priv blocks: Vec<Block>,
-    priv last: Block,
+    priv last: LastBlock,
     priv desk: Desk,
     priv voice_rows: u64,
     priv step: Vec<Launch> = [],
@@ -107,19 +107,20 @@ priv fn block(p: witness.pack.Pack, i: u64) -> Block fails { witness.pack.PackEr
     }
 }
 
-priv fn last_block(p: witness.pack.Pack) -> Block fails { witness.pack.PackError } {
-    let out = matrix(p, "${HEAD}.final_layer.linear", DIM, LATENT)?
-    Block {
+@derive(Copy)
+priv struct LastBlock { changes: Matrix, norm: Before, out: Matrix }
+
+priv fn last_block(p: witness.pack.Pack) -> LastBlock fails { witness.pack.PackError } {
+    LastBlock {
         changes: matrix(p, "${HEAD}.final_layer.adaLN_modulation.1", DIM, 2 * DIM)?,
         norm: Before { kind: witness.cpu.phonon.NORMED, epsilon: EPSILON_OF_HEAD },
-        up: out,
-        down: out,
+        out: matrix(p, "${HEAD}.final_layer.linear", DIM, LATENT)?,
     }
 }
 
 pub fn Room.within(r: Room, free: u64) -> Room {
     let own = r
-    while own.pieces > 1 && words_bytes(own) + 2 * decoder_bytes(own.pieces) > free {
+    while own.pieces > 1 && words_bytes(own) + decoder_bytes(own.pieces) > free {
         own.pieces -= 1
     }
     own
@@ -229,7 +230,7 @@ priv fn Words.transform(w: Words, mut p: Plan, heard_by: u64) -> () {
         a.ptr(floats(d.values, i * d.slots * DIM))
         a.ptr(d.places)
         for n in [d.slots, apart, heard_by, shared] { a.int(n) }
-        p.list.push(Launch { kernel: p.kernels.heads, units: p.rows, args: a })
+        p.list.push(Launch { kernel: p.kernels.heads, args: a })
         if ends { break }
         p.multiply(d.x, between(d.heard), l.out, adds)
         let x = p.packed(d.x, DIM, l.norm2, d.packed)
@@ -273,7 +274,7 @@ priv fn Words.head(w: Words, mut p: Plan) -> () {
         apart: 2 * DIM,
         ..w.last.norm
     }, d.packed)
-    p.multiply(d.latent, x, w.last.up, After { residual: d.noise })
+    p.multiply(d.latent, x, w.last.out, After { residual: d.noise })
 }
 
 pub fn Words.next(

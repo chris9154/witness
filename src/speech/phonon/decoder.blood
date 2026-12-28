@@ -53,7 +53,7 @@ priv struct Bench {
     stretched: Track,
     bent: Track,
     angles: witness.device.DevPtr,
-    evened: witness.device.DevPtr,
+    normed: witness.device.DevPtr,
     samples: witness.device.DevPtr,
     lists: Vec<Vec<Launch>>,
     position: u64 = 0,
@@ -71,7 +71,7 @@ priv fn bench(mut s: witness.device.Space) -> Bench {
         stretched: track(mut s, before, STRETCHED, RAISED * RATIOS[0]),
         bent: track(mut s, before, STRETCHED, RAISED * RATIOS[0]),
         angles: s.take(witness.cpu.phonon.WIDTH * rows * 4),
-        evened: s.take(DIM * rows * 4),
+        normed: s.take(DIM * rows * 4),
         samples: s.take(FRAMES_AT_ONCE * SAMPLES_PER_FRAME * 4),
         lists: [[] for _ in 0..FRAMES_AT_ONCE],
     }
@@ -183,7 +183,7 @@ priv fn Decoder.plan(d: Decoder, place: u64, frames: u64) -> Vec<Launch> {
         let a = witness.device.Args.with_capacity(24)
         a.ptr(t.at)
         for n in [t.columns, t.pitch, t.before, frames * t.rows_in_a_frame] { a.int(n) }
-        list.push(Launch { kernel: k.carry, units: 1, args: a, joins: i > 0 })
+        list.push(Launch { kernel: k.carry, args: a, joins: i > 0 })
     }
     list
 }
@@ -207,10 +207,10 @@ priv fn wide(
     for n in [from_pitch, to_pitch, m.columns, m.taps, m.outputs, rows, after.kind, adds] {
         a.int(n)
     }
-    list.push(Launch { kernel: k.wide, units: rows, args: a })
+    list.push(Launch { kernel: k.wide, args: a })
 }
 
-priv fn even(
+priv fn norm_columns(
     k: Kernels,
     mut list: Vec<Launch>,
     to: witness.device.DevPtr,
@@ -225,7 +225,7 @@ priv fn even(
     for p in [to, from, norm.norm, norm.norm_bias] { a.ptr(p) }
     for n in [to_pitch, from_pitch, columns] { a.int(n) }
     a.f32(norm.epsilon)
-    list.push(Launch { kernel: k.even, units: witness.cpu.phonon.panels_of(rows), args: a })
+    list.push(Launch { kernel: k.norm, units: witness.cpu.phonon.panels_of(rows), args: a })
 }
 
 priv fn Decoder.transform(
@@ -238,8 +238,8 @@ priv fn Decoder.transform(
     let (k, l, m, x) = (d.kernels, d.layers[layer], b.memory, b.raised.rows())
     let pitch = witness.cpu.phonon.panels_of(rows) * witness.cpu.phonon.PANEL
     let adds = After { residual: x }
-    even(k, mut list, b.evened, x, l.norm1, DIM, rows, pitch, b.raised.pitch)
-    wide(k, mut list, m.made, pitch, b.evened, pitch, rows, l.qkv)
+    norm_columns(k, mut list, b.normed, x, l.norm1, DIM, rows, pitch, b.raised.pitch)
+    wide(k, mut list, m.made, pitch, b.normed, pitch, rows, l.qkv)
     let a = witness.device.Args.with_capacity(64)
     a.ptr(m.heard)
     a.ptr(m.made)
@@ -250,11 +250,11 @@ priv fn Decoder.transform(
     a.ptr(m.position)
     a.ptr(b.angles)
     a.int(rows)
-    list.push(Launch { kernel: d.kernels.listen, units: rows, args: a })
+    list.push(Launch { kernel: d.kernels.listen, args: a })
     wide(k, mut list, x, b.raised.pitch, m.heard, pitch, rows, l.out, adds)
-    even(k, mut list, b.evened, x, l.norm2, DIM, rows, pitch, b.raised.pitch)
+    norm_columns(k, mut list, b.normed, x, l.norm2, DIM, rows, pitch, b.raised.pitch)
     let bends = After { kind: witness.cpu.phonon.GELU }
-    wide(k, mut list, m.wide, pitch, b.evened, pitch, rows, l.up, bends)
+    wide(k, mut list, m.wide, pitch, b.normed, pitch, rows, l.up, bends)
     wide(k, mut list, x, b.raised.pitch, m.wide, pitch, rows, l.down, adds)
 }
 

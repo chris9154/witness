@@ -3,7 +3,7 @@ namespace witness.speech.phonon
 priv const LEAST_FRAMES: u64 = 4
 priv const FADE: u64 = 480
 
-priv struct Piece {
+priv struct Spoken {
     latents: Vec<f32> = [],
     decoded: u64 = 0,
     is_whole: bool = false,
@@ -12,7 +12,7 @@ priv struct Piece {
 
 pub struct Sounds {
     priv decoder: Decoder,
-    priv pieces: Vec<Piece>,
+    priv pieces: Vec<Spoken>,
     priv places: Vec<Option<u64>>,
     priv next_begun: u64 = 0,
     priv next_given: u64 = 0,
@@ -21,7 +21,7 @@ pub struct Sounds {
 priv const MOST_THREADS_IN_TURNS: u64 = 4
 priv const MOST_THREADS_FOR_WORDS: u64 = 6
 
-pub fn are_side_by_side(cpu: witness.device.Device) -> bool { cpu.crew() > MOST_THREADS_IN_TURNS }
+pub fn are_side_by_side(threads: u64) -> bool { threads > MOST_THREADS_IN_TURNS }
 
 pub fn threads_for_words(cpu: witness.device.Device) -> u64 {
     std.num.min(cpu.crew() / 2, MOST_THREADS_FOR_WORDS)
@@ -38,7 +38,7 @@ pub fn sounds(
 {
     Sounds {
         decoder: decoder(cpu, pack, at_once)?,
-        pieces: [Piece {} for _ in 0..pieces],
+        pieces: [Spoken {} for _ in 0..pieces],
         places: [.None for _ in 0..at_once],
     }
 }
@@ -49,7 +49,7 @@ pub fn Sounds.take(mut s: Sounds, cpu: witness.device.Device, heard: Vec<Heard>)
 {
     for h in heard {
         if h.is_first {
-            s.pieces[h.piece] = Piece {}
+            s.pieces[h.piece] = Spoken {}
             for place in 0..s.places.len() {
                 if s.places[place] == .Some(h.piece) { s.decoder.begin(cpu, place)? }
             }
@@ -59,13 +59,13 @@ pub fn Sounds.take(mut s: Sounds, cpu: witness.device.Device, heard: Vec<Heard>)
     }
 }
 
-priv fn Piece.left(p: Piece) -> u64 { p.latents.len() / LATENT - p.decoded }
+priv fn Spoken.left(p: Spoken) -> u64 { p.latents.len() / LATENT - p.decoded }
 
 pub fn Sounds.make(mut s: Sounds, cpu: witness.device.Device) -> bool
     needs { witness.device.Drivers }
     fails { witness.device.Error }
 {
-    let least = if are_side_by_side(cpu) { LEAST_FRAMES } else { FRAMES_AT_ONCE }
+    let least = if are_side_by_side(cpu.crew()) { LEAST_FRAMES } else { FRAMES_AT_ONCE }
     let (parts, who, is_time): (Vec<Part>, Vec<u64>, bool) = ([], [], false)
     for place in 0..s.places.len() {
         if s.places[place] is .None && s.next_begun < s.pieces.len() {
@@ -74,7 +74,7 @@ pub fn Sounds.make(mut s: Sounds, cpu: witness.device.Device) -> bool
             s.next_begun += 1
         }
         let .Some(i) = s.places[place] else { continue }
-        let p: view Piece = s.pieces[i]
+        let p: view Spoken = s.pieces[i]
         let frames = std.num.min(p.left(), FRAMES_AT_ONCE)
         if frames == 0 { continue }
         if p.is_whole || frames >= least { is_time = true }
@@ -95,7 +95,7 @@ pub fn Sounds.make(mut s: Sounds, cpu: witness.device.Device) -> bool
 }
 
 pub fn Sounds.next(mut s: Sounds) -> Option<Vec<f32>> {
-    let p: view Piece = s.pieces[s.next_given]
+    let p: view Spoken = s.pieces[s.next_given]
     if !p.is_whole || p.left() > 0 { return .None }
     let samples = std.mem.replace(mut s.pieces[s.next_given].samples, [])
     s.next_given += 1

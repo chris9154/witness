@@ -156,7 +156,7 @@ fn settle_column(mut out: [f32], other: [f32], b: simd<f32, 8>, kind: u64, bends
     }
 }
 
-fn even(a: witness.cpu.raw.Words, unit: u64) -> () needs { witness.cpu.kernels.Kernels } {
+fn norm_columns(a: witness.cpu.raw.Words, unit: u64) -> () needs { witness.cpu.kernels.Kernels } {
     let (output, input) = (a.ptr(0), a.ptr(2))
     let (output_pitch, input_pitch, columns) = (a.int(8), a.int(9), a.int(10))
     let place = unit * PANEL * 4
@@ -164,13 +164,20 @@ fn even(a: witness.cpu.raw.Words, unit: u64) -> () needs { witness.cpu.kernels.K
         .read(input + place, (columns - 1) * input_pitch + PANEL)
         .read(a.ptr(4), columns)
         .read(a.ptr(6), columns)
-        .run(witness.cpu.raw.Raw.entry(even_body, b"\0", NOTHING), [
+        .run(witness.cpu.raw.Raw.entry(norm_columns_body, b"\0", NOTHING), [
             output_pitch, input_pitch, a.w[11].to_u64(),
         ])
 }
 
 @overflow(wrap)
-fn even_body(mut out: [f32], x: [f32], weight: [f32], bias: [f32], d: [f32], p: [u64]) -> () {
+fn norm_columns_body(
+    mut out: [f32],
+    x: [f32],
+    weight: [f32],
+    bias: [f32],
+    d: [f32],
+    p: [u64],
+) -> () {
     let (to, from, epsilon) = (p[0], p[1], std.f32.from_bits(p[2].to_u32()))
     let n = weight.len()
     let by = c(1.0 / n.to_f32())

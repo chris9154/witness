@@ -4,7 +4,7 @@ namespace witness.speech.phonon
 priv struct Kernels {
     raise: witness.device.Function,
     dots: witness.device.Function,
-    even: witness.device.Function,
+    norm: witness.device.Function,
     wide: witness.device.Function,
     listen: witness.device.Function,
     stretch: witness.device.Function,
@@ -23,7 +23,7 @@ priv fn kernels(cpu: witness.device.Device) -> Kernels
     Kernels {
         raise: cpu.function(m, "raise")?,
         dots: cpu.function(m, "dots")?,
-        even: cpu.function(m, "even")?,
+        norm: cpu.function(m, "norm")?,
         wide: cpu.function(m, "wide")?,
         listen: cpu.function(m, "listen")?,
         stretch: cpu.function(m, "stretch")?,
@@ -37,7 +37,7 @@ priv fn kernels(cpu: witness.device.Device) -> Kernels
 
 priv struct Launch {
     kernel: witness.device.Function,
-    units: u64,
+    units: u64 = 1,
     args: witness.device.Args,
     joins: bool = false,
 }
@@ -164,7 +164,6 @@ fn Plan.multiply(
 ) -> () {
     p.list.push(Launch {
         kernel: p.kernels.strips,
-        units: p.rows,
         args: args_of(to, from.at, p.rows, m, from.before, after),
         joins: joins,
     })

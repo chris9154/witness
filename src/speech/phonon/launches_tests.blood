@@ -266,7 +266,7 @@ pub fn Product.fast(p: Product, cpu: witness.device.Device) -> Vec<f32>
     if s.before == witness.cpu.phonon.NORMED {
         let (from, rows) = (x, s.rows + s.taps - 1)
         x = put(cpu, numbers)?
-        even(k, mut list, x, from, p.before(cpu)?, s.columns, rows, from_pitch, from_pitch)
+        norm_columns(k, mut list, x, from, p.before(cpu)?, s.columns, rows, from_pitch, from_pitch)
     }
     let bends = s.after == witness.cpu.phonon.GELU
     let to_pitch = panels(s.rows) + if bends { 0 } else { s.columns % 5 * 8 }
@@ -459,7 +459,7 @@ pub fn Attention.fast(p: Attention, cpu: witness.device.Device) -> Vec<f32>
         for n in [p.slots, p.window] { a.int(n) }
         for q in [position, angles] { a.ptr(q) }
         a.int(rows)
-        run(cpu, [Launch { kernel: kernels(cpu)?.listen, units: rows, args: a }])?
+        run(cpu, [Launch { kernel: kernels(cpu)?.listen, args: a }])?
         all.append_copy(turned_back(got(cpu, heard, DIM * pitch)?, DIM, pitch, rows))
         at += rows
     }

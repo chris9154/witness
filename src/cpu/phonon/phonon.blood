@@ -3,10 +3,10 @@ namespace witness.cpu.phonon
 pub const FIRST_KERNEL: u64 = 448
 
 @derive(Copy)
-enum Kernel { Dots, Raise, Even, Wide, Listen, Stretch, Frame, Carry, Pack, Strips, Heads }
+enum Kernel { Dots, Raise, Norm, Wide, Listen, Stretch, Frame, Carry, Pack, Strips, Heads }
 
 priv const KERNELS: [(str, Kernel); 11] = [
-    ("dots", .Dots), ("raise", .Raise), ("even", .Even), ("wide", .Wide), ("listen", .Listen),
+    ("dots", .Dots), ("raise", .Raise), ("norm", .Norm), ("wide", .Wide), ("listen", .Listen),
     ("stretch", .Stretch), ("frame", .Frame), ("carry", .Carry), ("pack", .Pack),
     ("strips", .Strips), ("heads", .Heads),
 ]
@@ -23,7 +23,7 @@ fn kernel_of(j: witness.cpu.kernels.Job) -> Kernel { KERNELS[j.kernel - FIRST_KE
 pub fn units(j: witness.cpu.kernels.Job) -> u64 needs { witness.cpu.kernels.Kernels } {
     match kernel_of(j) {
         .Heads | .Listen => HEADS,
-        .Raise | .Even | .Stretch | .Frame | .Carry => j.x,
+        .Raise | .Norm | .Stretch | .Frame | .Carry => j.x,
         .Wide => wide_of(witness.cpu.raw.words(j.args)).units(),
         .Dots => (j.x + DOTS_IN_A_UNIT - 1) / DOTS_IN_A_UNIT,
         .Pack => (j.x + BLOCK - 1) / BLOCK,
@@ -37,7 +37,7 @@ pub fn run(j: witness.cpu.kernels.Job, unit: u64, room: u64) -> ()
     let a = witness.cpu.raw.words(j.args)
     match kernel_of(j) {
         .Raise => raise(a, unit, room),
-        .Even => even(a, unit),
+        .Norm => norm_columns(a, unit),
         .Wide => wide_of(a).run(unit, room),
         .Listen => listen(a, unit, room),
         .Stretch => first_stretch(a, unit, room),
