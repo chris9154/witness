@@ -6,6 +6,7 @@ priv fn run(args: Vec<str>, tl: witness.base.timeline.Timeline) -> ()
 {
     match command_of(args) {
         .Devices => run_devices(args)?,
+        .Voices => run_voices(args)?,
         .Get => run_get(args)?,
         .Serve => run_serve(args)?,
         _ => {
@@ -47,6 +48,7 @@ priv fn run_request(given: Request, tl: witness.base.timeline.Timeline) -> ()
     fails { Stop, witness.device.Error, witness.pack.PackError }
 {
     let asked = with_hardware(given)?
+    if asked.is_phonon() { return run_phonon(asked, tl)? }
     let r = if asked.weights.is_empty() {
         resolved(asked)
     } else {

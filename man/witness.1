@@ -3,7 +3,7 @@
 .Os
 .Sh NAME
 .Nm witness
-.Nd Chatterbox text to speech as one standalone program
+.Nd Chatterbox and Phonon text to speech as one standalone program
 .Sh SYNOPSIS
 .Nm
 .Op Ar options
@@ -57,6 +57,8 @@
 .Op Fl Fl card Ar name
 .Op Fl Fl no-open
 .Nm
+.Cm voices
+.Nm
 .Cm devices
 .Op Fl Fl device Ar device
 .Op Fl Fl card Ar name
@@ -73,7 +75,8 @@
 .Fl Fl help
 .Sh DESCRIPTION
 .Nm
-turns text into speech with the models of Chatterbox by Resemble AI.
+turns text into speech with the models of Chatterbox by Resemble AI, and with
+Phonon by Gradium.
 It needs neither Python nor PyTorch.
 The speech is written to a WAV file with 24000 samples per second, 16 bits and
 one channel.
@@ -121,6 +124,9 @@ See
 Open a page in the browser, and answer requests from other programs.
 See
 .Sx SERVER .
+.It Cm voices
+Show the voices of Phonon, with the accent of each one and whether it is a
+woman, a man or a character.
 .It Cm devices
 Show the devices in this computer, what each one lacks, and which one would be
 used.
@@ -181,6 +187,16 @@ Use about ten seconds of clear speech by one person.
 Turbo and Nano need more than 5 seconds and use up to 15.
 The rest of a longer recording still has a small influence on the voice.
 Without this option you hear the built-in voice.
+.Pp
+With
+.Cm phonon
+it is the name of one of its own voices, in capitals or not.
+The default is Preston, and
+.Nm Cm voices
+shows the others.
+Phonon cannot copy a recording;
+.Cm v3
+can.
 .It Fl Fl seed Ar n
 Start the random numbers from
 .Ar n ,
@@ -299,7 +315,10 @@ The default is 0.5.
 .It Fl Fl temperature Ar x
 How much varies from seed to seed.
 The default is 0.8.
-0 is refused, except by Turbo and Nano, which ignore it.
+0 is refused, except by Turbo and Nano, which ignore it, and by Phonon.
+Phonon takes 0 to 5, and
+.Fl Fl help
+names its default.
 For the likeliest sound each time use
 .Fl Fl top-p Cm 0 .
 .It Fl Fl repetition-penalty Ar x
@@ -468,6 +487,7 @@ The device to use unless the page or a request names another.
 .It english Ta English Ta 2.20 GB Ta 2.62 GB
 .It turbo Ta English, with tags Ta 2.64 GB Ta 2.96 GB
 .It nano Ta English, with tags, smallest Ta 1.70 GB Ta 1.80 GB
+.It phonon Ta English, 42 voices Ta 0.17 GB Ta 0.17 GB
 .It zh-cmn Ta Mandarin Chinese Ta 3.31 GB Ta 3.31 GB
 .It hi Ta Hindi Ta 3.26 GB Ta 3.26 GB
 .It es-es Ta Spanish of Spain Ta 3.26 GB Ta 3.26 GB
@@ -475,6 +495,18 @@ The device to use unless the page or a request names another.
 .It pt-br Ta Portuguese of Brazil Ta 3.26 GB Ta 3.26 GB
 .It pt-pt Ta Portuguese of Portugal Ta 3.26 GB Ta 3.26 GB
 .El
+.Pp
+.Cm phonon
+always speaks on the processor.
+It has no exact and no fast way, and of the options for speech it takes only
+.Fl Fl temperature .
+.Fl Fl from
+needs its files
+.Pa model.safetensors
+and
+.Pa tokenizer.model
+in one folder, and all its 42 voices beside them or in the folder
+.Pa voices .
 .Pp
 .Fl Fl model
 also takes Chatterbox's names
@@ -496,7 +528,7 @@ downloads the finished files from
 .Lk https://huggingface.co/Chrissstopher/witness
 with
 .Xr curl 1 .
-They are made from the models of Resemble AI, and that page says how.
+They are made from the models of Resemble AI and Gradium, and that page says how.
 Nothing is converted on this computer: the download is as large as the files are
 on the disk.
 .Cm get
@@ -643,6 +675,11 @@ page.
 Without it, or with
 .Ql default ,
 the built-in voice speaks.
+With
+.Cm phonon
+it is one of the voices that
+.Nm Cm voices
+shows, and the built-in voice is Preston.
 OpenAI's names, such as
 .Ql alloy ,
 mean the built-in voice too, unless a recording has that name.
@@ -662,7 +699,7 @@ or
 is 16 bits, little-endian, 24000 samples per second, without a header.
 .It Cm speed
 The pace, from 0.6 to 1.5.
-The default is 1.
+The default is 1, and Phonon has no other.
 .It Cm language
 A language code.
 .It Cm seed
@@ -999,6 +1036,12 @@ witness get turbo
 witness --model turbo '[laugh] We won!' -o won.wav
 .Ed
 .Pp
+Speak with a voice of Phonon:
+.Bd -literal -offset indent
+witness get phonon
+witness --model phonon --voice Maeve "Good morning." -o maeve.wav
+.Ed
+.Pp
 Speak a book on the processor with four threads:
 .Bd -literal -offset indent
 witness get v3 --device cpu
@@ -1024,9 +1067,13 @@ curl --fail http://127.0.0.1:7860/v1/audio/speech \e
 .Lk https://github.com/resemble-ai/chatterbox
 .Sh AUTHORS
 .An The Witness authors .
-The models, the method and the watermark are the work of Resemble AI.
+Chatterbox's models, the method and the watermark are the work of Resemble AI.
+Phonon and its voices are the work of Gradium.
+Phonon builds on Pocket TTS and the Mimi codec by Kyutai.
 .Sh CAVEATS
-All speech carries Resemble AI's watermark, which cannot be switched off.
+All speech of Chatterbox's models carries Resemble AI's watermark, which cannot
+be switched off.
+Phonon's speech has no watermark.
 .Pp
 .Fl Fl exact
 does not promise Chatterbox's bytes for a voice from a recording, for

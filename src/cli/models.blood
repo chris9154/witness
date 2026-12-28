@@ -72,6 +72,9 @@ priv fn model_files(model: str) -> witness.speech.text.multilingual.Model {
             small: "${model}-small",
         }
     }
+    if model == witness.get.list.PHONON {
+        return witness.speech.text.multilingual.Model { t3: model.clone(), vocoder: "", small: "" }
+    }
     witness.speech.text.multilingual.model(model) ?? witness.speech.text.multilingual.Model {
         t3: "t3",
         vocoder: "vocoder",

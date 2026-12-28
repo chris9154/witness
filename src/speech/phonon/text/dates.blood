@@ -1,0 +1,153 @@
+namespace witness.speech.phonon.text
+
+const MONTHS: [(str, u64); 12] = [
+    ("January", 31), ("February", 29), ("March", 31), ("April", 30), ("May", 31), ("June", 30),
+    ("July", 31), ("August", 31), ("September", 30), ("October", 31), ("November", 30),
+    ("December", 31),
+]
+const BEFORE_A_TIME: str = " at by until till before after since from between "
+const TIME_ZONES: str = " CET CEST UTC GMT BST EST EDT PST PDT CST CDT MST MDT IST JST AEST AEDT "
+
+priv struct Date { day: u64, month: u64, year: str }
+
+priv fn day_of_year(day: str, month: str, year: str) -> Option<Date> {
+    let d = number_up_to(day, 2) ?? return .None
+    let m = number_up_to(month, 2) ?? return .None
+    let exists = m >= 1 && m <= 12 && d >= 1 && d <= MONTHS[m - 1].1
+    if exists { .Some(Date { day: d, month: m, year: year.clone() }) } else { .None }
+}
+
+priv fn Date.read(d: Date) -> str {
+    let ending = match d.day {
+        1 | 21 | 31 => "st",
+        2 | 22 => "nd",
+        3 | 23 => "rd",
+        _ => "th",
+    }
+    let year = if d.year.is_empty() { "" } else { " ${d.year}" }
+    "the ${d.day}${ending} of ${MONTHS[d.month - 1].0}${year}"
+}
+
+priv fn Date.is_surely_day_first(d: Date) -> bool { d.day > 12 || d.day == d.month }
+
+priv fn day_and_month(body: str) -> Option<Date> {
+    let (day, month) = halves(body, "/") ?? return .None
+    if month.len() == 2 { day_of_year(day, month, "") } else { .None }
+}
+
+priv fn full_date(body: str) -> Option<Date> {
+    let is_iso = body.contains("-")
+    let parts = body.split(if is_iso { "-" } else if body.contains("/") { "/" } else { "." })
+    if parts.len() != 3 { return .None }
+    let year = if is_iso { parts[0].clone() } else { parts[2].clone() }
+    let (first, second) = if is_iso { ("19", "20") } else { ("1", "2") }
+    let is_year = year.len() == 4
+        && is_digits(year)
+        && (year.starts_with(first) || year.starts_with(second))
+    if !is_year || is_iso && (parts[1].len() != 2 || parts[2].len() != 2) { return .None }
+    let d = day_of_year(if is_iso { parts[2] } else { parts[0] }, parts[1], year) ?? return .None
+    if body.contains("/") && !d.is_surely_day_first() { .None } else { .Some(d) }
+}
+
+priv fn is_half_of_day(s: str) -> bool {
+    " am pm a.m p.m a.m. p.m. ".contains(" ${std.text.lower(s)} ")
+}
+
+fn is_clock(s: str) -> bool {
+    let time = without_half_of_day(s)
+    is_hour(time) || is_time(time)
+}
+
+priv fn without_half_of_day(s: str) -> str {
+    let small = std.text.lower(s)
+    if small.ends_with("am") || small.ends_with("pm") {
+        s[0..s.len() - 2].clone()
+    } else {
+        s.clone()
+    }
+}
+
+fn hours(word: str) -> Option<str> {
+    let (body, end) = parted(word)
+    let (from, to) = halves(body, "-") ?? return .None
+    let is_surely_time = without_half_of_day(to) != to || from.contains(":") && to.contains(":")
+    if !is_surely_time || !is_clock(from) || !is_clock(to) { return .None }
+    .Some("${date(from) ?? from} to ${date(to) ?? to}${end}")
+}
+
+fn date(word: str) -> Option<str> {
+    let (body, end) = parted(word)
+    if halves(body, ":00") is .Some(time) {
+        if is_hour(time.0) && is_half_of_day(time.1) {
+            return .Some("${number_up_to(time.0, 2) ?? 0} ${time.1}${end}")
+        }
+    }
+    if day_and_month(body) is .Some(d) {
+        if d.is_surely_day_first() { return .Some("${d.read()}${end}") }
+    }
+    let d = full_date(body) ?? return .None
+    .Some("${d.read()}${end}")
+}
+
+fn time_or_dates(before: str, words: Vec<str>, i: u64) -> Option<Reading> {
+    if is_half_of_day(bare(word_at(words, i + 1))) {
+        if !words[i].ends_with(":00") { return .None }
+        let hour = words[i][0..words[i].len() - 3].clone()
+        if !is_hour(hour) { return .None }
+        return .Some(Reading { text: "${number_up_to(hour, 2) ?? 0}", used: 1 })
+    }
+    if time(before, words, i) is .Some(r) { return .Some(r) }
+    let from = day_and_month(words[i]) ?? return .None
+    let to = bare(word_at(words, i + 1))
+    if to != "to" && to != "until" { return .None }
+    let (last, end) = parted(word_at(words, i + 2))
+    let until = day_and_month(last) ?? return .None
+    if until.day <= 12 { return .None }
+    .Some(Reading { text: "${from.read()} ${to} ${until.read()}${end}", used: 3 })
+}
+
+priv fn is_sixtieth(s: str) -> bool { s.len() == 2 && (number_up_to(s, 2) ?? 60) < 60 }
+
+priv fn with_oh(s: str) -> str { if s.starts_with("0") { "oh ${s[1..]}" } else { s.clone() } }
+
+priv fn is_time(s: str) -> bool {
+    let (hour, minutes) = halves(s, ":") ?? return false
+    number_up_to(hour, 2).is_some() && is_sixtieth(minutes)
+}
+
+priv fn time(before: str, words: Vec<str>, i: u64) -> Option<Reading> {
+    let (body, end) = parted(words[i])
+    let parts = body.split(":")
+    if parts.len() != 2 && parts.len() != 3 { return .None }
+    let hour = number_up_to(parts[0], 2) ?? return .None
+    if !is_sixtieth(parts[1]) || parts.len() == 3 && !is_sixtieth(parts[2]) { return .None }
+
+    let (next, next_end) = parted(word_at(words, i + 1))
+    let has_zone = end.is_empty() && !next.is_empty() && TIME_ZONES.contains(" ${next} ")
+    let is_paired = end.is_empty()
+        && !next.is_empty()
+        && " to and until ".contains(" ${std.text.lower(next)} ")
+        && is_time(bare(word_at(words, i + 2)))
+    let follows = std.text.lower(bare(before))
+    let is_after_at = !follows.is_empty() && BEFORE_A_TIME.contains(" ${follows} ")
+    let is_full = parts[1] == "00"
+    let read = if parts.len() == 3 {
+        "${hour} ${with_oh(parts[1])} ${with_oh(parts[2])}"
+    } else if is_full && hour == 0 {
+        "midnight"
+    } else if is_full && hour > 12 && hour < 24 {
+        "${hour} hundred"
+    } else if is_full && hour <= 12 && (is_after_at || is_paired || has_zone) {
+        "${hour} o'clock"
+    } else if is_full && hour < 10 && parts[0].starts_with("0") {
+        "oh ${hour} hundred"
+    } else if has_zone && hour < 24 {
+        body
+    } else {
+        return .None
+    }
+    if has_zone {
+        return .Some(Reading { text: "${read} ${letters_apart(next)}${next_end}", used: 2 })
+    }
+    .Some(Reading { text: "${read}${end}", used: 1 })
+}

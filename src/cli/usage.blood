@@ -11,6 +11,7 @@ priv const USAGE: str = "usage: witness TEXT -o OUT.wav [options]               
        witness get MODEL ... [--fast]          downloads the files that this computer needs
        witness get MODEL --from FOLDER         the same with files you have, also fine-tuned ones
        witness serve [--port 7860] [--no-open]                a page in your browser, for this computer only
+       witness voices                          the voices of Phonon, with accent
        witness devices                         which devices this computer has, and which one would speak
        witness --check [options]               whether all is there, without using the device
        witness --load-only [options]           loads the models and says nothing
@@ -18,7 +19,7 @@ priv const USAGE: str = "usage: witness TEXT -o OUT.wav [options]               
 
 VOICE is a recording (turbo and nano: more than 5 seconds), the name of one in your folder of voices (NAME.wav), or a voice file:
 Chatterbox's (.pt) or this program's (.cbv).
-MODEL is ${witness.get.list.DEFAULT} if you name none, or one of ${witness.speech.text.multilingual.MODELS}, english, ${witness.speech.turbo.MODELS}.
+MODEL is ${witness.get.list.DEFAULT} if you name none, or one of ${witness.speech.text.multilingual.MODELS}, english, ${witness.speech.turbo.MODELS}, ${witness.get.list.PHONON}.
 `get` knows ${witness.get.list.MODELS}, and convert, for speech in another voice.${witness.get.list.light_said()}
 DEVICE is vulkan (a graphics card), metal (a Mac's GPU) or cpu (the processor). Without it the program takes the first of these that works.
 If that one fails, the processor does the work.
@@ -30,7 +31,7 @@ options:
   --model MODEL              ${witness.get.list.DEFAULT}
   --language CODE            en, for v3 and v2: ${std.text.join([n.clone() for n in witness.speech.lang.NAMES], " ")}
   --seed N                   a new one each time
-  --device DEVICE            for all commands but watermark
+  --device DEVICE            for all commands but watermark and voices
   --card NAME                the graphics card with NAME in its name, otherwise the one with the most memory
   --threads N                threads of the processor, otherwise about one for each core
   --weights FOLDER           speaks with a fine-tuned MODEL: its files under the original's names, or the file with T3 itself
@@ -57,6 +58,9 @@ settings, with what they are if not given:
 
 settings of turbo and nano: --temperature 0.8 --top-k 1000 --top-p 0.95 --repetition-penalty 1.2, and
   --no-norm-loudness         leaves the loudness of a new voice as it is
+
+phonon speaks English on the processor, with voices of its own: --voice NAME, one of `witness voices`. It copies no recording,
+and of the settings it takes --temperature, which is ${witness.speech.phonon.TEMPERATURE} there.
 
 The man page has the rest.
 "

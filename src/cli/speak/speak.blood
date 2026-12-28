@@ -177,6 +177,12 @@ priv fn publish_speech(job: Job, samples: u64, tl: witness.base.timeline.Timelin
     let at = tl.now()
     publish_part(job.parts.sound, job.request.output)?
     tl.add(witness.base.timeline.WAV, at)
+    say_finished(job.request.output, samples, tl)
+}
+
+priv fn say_finished(path: str, samples: u64, tl: witness.base.timeline.Timeline) -> ()
+    needs { std.sys.Stdio, Report }
+{
     let seconds = witness.sound.wav.seconds(samples)
     let took = tl.now()
     Report.tell(witness.base.Event {
@@ -185,7 +191,7 @@ priv fn publish_speech(job: Job, samples: u64, tl: witness.base.timeline.Timelin
         took: fixed(took.to_f64() / 1e9, 1),
         message: summary(seconds, took),
     })
-    let _ = say_result(job.request.output)
+    let _ = say_result(path)
 }
 
 priv fn require_sum(path: str, sha256: str) -> () needs { std.sys.Fs } fails { Stop } {

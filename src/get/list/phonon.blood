@@ -1,0 +1,76 @@
+namespace witness.get.list
+
+pub const PHONON: str = "phonon"
+
+pub struct PhononVoice {
+    pub name: str,
+    pub accent: str,
+    pub kind: str,
+    pub original: str,
+}
+
+pub fn phonon_voices() -> Vec<PhononVoice> {
+    [
+        PhononVoice {
+            name: name.clone(),
+            accent: accent.clone(),
+            kind: kind.clone(),
+            original: original.clone(),
+        }
+        for (name, accent, kind, original) in VOICES
+    ]
+}
+
+pub fn phonon_voice(asked: str) -> Option<PhononVoice> {
+    for v in phonon_voices() {
+        if as_typed(v.name) == as_typed(asked) { return .Some(v.clone()) }
+    }
+    .None
+}
+
+fn as_typed(name: str) -> str { std.text.lower(name).replace("-", " ").replace("_", " ") }
+
+const VOICES: [(str, str, str, str); 42] = [
+    ("Preston", "American", "man", "qIxlZ7Ei8KvWlyQH"),
+    ("Zoey", "American", "woman", "NbpkqMVS3CJeq2j8"),
+    ("Juniper", "American", "woman", "NIWIOv5vTi5eRMj8"),
+    ("Everly", "American", "woman", "vjFyp2BcCyTlUmYb"),
+    ("Harper", "American", "woman", "4SZHfMpw-p46Ywgs"),
+    ("Hadley", "American", "woman", "bXwrkHhURL1VFJdG"),
+    ("Delia", "American", "woman", "nGzMHMPAWGaJFHOo"),
+    ("Marlowe", "American", "woman", "Bla6SbVMczYnOhfK"),
+    ("Brooklyn", "American", "woman", "D6COLz20Hw7uh3UK"),
+    ("Easton", "American", "man", "LMDIYE0Oa377Qh6Z"),
+    ("Micah", "American", "man", "40QrMVgAxFiUnP9f"),
+    ("Trevor", "American", "man", "0zLApsZfVLLNaEGl"),
+    ("Russell", "American", "man", "_6Aslh2DxfmnRLmP"),
+    ("Miles", "American", "man", "d9XCyhjo4JhkHF1d"),
+    ("Sterling", "American", "man", "6MFfc37kq0sBjBjy"),
+    ("Maeve", "British", "woman", "6PWnV0Nq4wu7RVBT"),
+    ("Freya", "British", "woman", "GgfEkEJtxZR7gnpy"),
+    ("Pippa", "British", "woman", "uem82D50GRv2Dwma"),
+    ("Elodie-Rose", "British", "woman", "y9bQqIDnyxwqK01t"),
+    ("Imogen", "British", "woman", "gDT1nz7Ie36ZhL-C"),
+    ("Lottie", "British", "woman", "m9MxpY6IUGXtWp76"),
+    ("Bryony", "British", "woman", "gfP44RlHwr2kEwk7"),
+    ("Tilly", "British", "woman", "4rdlkbxRv4m3UQTW"),
+    ("Alfie", "British", "man", "X6NceqF285Gr04gb"),
+    ("Hugh", "British", "man", "YyKcxPG7iIgS3jsK"),
+    ("Edwin", "British", "man", "zUCxzrOrugTSis03"),
+    ("Spencer", "British", "man", "JOW0vchyswkQUMDS"),
+    ("Toby", "British", "man", "dME3IWyZBvmh1n1q"),
+    ("Teddy", "British", "man", "Zn7g6NxLqXlJb7Qi"),
+    ("Reuben", "British", "man", "CF0NgaMwHMMrHZn0"),
+    ("Captain Silas Blackwater", "", "character", "xPDpsV3F592srkjA"),
+    ("Morwenna of the Deep", "", "character", "nOykTmcH9ydsGGIc"),
+    ("Old Mortlake", "", "character", "lX3LavMNdlIbgEHH"),
+    ("Azgorath", "", "character", "dGyGDKo2osj7h3s7"),
+    ("Fennick the Young Elf", "", "character", "cXoIXJ2llS8S0WOW"),
+    ("The Thing Under the Stairs", "", "character", "GXaSqMEmOg12OIYb"),
+    ("Vyrmathrax the Ancient", "", "character", "xO8xQo3BrB8FuI6J"),
+    ("Grub the Ogre", "", "character", "cYtsRSxV5q9IMehn"),
+    ("Master Aldric", "", "character", "gSgG5Tor0GPEnqzC"),
+    ("The Snow Queen", "", "character", "NIWoEurJHMJjyUTe"),
+    ("Sir Bramwell", "", "character", "y2eiKxtQo2B67deU"),
+    ("Fairy Godmother", "", "character", "QXNr0SvkukLB4wPq"),
+]

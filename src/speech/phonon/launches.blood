@@ -1,0 +1,122 @@
+namespace witness.speech.phonon
+
+@derive(Copy)
+priv struct Kernels {
+    rows: witness.device.Function,
+    attend: witness.device.Function,
+    raise: witness.device.Function,
+    dots: witness.device.Function,
+}
+
+priv fn kernels(cpu: witness.device.Device) -> Kernels
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let m = cpu.load_kernels("phonon")?
+    Kernels {
+        rows: cpu.function(m, "rows")?,
+        attend: cpu.function(m, "attend")?,
+        raise: cpu.function(m, "raise")?,
+        dots: cpu.function(m, "dots")?,
+    }
+}
+
+priv struct Launch {
+    kernel: witness.device.Function,
+    units: u64,
+    args: witness.device.Args,
+}
+
+priv fn run(cpu: witness.device.Device, list: Vec<Launch>) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    for l in list {
+        cpu.launch(
+            l.kernel,
+            witness.device.Dim3.d1(l.units.to_u32()),
+            witness.device.Dim3.d1(1),
+            l.args.bytes(),
+        )?
+    }
+    cpu.sync()?
+}
+
+priv const NONE: witness.device.DevPtr = witness.device.DevPtr { raw: 0 }
+priv const EPSILON: f32 = 0.00001
+priv const EPSILON_OF_HEAD: f32 = 0.000001
+
+@derive(Copy)
+priv struct Matrix {
+    weights: witness.device.DevPtr,
+    bias: witness.device.DevPtr = NONE,
+    columns: u64,
+    taps: u64 = 1,
+    outputs: u64,
+}
+
+@derive(Copy)
+priv struct Before {
+    kind: u64 = witness.cpu.phonon.AS_IT_IS,
+    norm: witness.device.DevPtr = NONE,
+    norm_bias: witness.device.DevPtr = NONE,
+    shift: witness.device.DevPtr = NONE,
+    epsilon: f32 = EPSILON,
+}
+
+@derive(Copy)
+priv struct After {
+    kind: u64 = witness.cpu.phonon.LINEAR,
+    residual: witness.device.DevPtr = NONE,
+    gate: witness.device.DevPtr = NONE,
+}
+
+priv const PLAIN: Before = Before {}
+priv const KEPT: After = After {}
+priv const ELU: Before = Before { kind: witness.cpu.phonon.ELU }
+
+priv fn args_of(
+    to: witness.device.DevPtr,
+    from: witness.device.DevPtr,
+    rows: u64,
+    m: Matrix,
+    before: Before,
+    after: After,
+) -> witness.device.Args {
+    let a = witness.device.Args.with_capacity(104)
+    for p in [
+        to,
+        from,
+        m.weights,
+        m.bias,
+        before.norm,
+        before.norm_bias,
+        before.shift,
+        after.residual,
+        after.gate,
+    ] {
+        a.ptr(p)
+    }
+    for n in [m.columns, m.taps, m.outputs, rows, before.kind, after.kind] { a.int(n) }
+    a.f32(before.epsilon)
+    a
+}
+
+priv fn multiply(
+    k: Kernels,
+    mut list: Vec<Launch>,
+    to: witness.device.DevPtr,
+    from: witness.device.DevPtr,
+    rows: u64,
+    m: Matrix,
+    before: Before = PLAIN,
+    after: After = KEPT,
+) -> () {
+    list.push(Launch {
+        kernel: k.rows,
+        units: rows,
+        args: args_of(to, from, rows, m, before, after),
+    })
+}
+
+priv fn floats(p: witness.device.DevPtr, n: u64) -> witness.device.DevPtr { p.add(n * 4) }

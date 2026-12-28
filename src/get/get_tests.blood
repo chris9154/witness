@@ -133,8 +133,9 @@ test "every pack has a size and a SHA-256" {
     }
 }
 
-test "every model has one decoder" {
+test "every model of Chatterbox has one decoder" {
     for m in witness.get.list.MODELS.split(", ") {
+        if m == witness.get.list.PHONON { continue }
         for device in [
             witness.device.Kind.Cpu, witness.device.Kind.Vulkan, witness.device.Kind.Metal
         ] {

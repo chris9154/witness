@@ -1,0 +1,129 @@
+namespace witness.speech.phonon.text
+
+const SHORT_WORDS: [(str, str); 63] = [
+    ("Lt", "Lieutenant"), ("Lt.", "Lieutenant"), ("Col.", "Colonel"), ("Sgt.", "Sergeant"),
+    ("Sgt", "Sergeant"), ("Capt.", "Captain"), ("Cpl.", "Corporal"), ("Gen.", "General"),
+    ("Adm.", "Admiral"), ("Sen.", "Senator"), ("Sens.", "Senators"), ("Rep.", "Representative"),
+    ("Reps.", "Representatives"), ("Gov.", "Governor"), ("Pres.", "President"),
+    ("Det.", "Detective"), ("Insp.", "Inspector"), ("Supt.", "Superintendent"), ("Ft.", "Fort"),
+    ("Mt.", "Mount"), ("Jan.", "January"), ("Feb.", "February"), ("Mar.", "March"),
+    ("Apr.", "April"), ("Jun.", "June"), ("Jul.", "July"), ("Aug.", "August"),
+    ("Sep.", "September"), ("Sept.", "September"), ("Oct.", "October"), ("Nov.", "November"),
+    ("Dec.", "December"), ("Mon.", "Monday"), ("Tue.", "Tuesday"), ("Tues.", "Tuesday"),
+    ("Wed.", "Wednesday"), ("Thu.", "Thursday"), ("Thur.", "Thursday"), ("Thurs.", "Thursday"),
+    ("Fri.", "Friday"), ("Sat.", "Saturday"), ("Sun.", "Sunday"), ("vol.", "volume"),
+    ("Vol.", "Volume"), ("ed.", "edition"), ("approx.", "approximately"),
+    ("Approx.", "Approximately"), ("dept.", "department"), ("Dept.", "Department"),
+    ("vs.", "versus"), ("Est.", "Estimated"), ("w/", "with"), ("W/", "With"), ("w/o", "without"),
+    ("W/o", "Without"), ("e.g.", "for example"), ("i.e.", "that is"), ("Ave.", "Avenue"),
+    ("Rd.", "Road"), ("Blvd.", "Boulevard"), ("Inc.", "Incorporated"), ("Ltd.", "Limited"),
+    ("Co.", "Company"),
+]
+const CHAT: [(str, str); 5] = [
+    ("omg", "oh my god"), ("btw", "by the way"), ("idk", "I don't know"),
+    ("tbh", "to be honest"), ("brb", "be right back"),
+]
+const BEFORE_ROMAN: [str; 16] = [
+    "Chapter", "Part", "Volume", "Book", "Act", "Article", "Phase", "Episode", "Season",
+    "War", "Section", "Appendix", "Stage", "Round", "Level", "Tier",
+]
+const FLOORS: str = " ground top first second third fourth "
+
+priv fn long_word(short: str) -> Option<str> {
+    for (s, long) in SHORT_WORDS { if s == short { return .Some(long.clone()) } }
+    .None
+}
+
+priv fn without_stop(s: str) -> str {
+    if s.ends_with(".") { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+priv fn after_stop(end: str) -> str {
+    if end.starts_with(".") { end[1..].clone() } else { end.clone() }
+}
+
+priv fn day(short: str) -> Option<str> {
+    let name = without_stop(short)
+    let long = long_word("${name}.") ?? return .None
+    if name.len() == 3 && long.ends_with("day") { .Some(long) } else { .None }
+}
+
+fn abbreviation(word: str) -> Option<str> {
+    let (body, end) = parted(word)
+    if halves(body, "-") is .Some(days) {
+        let from = day(days.0) ?? return .None
+        let to = day(days.1) ?? return .None
+        return .Some("${from} to ${to}${after_stop(end)}")
+    }
+    for (short, long) in CHAT { if short == std.text.lower(body) { return .Some("${long}${end}") } }
+    let short = if end.starts_with(".") { "${body}." } else { body }
+    let long = long_word(short) ?? return .None
+    .Some("${long}${after_stop(end)}")
+}
+
+fn abbreviated_together(before: str, words: Vec<str>, i: u64) -> Option<Reading> {
+    let (body, end) = parted(words[i])
+    let (next, next_end) = parted(word_at(words, i + 1))
+    if words[i] == "Lt" && next == "Col" {
+        return .Some(Reading { text: "Lieutenant Colonel${next_end}", used: 2 })
+    }
+    let title = bare(before)
+    for t in BEFORE_ROMAN {
+        if t != title { continue }
+        if roman(body) is .Some(n) { return .Some(Reading { text: "${n}${end}", used: 1 }) }
+    }
+    let is_street = body == "St"
+        && end.starts_with(".")
+        && starts_with_capital(before)
+        && !starts_with_capital(next)
+    if is_street {
+        let stops = if i + 1 < words.len() { after_stop(end) } else { end }
+        return .Some(Reading { text: "Street${stops}", used: 1 })
+    }
+    if body == "fl" && end == "." && next == "oz" {
+        return .Some(Reading { text: "fluid ounces${after_stop(next_end)}", used: 2 })
+    }
+    if body == "fl" && is_floor(std.text.lower(before)) {
+        return .Some(Reading { text: "floor${after_stop(end)}", used: 1 })
+    }
+    if body == "Est" && end == "." && next.len() == 4 && is_digits(next) {
+        return .Some(Reading { text: "Established", used: 1 })
+    }
+    .None
+}
+
+priv fn is_floor(word: str) -> bool {
+    if FLOORS.contains(" ${word} ") { return true }
+    for ending in ["st", "nd", "rd", "th"] {
+        if word.ends_with(ending) { return is_digits(word[0..word.len() - 2]) }
+    }
+    false
+}
+
+const ROMAN_TENS: [str; 9] = ["", "X", "XX", "XXX", "XL", "L", "LX", "LXX", "LXXX"]
+const ROMAN_ONES: [str; 10] = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX"]
+
+priv fn roman(s: str) -> Option<u64> {
+    if s.is_empty() || s == "L" { return .None }
+    for n in 1..90 {
+        if s == "${ROMAN_TENS[n / 10]}${ROMAN_ONES[n % 10]}" { return .Some(n) }
+    }
+    .None
+}
+
+fn stretched(word: str) -> Option<str> {
+    let (body, end) = parted(word)
+    if !is_only(body, { b => is_ascii_letter(b) }) || is_only(body, { b => is_capital(b) }) {
+        return .None
+    }
+    let out = ""
+    let at = 0u64
+    while at < body.len() {
+        let next = at
+        while next < body.len() && body.byte(next) == body.byte(at) { next += 1 }
+        let is_long = next - at > 2 && is_one_of("aeiouyhwAEIOUYHW", body.byte(at))
+        out.push(body[at..if is_long { at + 1 } else { next }])
+        at = next
+    }
+    if out.len() == body.len() { .None } else { .Some("${out}${end}") }
+}

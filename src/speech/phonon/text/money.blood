@@ -1,0 +1,93 @@
+namespace witness.speech.phonon.text
+
+const CURRENCIES: [(str, str, str); 7] = [
+    ("$", "dollar", "dollars"), ("€", "euro", "euros"), ("£", "pound", "pounds"),
+    ("¥", "yen", "yen"), ("¢", "cent", "cents"), ("₹", "rupee", "rupees"), ("₩", "won", "won"),
+]
+const SHORT_SCALES: [(str, str); 14] = [
+    ("thousand", "thousand"), ("million", "million"), ("billion", "billion"),
+    ("trillion", "trillion"), ("bn", "billion"), ("BN", "billion"), ("mn", "million"),
+    ("tn", "trillion"), ("k", "thousand"), ("K", "thousand"), ("m", "million"), ("M", "million"),
+    ("b", "billion"), ("B", "billion"),
+]
+
+fn is_currency(c: u32) -> bool { has("$€£¥¢₹₩", c) }
+
+priv struct Money { one: str, many: str, amount: str }
+
+priv fn signed(word: str) -> Option<Money> {
+    for (sign, one, many) in CURRENCIES {
+        let leads = word.starts_with(sign)
+        if !leads && (!word.ends_with(sign) || starts_with_currency(word)) { continue }
+        return .Some(Money {
+            one: one.clone(),
+            many: many.clone(),
+            amount: if leads {
+                word[sign.len()..].clone()
+            } else {
+                word[0..word.len() - sign.len()].clone()
+            },
+        })
+    }
+    .None
+}
+
+priv fn starts_with_currency(word: str) -> bool {
+    !word.is_empty() && is_currency(std.text.scalar_at(word, 0))
+}
+
+fn money(word: str) -> Option<str> {
+    let (body, end) = parted(word)
+    for (sign, _, _) in CURRENCIES {
+        if body.starts_with("-${sign}") { return money("${sign}-${word[sign.len() + 1..]}") }
+    }
+    let m = signed(body) ?? return .None
+    for (short, scale) in SHORT_SCALES {
+        if !m.amount.ends_with(short) { continue }
+        let n = m.amount[0..m.amount.len() - short.len()].clone()
+        if ends_with_digit(n) {
+            let (words, rest) = amount(n) ?? return .None
+            return if rest.is_empty() { .Some("${words} ${scale} ${m.many}${end}") } else { .None }
+        }
+    }
+    if with_cents(m) is .Some(read) { return .Some("${read}${end}") }
+    let (words, _) = amount(m.amount) ?? return .None
+    let name = if m.amount == "1" { m.one } else { m.many }
+    .Some("${words} ${name}${end}")
+}
+
+priv fn is_grouped(whole: str) -> bool {
+    let groups = whole.split(",")
+    for i in 0..groups.len() {
+        let fits = if i == 0 { groups[i].len() <= 3 } else { groups[i].len() == 3 }
+        if !fits || !is_digits(groups[i]) { return false }
+    }
+    true
+}
+
+priv fn with_cents(m: Money) -> Option<str> {
+    let (whole, cents) = halves(m.amount, ".") ?? return .None
+    if m.one == "cent" || !is_grouped(whole) || cents.len() != 2 { return .None }
+    let n = number_up_to(cents, 2) ?? return .None
+    let (words, _) = amount(whole) ?? return .None
+    let units = "${words} ${if whole == "1" { m.one } else { m.many }}"
+    let small = if m.one == "pound" { "pence" } else if n == 1 { "cent" } else { "cents" }
+    .Some(
+        if n == 0 {
+            units
+        } else if words == "0" {
+            "${n} ${small}"
+        } else {
+            "${units} and ${n} ${small}"
+        },
+    )
+}
+
+fn scaled_money(words: Vec<str>, i: u64) -> Option<Reading> {
+    let (scale, end) = parted(word_at(words, i + 1))
+    if !" thousand million billion trillion ".contains(" ${scale} ") { return .None }
+    let m = signed(words[i]) ?? return .None
+    let (n, rest) = amount(m.amount) ?? return .None
+    if !rest.is_empty() { return .None }
+    .Some(Reading { text: "${n} ${scale} ${m.many}${end}", used: 2 })
+}

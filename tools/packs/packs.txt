@@ -17,11 +17,11 @@ flow.cbw  460689408  e0a311591af92e893e1d6f1775d82560dd47705e26310e8896e35877519
 flow_turbo.cbw  469078016  52a54294dd76d239382097f1ada2db3f7063151b76f00879dde5bc64a8070f0e  turbo,nano
 vocoder.cbw  83304448  378dd407f7a1141367266f015e3971711dbc22cb67b82c3348e3a77395f2033b  v3,english,turbo,nano,v2
 vocoder-v3.cbw  83304448  c164cc56b272c13554dea1834741d5d348778ed5bb81a0526b4b0036f586a1ab  zh-cmn,hi,es-es,es-mx-latam,pt-br,pt-pt
-voice.cbw  531243008  2324469326093f95b2e5fc8aa1f77e2a6f86fc77c44a4b8d422580b26cd38e17  all
+voice.cbw  531243008  2324469326093f95b2e5fc8aa1f77e2a6f86fc77c44a4b8d422580b26cd38e17  v3,english,turbo,nano,v2,zh-cmn,hi,es-es,es-mx-latam,pt-br,pt-pt
 voice_turbo.cbw  8192  90aa09383bfbbb5096441233ec22d238a1f8dc3c889b10603afb53f0703b9de6  turbo,nano
-watermark.cbw  9506816  59e941e6497636a3426b79e43d86a62cc5552fe92db07b819a3d9e4e82406be8  all
-detector.cbw  27951104  4138e619dd1b39c765a63c3f1d7a61a0aec4491c18ca14a448f4b493a64653f7  all
-positions.cbw  33034240  5502d40b016e54850bbcde1827d6d46a788caf2efb468ad55b48c16a193f43d5  all
+watermark.cbw  9506816  59e941e6497636a3426b79e43d86a62cc5552fe92db07b819a3d9e4e82406be8  v3,english,turbo,nano,v2,zh-cmn,hi,es-es,es-mx-latam,pt-br,pt-pt
+detector.cbw  27951104  4138e619dd1b39c765a63c3f1d7a61a0aec4491c18ca14a448f4b493a64653f7  v3,english,turbo,nano,v2,zh-cmn,hi,es-es,es-mx-latam,pt-br,pt-pt
+positions.cbw  33034240  5502d40b016e54850bbcde1827d6d46a788caf2efb468ad55b48c16a193f43d5  v3,english,turbo,nano,v2,zh-cmn,hi,es-es,es-mx-latam,pt-br,pt-pt
 zh.cbw  50425856  06507b72a60dd7baede12e1bcfaf651dbb8ce3f82677398ff8cac1975d6ed747  v3,v2,zh-cmn
 ja.cbw  15683584  e2cd0146a84a8c1b9443cf85ba1755bf5f7da3f803caa06002f2b9cda2365163  v3,v2
 t3-v3-16.cbw  1109745664  681b00f3c6183967f31c76fdc25f7d69dfe721b0bad470fe2214b2596ca8cd2f  v3
@@ -34,6 +34,7 @@ voices/turbo/default.nano.past  28315648  4d8311c84b34cf43defefe7e00fc43a683f499
 voices/default.cbv  131072  0667854ee440554dbd92686f6eb964818d915bb0b2dd90f179fb6f88b7ed7a0a  v3,english,v2,hi,es-es,es-mx-latam,pt-br,pt-pt
 voices/zh-cmn.cbv  98304  62ce437fa4f59b4d66f62a8f92b8b0a35bda72efcdab247e4421c9a4716f2648  zh-cmn
 voices/turbo/default.cbv  192512  d38c35ae0773e26a7179f2e0314e5bce48b07055fbe810aff5c6cc88b6113c94  turbo,nano
+phonon.cbw  172040192  9eaf1a68ce59d921c1593a4601cbba58d2c519bc9db7b4e37eeff78c676d37c7  phonon
 from/tokenizer.json  25470  d71e3a44eabb1784df9a68e9f95b251ecbf1a7af6a9f50835856b2ca9d8c14a5  --from
 from/grapheme_mtl_merged_expanded_v1.json  69989  69632f47220a788a52ce2661d096453c5655e9bf25289d89a8d832c46ee07dbf  --from
-LICENSES.txt  30740  33e2c5589e869bb7094e5c3e8f5760e7d314193acea8f6f23f7836d747658cab  all
+LICENSES.txt  31593  b78048b206e0ee09f6d8e23dbdb7c13badb7feea2b390d990a763b001150006a  all

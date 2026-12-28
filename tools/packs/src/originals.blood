@@ -114,5 +114,6 @@ fn of_others() -> Vec<File> {
 pub fn originals() -> Vec<File> {
     let files = of_the_models()
     files.append_move(of_others())
+    files.append_move(of_phonon())
     files
 }

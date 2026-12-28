@@ -1,0 +1,236 @@
+namespace witness.speech.phonon
+
+pub const LATENT: u64 = 32
+priv const LAYERS: u64 = 6
+priv const BLOCKS: u64 = 6
+priv const LM: str = "flow_lm"
+priv const CONDITIONS: str = "flow_lm.condition_provider.conditioners"
+priv const HEAD: str = "flow_lm.flow_net"
+
+@derive(Copy)
+pub struct Room { pub voice: u64, pub tokens: u64, pub frames: u64 }
+
+pub fn room_for(voice: Vec<f32>, pieces: Vec<witness.speech.phonon.text.Piece>) -> Room {
+    let r = Room { voice: voice.len() / DIM, tokens: 0, frames: 0 }
+    for p in pieces {
+        r.tokens = std.num.max(r.tokens, p.ids.len())
+        r.frames = std.num.max(r.frames, p.most_frames)
+    }
+    r
+}
+
+@derive(Copy)
+priv struct Desk {
+    memory: Memory,
+    voice: witness.device.DevPtr,
+    x: witness.device.DevPtr,
+    noise: witness.device.DevPtr,
+    latent: witness.device.DevPtr,
+    score: witness.device.DevPtr,
+    condition: witness.device.DevPtr,
+    hidden: witness.device.DevPtr,
+    turned: witness.device.DevPtr,
+    changes: witness.device.DevPtr,
+}
+
+priv fn desk(mut s: witness.device.Space, r: Room) -> Desk {
+    let rows = r.voice + r.tokens + 1
+    let slots = witness.device.round_up(
+        rows + r.frames, witness.cpu.phonon.SLOTS_IN_A_BLOCK
+    )
+    Desk {
+        memory: memory(mut s, LAYERS, slots, slots, rows),
+        voice: s.take(r.voice * DIM * 4),
+        x: s.take(rows * DIM * 4),
+        noise: s.take(LATENT * 4),
+        latent: s.take(LATENT * 4),
+        score: s.take(4),
+        condition: s.take(DIM * 4),
+        hidden: s.take(DIM * 4),
+        turned: s.take(DIM * 4),
+        changes: s.take(3 * DIM * 4),
+    }
+}
+
+pub struct Words {
+    priv kernels: Kernels,
+    priv layers: Vec<Layer>,
+    priv embedding: witness.device.DevPtr,
+    priv speaker: Matrix,
+    priv latent: Matrix,
+    priv first: witness.device.DevPtr,
+    priv out_norm: Before,
+    priv end: Matrix,
+    priv condition: Matrix,
+    priv noise: Matrix,
+    priv blocks: Vec<Block>,
+    priv last: Block,
+    priv desk: Desk,
+    priv voice: u64,
+    priv position: u64 = 0,
+    priv step: Vec<Launch> = [],
+}
+
+@derive(Copy)
+priv struct Block { changes: Matrix, norm: Before, up: Matrix, down: Matrix }
+
+priv fn block(p: witness.pack.Pack, i: u64) -> Block fails { witness.pack.PackError } {
+    let name = "${HEAD}.res_blocks.${i}"
+    Block {
+        changes: matrix(p, "${name}.adaLN_modulation.1", DIM, 3 * DIM)?,
+        norm: normed(p, "${name}.in_ln", EPSILON_OF_HEAD)?,
+        up: matrix(p, "${name}.mlp.0", DIM, DIM)?,
+        down: matrix(p, "${name}.mlp.2", DIM, DIM)?,
+    }
+}
+
+priv fn last_block(p: witness.pack.Pack) -> Block fails { witness.pack.PackError } {
+    let out = matrix(p, "${HEAD}.final_layer.linear", DIM, LATENT)?
+    Block {
+        changes: matrix(p, "${HEAD}.final_layer.adaLN_modulation.1", DIM, 2 * DIM)?,
+        norm: Before { kind: witness.cpu.phonon.NORMED, epsilon: EPSILON_OF_HEAD },
+        up: out,
+        down: out,
+    }
+}
+
+pub fn words_bytes(r: Room) -> u64 {
+    let s = witness.device.Space.counting()
+    let _ = desk(mut s, r)
+    s.used
+}
+
+pub fn words(
+    cpu: witness.device.Device,
+    p: witness.pack.Pack,
+    voice: Vec<f32>,
+    room: Room,
+) -> Words
+    needs { witness.device.Drivers }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    let s = witness.device.Space.at(cpu.alloc(words_bytes(room))?)
+    let d = desk(mut s, room)
+    cpu.upload_f32(d.voice, voice.view_of())?
+    Words {
+        kernels: kernels(cpu)?,
+        layers: layers(p, "${LM}.transformer", LAYERS)?,
+        embedding: p.tensor("${CONDITIONS}.transcript_in_segment.embed.weight")?,
+        speaker: matrix(p, "${CONDITIONS}.speaker_wavs.output_proj", DIM, DIM)?,
+        latent: Matrix {
+            bias: p.tensor("${LM}.condition")?,
+            ..matrix(p, "${LM}.input_linear", LATENT, DIM)?
+        },
+        first: p.tensor("${LM}.bos_emb")?,
+        out_norm: normed(p, "${LM}.out_norm", EPSILON)?,
+        end: matrix(p, "${LM}.out_eos", DIM, 1)?,
+        condition: Matrix {
+            bias: p.tensor("${HEAD}.cond_embed.bias_in_one_step")?,
+            ..matrix(p, "${HEAD}.cond_embed", DIM, DIM)?
+        },
+        noise: matrix(p, "${HEAD}.input_proj", LATENT, DIM)?,
+        blocks: [block(p, i)? for i in 0..BLOCKS],
+        last: last_block(p)?,
+        desk: d,
+        voice: room.voice,
+    }
+}
+
+pub fn Words.hear(mut w: Words, cpu: witness.device.Device, tokens: [i32]) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let rows = w.voice + tokens.len() + 1
+    let d = w.desk
+    let row = floats(d.x, (rows - 1) * DIM)
+    for i in 0..tokens.len() {
+        cpu.upload_raw(
+            floats(d.x, (w.voice + i) * DIM),
+            floats(w.embedding, tokens[i].to_u64() * DIM).raw,
+            DIM * 4,
+        )?
+    }
+    cpu.upload_i32(d.memory.position, [0])?
+    let list: Vec<Launch> = []
+    multiply(w.kernels, mut list, d.x, d.voice, w.voice, w.speaker)
+    multiply(w.kernels, mut list, row, w.first, 1, w.latent)
+    transform(w.kernels, mut list, w.layers, d.memory, d.x, rows)
+    run(cpu, list)?
+    w.position = rows
+    w.step = []
+    multiply(w.kernels, mut w.step, row, d.latent, 1, w.latent)
+    transform(w.kernels, mut w.step, w.layers, d.memory, row, 1)
+}
+
+pub fn Words.begin_with(w: Words, cpu: witness.device.Device, latent: [f32]) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    cpu.upload_f32(w.desk.latent, latent)?
+}
+
+pub fn Words.next(mut w: Words, cpu: witness.device.Device) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    cpu.upload_i32(w.desk.memory.position, [w.position.to_i32()])?
+    run(cpu, w.step)?
+    w.position += 1
+}
+
+pub struct Head { priv list: Vec<Launch>, priv desk: Desk }
+
+pub fn Words.head(w: Words) -> Head {
+    let (k, d) = (w.kernels, w.desk)
+    let row = floats(d.x, (w.position - 1) * DIM)
+    let silu = After { kind: witness.cpu.phonon.SILU }
+    let list: Vec<Launch> = [
+        Launch {
+            kernel: k.dots,
+            units: 1,
+            args: args_of(d.score, row, 1, w.end, w.out_norm, KEPT),
+        },
+    ]
+    multiply(k, mut list, d.condition, row, 1, w.condition, w.out_norm, silu)
+    multiply(k, mut list, d.hidden, d.noise, 1, w.noise)
+    for b in w.blocks {
+        multiply(k, mut list, d.changes, d.condition, 1, b.changes)
+        multiply(
+            k,
+            mut list, d.turned, d.hidden, 1, b.up, Before { shift: d.changes, ..b.norm }, silu
+        )
+        multiply(k, mut list, d.hidden, d.turned, 1, b.down, PLAIN, After {
+            residual: d.hidden,
+            gate: floats(d.changes, 2 * DIM),
+        })
+    }
+    multiply(k, mut list, d.changes, d.condition, 1, w.last.changes)
+    multiply(
+            k,
+        mut list,
+        d.latent,
+        d.hidden,
+        1,
+        w.last.up,
+        Before { shift: d.changes, ..w.last.norm },
+        After { residual: d.noise },
+    )
+    Head { list: list, desk: d }
+}
+
+pub fn Head.latent(
+    h: Head,
+    cpu: witness.device.Device,
+    noise: [f32],
+    mut to: [f32],
+) -> f32
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    cpu.upload_f32(h.desk.noise, noise)?
+    run(cpu, h.list)?
+    cpu.download_f32(mut to, h.desk.latent)?
+    let score = [0.0f32]
+    cpu.download_f32(mut score, h.desk.score)?
+    score[0]
+}

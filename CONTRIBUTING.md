@@ -99,7 +99,7 @@ T3 is Chatterbox's language model. It turns text into speech tokens, 25 for each
 | `cli` | reads the command line, plans the work, and writes the file |
 | `serve` | the page and the speech endpoint. Each speech is a run of the program itself |
 | `get` | downloads the models, and makes files of the same form from fine-tuned ones |
-| `speech` | the networks, step by step, the same for every device: `text` and `lang` (sentences and tokens), `voice`, `t3`, `draft`, `turbo` (Turbo and Nano), `flow`, `vocoder`, `watermark`, and `long` for several sentences at once |
+| `speech` | the networks, step by step, the same for every device: `text` and `lang` (sentences and tokens), `voice`, `t3`, `draft`, `turbo` (Turbo and Nano), `phonon`, `flow`, `vocoder`, `watermark`, and `long` for several sentences at once |
 | `sound` | reads and writes sound files |
 | `device` | one interface for the three backends, the choice between them, and the checks before a file or a card is used |
 | `cpu`, `metal`, `vulkan` | the backends |

@@ -170,6 +170,15 @@ pub fn Safe.f32(s: Safe, name: str, most: u64 = std.u64.MAX) -> Vec<f32>
     out
 }
 
+pub fn Safe.reals(s: Safe, name: str) -> Vec<f32> needs { std.sys.Fs } fails { Failed } {
+    if s.dtype(name) != "BF16" { return s.f32(name)? }
+    let bytes = s.u8(name)?
+    [
+        std.f32.from_bits(std.bytes.load_u16_le(bytes, 2 * i).to_u32() << 16)
+        for i in 0..bytes.len() / 2
+    ]
+}
+
 pub fn Safe.values(s: Safe, name: str, count: u64) -> Vec<f32>
     needs { std.sys.Fs }
     fails { Failed }

@@ -1,0 +1,51 @@
+namespace witness.cpu.phonon
+
+pub const RAISED: u64 = 16
+priv const DOTS_IN_A_UNIT: u64 = 480
+
+fn raise(a: witness.cpu.raw.Words, row: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let (output, input, weights, columns) = (a.ptr(0), a.ptr(2), a.ptr(4), a.int(6))
+    let n = RAISED * columns
+    write(output + row * n * 4, n)
+        .read(input + row * columns * 4, 2 * columns)
+        .read(weights, 2 * n)
+        .run(witness.cpu.raw.Raw.entry(raise_body, b"\0", NOTHING), [columns])
+}
+
+@overflow(wrap)
+fn raise_body(mut out: [f32], x: [f32], w: [f32], b: [f32], d: [f32], p: [u64]) -> () {
+    let columns = p[0]
+    let later = RAISED * columns
+    for r in 0..RAISED {
+        for i in 0..columns / 8 {
+            let k = r * columns + i * 8
+            fma(at(x, i * 8), at(w, k), at(x, columns + i * 8) * at(w, later + k)).store_slice(
+                mut out, k
+            )
+        }
+    }
+}
+
+fn dots(r: Rows, unit: u64, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    let first = unit * DOTS_IN_A_UNIT
+    let rows = std.num.min(r.rows - first, DOTS_IN_A_UNIT)
+    let x = r.prepared(first, rows, room + SCRATCH_AT)
+    write(r.output + first * 4, rows)
+        .read(x, (rows + r.taps - 1) * r.columns)
+        .read(r.weights, r.inputs())
+        .read(r.bias, 1)
+        .run(witness.cpu.raw.Raw.entry(dots_body, b"\0", NOTHING), [r.columns])
+}
+
+@overflow(wrap)
+fn dots_body(mut out: [f32], x: [f32], w: [f32], bias: [f32], d: [f32], p: [u64]) -> () {
+    let n = w.len()
+    for r in 0..out.len() {
+        let row = x[r * p[0]..r * p[0] + n]
+        let s = [c(0.0); 4]
+        for i in 0..n / 32 {
+            for l in 0..4 { s[l] = fma(at(row, i * 32 + l * 8), at(w, i * 32 + l * 8), s[l]) }
+        }
+        out[r] = ((s[0] + s[1]) + (s[2] + s[3])).reduce_add() + bias[0]
+    }
+}

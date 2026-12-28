@@ -1,0 +1,314 @@
+namespace witness.speech.phonon.text
+
+const DIGITS: [str; 10] = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+]
+const SCALES: [(u64, str); 3] = [
+    (1000000000, "billion"), (1000000, "million"), (1000, "thousand"),
+]
+const TOO_LARGE: u64 = 1000000000000
+
+fn number(word: str) -> Option<str> {
+    let (body, end) = parted(word)
+    let has_leading_zero = body.len() > 1 && body.starts_with("0") && is_digits(body)
+    let is_code = body.len() >= 7 && is_digits(body) && !body.ends_with("000")
+    if has_leading_zero || is_code { return .Some("${spelled(body)}${end}") }
+    if is_short_code(body) {
+        return .Some("${letters_apart(body[0..3])}, ${letters_apart(body[3..])}${end}")
+    }
+    if is_said_in_pairs(body) { return .Some("${in_pairs(body)}${end}") }
+    if range(body) is .Some(r) { return .Some("${r}${end}") }
+    if ratio(body) is .Some(r) { return .Some("${r}${end}") }
+    if version(body) is .Some(r) { return .Some("${r}${end}") }
+    if amount(word) is .Some(a) { return .Some("${a.0}${a.1}") }
+    let (head, tail) = halves(word, "-") ?? return .None
+    if tail.is_empty() || !is_alphabetic(std.text.scalar_at(tail, 0)) { return .None }
+    let (words, rest) = amount(head) ?? return .None
+    if rest.is_empty() { .Some("${words}-${tail}") } else { .None }
+}
+
+priv fn is_short_code(s: str) -> bool { s.len() == 6 && is_digits(s) && !s.ends_with("00") }
+
+priv fn is_said_in_pairs(s: str) -> bool {
+    let n = number_up_to(s, 4) ?? 0
+    n >= 1010 && n < 1900
+}
+
+const CENTURIES: [str; 9] = [
+    "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+    "eighteen",
+]
+
+priv fn in_pairs(s: str) -> str {
+    if !is_said_in_pairs(s) { return s.clone() }
+    let first = CENTURIES[(number_up_to(s[0..2], 2) ?? 10) - 10].clone()
+    let last = s[2..].clone()
+    if last == "00" {
+        "${first} hundred"
+    } else if last.starts_with("0") {
+        "${first} oh ${last[1..]}"
+    } else {
+        "${first} ${last}"
+    }
+}
+
+fn fraction(before: str, word: str) -> Option<str> {
+    if std.text.lower(before) == "on" { return .None }
+    let (body, end) = parted(word)
+    let (alone, after_a_number) = match body {
+        "1/2" => ("1 half", "and a half"),
+        "1/3" => ("1 third", "and a third"),
+        "2/3" => ("2 thirds", "and 2 thirds"),
+        "1/4" => ("1 quarter", "and a quarter"),
+        "3/4" => ("3 quarters", "and 3 quarters"),
+        _ => return .None,
+    }
+    .Some("${if is_digits(before) { after_a_number } else { alone }}${end}")
+}
+
+fn phone_number(words: Vec<str>, i: u64) -> Option<Reading> {
+    let area = bare(words[i])
+    let (number, end) = parted(word_at(words, i + 1))
+    let (first, last) = halves(number, "-") ?? return .None
+    let is_phone = [area.len(), first.len(), last.len()] == [3, 3, 4]
+        && is_digits("${area}${first}${last}")
+    if !is_phone { return .None }
+    let groups: Vec<str> = [letters_apart(area), letters_apart(first), letters_apart(last)]
+    .Some(Reading { text: "${std.text.join(groups, ", ")}${end}", used: 2 })
+}
+
+fn spelled(code: str) -> str {
+    let out: Vec<str> = []
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        if is_figure(b) {
+            out.push(DIGITS[(b - '0').to_u64()].clone())
+        } else if b != '-' {
+            out.push(code[i..i + 1].clone())
+        }
+    }
+    std.text.join(out, " ")
+}
+
+fn amount(word: str) -> Option<(str, str)> {
+    if word.len() > 1 && word.byte(0) == '0' && is_figure(word.byte(1)) { return .None }
+    let start = if word.starts_with("-") { 1 } else { 0 }
+    let end = start
+    while end < word.len() && (is_figure(word.byte(end)) || word.byte(end) == ',') { end += 1 }
+    while end > start && word.byte(end - 1) == ',' { end = end - 1 }
+    if end == start { return .None }
+    let value = number_up_to(word[start..end].clone().replace(",", ""), 18) ?? return .None
+    if value >= TOO_LARGE { return .None }
+    let decimals = end + 1
+    while decimals < word.len() && word.byte(end) == '.' && is_figure(word.byte(decimals)) {
+        decimals += 1
+    }
+    let has_decimals = end < word.len() && word.byte(end) == '.' && decimals > end + 1
+    let rest = if has_decimals { word[decimals..].clone() } else { word[end..].clone() }
+    if !is_only(rest, { b => is_one_of(STOPS, b) }) { return .None }
+    let is_year = value >= 1900 && value < 2100
+    let words = if is_year { "${value}" } else { with_scales(value) }
+    if has_decimals { words = "${words} point ${word[end + 1..decimals]}" }
+    if start == 1 { words = "minus ${words}" }
+    .Some((words, rest))
+}
+
+priv fn with_scales(value: u64) -> str {
+    let out: Vec<str> = []
+    for (size, name) in SCALES {
+        let n = value / size % 1000
+        if n > 0 { out.push("${n} ${name}") }
+    }
+    if value % 1000 > 0 || value == 0 { out.push("${value % 1000}") }
+    std.text.join(out, " ")
+}
+
+priv fn is_small_number(s: str) -> bool {
+    s.len() <= 3 && is_digits(s) && (s.len() == 1 || !s.starts_with("0"))
+}
+
+priv fn is_year(s: str) -> bool {
+    s.len() == 4 && is_digits(s) && (s.starts_with("1") || s.starts_with("20"))
+}
+
+priv fn range(body: str) -> Option<str> {
+    let (from, to) = halves(body, "-") ?? return .None
+    if (from.contains(".") || to.contains(".")) && is_decimal(from) && is_decimal(to) {
+        let (first, _) = amount(from) ?? return .None
+        let (last, _) = amount(to) ?? return .None
+        return .Some("${first} to ${last}")
+    }
+    let least = number_up_to(from, 4) ?? return .None
+    let most = number_up_to(to, 4) ?? return .None
+    let rises = if is_small_number(from) && is_small_number(to) || is_year(from) && is_year(to) {
+        least < most
+    } else {
+        is_year(from) && to.len() == 2 && least % 100 < most
+    }
+    if rises { .Some("${in_pairs(from)} to ${in_pairs(to)}") } else { .None }
+}
+
+priv fn is_decimal(s: str) -> bool {
+    let (whole, decimals) = halves(s, ".") ?? (s.clone(), "0")
+    is_small_number(whole) && decimals.len() <= 3 && is_digits(decimals)
+}
+
+priv fn ratio(body: str) -> Option<str> {
+    let (from, to) = halves(body, ":") ?? return .None
+    if from.len() > 3 || !is_digits(from) { return .None }
+    if amount(to) is .Some(read) {
+        let is_grouped = to.contains(",") && read.1.is_empty()
+        return if to.len() == 1 || is_grouped { .Some("${from} to ${read.0}") } else { .None }
+    }
+    if to.len() == 1 && !to.contains(",") { .Some("${from} to ${to}") } else { .None }
+}
+
+priv fn version(body: str) -> Option<str> {
+    if !body.starts_with("v") && !body.starts_with("V") { return .None }
+    let (major, minor) = halves(body[1..].clone(), ".") ?? return .None
+    if !is_digits(major) || !is_digits(minor) { return .None }
+    let read = if minor.len() > 1 && minor.starts_with("0") {
+        letters_apart(minor).replace("0", "oh")
+    } else {
+        minor
+    }
+    .Some("V ${major} point ${read}")
+}
+
+fn unit_after(before: str, word: str) -> Option<str> {
+    let (body, end) = parted(word)
+    if ends_with_digit(before) && body.len() > 1 && is_only(body, { b => b < 128 }) {
+        let last = body.len() - 1
+        if area(body[0..last], body[last..]) is .Some(name) { return .Some("${name}${end}") }
+    }
+    let opening = std.text.lower(bare(before))
+    if opening == "open" || opening == "opens" || opening == "hours" {
+        if halves(body, "-") is .Some(hours) {
+            if is_hour(hours.0) && is_hour(hours.1) {
+                return .Some("${hours.0} to ${hours.1}${end}")
+            }
+        }
+    }
+    let is_scaled = before.ends_with(" thousand")
+        || before.ends_with(" million")
+        || before.ends_with(" hundred")
+        || before.ends_with(" billion")
+    if !ends_with_digit(before) && !is_scaled { return .None }
+    let is_one = before == "1"
+    let unit = match body {
+        "hp" => "horsepower",
+        "m" => if is_one { "meter" } else { "meters" },
+        "mAh" => "milliamp hours",
+        "kWh" => "kilowatt hours",
+        "ml" | "mL" => if is_one { "milliliter" } else { "milliliters" },
+        "L" => if is_one { "liter" } else { "liters" },
+        _ => return .None,
+    }
+    .Some("${unit}${end}")
+}
+
+fn is_hour(s: str) -> bool {
+    let h = number_up_to(s, 2) ?? 0
+    h >= 1 && h <= 12
+}
+
+priv fn is_code_group(s: str) -> bool {
+    s.len() <= 8 && has_digit(s) && is_only(s, { b => is_figure(b) || is_capital(b) })
+}
+
+fn digit_groups(words: Vec<str>, i: u64) -> Option<Reading> {
+    let has_plus = words[i].starts_with("+")
+    let groups: Vec<str> = []
+    let end = ""
+    let are_years = true
+    let has_zero = false
+    for k in i..words.len() {
+        let (body, stops) = parted(words[k])
+        if k == i && has_plus { body = body[1..].clone() }
+        if !is_code_group(body) { break }
+        are_years = are_years
+            && body.len() == 4
+            && (body.starts_with("19") || body.starts_with("20"))
+        has_zero = has_zero || body.starts_with("0")
+        groups.push(spelled(body))
+        if !stops.is_empty() {
+            end = stops
+            break
+        }
+    }
+    let is_code = groups.len() > 2 && !are_years || groups.len() == 2 && (has_plus || has_zero)
+    if !is_code { return .None }
+    let plus = if has_plus { "plus " } else { "" }
+    .Some(Reading { used: groups.len(), text: "${plus}${std.text.join(groups, ", ")}${end}" })
+}
+
+fn ending_in_code(before: str, words: Vec<str>, i: u64) -> Option<Reading> {
+    let verb = std.text.lower(before)
+    let is_ending = verb == "ending" || verb == "ends" || verb == "ended"
+    if !is_ending || words[i] != "in" { return .None }
+    let (body, end) = parted(word_at(words, i + 1))
+    let is_code = body.starts_with("-")
+        && has_digit(body)
+        && is_only(body, { b => is_figure(b) || is_capital(b) || b == '-' })
+    if is_code { .Some(Reading { text: "in ${spelled(body)}${end}", used: 2 }) } else { .None }
+}
+
+fn dashed_digits(word: str) -> Option<str> {
+    let (body, end) = parted(word)
+    if !is_only(body, { b => is_figure(b) || is_one_of("-_", b) }) { return .None }
+    let groups = body.replace("_", "-").split("-")
+    if groups.len() < 3 { return .None }
+    for g in groups { if g.is_empty() { return .None } }
+    if !body.contains("_") && is_like_a_date(groups) { return .None }
+    let is_long = false
+    for g in groups { is_long = is_long || g.len() > 3 }
+    if is_long && !body.contains("_") {
+        let apart = [letters_apart(g) for g in groups]
+        return .Some("${std.text.join(apart, ", ")}${end}")
+    }
+    let out: Vec<str> = []
+    let at = 0u64
+    for g in groups {
+        out.push(if g.len() > 3 { letters_apart(g) } else { g.clone() })
+        at += g.len()
+        if at < body.len() && body.byte(at) == '_' { out.push("underscore") }
+        at += 1
+    }
+    .Some("${std.text.join(out, " ")}${end}")
+}
+
+priv fn is_like_a_date(groups: Vec<str>) -> bool {
+    if groups.len() != 3 { return false }
+    let last = groups[2].len()
+    groups[0].len() == 4 && are_day_and_month(groups[1], groups[2])
+        || (last == 4 || last == 2) && are_day_and_month(groups[0], groups[1])
+}
+
+priv fn are_day_and_month(a: str, b: str) -> bool {
+    let x = number_up_to(a, 2) ?? return false
+    let y = number_up_to(b, 2) ?? return false
+    x >= 1 && y >= 1 && (x <= 31 && y <= 12 || x <= 12 && y <= 31)
+}
+
+fn spelled_code(word: str) -> Option<str> {
+    let (body, end) = parted(word)
+    let parts = body.split("-")
+    if parts.len() < 2 || !has_digit(body) { return .None }
+    if !is_only(parts[0], { b => is_capital(b) || is_figure(b) }) { return .None }
+    for k in 1..parts.len() {
+        if parts[k].is_empty() || !is_only(parts[k], { b => is_ascii_letter(b) || is_figure(b) }) {
+            return .None
+        }
+    }
+    let read = std.text.join(
+        [if is_said_by_letter(p) { letters_apart(p) } else { p.clone() } for p in parts],
+        "-",
+    )
+    if read == body { .None } else { .Some("${read}${end}") }
+}
+
+priv fn is_said_by_letter(p: str) -> bool {
+    let has_vowel = !is_only(p, { b => !is_one_of("AEIOU", b) })
+    let longest = if has_vowel { 3 } else { 4 }
+    is_only(p, { b => is_capital(b) }) && p.len() >= 2 && p.len() <= longest
+}

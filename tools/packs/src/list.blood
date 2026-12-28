@@ -23,7 +23,7 @@ fn models_of(p: witness.get.list.Pack) -> str {
     }
     if p.name.starts_with("from/") {
         "--from"
-    } else if models.is_empty() || models.len() == witness.get.list.MODELS.split(", ").len() {
+    } else if models.is_empty() {
         "all"
     } else {
         std.text.join(models, ",")

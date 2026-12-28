@@ -22,6 +22,7 @@ pub fn write(p: witness.get.list.Pack, s: Sources, part: str) -> ()
     needs { witness.os.Io, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock }
     fails { witness.get.file.Failed }
 {
+    if p.name == witness.get.phonon.PACK { return witness.get.phonon.write(s, part)? }
     if p.name.ends_with(".cbv") { return write_voice(p, s, part)? }
     let o = witness.get.file.out(part, witness.get.split.page(p.is_for_metal()))?
     try { fill(p, s, mut o)? } catch {

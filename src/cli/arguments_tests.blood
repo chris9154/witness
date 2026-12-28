@@ -165,11 +165,11 @@ test "models, languages and vocoders" {
             ),
             (
                 "--model german",
-                "witness: --model german is not one of ${witness.speech.text.multilingual.MODELS}, english, turbo, nano",
+                "witness: --model german is not one of ${witness.speech.text.multilingual.MODELS}, english, turbo, nano, phonon",
             ),
             (
                 "--model=",
-                "witness: --model  is not one of ${witness.speech.text.multilingual.MODELS}, english, turbo, nano",
+                "witness: --model  is not one of ${witness.speech.text.multilingual.MODELS}, english, turbo, nano, phonon",
             ),
             ("--model turbo", "turbo flow_turbo vocoder watermark|"),
             ("--model nano --language EN --top-k 50", "nano flow_turbo vocoder watermark|"),
@@ -188,6 +188,39 @@ test "models, languages and vocoders" {
         }
         assert model_files("zh-cmn").voice == "zh-cmn"
             && model_files(witness.get.list.DEFAULT).voice == "default"
+    }
+}
+
+test "phonon takes a voice of its own by name, and says plainly what it cannot do" {
+    provide { std.sys.Host } {
+        for (given, want) in [
+            ("", "Preston"), ("--voice mILES", "Miles"), ("--voice the-snow-queen", "The Snow Queen"),
+            ("--voice Maeve --language en --device cpu --temperature 0", "Maeve"),
+        ] {
+            assert request(speaking_with("--model phonon ${given}".trim()))?.voice == want
+        }
+        for (given, want) in [
+            (
+                "--voice Milo",
+                "--voice Milo is none of the voices of --model phonon. This shows them: witness voices",
+            ),
+            (
+                "--voice me.wav",
+                "--voice me.wav is a recording, and --model phonon has only its own voices. v3 copies a recording: leave out --model phonon",
+            ),
+            ("--language de", "--model phonon speaks English only"),
+            (
+                "--exact",
+                "--exact is for the models of Chatterbox. --model phonon has one way to speak",
+            ),
+            (
+                "--device metal",
+                "--model phonon speaks on the processor, so --device metal is not for it",
+            ),
+            ("--top-k 5", "--top-k is for other models, not for --model phonon"),
+        ] {
+            assert read(speaking_with("--model phonon ${given}")) == "witness: ${want}"
+        }
     }
 }
 

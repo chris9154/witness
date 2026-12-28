@@ -1,8 +1,8 @@
 namespace witness.cli
 
-priv const COMMANDS: [(str, Command); 6] = [
+priv const COMMANDS: [(str, Command); 7] = [
     ("convert", .Convert), ("voice", .Voice), ("watermark", .Watermark), ("get", .Get),
-    ("devices", .Devices), ("serve", .Serve),
+    ("devices", .Devices), ("serve", .Serve), ("voices", .Voices),
 ]
 
 priv const FLAGS: str = "--timeline --events --first-soon --load-only --check --whole --exact --fast --no-norm-loudness"
@@ -26,7 +26,7 @@ pub fn Command.options(c: Command) -> str {
     match c {
         .Convert => "--voice --seed --device --card --threads -o --output --timeline --events",
         .Voice => "--model --exaggeration --device --card --threads -o --output --no-norm-loudness --events",
-        .Watermark => "",
+        .Watermark | .Voices => "",
         .Get => "--device --from --fast --events",
         .Devices => "--device --card --events",
         .Speak | .Load | .Check | .Serve => "${FLAGS} ${VALUED}".replace(" --from", ""),
@@ -35,10 +35,13 @@ pub fn Command.options(c: Command) -> str {
 
 pub fn Command.refusal(c: Command, option: str) -> Stop {
     let stop = usage(match c {
+        .Convert if option == "--model" =>
+            "convert takes no --model: it gives a recording another voice, and only Chatterbox can do that",
         .Convert =>
             "convert takes --voice, --seed, --device, --card, --threads and -o, not ${option}",
         .Voice => "voice takes --model, --exaggeration, --device, --card, --threads and -o, not ${option}",
         .Watermark => "watermark takes no ${option}",
+        .Voices => "voices takes no ${option}",
         .Get => "get takes --device, --from and --fast, not ${option}",
         .Devices => "devices takes --device and --card, not ${option}",
         .Speak | .Load | .Check | .Serve =>
@@ -198,6 +201,7 @@ priv fn request_of(args: Vec<str>, models: Models) -> Request
     let texts = line.texts.clone()
     let names = [o.name.clone() for o in line.options]
     set_options(mut r, line.options, mut texts)?
+    if r.is_phonon() { check_phonon(mut r, names)? }
     if names.contains("--exact") && names.contains("--fast") {
         fail usage("--exact and --fast are the two ways to speak, so take one of them")
     }
@@ -300,7 +304,48 @@ priv fn not_one_text(command: Command, texts: u64) -> str {
 }
 
 priv fn check_model(mut r: Request) -> () fails { Stop } {
+    if r.is_phonon() { return () }
     if r.is_small() { check_small_model(mut r)? } else { check_large_model(mut r)? }
+}
+
+priv const OPTIONS_OF_PHONON: str = "--model --voice --seed --temperature --threads --file -o --output --language --device --events --first-soon --timeline --load-only --check"
+
+priv fn check_phonon(mut r: Request, names: Vec<str>) -> () fails { Stop } {
+    if r.command == .Voice {
+        fail usage("--model phonon has only its own voices, so it makes none of a recording")
+    }
+    for n in names {
+        if has_word(OPTIONS_OF_PHONON, n) { continue }
+        fail usage(match n {
+            "--exact" | "--fast" => "${n} is for the models of Chatterbox. --model phonon has one way to speak",
+            "--card" => "--model phonon speaks on the processor, so --card is not for it",
+            _ => "${n} is for other models, not for --model phonon",
+        })
+    }
+    if r.device != "" && r.device != "cpu" {
+        fail usage("--model phonon speaks on the processor, so --device ${r.device} is not for it")
+    }
+    if r.language != "" && r.language != "en" {
+        fail usage("--model phonon speaks English only")
+    }
+    r.settings.temperature = witness.speech.phonon.TEMPERATURE
+    for g in r.given_settings {
+        r.settings.temperature = std.num.parse_f64(g.value) ?? -1.0
+        if !(r.settings.temperature >= 0.0 && r.settings.temperature <= 5.0) {
+            fail usage("--temperature is a number from 0 to 5, not ${g.value}")
+        }
+    }
+    if r.voice.is_empty() { r.voice = witness.speech.phonon.USUAL_VOICE }
+    let .Some(voice) = witness.get.list.phonon_voice(r.voice) else {
+        fail usage(
+            if r.voice.contains("/") || r.voice.contains(".") {
+                "--voice ${r.voice} is a recording, and --model phonon has only its own voices. ${witness.get.list.DEFAULT} copies a recording: leave out --model phonon"
+            } else {
+                "--voice ${r.voice} is none of the voices of --model phonon. This shows them: witness voices"
+            },
+        )
+    }
+    r.voice = voice.name.clone()
 }
 
 priv fn check_small_model(mut r: Request) -> () fails { Stop } {
@@ -355,7 +400,7 @@ priv fn check_large_model(mut r: Request) -> () fails { Stop } {
     }
     let .Some(model) = witness.speech.text.multilingual.model(r.model) else {
         fail usage(
-            "--model ${r.model} is not one of ${witness.speech.text.multilingual.MODELS}, english, ${witness.speech.turbo.MODELS}",
+            "--model ${r.model} is not one of ${witness.speech.text.multilingual.MODELS}, english, ${witness.speech.turbo.MODELS}, ${witness.get.list.PHONON}",
         )
     }
     if r.language.is_empty() {

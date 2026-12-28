@@ -128,6 +128,7 @@ fn Server.convert(server: Server, r: witness.serve.http.Request, body: std.bytes
 
 fn Config.expected_sentences(s: Config, r: TakeRequest) -> Vec<str> {
     if r.kind == .Convert { return [] }
+    if r.model == witness.get.list.PHONON { return [r.text.clone()] }
     let usually_exact = s.is_exact_by_default()
     let is_exact = r.is_exact(usually_exact)
     let is_one_piece = is_exact && s.exact_is_one_piece || r.setting("whole") is .Some(_)

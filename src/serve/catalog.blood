@@ -15,6 +15,7 @@ struct Model {
     both: bool,
     languages: Vec<str>,
     lacks: Vec<str>,
+    voices: Vec<Voice>,
 }
 
 @derive(std.Json)
@@ -52,6 +53,7 @@ struct Catalog {
     voices: Vec<Voice>,
     how: UsualSettings,
     small: UsualSettings,
+    phonon: UsualSettings,
     sample_rate: u32,
     samples_per_peak: u64,
     last_peak_length: u64,
@@ -121,6 +123,9 @@ fn Config.catalog(s: Config) -> Catalog needs { std.sys.Fs } {
         voices: s.voices(),
         how: usual_settings(),
         small: usual_settings_of_small_models(),
+        phonon: UsualSettings {
+            temperature: witness.speech.phonon.TEMPERATURE, repetition_penalty: 0.0, top_p: 0.0,
+        },
         sample_rate: witness.sound.wav.RATE,
         samples_per_peak: SAMPLES_PER_PEAK,
         last_peak_length: LAST_PEAK_LENGTH,
@@ -173,6 +178,7 @@ fn Config.models_to_choose(s: Config) -> Vec<Model> needs { std.sys.Fs } {
             ("english", "English", english),
             ("turbo", "Turbo", "Only English, with laughs, sighs and other sounds"),
             ("nano", "Nano", "Like Turbo, but a smaller model"),
+            (witness.get.list.PHONON, "Phonon", "Only English, with 42 voices of its own"),
             ("multilingual-v2", "Multilingual V2", "23 languages, the model before V3"),
             ("zh-cmn", "Mandarin", "V3 trained further for Mandarin"),
             ("hi", "Hindi", "V3 trained further for Hindi"),
@@ -244,12 +250,13 @@ fn Config.model(s: Config, id: str, name: str, about: str) -> Model needs { std.
         there: is_there,
         get: if can_be_loaded(id) { "witness get ${short}" } else { "" },
         small: is_small,
-        both: !is_small || s.kind == .Cpu && witness.get.list.small_speaks("${short}-small"),
+        both: id != witness.get.list.PHONON && !is_small || s.kind == .Cpu && witness.get.list.small_speaks("${short}-small"),
         languages: if only_language.is_empty() {
             [l.0.clone() for l in LANGUAGES]
         } else {
             [only_language]
         },
         lacks: move lacks,
+        voices: voices_of_model(id),
     }
 }

@@ -29,6 +29,7 @@ pub fn module(name: str) -> Option<u64> {
         "draft" => .Some(witness.cpu.t3.FIRST_DRAFT_KERNEL),
         "turbo" => .Some(witness.cpu.turbo.FIRST_TURBO_KERNEL),
         "nano" => .Some(witness.cpu.turbo.FIRST_NANO_KERNEL),
+        "phonon" => .Some(witness.cpu.phonon.FIRST_KERNEL),
         _ => .None,
     }
 }
@@ -40,6 +41,8 @@ pub fn find(module: u64, name: str) -> Option<u64> {
         witness.cpu.vocoder.find(name)
     } else if module == witness.cpu.voice.FIRST_KERNEL {
         witness.cpu.voice.find(name)
+    } else if module == witness.cpu.phonon.FIRST_KERNEL {
+        witness.cpu.phonon.find(name)
     } else if module >= witness.cpu.turbo.FIRST_TURBO_KERNEL {
         if witness.cpu.turbo.find(name) is .Some(k) { .Some(module + k) } else { .None }
     } else {
@@ -62,7 +65,7 @@ pub fn convolves(kernel: u64) -> bool {
 }
 
 @derive(Copy)
-enum Family { Flow, Vocoder, T3, Voice, Turbo }
+enum Family { Flow, Vocoder, T3, Voice, Turbo, Phonon }
 
 fn family(kernel: u64) -> Family {
     match kernel {
@@ -71,7 +74,8 @@ fn family(kernel: u64) -> Family {
         k if k < witness.cpu.voice.FIRST_KERNEL => .T3,
         k if k < witness.cpu.t3.FIRST_DRAFT_KERNEL => .Voice,
         k if k < witness.cpu.turbo.FIRST_TURBO_KERNEL => .T3,
-        _ => .Turbo,
+        k if k < witness.cpu.phonon.FIRST_KERNEL => .Turbo,
+        _ => .Phonon,
     }
 }
 
@@ -82,12 +86,13 @@ pub fn units(j: Job) -> u64 needs { Kernels } {
         .T3 => witness.cpu.t3.units(j),
         .Voice => witness.cpu.voice.units(j),
         .Turbo => witness.cpu.turbo.units(j),
+        .Phonon => witness.cpu.phonon.units(j),
     }
 }
 
 pub fn after(j: Job, unit: u64) -> u64 {
     match family(j.kernel) {
-        .Flow | .Vocoder | .Voice => 0,
+        .Flow | .Vocoder | .Voice | .Phonon => 0,
         .Turbo => witness.cpu.turbo.after(j, unit),
         .T3 => witness.cpu.t3.after(j, unit),
     }
@@ -104,5 +109,6 @@ pub fn run(j: Job, unit: u64, room: u64) -> () needs { Kernels } {
         .T3 => witness.cpu.t3.run(j, unit, room),
         .Voice => witness.cpu.voice.run(j, unit, room),
         .Turbo => witness.cpu.turbo.run(j, unit, room),
+        .Phonon => witness.cpu.phonon.run(j, unit, room),
     }
 }

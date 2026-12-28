@@ -1,0 +1,58 @@
+namespace witness.cpu.phonon
+
+pub const FIRST_KERNEL: u64 = 448
+
+@derive(Copy)
+enum Kernel { Rows, Attend, Raise, Dots }
+
+priv const KERNELS: [(str, Kernel); 4] = [
+    ("rows", .Rows), ("attend", .Attend), ("raise", .Raise), ("dots", .Dots),
+]
+
+pub fn find(name: str) -> Option<u64> {
+    for i in 0..KERNELS.len() {
+        if KERNELS[i].0 == name { return .Some(FIRST_KERNEL + i) }
+    }
+    .None
+}
+
+fn kernel_of(j: witness.cpu.kernels.Job) -> Kernel { KERNELS[j.kernel - FIRST_KERNEL].1 }
+
+pub fn units(j: witness.cpu.kernels.Job) -> u64 needs { witness.cpu.kernels.Kernels } {
+    match kernel_of(j) {
+        .Rows => rows_of(witness.cpu.raw.words(j.args)).units(),
+        .Attend => HEADS,
+        .Raise => j.x,
+        .Dots => (j.x + DOTS_IN_A_UNIT - 1) / DOTS_IN_A_UNIT,
+    }
+}
+
+pub fn run(j: witness.cpu.kernels.Job, unit: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let a = witness.cpu.raw.words(j.args)
+    match kernel_of(j) {
+        .Rows => rows_of(a).run(unit, room),
+        .Attend => attend(a, unit, room),
+        .Raise => raise(a, unit),
+        .Dots => dots(rows_of(a), unit, room),
+    }
+}
+
+priv const NOTHING: std.ffi.CSize = witness.cpu.raw.NOTHING
+priv const SCRATCH_AT: u64 = 65536
+priv const PACKED_AT: u64 = 1048576
+
+@inline(always)
+fn write(at: u64, n: u64) -> witness.cpu.raw.Loop { witness.cpu.raw.write(at, n) }
+
+@inline(always)
+fn at(v: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(v, i) }
+
+@inline(always)
+fn c(x: f32) -> simd<f32, 8> { witness.cpu.math.c(x) }
+
+@inline(always)
+fn fma(a: simd<f32, 8>, b: simd<f32, 8>, d: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.fma(a, b, d)
+}

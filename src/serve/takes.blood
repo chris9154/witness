@@ -148,6 +148,7 @@ pub struct Files { pub text: str, pub source: str, pub voice: str, pub out: str 
 pub struct Hardware { pub device: str, pub card: str }
 
 fn TakeRequest.hardware(r: TakeRequest, usual: Hardware) -> Hardware {
+    if r.model == witness.get.list.PHONON { return Hardware { device: "", card: "" } }
     if r.device.is_empty() { return usual.clone() }
     let prefix = witness.device.choice.CARD
     if r.device.starts_with(prefix) {

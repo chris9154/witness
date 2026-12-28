@@ -1,0 +1,312 @@
+namespace witness.cpu.phonon
+
+pub const AS_IT_IS: u64 = 0
+pub const NORMED: u64 = 1
+pub const ELU: u64 = 2
+pub const LINEAR: u64 = 0
+pub const GELU: u64 = 1
+pub const SILU: u64 = 2
+priv const STRIP: u64 = 32
+priv const STRIPS_IN_A_UNIT: u64 = 2
+priv const BLOCK: u64 = 16
+priv const MOST_BLOCKS: u64 = 8
+priv const PRODUCTS_IN_A_UNIT: u64 = 4194304
+priv const FEW_ROWS: u64 = 4
+
+@derive(Copy)
+struct Rows {
+    output: u64,
+    input: u64,
+    weights: u64,
+    bias: u64,
+    norm: u64,
+    norm_bias: u64,
+    shift: u64,
+    residual: u64,
+    gate: u64,
+    columns: u64,
+    taps: u64,
+    outputs: u64,
+    rows: u64,
+    before: u64,
+    after: u64,
+    epsilon: u32,
+}
+
+fn rows_of(a: witness.cpu.raw.Words) -> Rows {
+    Rows {
+        output: a.ptr(0),
+        input: a.ptr(2),
+        weights: a.ptr(4),
+        bias: a.ptr(6),
+        norm: a.ptr(8),
+        norm_bias: a.ptr(10),
+        shift: a.ptr(12),
+        residual: a.ptr(14),
+        gate: a.ptr(16),
+        columns: a.int(18),
+        taps: a.int(19),
+        outputs: a.int(20),
+        rows: a.int(21),
+        before: a.int(22),
+        after: a.int(23),
+        epsilon: a.w[24],
+    }
+}
+
+fn Rows.inputs(r: Rows) -> u64 { r.columns * r.taps }
+
+fn Rows.strips(r: Rows) -> u64 { r.outputs / STRIP }
+
+fn Rows.blocks_in_a_unit(r: Rows) -> u64 {
+    std.num.clamp(PRODUCTS_IN_A_UNIT / (BLOCK * r.inputs() * r.outputs), 1, MOST_BLOCKS)
+}
+
+fn Rows.units(r: Rows) -> u64 {
+    if r.rows <= FEW_ROWS {
+        r.rows * ((r.strips() + STRIPS_IN_A_UNIT - 1) / STRIPS_IN_A_UNIT)
+    } else {
+        let rows = r.blocks_in_a_unit() * BLOCK
+        (r.rows + rows - 1) / rows
+    }
+}
+
+fn Rows.run(r: Rows, unit: u64, room: u64) -> () needs { witness.cpu.kernels.Kernels } {
+    if r.rows <= FEW_ROWS {
+        r.one_row(unit % r.rows, unit / r.rows * STRIPS_IN_A_UNIT, room)
+    } else {
+        let rows = r.blocks_in_a_unit() * BLOCK
+        r.many_rows(unit * rows, std.num.min(rows, r.rows - unit * rows), room)
+    }
+}
+
+fn Rows.prepared(r: Rows, first: u64, rows: u64, to: u64) -> u64
+    needs { witness.cpu.kernels.Kernels }
+{
+    let from = r.input + first * r.columns * 4
+    if r.before == AS_IT_IS { return from }
+    let n = (rows + r.taps - 1) * r.columns
+    if r.before == ELU {
+        write(to, n).read(from, n).run(witness.cpu.raw.Raw.entry(elu_body, b"\0", NOTHING), [])
+        return to
+    }
+    let affine = if r.norm == 0 { 0 } else { r.columns }
+    let shifts = if r.shift == 0 { 0 } else { 2 * r.columns }
+    write(to, n)
+        .read(from, n)
+        .read(r.norm, affine)
+        .read(r.norm_bias, affine)
+        .read(r.shift, shifts)
+        .run(witness.cpu.raw.Raw.entry(norm_body, b"\0", NOTHING), [
+            r.columns, r.epsilon.to_u64(),
+        ])
+    to
+}
+
+@overflow(wrap)
+fn elu_body(mut out: [f32], x: [f32], a: [f32], b: [f32], d: [f32], p: [u64]) -> () {
+    for i in 0..out.len() / 8 {
+        let v = at(x, i * 8)
+        witness.cpu.math.pick(v > c(0.0), v, witness.cpu.math.expm1(v)).store_slice(mut out, i * 8)
+    }
+}
+
+@overflow(wrap)
+fn norm_body(
+    mut out: [f32],
+    x: [f32],
+    weight: [f32],
+    bias: [f32],
+    shift: [f32],
+    p: [u64],
+) -> () {
+    let (n, epsilon) = (p[0], std.f32.from_bits(p[1].to_u32()))
+    for r in 0..out.len() / n {
+        let row = x[r * n..(r + 1) * n]
+        let by = 1.0 / n.to_f32()
+        let sums = [c(0.0); 4]
+        for i in 0..n / 32 {
+            for l in 0..4 { sums[l] = sums[l] + at(row, i * 32 + l * 8) }
+        }
+        let mean = c(((sums[0] + sums[1]) + (sums[2] + sums[3])).reduce_add() * by)
+        let squares = [c(0.0); 4]
+        for i in 0..n / 32 {
+            for l in 0..4 {
+                let v = at(row, i * 32 + l * 8) - mean
+                squares[l] = fma(v, v, squares[l])
+            }
+        }
+        let spread = ((squares[0] + squares[1]) + (squares[2] + squares[3])).reduce_add() * by
+        let scale = c(1.0 / std.f32.sqrt(spread + epsilon))
+        let to = r * n
+        for i in 0..n / 8 {
+            let v = (at(row, i * 8) - mean) * scale
+            if weight.len() > 0 { v = fma(v, at(weight, i * 8), at(bias, i * 8)) }
+            if shift.len() > 0 { v = fma(v, at(shift, n + i * 8) + c(1.0), at(shift, i * 8)) }
+            v.store_slice(mut out, to + i * 8)
+        }
+    }
+}
+
+fn Rows.one_row(r: Rows, row: u64, strip: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let k = r.inputs()
+    let x = r.prepared(row, 1, room + SCRATCH_AT)
+    let strips = std.num.min(r.strips() - strip, STRIPS_IN_A_UNIT)
+    write(room, strips * STRIP)
+        .read(x, k)
+        .read(r.weights + strip * STRIP * k * 4, strips * STRIP * k)
+        .run(
+            if strips == 2 {
+                witness.cpu.raw.Raw.entry(two_strips_body, b"\0", NOTHING)
+            } else {
+                witness.cpu.raw.Raw.entry(one_strip_body, b"\0", NOTHING)
+            },
+            [],
+        )
+    for s in 0..strips { r.finish(room + s * STRIP * 4, row, 1, strip + s) }
+}
+
+@overflow(wrap)
+fn two_strips_body(mut out: [f32], x: [f32], w: [f32], a: [f32], b: [f32], p: [u64]) -> () {
+    let k = x.len()
+    let (first, second) = (w[0..k * 32], w[k * 32..k * 64])
+    let sums = [c(0.0); 8]
+    for i in 0..k {
+        let v = c(x[i])
+        let (u, z) = (first[i * 32..i * 32 + 32], second[i * 32..i * 32 + 32])
+        for l in 0..4 {
+            sums[l] = fma(v, at(u, l * 8), sums[l])
+            sums[4 + l] = fma(v, at(z, l * 8), sums[4 + l])
+        }
+    }
+    for l in 0..8 { sums[l].store_slice(mut out, l * 8) }
+}
+
+@overflow(wrap)
+fn one_strip_body(mut out: [f32], x: [f32], w: [f32], a: [f32], b: [f32], p: [u64]) -> () {
+    let sums = [c(0.0); 4]
+    for i in 0..x.len() {
+        let v = c(x[i])
+        let u = w[i * 32..i * 32 + 32]
+        for l in 0..4 { sums[l] = fma(v, at(u, l * 8), sums[l]) }
+    }
+    for l in 0..4 { sums[l].store_slice(mut out, l * 8) }
+}
+
+fn Rows.many_rows(r: Rows, first: u64, rows: u64, room: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let k = r.inputs()
+    let blocks = (rows + BLOCK - 1) / BLOCK
+    let x = r.prepared(first, rows, room + SCRATCH_AT)
+    for b in 0..blocks {
+        let own = std.num.min(rows - b * BLOCK, BLOCK)
+        write(room + PACKED_AT + b * k * BLOCK * 4, k * BLOCK)
+            .read(x + b * BLOCK * r.columns * 4, (own + r.taps - 1) * r.columns)
+            .run(witness.cpu.raw.Raw.entry(packed_body, b"\0", NOTHING), [r.columns, r.taps, own])
+    }
+    let order = witness.cpu.product.Order { k: k, start: 0, main: k }
+    for s in 0..r.strips() {
+        witness.cpu.product.product(
+            room, r.weights + s * STRIP * k * 4, room + PACKED_AT, BLOCK, BLOCK * k, blocks, order
+        )
+        for b in 0..blocks {
+            r.finish(
+                room + b * BLOCK * STRIP * 4,
+                first + b * BLOCK,
+                std.num.min(rows - b * BLOCK, BLOCK),
+                s,
+            )
+        }
+    }
+}
+
+@overflow(wrap)
+fn packed_body(mut out: [f32], x: [f32], a: [f32], b: [f32], d: [f32], p: [u64]) -> () {
+    let (columns, taps, rows) = (p[0], p[1], p[2])
+    for t in 0..taps {
+        let to = t * columns * BLOCK
+        let from = t * columns
+        if rows < BLOCK {
+            for i in 0..columns {
+                for r in 0..rows { out[to + i * BLOCK + r] = x[from + r * columns + i] }
+            }
+            continue
+        }
+        for q in 0..4 {
+            let lines = [x[from + (q * 4) * columns..from + (q * 4 + 1) * columns]; 4]
+            for l in 1..4 {
+                lines[l] = x[from + (q * 4 + l) * columns..from + (q * 4 + l + 1) * columns]
+            }
+            four_lines(mut out[to..to + columns * BLOCK], lines, q * 4)
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn four_lines(mut out: [f32], lines: [[f32]; 4], first: u64) -> () {
+    let (e, f, g, h) = (lines[0], lines[1], lines[2], lines[3])
+    for i in 0..e.len() / 4 {
+        let v = [
+            std.simd.f32x4.load_slice(e, i * 4).to_array(),
+            std.simd.f32x4.load_slice(f, i * 4).to_array(),
+            std.simd.f32x4.load_slice(g, i * 4).to_array(),
+            std.simd.f32x4.load_slice(h, i * 4).to_array(),
+        ]
+        for l in 0..4 {
+            std.simd.f32x4.from_array([v[0][l], v[1][l], v[2][l], v[3][l]]).store_slice(
+                mut out, (i * 4 + l) * BLOCK + first
+            )
+        }
+    }
+}
+
+fn Rows.finish(r: Rows, sums: u64, first: u64, rows: u64, strip: u64) -> ()
+    needs { witness.cpu.kernels.Kernels }
+{
+    let place = (first * r.outputs + strip * STRIP) * 4
+    let n = (rows - 1) * r.outputs + STRIP
+    let in_place = r.residual == r.output
+    let l = write(r.output + place, n)
+        .read(sums, rows * STRIP)
+        .read(r.bias + strip * STRIP * 4, if r.bias == 0 { 0 } else { STRIP })
+        .read(r.residual + place, if r.residual == 0 || in_place { 0 } else { n })
+        .read(r.gate + strip * STRIP * 4, if r.gate == 0 { 0 } else { STRIP })
+    l.run(witness.cpu.raw.Raw.entry(finish_body, b"\0", NOTHING), [
+        r.outputs, r.after, if in_place { 1 } else { 0 },
+    ])
+}
+
+@overflow(wrap)
+fn finish_body(
+    mut out: [f32],
+    sums: [f32],
+    bias: [f32],
+    residual: [f32],
+    gate: [f32],
+    p: [u64],
+) -> () {
+    let (pitch, after, in_place) = (p[0], p[1], p[2] > 0)
+    let (v, made) = ([0.0f32; 512], [0.0f32; 512])
+    let n = sums.len()
+    for i in 0..n / 8 {
+        let s = at(sums, i * 8)
+        (if bias.len() > 0 { s + at(bias, i * 8 % 32) } else { s }).store_slice(mut v, i * 8)
+    }
+    match after {
+        GELU => witness.cpu.math.gelus(mut made[0..n], v[0..n], []),
+        SILU => witness.cpu.math.silus(mut made[0..n], v[0..n], []),
+        _ => { made = v },
+    }
+    for r in 0..n / 32 {
+        for l in 0..4 {
+            let y = at(made, r * 32 + l * 8)
+            if gate.len() > 0 { y = y * at(gate, l * 8) }
+            if residual.len() > 0 { y = y + at(residual, r * pitch + l * 8) }
+            if in_place { y = y + at(out, r * pitch + l * 8) }
+            y.store_slice(mut out, r * pitch + l * 8)
+        }
+    }
+}

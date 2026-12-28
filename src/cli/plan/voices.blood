@@ -68,6 +68,8 @@ priv fn unreadable_voice(asked: str, path: str) -> str needs { std.sys.Fs } {
         "Cannot read the recording ${path}"
     } else if path == asked {
         "There is no recording ${path}"
+    } else if witness.get.list.phonon_voice(asked) is .Some(v) {
+        "There is no recording ${asked} here, and no ${path}. ${v.name} is a voice of --model phonon"
     } else {
         "There is no recording ${asked} here, and no ${path}"
     }

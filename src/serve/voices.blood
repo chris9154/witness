@@ -1,10 +1,27 @@
 namespace witness.serve
 
 @derive(std.Json)
-struct Voice { id: str, name: str, own: bool }
+struct Voice { id: str, name: str, own: bool, about: str = "" }
 
 const OWN: str = "own"
 const SAVED: str = "saved"
+
+fn id_of_phonon_voice(v: witness.get.list.PhononVoice) -> str {
+    "${witness.get.list.PHONON}/${v.name}"
+}
+
+fn voices_of_model(id: str) -> Vec<Voice> {
+    if id != witness.get.list.PHONON { return [] }
+    [
+        Voice {
+            id: id_of_phonon_voice(v),
+            name: v.name.clone(),
+            own: false,
+            about: if v.accent.is_empty() { "Character" } else { "${v.accent} ${v.kind}" },
+        }
+        for v in witness.get.list.phonon_voices()
+    ]
+}
 
 fn Config.own_voices(s: Config) -> str { "${s.folder}/voices" }
 
@@ -36,6 +53,9 @@ fn voice_name(id: str) -> str {
 }
 
 fn Config.voice_path(s: Config, id: str) -> Option<str> needs { std.sys.Fs } {
+    for v in voices_of_model(witness.get.list.PHONON) {
+        if v.id == id { return .Some(v.name.clone()) }
+    }
     for v in s.voices() {
         if v.id != id { continue }
         let (folder, prefix) = if v.own {

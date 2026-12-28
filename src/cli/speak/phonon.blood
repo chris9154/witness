@@ -1,0 +1,164 @@
+namespace witness.cli
+
+priv struct Lecture {
+    voice: Vec<f32>,
+    pieces: Vec<witness.speech.phonon.text.Piece>,
+    room: witness.speech.phonon.Room,
+}
+
+priv fn run_phonon(asked: Request, tl: witness.base.timeline.Timeline) -> ()
+    needs { Commands, std.sys.Random }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    if asked.command == .Check { return check_files_of_phonon(asked)? }
+    let r = asked.clone()
+    if r.command == .Speak {
+        r.output = absolute(r.output)
+        check_output(r.output, [".wav", ".f32"])?
+    }
+    tl.add(witness.base.timeline.ARGS, 1)
+    defer {
+        if r.timeline { std.sys.Stdio.eprintln(tl.report()) }
+    }
+    let at = tl.now()
+    let pack = witness.pack.open(r.models.pack(r.model))?
+    defer pack.close()
+    let voice = pack.read_f32(witness.speech.phonon.voice_tensor(r.voice))?
+    let pieces = witness.speech.phonon.text.pieces(
+        witness.speech.phonon.tokenizer(pack)?, r.text, r.wants_first_soon
+    )
+    if r.command == .Speak && pieces.is_empty() {
+        fail Stop { msg: "Provide some text to speak" }
+    }
+    r = seeded(r)
+    seeds_fit(r.seed, pieces.len())?
+    tl.add(witness.base.timeline.FILES, at)
+    let room = witness.speech.phonon.room_for(voice, pieces)
+    let lecture = Lecture { voice, pieces, room }
+    let held = witness.device.hold()?
+    if speak_lecture(r, pack, lecture, held, tl) is .Err(stop) {
+        let_signals_after(held, stop)
+        fail stop.clone()
+    }
+    witness.os.Machine.let_signals(held)
+}
+
+priv fn speak_lecture(
+    r: Request,
+    pack: witness.pack.Pack,
+    lecture: Lecture,
+    held: witness.os.Held,
+    tl: witness.base.timeline.Timeline,
+) -> Result<(), Stop>
+    needs { Commands }
+{
+    try {
+        let at = tl.now()
+        let bytes = witness.speech.phonon.bytes(lecture.room)
+        let cpu = witness.device.open_processor(held, bytes, r.threads)?
+        tl.add(witness.base.timeline.DEVICE, at)
+        let ahead = witness.pack.ahead.none()
+        let ended: Result<(), Stop> = scope {
+            let helpers = fork {
+                std.tasks.parallel_for(cpu.helpers(), { i => cpu.worker_loop(i, ahead) })
+            }
+            let ended: Result<(), Stop> = try { .Ok(speak_pieces(cpu, r, pack, lecture, held, tl)?) } catch {
+                Stop { msg, code, reason, option } => .Err(Stop { msg, code, reason, option }),
+                witness.device.Error { op, code, msg, kind } => .Err(
+                    device_stop(op, code, msg, kind)
+                ),
+                witness.pack.PackError { path, msg } => .Err(pack_stop(path, msg)),
+                std.sys.IoError { .. } => .Err(no_room(r.output)),
+            }
+            cpu.stop_workers()
+            let _ = std.tasks.Task.join(move helpers)
+            ended
+        }
+        let _ = cpu.end()
+        ended
+    } catch {
+        witness.device.Error { op, code, msg, kind } => .Err(device_stop(op, code, msg, kind)),
+    }
+}
+
+priv fn speak_pieces(
+    cpu: witness.device.Device,
+    r: Request,
+    pack: witness.pack.Pack,
+    lecture: Lecture,
+    held: witness.os.Held,
+    tl: witness.base.timeline.Timeline,
+) -> ()
+    needs { Commands }
+    fails { Stop, witness.device.Error, witness.pack.PackError, std.sys.IoError }
+{
+    let at = tl.now()
+    pack.place(cpu)?
+    let model = witness.speech.phonon.prepare(cpu, pack, lecture.voice, lecture.room)?
+    tl.add(witness.base.timeline.PREPARE, at)
+    if r.command == .Load { return () }
+    let count = lecture.pieces.len()
+    if count > 1 { let _ = witness.device.awake.stay() }
+    let part = reserve_part(r.output)?
+    defer remove(part)
+    let (samples, written) = (0u64, 0u64)
+    {
+        let fd = std.sys.Fs.open(part, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close(move fd)?
+        for i in 0..count {
+            witness.device.go_on(held)?
+            Report.tell(witness.base.Event {
+                event: "sentence",
+                message: "Speaking ${i + 1}/${count}",
+                line: .Some(i + 1),
+            })
+            let at = tl.now()
+            let seed = r.seed.value.wrapping_add(i)
+            let sound = Vec.filled(pause_before(lecture.pieces[i]), 0.0f32)
+            for x in model.speak(cpu, lecture.pieces[i], seed, r.settings.temperature)? { sound.push(x) }
+            tl.add(witness.base.timeline.SPEECH, at)
+            if !r.is_raw() && samples + sound.len() > witness.sound.wav.MOST { fail too_long() }
+            let at = tl.now()
+            let bytes = if r.is_raw() || samples > 0 {
+                std.bytes.Bytes.new()
+            } else {
+                witness.sound.wav.header(0)
+            }
+            if r.is_raw() {
+                witness.sound.wav.put_floats(mut bytes, sound.view_of())
+            } else {
+                witness.sound.wav.put_samples(mut bytes, sound.view_of())
+            }
+            let _ = std.sys.Fs.write_at(fd, written, bytes.view_of())?
+            written += bytes.len()
+            Report.tell(starts(i, samples))
+            samples += sound.len()
+            tl.add(witness.base.timeline.WAV, at)
+        }
+        if !r.is_raw() {
+            let _ = std.sys.Fs.write_at(fd, 0, witness.sound.wav.header(samples).view_of())?
+        }
+    }
+    publish_part(part, r.output)?
+    say_finished(r.output, samples, tl)
+}
+
+priv fn pause_before(piece: witness.speech.phonon.text.Piece) -> u64 {
+    if piece.begins_paragraph { witness.speech.text.pace.PARAGRAPH } else { 0 }
+}
+
+priv fn check_files_of_phonon(r: Request) -> ()
+    needs { Commands }
+    fails { Stop, witness.device.Error, witness.pack.PackError }
+{
+    let kind = witness.device.Kind.Cpu
+    let on = witness.device.choice.Seen { kind: kind }
+    say_device(witness.device.choice.Choice { on: on, why: "" }, r.threads)
+    say_models(r.models, kind)
+    r.models.require(r.model)?
+    std.sys.Stdio.eprintln("speaks      ${r.model}")
+    require_sums(r.models, r.model, [r.models.pack(r.model)])?
+    kind.has_kernels(r.model)?
+    std.sys.Stdio.eprintln("packs       whole: ${r.models.folder}")
+    std.sys.Stdio.eprintln("voice       ${r.voice}")
+}

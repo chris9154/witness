@@ -8,6 +8,7 @@ tags:
 - tts
 - voice-cloning
 - chatterbox
+- phonon
 base_model:
 - ResembleAI/chatterbox
 - ResembleAI/chatterbox-turbo
@@ -18,6 +19,7 @@ base_model:
 - ResembleAI/Chatterbox-Multilingual-es-es
 - ResembleAI/Chatterbox-Multilingual-es-mx-latam
 - ResembleAI/Chatterbox-Multilingual-pt-pt
+- gradium/phonon-31m-en
 language:
 - ar
 - da
@@ -46,9 +48,9 @@ language:
 
 # Models for Witness
 
-These models are the work of [Resemble AI](https://huggingface.co/ResembleAI), who made Chatterbox. This page holds them in the form that the program Witness reads. It is not affiliated with Resemble AI.
+These models are the work of [Resemble AI](https://huggingface.co/ResembleAI), who made Chatterbox, and of [Gradium](https://huggingface.co/gradium), who made Phonon and its voices. This page holds them in the form that the program Witness reads. It is not affiliated with either of them.
 
-All speech made with them in Witness carries Resemble AI's watermark, [Perth](https://github.com/resemble-ai/Perth).
+All speech made with Chatterbox in Witness carries Resemble AI's watermark, [Perth](https://github.com/resemble-ai/Perth).
 
 ## Use
 
@@ -59,7 +61,7 @@ witness get v3
 witness "The ferry leaves at seven." -o ferry.wav
 ```
 
-Chatterbox and other programs can't read these files. For them, take the originals from Resemble AI.
+Chatterbox, Phonon's own programs and others can't read these files. For them, take the originals from Resemble AI and Gradium.
 
 ## What the files are
 
@@ -103,6 +105,7 @@ No model was trained for this page. The letters in brackets are explained below.
 | `voices/default.cbv` | built-in voice | `conds.pt` [A] | other format | MIT |
 | `voices/zh-cmn.cbv` | built-in voice of the Mandarin model | `conds.pt` [zh-cmn] | other format | MIT |
 | `voices/turbo/default.cbv` | built-in voice of Turbo and Nano | `conds.pt` [B] | other format | MIT |
+| `phonon.cbw` | the model Phonon with 42 English voices, for processors | `model.safetensors`, `tokenizer.model` [G]; 42 files of `voices` [H] | other order of the numbers and 32 bits each; some weights multiplied, added up or calculated in advance | Apache 2.0 |
 | `from/tokenizer.json` | letters of the English model, for fine-tuned ones | `tokenizer.json` [A] | unchanged | MIT |
 | `from/grapheme_mtl_merged_expanded_v1.json` | letters of the models with 23 languages, for fine-tuned ones | `grapheme_mtl_merged_expanded_v1.json` [A] | unchanged | MIT |
 
@@ -122,6 +125,11 @@ By Resemble AI, MIT License:
 - **[es-mx-latam]** [Chatterbox-Multilingual-es-mx-latam](https://huggingface.co/ResembleAI/Chatterbox-Multilingual-es-mx-latam), revision `27e595bf2fe7be0533ca299d9afafcde08b7cca7`
 - **[pt-pt]** [Chatterbox-Multilingual-pt-pt](https://huggingface.co/ResembleAI/Chatterbox-Multilingual-pt-pt), revision `d728f1a01d7d2c634462ae33e8dd16fe56f6d874`
 - **[P]** [resemble-perth](https://pypi.org/project/resemble-perth/) 1.0.1, the watermarker
+
+By Gradium, Apache License 2.0:
+
+- **[G]** [phonon-31m-en](https://huggingface.co/gradium/phonon-31m-en), revision `a924866d9e6e2ad91fc3c797d3ef28587f021026`. Phonon builds on [Pocket TTS](https://github.com/kyutai-labs/pocket-tts) and the Mimi codec, developed by Kyutai.
+- **[H]** [phonon-voices](https://huggingface.co/gradium/phonon-voices), revision `6eb682034a8b7ddf8b0cc14664975b93f1bcb403`: its 42 English voices
 
 By others:
 
@@ -174,5 +182,6 @@ By others:
 | `voices/default.cbv` | 131,072 | `0667854ee440554dbd92686f6eb964818d915bb0b2dd90f179fb6f88b7ed7a0a` |
 | `voices/zh-cmn.cbv` | 98,304 | `62ce437fa4f59b4d66f62a8f92b8b0a35bda72efcdab247e4421c9a4716f2648` |
 | `voices/turbo/default.cbv` | 192,512 | `d38c35ae0773e26a7179f2e0314e5bce48b07055fbe810aff5c6cc88b6113c94` |
+| `phonon.cbw` | 172,040,192 | `9eaf1a68ce59d921c1593a4601cbba58d2c519bc9db7b4e37eeff78c676d37c7` |
 | `from/tokenizer.json` | 25,470 | `d71e3a44eabb1784df9a68e9f95b251ecbf1a7af6a9f50835856b2ca9d8c14a5` |
 | `from/grapheme_mtl_merged_expanded_v1.json` | 69,989 | `69632f47220a788a52ce2661d096453c5655e9bf25289d89a8d832c46ee07dbf` |

@@ -1,0 +1,185 @@
+namespace witness.speech.phonon.text
+
+const STOPS: str = "!?.:,;"
+
+fn normalized(raw: str) -> str { without_closing_quote(rewritten(plain_characters(raw))) }
+
+struct Reading { text: str, used: u64 }
+
+fn rewritten(s: str) -> str {
+    let words = without_shouting(s.split(" "))
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < words.len() {
+        let before = if out.is_empty() { "" } else { out[out.len() - 1].clone() }
+        if unit_or_fraction(before, words[i]) is .Some(read) {
+            out.push(read)
+            i += 1
+            continue
+        }
+        if several(before, words, i) is .Some(r) {
+            out.push(r.text)
+            i += r.used
+            continue
+        }
+        out.push(claimed(words[i]) ?? with_spoken_signs(words[i]))
+        i += 1
+    }
+    std.text.join(out, " ")
+}
+
+priv fn unit_or_fraction(before: str, word: str) -> Option<str> {
+    .Some(unit_after(before, word) ?? fraction(before, word) ?? return .None)
+}
+
+priv fn several(before: str, words: Vec<str>, i: u64) -> Option<Reading> {
+    .Some(
+        scaled_money(words, i)
+            ?? phone_number(words, i)
+            ?? digit_groups(words, i)
+            ?? ending_in_code(before, words, i)
+            ?? abbreviated_together(before, words, i)
+            ?? time_or_dates(before, words, i)
+            ?? return .None,
+    )
+}
+
+priv fn claimed(word: str) -> Option<str> {
+    .Some(
+        hours(word)
+            ?? number(word)
+            ?? money(word)
+            ?? dashed_digits(word)
+            ?? spelled_code(word)
+            ?? email(word)
+            ?? web_address(word)
+            ?? abbreviation(word)
+            ?? stretched(word)
+            ?? date(word)
+            ?? return .None,
+    )
+}
+
+const SLASHED_UNITS: [str; 30] = [
+    "km", "kg", "mg", "ml", "mL", "dL", "mol", "kJ", "kW", "kWh", "Hz", "min", "hr", "hrs", "sec",
+    "ft", "lb", "lbs", "oz", "mi", "mph", "kph", "yd", "cm", "mm", "yr", "wk", "mo", "kcal", "rpm",
+]
+
+priv fn is_slashed_unit(s: str) -> bool {
+    for unit in SLASHED_UNITS { if unit == s { return true } }
+    false
+}
+
+priv fn words_between_slashes(word: str) -> Option<str> {
+    let end = word.len()
+    while end > 0 && word.byte(end - 1) != '/' && is_ascii_mark(word.byte(end - 1)) {
+        end = end - 1
+    }
+    let parts = word[0..end].clone().split("/")
+    if parts.len() < 2 { return .None }
+    for p in parts {
+        let letters = witness.speech.lang.unicode.points(p)
+        if letters.len() < 2 || is_slashed_unit(p) { return .None }
+        for c in letters { if !is_alphabetic(c) { return .None } }
+    }
+    .Some("${std.text.join(parts, " ")}${word[end..]}")
+}
+
+priv fn with_spoken_signs(word: str) -> str {
+    let text = words_between_slashes(word) ?? with_at_and_plus(word)
+    std.text.join([claimed(w) ?? w.clone() for w in text.split(" ")], " ")
+}
+
+priv fn with_at_and_plus(word: str) -> str {
+    let l = Line { t: [] }
+    for c in witness.speech.lang.unicode.points(word) {
+        match c {
+            '@' => l.say("at"),
+            '+' => l.say("plus"),
+            _ => l.put(c),
+        }
+    }
+    l.text()
+}
+
+priv fn without_closing_quote(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '"' { end = end - 1 }
+    let ends_quoted_sentence = end > 1
+        && s.byte(end - 1) == '\''
+        && is_one_of(".!?,;", s.byte(end - 2))
+    if ends_quoted_sentence { end = end - 1 }
+    s[0..end].clone()
+}
+
+fn is_one_of(marks: str, b: u8) -> bool {
+    for i in 0..marks.len() {
+        if marks.byte(i) == b { return true }
+    }
+    false
+}
+
+fn last_scalar(s: str) -> u32 {
+    let at = s.len() - 1
+    while !s.is_char_boundary(at) { at = at - 1 }
+    std.text.scalar_at(s, at)
+}
+
+fn is_alphabetic(c: u32) -> bool {
+    witness.speech.lang.unicode.within(witness.speech.turbo.letters.LETTER, c)
+}
+
+fn is_alphanumeric(c: u32) -> bool {
+    is_alphabetic(c) || witness.speech.lang.unicode.within(witness.speech.turbo.letters.NUMBER, c)
+}
+
+fn is_figure(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn is_capital(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+
+fn is_small(b: u8) -> bool { b >= 'a' && b <= 'z' }
+
+fn is_ascii_letter(b: u8) -> bool { is_capital(b) || is_small(b) }
+
+fn is_ascii_mark(b: u8) -> bool { b > ' ' && b < 127 && !is_figure(b) && !is_ascii_letter(b) }
+
+fn is_only(s: str, fits: |u8| -> bool) -> bool {
+    for i in 0..s.len() { if !fits(s.byte(i)) { return false } }
+    true
+}
+
+fn is_digits(s: str) -> bool { !s.is_empty() && is_only(s, { b => is_figure(b) }) }
+
+fn has_digit(s: str) -> bool { !is_only(s, { b => !is_figure(b) }) }
+
+fn starts_with_capital(s: str) -> bool { !s.is_empty() && is_capital(s.byte(0)) }
+
+fn ends_with_digit(s: str) -> bool { !s.is_empty() && is_figure(s.byte(s.len() - 1)) }
+
+fn parted(word: str) -> (str, str) {
+    let end = word.len()
+    while end > 0 && is_one_of(STOPS, word.byte(end - 1)) { end = end - 1 }
+    (word[0..end].clone(), word[end..].clone())
+}
+
+fn bare(word: str) -> str { parted(word).0 }
+
+fn word_at(words: Vec<str>, i: u64) -> str {
+    if i < words.len() { words[i].clone() } else { "" }
+}
+
+fn halves(s: str, mark: str) -> Option<(str, str)> {
+    let at = try { s.find(mark)? } catch { std.NotFound { .. } => return .None }
+    .Some((s[0..at].clone(), s[at + mark.len()..].clone()))
+}
+
+fn number_up_to(s: str, longest: u64) -> Option<u64> {
+    if s.len() > longest || !is_digits(s) { return .None }
+    let n = 0u64
+    for i in 0..s.len() { n = n * 10 + (s.byte(i) - '0').to_u64() }
+    .Some(n)
+}
+
+fn letters_apart(s: str) -> str {
+    std.text.join([std.text.from_scalar(c) for c in witness.speech.lang.unicode.points(s)], " ")
+}

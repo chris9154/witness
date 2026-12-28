@@ -54,9 +54,12 @@ fn Model.language_for(m: Model, name: str) -> str fails { Refusal } {
     if name.is_empty() { "en" } else { name.clone() }
 }
 
-fn Config.voice_for(s: Config, name: str) -> str needs { std.sys.Fs } fails { Refusal } {
+fn Config.voice_for(s: Config, name: str, model: Model) -> str needs { std.sys.Fs } fails { Refusal } {
     if name.is_empty() || name == BUILT_IN { return "" }
-    let voices = s.voices()
+    let voices = if model.voices.is_empty() { s.voices() } else { model.voices.clone() }
+    if !model.voices.is_empty() && witness.get.list.phonon_voice(name) is .Some(v) {
+        return id_of_phonon_voice(v)
+    }
     for v in voices {
         if v.name == name || v.id == name { return v.id.clone() }
     }
@@ -78,6 +81,16 @@ fn Config.check_device(s: Config, name: str) -> () fails { Refusal } {
     }
 }
 
+fn check_order_for_phonon(o: Order) -> () fails { Refusal } {
+    for (field, is_wrong, why) in [
+        ("device", o.device != "" && o.device != "cpu", "speaks on the processor only"),
+        ("speed", (o.speed ?? 1.0) != 1.0, "has one speed, which is 1"),
+        ("exact", o.exact ?? false, "has one way to speak, and exact is for Chatterbox's models"),
+    ] {
+        if is_wrong { fail Refusal { field: field.clone(), why: "The model phonon ${why}" } }
+    }
+}
+
 fn Server.speech_job(server: Server, body: std.bytes.Bytes) -> SpeechJob
     needs { std.sys.Fs, std.sys.Stdio }
     fails { Refusal }
@@ -88,7 +101,8 @@ fn Server.speech_job(server: Server, body: std.bytes.Bytes) -> SpeechJob
     let short = witness.get.list.short(model.id)
     let language = model.language_for(o.language)?
     server.config.check_device(o.device)?
-    let voice = server.config.voice_for(o.voice)?
+    if model.id == witness.get.list.PHONON { check_order_for_phonon(o)? }
+    let voice = server.config.voice_for(o.voice, model)?
     if openai_model(o.model) is .Some(name) {
         server.say_once("${name} is a name of OpenAI's. Here it means the model ${short}")
     }
@@ -104,11 +118,12 @@ fn Server.speech_job(server: Server, body: std.bytes.Bytes) -> SpeechJob
         voice: voice,
         seed: o.seed.clone(),
         settings: match o.speed {
-            .Some(speed) => [Setting { name: "pace", value: "${speed}" }],
-            .None => [],
+            .Some(speed) if speed != 1.0 => [Setting { name: "pace", value: "${speed}" }],
+            _ => [],
         },
         source: "",
         way: match o.exact {
+            .Some(_) if model.id == witness.get.list.PHONON => "",
             .Some(exact) => if exact { "exact" } else { "fast" },
             .None => "",
         },
@@ -180,7 +195,9 @@ fn Server.send_speech(
 {
     let use_growing = if !takes_chunks {
         UseGrowing.Never
-    } else if job.format.encoding is .None {
+    } else if job.format.encoding is .None
+        && (job.request.model != witness.get.list.PHONON || sentences_of(job.request).len() < 2)
+    {
         UseGrowing.OfSeveralSentences
     } else {
         UseGrowing.Always

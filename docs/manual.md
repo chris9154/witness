@@ -41,6 +41,7 @@ witness watermark recording
 witness get [--device device] [--fast] [--events] model ...
 witness get --from path [--device device] [--events] model
 witness serve [--port n] [--device device] [--card name] [--no-open]
+witness voices
 witness devices [--device device] [--card name] [--events]
 witness --check [options]
 witness --load-only [options]
@@ -51,7 +52,8 @@ witness --help
 ## Description
 
 `witness`
-turns text into speech with the models of Chatterbox by Resemble AI.
+turns text into speech with the models of Chatterbox by Resemble AI, and with
+Phonon by Gradium.
 It needs neither Python nor PyTorch.
 The speech is written to a WAV file with 24000 samples per second, 16 bits and
 one channel.
@@ -104,6 +106,10 @@ The commands are:
   Open a page in the browser, and answer requests from other programs.
   See
   [Server](#server).
+
+- `voices`<br>
+  Show the voices of Phonon, with the accent of each one and whether it is a
+  woman, a man or a character.
 
 - `devices`<br>
   Show the devices in this computer, what each one lacks, and which one would be
@@ -171,6 +177,16 @@ To speak a single word that is also a command, put it after
   Turbo and Nano need more than 5 seconds and use up to 15.
   The rest of a longer recording still has a small influence on the voice.
   Without this option you hear the built-in voice.
+
+  With
+  `phonon`
+  it is the name of one of its own voices, in capitals or not.
+  The default is Preston, and
+  `witness voices`
+  shows the others.
+  Phonon cannot copy a recording;
+  `v3`
+  can.
 
 - `--seed` *n*<br>
   Start the random numbers from
@@ -298,7 +314,10 @@ English is spoken the fast way and every other language the exact way.
 - `--temperature` *x*<br>
   How much varies from seed to seed.
   The default is 0.8.
-  0 is refused, except by Turbo and Nano, which ignore it.
+  0 is refused, except by Turbo and Nano, which ignore it, and by Phonon.
+  Phonon takes 0 to 5, and
+  `--help`
+  names its default.
   For the likeliest sound each time use
   `--top-p 0`.
 
@@ -484,12 +503,25 @@ as in Chatterbox.
 | english | English | 2.20 GB | 2.62 GB |
 | turbo | English, with tags | 2.64 GB | 2.96 GB |
 | nano | English, with tags, smallest | 1.70 GB | 1.80 GB |
+| phonon | English, 42 voices | 0.17 GB | 0.17 GB |
 | zh-cmn | Mandarin Chinese | 3.31 GB | 3.31 GB |
 | hi | Hindi | 3.26 GB | 3.26 GB |
 | es-es | Spanish of Spain | 3.26 GB | 3.26 GB |
 | es-mx-latam | Spanish of Latin America | 3.26 GB | 3.26 GB |
 | pt-br | Portuguese of Brazil | 3.26 GB | 3.26 GB |
 | pt-pt | Portuguese of Portugal | 3.26 GB | 3.26 GB |
+
+`phonon`
+always speaks on the processor.
+It has no exact and no fast way, and of the options for speech it takes only
+`--temperature`.
+`--from`
+needs its files
+`model.safetensors`
+and
+`tokenizer.model`
+in one folder, and all its 42 voices beside them or in the folder
+`voices`.
 
 `--model`
 also takes Chatterbox's names
@@ -511,7 +543,7 @@ downloads the finished files from
 <https://huggingface.co/Chrissstopher/witness>
 with
 `curl`.
-They are made from the models of Resemble AI, and that page says how.
+They are made from the models of Resemble AI and Gradium, and that page says how.
 Nothing is converted on this computer: the download is as large as the files are
 on the disk.
 `get`
@@ -661,6 +693,11 @@ with a JSON object:
   Without it, or with
   `default`,
   the built-in voice speaks.
+  With
+  `phonon`
+  it is one of the voices that
+  `witness voices`
+  shows, and the built-in voice is Preston.
   OpenAI's names, such as
   `alloy`,
   mean the built-in voice too, unless a recording has that name.
@@ -682,7 +719,7 @@ with a JSON object:
 
 - `speed`<br>
   The pace, from 0.6 to 1.5.
-  The default is 1.
+  The default is 1, and Phonon has no other.
 
 - `language`<br>
   A language code.
@@ -1046,6 +1083,13 @@ witness get turbo
 witness --model turbo '[laugh] We won!' -o won.wav
 ```
 
+Speak with a voice of Phonon:
+
+```sh
+witness get phonon
+witness --model phonon --voice Maeve "Good morning." -o maeve.wav
+```
+
 Speak a book on the processor with four threads:
 
 ```sh
@@ -1078,11 +1122,15 @@ curl --fail http://127.0.0.1:7860/v1/audio/speech \
 ## Authors
 
 The Witness authors.
-The models, the method and the watermark are the work of Resemble AI.
+Chatterbox's models, the method and the watermark are the work of Resemble AI.
+Phonon and its voices are the work of Gradium.
+Phonon builds on Pocket TTS and the Mimi codec by Kyutai.
 
 ## Caveats
 
-All speech carries Resemble AI's watermark, which cannot be switched off.
+All speech of Chatterbox's models carries Resemble AI's watermark, which cannot
+be switched off.
+Phonon's speech has no watermark.
 
 `--exact`
 does not promise Chatterbox's bytes for a voice from a recording, for

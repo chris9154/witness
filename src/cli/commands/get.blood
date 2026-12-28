@@ -28,6 +28,7 @@ priv fn run_get(args: Vec<str>) -> () needs { Commands } fails { Stop, witness.d
     }
     if !from.is_empty() {
         if names.len() != 1 { fail usage("--from is for one model") }
+        if names[0] == witness.get.list.PHONON { return make_phonon(from, r.models)? }
         let _ = say_result(own_packs(names[0], kind, from, r.models)?)
         return ()
     }
@@ -39,6 +40,13 @@ priv fn run_get(args: Vec<str>) -> () needs { Commands } fails { Stop, witness.d
         witness.get.file.Failed { msg } => fail Stop { msg },
     }
     if tries_here { look_at_chip_now(r, on, names, replaced)? }
+}
+
+priv fn make_phonon(from: str, models: Models) -> () needs { Commands } fails { Stop } {
+    try { witness.get.phonon.from(from, models.published())? } catch {
+        witness.get.file.Failed { msg } => fail Stop { msg },
+    }
+    let _ = say_result(models.published())
 }
 
 priv fn look_at_chip_now(

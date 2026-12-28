@@ -1,0 +1,103 @@
+namespace witness.speech.phonon
+
+pub const TEMPERATURE: f64 = 0.3
+priv const END_THRESHOLD: f32 = 4.0
+pub const USUAL_VOICE: str = "Preston"
+pub const VOICE: str = "speaker_wavs"
+pub fn voice_tensor(name: str) -> str { "${VOICE}.${name}" }
+
+pub const TOKENIZER: str = "tokenizer.model"
+priv const FADE: u64 = 480
+priv const QUIET_START: [f32; 32] = [
+    0.26, -0.33, 1.33, -0.03, -0.12, -0.05, 0.42, 0.13, 0.62, -0.25, 0.44,
+    -0.55, -0.06, 0.02, 0.14, -0.48, -8.52, 0.81, -0.07, 0.48, -0.38, 0.06,
+    0.27, 0.64, 0.20, 0.02, 0.94, -0.56, -1.06, 0.14, 0.36, -0.50,
+]
+
+pub struct Phonon { priv words: Words, priv decoder: Decoder }
+
+pub fn bytes(r: Room) -> u64 { words_bytes(r) + decoder_bytes() }
+
+pub fn tokenizer(p: witness.pack.Pack) -> witness.speech.phonon.text.Tokenizer
+    needs { witness.os.Io }
+    fails { witness.pack.PackError }
+{
+    let model = p.read_bytes(TOKENIZER)?
+    try { witness.speech.phonon.text.parse(model.view_of())? } catch {
+        std.Malformed { .. } => fail witness.pack.PackError {
+            path: TOKENIZER,
+            msg: "not a tokenizer",
+        },
+    }
+}
+
+pub fn prepare(
+    cpu: witness.device.Device,
+    pack: witness.pack.Pack,
+    voice: Vec<f32>,
+    room: Room,
+) -> Phonon
+    needs { witness.device.Drivers, witness.os.Io }
+    fails { witness.device.Error, witness.pack.PackError }
+{
+    Phonon { words: words(cpu, pack, voice, room)?, decoder: decoder(cpu, pack)? }
+}
+
+pub fn Phonon.speak(
+    mut p: Phonon,
+    cpu: witness.device.Device,
+    piece: witness.speech.phonon.text.Piece,
+    seed: u64,
+    temperature: f64,
+) -> Vec<f32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let latents = p.latents(cpu, piece, seed, temperature)?
+    let samples: Vec<f32> = Vec.with_capacity(latents.len() / LATENT * SAMPLES_PER_FRAME)
+    p.decoder.begin(cpu)?
+    let from = 0u64
+    while from < latents.len() {
+        let to = std.num.min(from + FRAMES_AT_ONCE * LATENT, latents.len())
+        p.decoder.sound(cpu, latents.view_of()[from..to], mut samples)?
+        from = to
+    }
+    for i in 0..FADE {
+        let turn = 3.141592653589793 * i.to_f64() / FADE.to_f64()
+        samples[i] *= std.f64.to_f32(0.5 - 0.5 * std.f64.cos(turn))
+    }
+    samples
+}
+
+priv fn Phonon.latents(
+    mut p: Phonon,
+    cpu: witness.device.Device,
+    piece: witness.speech.phonon.text.Piece,
+    seed: u64,
+    temperature: f64,
+) -> Vec<f32>
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
+    let spread = std.f64.to_f32(std.f64.sqrt(temperature))
+    let latents: Vec<f32> = Vec.with_capacity(piece.most_frames * LATENT)
+    let latent = QUIET_START
+    for v in latent { latents.push(v) }
+    p.words.hear(cpu, piece.ids.view_of())?
+    p.words.begin_with(cpu, latent)?
+    let head = p.words.head()
+    let left: Option<u64> = .None
+    for frame in 1..piece.most_frames {
+        p.words.next(cpu)?
+        let noise = witness.cpu.math.noise.normals(seed, 0, frame * LATENT)
+        for n in mut noise { n = n * spread }
+        let score = head.latent(cpu, noise, mut latent)?
+        for v in latent { latents.push(v) }
+        if left is .None && score > END_THRESHOLD { left = .Some(piece.frames_after_end) }
+        if left is .Some(n) {
+            if n == 0 { break }
+            left = .Some(n - 1)
+        }
+    }
+    latents
+}

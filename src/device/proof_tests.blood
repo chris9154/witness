@@ -195,6 +195,7 @@ test "proof on Apple's GPU: frames" {
 
 test "every model has a sentence for the proof" {
     for m in witness.get.list.MODELS.split(", ") {
+        if m == witness.get.list.PHONON { continue }
         assert witness.device.proof.sample(m) is .Some(_)
     }
     for (name, long) in [(witness.get.list.DEFAULT, "multilingual-v3"), ("v2", "multilingual-v2"), (

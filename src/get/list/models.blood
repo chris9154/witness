@@ -56,7 +56,7 @@ pub fn of(model: str, device: witness.device.Kind, light: bool = false) -> Optio
 
 pub fn sixteen(pack: str) -> str { "${pack.replace(".cbw", "")}-16.cbw" }
 
-pub const MODELS: str = "v3, english, turbo, nano, v2, zh-cmn, hi, es-es, es-mx-latam, pt-br, pt-pt"
+pub const MODELS: str = "v3, english, turbo, nano, phonon, v2, zh-cmn, hi, es-es, es-mx-latam, pt-br, pt-pt"
 
 pub fn short(model: str) -> str {
     match model {

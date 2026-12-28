@@ -1,7 +1,7 @@
 namespace witness.cli
 
 @derive(Copy, Eq)
-pub enum Command { Speak, Load, Check, Convert, Voice, Watermark, Get, Devices, Serve }
+pub enum Command { Speak, Load, Check, Convert, Voice, Watermark, Get, Devices, Voices, Serve }
 
 @derive(Copy)
 pub struct Seed {
@@ -53,6 +53,8 @@ pub fn Request.makes_speech(r: Request) -> bool {
 pub fn Request.converts(r: Request) -> bool { r.command == .Convert }
 
 pub fn Request.is_small(r: Request) -> bool { is_small_model(r.model) }
+
+pub fn Request.is_phonon(r: Request) -> bool { r.model == witness.get.list.PHONON }
 
 pub fn Request.is_raw(r: Request) -> bool { std.text.lower(r.output).ends_with(".f32") }
 

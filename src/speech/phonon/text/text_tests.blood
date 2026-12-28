@@ -1,0 +1,56 @@
+namespace witness.speech.phonon.text
+
+@derive(std.Json)
+priv struct Row { text: str, pieces: Vec<Piece> }
+
+test "Phonon text: the pieces, tokens and lengths of the original" {
+    provide { std.sys.Host } {
+        let tok = parse(std.sys.Fs.read("tests/data/phonon_tokenizer.model")?)?
+        let rows = std.json.decode<Vec<Row>>(std.sys.Fs.read_text("tests/data/phonon_text.json")?)?
+        assert rows.len() > 80
+        for r in rows {
+            if std.json.encode(pieces(tok, r.text, false)) != std.json.encode(r.pieces) {
+                std.sys.Stdio.eprintln("not as the original: ${r.text}")
+                assert false
+            }
+        }
+        assert pieces(tok, " 👍\n", false).is_empty()
+    }
+}
+
+test "Phonon text: read as a person would, where the original does not" {
+    for (typed, said) in [
+        ("Built in 1776, sold in 1805.", "Built in seventeen 76, sold in eighteen oh 5."),
+        ("From 1861-1865 it took 1,776 men.", "From eighteen 61 to eighteen 65 it took 1 thousand 776 men."),
+        ("It is $1 or £2.50.", "It is 1 dollar or 2 pounds and 50 pence."),
+        ("Open 9am–5pm.", "Open 9am to 5pm."),
+        ("Add 1 1/2 cups and 1/4 cup.", "Add 1 and a half cups and 1 quarter cup."),
+        ("Call (415) 555-2671.", "Call, 4 1 5, 5 5 5, 2 6 7 1."),
+        ("Your code is 482913.", "Your code is 4 8 2, 9 1 3."),
+        ("DO NOT OPEN 2 DOORS!", "do not open 2 doors!"),
+        ("The FBI, CIA and NSA met.", "The FBI, CIA and NSA met."),
+        ("# To buy\n- 2 eggs\n- milk", "To buy. 2 eggs, milk"),
+        ("To do:\n1. Call\n2) Write", "To do, 1, Call. 2, Write"),
+    ] {
+        assert normalized(paragraphs(typed)[0]) == said
+    }
+    provide { std.sys.Host } {
+        let tok = parse(std.sys.Fs.read("tests/data/phonon_tokenizer.model")?)?
+        let starts = [p.begins_paragraph for p in pieces(tok, "Hi Tom,\n\nThanks.\nAnna", false)]
+        assert starts == [false, true]
+    }
+}
+
+test "the first sentence goes alone if it is wanted soon" {
+    provide { std.sys.Host } {
+        let model = std.sys.Fs.read("tests/data/phonon_tokenizer.model")?
+        let tok = parse(model)?
+        let first = "Mr. Lee arrived at 5 p.m. today."
+        let rest = "He sat down. Nobody spoke."
+        let soon = pieces(tok, "${first} ${rest}", true)
+        assert soon.len() == 2
+            && soon[0].ids == pieces(tok, first, false)[0].ids
+            && soon[1].ids == pieces(tok, rest, false)[0].ids
+        assert pieces(tok, "${first} ${rest}", false).len() == 1 && pieces(tok, " ", true).is_empty()
+    }
+}

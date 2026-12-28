@@ -1,0 +1,313 @@
+namespace witness.get.phonon
+
+const STRIP: u64 = 32
+const LAYERS: u64 = 6
+const DECODER_LAYERS: u64 = 2
+const FLOW_BLOCKS: u64 = 6
+const RATIOS: [u64; 3] = [6, 5, 4]
+const RAISED: u64 = 16
+const VOICE: str = witness.speech.phonon.VOICE
+const LM: str = "flow_lm"
+const CONDITIONS: str = "flow_lm.condition_provider.conditioners"
+const HEAD: str = "flow_lm.flow_net"
+const DECODER: str = "mimi.decoder.model"
+
+struct Making { from: view witness.get.file.Safe, to: witness.get.file.Out }
+
+bundle Files = { std.sys.Fs }
+
+pub const PACK: str = "phonon.cbw"
+
+pub fn from(folder: str, models: str) -> ()
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { witness.get.file.Failed }
+{
+    let given = witness.get.Sources { small: files_in(folder)? }
+    let part = "${witness.get.work_folder(models)}/${PACK}.part"
+    witness.get.make_folder(witness.get.work_folder(models))?
+    defer witness.get.remove_if_empty(witness.get.work_folder(models))
+    write(given, part)?
+    witness.get.move_to(part, "${models}/${PACK}")?
+    std.sys.Stdio.eprintln("Made ${PACK}")
+}
+
+fn files_in(folder: str) -> Map<str, str>
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let files: Map<str, str> = Map.new()
+    let missing: Vec<str> = []
+    for (id, name) in [("phonon", "model.safetensors"), ("phonon_words", "tokenizer.model")] {
+        files.insert(id.clone(), "${folder}/${name}")
+        if !witness.get.exists("${folder}/${name}") { missing.push(name.clone()) }
+    }
+    for v in witness.get.list.phonon_voices() {
+        let file = "${v.original}.safetensors"
+        let beside = "${folder}/${file}"
+        let path = if witness.get.exists(beside) { beside } else { "${folder}/voices/${file}" }
+        if !witness.get.exists(path) { missing.push("voices/${file} (${v.name})") }
+        files.insert(v.original.clone(), path)
+    }
+    if !missing.is_empty() {
+        fail witness.get.file.stop(
+            "${folder} lacks ${std.text.join(missing, ", ")}. The files are on https://huggingface.co/gradium/phonon-31m-en and https://huggingface.co/gradium/phonon-voices"
+        )
+    }
+    files
+}
+
+pub fn write(given: witness.get.Sources, path: str) -> ()
+    needs { Files }
+    fails { witness.get.file.Failed }
+{
+    let words = witness.get.file.read(given.path("phonon_words")?)?
+    let to = witness.get.file.out(path)?
+    to.begin(witness.speech.phonon.TOKENIZER, "u8", [words.len()])
+    to.put_u8(words)?
+    let s = witness.get.file.safe(given.path("phonon")?)?
+    let m = Making { from: s, to: move to }
+    let written = try m.model()
+    let Making { to, .. } = move m
+    s.close()
+    written?
+    for v in witness.get.list.phonon_voices() {
+        write_voice(v.name, given.path(v.original)?, mut to)?
+    }
+    to.seal()?
+}
+
+fn write_voice(name: str, original: str, mut o: witness.get.file.Out) -> ()
+    needs { Files }
+    fails { witness.get.file.Failed }
+{
+    let s = witness.get.file.safe(original)?
+    defer s.close()
+    let shape = s.shape(VOICE)?
+    let (columns, rows) = (shape[1], shape[2])
+    o.begin(witness.speech.phonon.voice_tensor(name), "f32", [rows, columns])
+    o.put(turned(s.reals(VOICE)?, columns, rows))?
+}
+
+fn turned(x: Vec<f32>, rows: u64, columns: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(x.len())
+    for c in 0..columns {
+        for r in 0..rows { out.push(x[r * columns + c]) }
+    }
+    out
+}
+
+fn Making.model(mut m: Making) -> () needs { Files } fails { witness.get.file.Failed } {
+    m.prefix()?
+    for i in 0..LAYERS { m.layer("${LM}.transformer.layers.${i}", false)? }
+    m.flow_head()?
+    m.decoder()?
+}
+
+fn Making.plain(mut m: Making, name: str) -> () needs { Files } fails { witness.get.file.Failed } {
+    m.to.begin(name, "f32", m.from.shape(name)?)
+    m.to.put(m.from.reals(name)?)?
+}
+
+fn Making.write(mut m: Making, name: str, x: Vec<f32>) -> ()
+    needs { Files }
+    fails { witness.get.file.Failed }
+{
+    m.to.begin(name, "f32", [x.len()])
+    m.to.put(x)?
+}
+
+fn Making.strips(
+    mut m: Making,
+    name: str,
+    outputs: u64,
+    inputs: u64,
+    weight: |u64, u64| -> f32,
+) -> ()
+    needs { Files }
+    fails { witness.get.file.Failed }
+{
+    let x: Vec<f32> = Vec.with_capacity(outputs * inputs)
+    for s in 0..outputs / STRIP {
+        for k in 0..inputs {
+            for l in 0..STRIP { x.push(weight(s * STRIP + l, k)) }
+        }
+    }
+    m.to.begin(name, "f32", [outputs / STRIP, inputs, STRIP])
+    m.to.put(x)?
+}
+
+fn Making.matrix(mut m: Making, name: str) -> () needs { Files } fails { witness.get.file.Failed } {
+    let (outputs, inputs) = m.from.matrix_shape(name)?
+    let w = m.from.reals(name)?
+    m.strips(name, outputs, inputs, |n, k| w[n * inputs + k])?
+}
+
+fn Making.scaled(mut m: Making, name: str, scale: str) -> ()
+    needs { Files }
+    fails { witness.get.file.Failed }
+{
+    let (outputs, inputs) = m.from.matrix_shape(name)?
+    let (w, by) = (m.from.reals(name)?, m.from.reals(scale)?)
+    m.strips(name, outputs, inputs, |n, k| w[n * inputs + k] * by[n])?
+}
+
+fn Making.linear(mut m: Making, name: str) -> () needs { Files } fails { witness.get.file.Failed } {
+    m.matrix("${name}.weight")?
+    m.plain("${name}.bias")?
+}
+
+fn Making.norm(mut m: Making, name: str) -> () needs { Files } fails { witness.get.file.Failed } {
+    m.plain("${name}.weight")?
+    m.plain("${name}.bias")?
+}
+
+fn Making.layer(mut m: Making, name: str, is_scaled: bool) -> ()
+    needs { Files }
+    fails { witness.get.file.Failed }
+{
+    m.norm("${name}.norm1")?
+    m.matrix("${name}.self_attn.in_proj.weight")?
+    m.norm("${name}.norm2")?
+    m.matrix("${name}.linear1.weight")?
+    if is_scaled {
+        m.scaled("${name}.self_attn.out_proj.weight", "${name}.layer_scale_1.scale")?
+        m.scaled("${name}.linear2.weight", "${name}.layer_scale_2.scale")?
+    } else {
+        m.matrix("${name}.self_attn.out_proj.weight")?
+        m.matrix("${name}.linear2.weight")?
+    }
+}
+
+fn Making.prefix(mut m: Making) -> () needs { Files } fails { witness.get.file.Failed } {
+    m.plain("${CONDITIONS}.transcript_in_segment.embed.weight")?
+    m.matrix("${CONDITIONS}.speaker_wavs.output_proj.weight")?
+    m.matrix("${LM}.input_linear.weight")?
+    let condition = m.condition()?
+    m.write("${LM}.condition", condition)?
+    m.plain("${LM}.bos_emb")?
+    m.plain("${LM}.emb_mean")?
+    m.plain("${LM}.emb_std")?
+    m.norm("${LM}.out_norm")?
+    m.plain("${LM}.out_eos.weight")?
+    m.plain("${LM}.out_eos.bias")?
+}
+
+fn Making.condition(m: Making) -> Vec<f32> needs { Files } fails { witness.get.file.Failed } {
+    let speakers = m.from.reals("${CONDITIONS}.num_speakers.embed.weight")?
+    let one_speaker = product(
+        m.from.reals("${CONDITIONS}.num_speakers.output_proj.weight")?, speakers[16..32], []
+    )
+    let no_change = [if i < 64 { 1.0f32 } else { 0.0 } for i in 0..128]
+    product(
+        m.from.reals("${CONDITIONS}.duration_delta.output_proj.weight")?, no_change, one_speaker
+    )
+}
+
+fn product(w: Vec<f32>, x: [f32], bias: [f32]) -> Vec<f32> {
+    let k = x.len()
+    [
+        std.f64.to_f32(
+            sum(w[n * k..(n + 1) * k], x) + if bias.is_empty() { 0.0 } else { bias[n].to_f64() }
+        )
+        for n in 0..w.len() / k
+    ]
+}
+
+fn sum(w: [f32], x: [f32]) -> f64 {
+    let s = 0.0f64
+    for i in 0..x.len() { s += w[i].to_f64() * x[i].to_f64() }
+    s
+}
+
+fn Making.time(m: Making, i: u64) -> Vec<f32> needs { Files } fails { witness.get.file.Failed } {
+    let name = "${HEAD}.time_embed.${i}"
+    let angles = [f.to_f64() * i.to_f64() for f in m.from.reals("${name}.freqs")?]
+    let waves = [std.f64.to_f32(std.f64.cos(a)) for a in angles]
+    for a in angles { waves.push(std.f64.to_f32(std.f64.sin(a))) }
+    let hidden = [
+        x / (1.0 + std.f64.to_f32(std.f64.exp(-x.to_f64())))
+        for x in product(
+            m.from.reals("${name}.mlp.0.weight")?, waves, m.from.reals("${name}.mlp.0.bias")?
+        )
+    ]
+    let x = product(
+        m.from.reals("${name}.mlp.2.weight")?, hidden, m.from.reals("${name}.mlp.2.bias")?
+    )
+    let by = 1.0 / std.f64.sqrt(sum(x, x) / x.len().to_f64() + 0.00001)
+    let alpha = m.from.reals("${name}.mlp.3.alpha")?
+    [std.f64.to_f32(x[n].to_f64() * by * alpha[n].to_f64()) for n in 0..x.len()]
+}
+
+fn Making.flow_head(mut m: Making) -> () needs { Files } fails { witness.get.file.Failed } {
+    m.matrix("${HEAD}.cond_embed.weight")?
+    let (start, end) = (m.time(0)?, m.time(1)?)
+    let bias = m.from.reals("${HEAD}.cond_embed.bias")?
+    m.write("${HEAD}.cond_embed.bias_in_one_step", [
+        bias[n] + (start[n] + end[n]) * 0.5
+        for n in 0..bias.len()
+    ])?
+    m.linear("${HEAD}.input_proj")?
+    for i in 0..FLOW_BLOCKS {
+        let name = "${HEAD}.res_blocks.${i}"
+        m.linear("${name}.adaLN_modulation.1")?
+        m.norm("${name}.in_ln")?
+        m.linear("${name}.mlp.0")?
+        m.linear("${name}.mlp.2")?
+    }
+    m.linear("${HEAD}.final_layer.adaLN_modulation.1")?
+    m.linear("${HEAD}.final_layer.linear")?
+}
+
+fn Making.convolution(mut m: Making, name: str) -> ()
+    needs { Files }
+    fails { witness.get.file.Failed }
+{
+    let shape = m.from.shape("${name}.weight")?
+    let (outputs, columns, taps) = (shape[0], shape[1], shape[2])
+    let w = m.from.reals("${name}.weight")?
+    m.strips("${name}.weight", outputs, taps * columns, |n, k| {
+        w[(n * columns + k % columns) * taps + k / columns]
+    })?
+    if m.from.has("${name}.bias") { m.plain("${name}.bias")? }
+}
+
+fn Making.stretching(mut m: Making, name: str, times: u64) -> ()
+    needs { Files }
+    fails { witness.get.file.Failed }
+{
+    let shape = m.from.shape("${name}.weight")?
+    let (columns, outputs) = (shape[0], shape[1])
+    let w = m.from.reals("${name}.weight")?
+    m.strips("${name}.weight", times * outputs, 2 * columns, |n, k| {
+        let later = if k < columns { times } else { 0 }
+        w[(k % columns * outputs + n % outputs) * 2 * times + n / outputs + later]
+    })?
+    let bias = m.from.reals("${name}.bias")?
+    m.write("${name}.bias", [bias[n % outputs] for n in 0..times * outputs])?
+}
+
+fn Making.decoder(mut m: Making) -> () needs { Files } fails { witness.get.file.Failed } {
+    m.convolution("mimi.quantizer.output_proj")?
+    let name = "mimi.upsample.convtr.convtr.weight"
+    let w = m.from.reals(name)?
+    let columns = w.len() / (2 * RAISED)
+    m.to.begin(name, "f32", [2 * RAISED, columns])
+    let later = [
+        w[i % columns * 2 * RAISED + (i / columns + RAISED) % (2 * RAISED)]
+        for i in 0..w.len()
+    ]
+    m.to.put(later)?
+    for i in 0..DECODER_LAYERS {
+        m.layer("mimi.decoder_transformer.transformer.layers.${i}", true)?
+    }
+    m.convolution("${DECODER}.0.conv")?
+    for i in 0..RATIOS.len() {
+        m.stretching("${DECODER}.${3 * i + 2}.convtr", RATIOS[i])?
+        m.convolution("${DECODER}.${3 * i + 3}.block.1.conv")?
+        m.convolution("${DECODER}.${3 * i + 3}.block.3.conv")?
+    }
+    let last = "${DECODER}.11.conv"
+    let w = m.from.reals("${last}.weight")?
+    m.write("${last}.weight", turned(w, w.len() / 3, 3))?
+    m.plain("${last}.bias")?
+}

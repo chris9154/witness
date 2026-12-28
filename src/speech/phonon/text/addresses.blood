@@ -1,0 +1,108 @@
+namespace witness.speech.phonon.text
+
+priv fn sign_name(b: u8) -> str {
+    match b {
+        '-' => "dash",
+        '.' => "dot",
+        '+' => "plus",
+        '_' => "underscore",
+        '/' => "slash",
+        _ => "",
+    }
+}
+
+priv fn letters_if_short(s: str) -> str {
+    if s == "www" || s == "WWW" { return "W-W-W" }
+    if s.len() != 2 || !is_only(s, { b => b < 128 }) { return s.clone() }
+    let capitals = std.text.upper(s)
+    "${capitals[0..1]}-${capitals[1..2]}"
+}
+
+priv fn say_parts(s: str, spells: bool, mut out: Vec<str>) -> () {
+    let from = 0u64
+    for i in 0..=s.len() {
+        let name = if i == s.len() {
+            ""
+        } else if spells && is_figure(s.byte(i)) {
+            s[i..i + 1].clone()
+        } else {
+            sign_name(s.byte(i))
+        }
+        if i < s.len() && name.is_empty() { continue }
+        if i > from {
+            let part = s[from..i].clone()
+            out.push(if spells { letters_if_short(part) } else { part })
+        }
+        if i < s.len() { out.push(name) }
+        from = i + 1
+    }
+}
+
+fn email(word: str) -> Option<str> {
+    let (user, address) = halves(word, "@") ?? return .None
+    let (domain, end) = parted(address)
+    if user.is_empty() || !is_only(user, { b => is_address_byte(b) || is_one_of("_.+", b) }) {
+        return .None
+    }
+    let labels = domain.split(".")
+    if labels.len() < 2 { return .None }
+    for l in labels { if l.is_empty() || !is_only(l, { b => is_address_byte(b) }) { return .None } }
+    let out: Vec<str> = []
+    say_parts(user, false, mut out)
+    out.push("at")
+    for k in 0..labels.len() - 1 {
+        say_parts(labels[k], false, mut out)
+        out.push("dot")
+    }
+    out.push(letters_if_short(labels[labels.len() - 1]))
+    .Some("${std.text.join(out, " ")}${end}")
+}
+
+priv fn is_address_byte(b: u8) -> bool { is_ascii_letter(b) || is_figure(b) || b == '-' }
+
+priv fn run_end(s: str, from: u64, others: str) -> u64 {
+    let at = from
+    while at < s.len() {
+        let c = std.text.scalar_at(s, at)
+        if !is_alphanumeric(c) && !has(others, c) { break }
+        at += std.text.scalar_len(s.byte(at))
+    }
+    at
+}
+
+fn web_address(word: str) -> Option<str> {
+    let out: Vec<str> = []
+    let at = 0u64
+    for (scheme, name) in [("https://", "H-T-T-P-S"), ("http://", "H-T-T-P")] {
+        if at == 0 && word.starts_with(scheme) {
+            out.push("${name} colon slash slash")
+            at = scheme.len()
+        }
+    }
+    let has_scheme = at > 0
+    let labels: Vec<str> = []
+    loop {
+        let end = run_end(word, at, "-")
+        if end == at { return .None }
+        labels.push(word[at..end].clone())
+        at = end
+        let has_more = at < word.len()
+            && word.byte(at) == '.'
+            && run_end(word, at + 1, "-") > at + 1
+        if !has_more { break }
+        at += 1
+    }
+    let path = word[at..run_end(word, at, "-/")].clone()
+    let end = word[at + path.len()..].clone()
+    let top = labels[labels.len() - 1].clone()
+    if labels.len() < 2 || !is_top_domain(top) { return .None }
+    if !is_only(end, { b => is_one_of(STOPS, b) }) { return .None }
+    let is_mixed = std.text.lower(top) != top && std.text.upper(top) != top
+    if is_mixed && !has_scheme && std.text.lower(labels[0]) != "www" { return .None }
+    for k in 0..labels.len() {
+        if k > 0 { out.push("dot") }
+        say_parts(labels[k], true, mut out)
+    }
+    say_parts(path, true, mut out)
+    .Some("${std.text.join(out, " ")}${end}")
+}

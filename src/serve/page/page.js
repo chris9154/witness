@@ -189,8 +189,9 @@ const DIALS = {
     { name: "top-k", title: "Top k", low: 0, high: 1000, step: 10, isRare: true },
     { ...REPETITION_PENALTY, step: 0.05 },
   ],
+  phonon: [{ ...TEMPERATURE, low: 0, high: 2 }],
 };
-const changedSettings = { how: {}, small: {} };
+const changedSettings = { how: {}, small: {}, phonon: {} };
 
 function paceDial() {
   const { slowest, fastest } = catalog.pace;
@@ -205,7 +206,15 @@ function paceDial() {
 }
 
 const model = () => catalog.models.find((m) => m.id === byId("model").value);
-const settingsKind = () => (model().small ? "small" : "how");
+const hasOwnVoices = () => tab === "speak" && Boolean(model()?.voices.length);
+
+function settingsKind() {
+  if (model().voices.length) {
+    return "phonon";
+  }
+  return model().small ? "small" : "how";
+}
+
 const hasLanguageChoice = () => model().languages.length > 1;
 const language = () => (hasLanguageChoice() ? byId("language").value : model().languages[0]);
 
@@ -280,11 +289,12 @@ function checkElement(kind, name, title) {
 
 function showSettings() {
   const kind = settingsKind();
-  const dials = [paceDial(), ...DIALS[kind]];
+  const isPhonon = kind === "phonon";
+  const dials = isPhonon ? DIALS[kind] : [paceDial(), ...DIALS[kind]];
   const rows = (some) => some.map((dial) => dialElement(kind, dial));
-  const checks = [
-    checkElement(kind, "whole", "Speak the text in one piece, not sentence by sentence"),
-  ];
+  const checks = isPhonon
+    ? []
+    : [checkElement(kind, "whole", "Speak the text in one piece, not sentence by sentence")];
   if (kind === "small") {
     const title = "Leave the loudness of a new voice as it is";
     checks.unshift(checkElement(kind, "no-norm-loudness", title));
@@ -468,6 +478,7 @@ function describePhrase() {
   byId("way-group").hidden = !speaks || !model().both;
   byId("language-group").hidden = !speaks || !hasLanguageChoice();
   byId("model-group").hidden = !speaks;
+  byId("device-group").hidden = catalog.devices.length < 2 || hasOwnVoices();
   setText(byId("device-lead"), speaks ? "on" : "On");
   for (const id of ["voice", "language", "model", "device"]) {
     markOption(byId(id));
@@ -479,9 +490,23 @@ function shortDevice() {
   return name === "Processor" ? "the processor" : name.replace(/^This /, "this ");
 }
 
-function showVoices(value = byId("voice").value) {
-  fillSelect(byId("voice"), [{ id: "", name: "Built-in" }, ...catalog.voices], value);
+const chosenVoices = { recordings: "", phonon: "" };
+const voiceKind = (id) => (id.startsWith("phonon/") ? "phonon" : "recordings");
+const allVoices = () => [...catalog.voices, ...catalog.models.flatMap((m) => m.voices)];
+
+function showVoices(value) {
+  const isPhonon = hasOwnVoices();
+  if (value !== undefined) {
+    chosenVoices[voiceKind(value)] = value;
+  }
+  const choices = isPhonon ? model().voices : [{ id: "", name: "Built-in" }, ...catalog.voices];
+  fillSelect(byId("voice"), choices, chosenVoices[isPhonon ? "phonon" : "recordings"]);
   byId("remove-voice").hidden = !byId("voice").value.startsWith("own/");
+  byId("add-voice").hidden = isPhonon;
+  byId("record-voice").hidden = isPhonon;
+  byId("panel-voice").classList.toggle("wide", isPhonon);
+  document.querySelector('[data-of="voice"]').classList.toggle("columns", isPhonon);
+  byId("own-voices").hidden = !isPhonon;
   if (byId("model").value) {
     describePhrase();
   }
@@ -512,6 +537,7 @@ function showModel() {
   byId("long-note").hidden = !m.both;
   byId("only-way").hidden = m.both;
   byId("speak-button").disabled = !m.there;
+  showVoices();
   showSettings();
 }
 
@@ -832,7 +858,7 @@ const player = {
 const playedTake = () => takeOf(player.id);
 
 function sentenceStarts() {
-  const starts = playedTake()?.starts ?? [];
+  const starts = (playedTake()?.starts ?? []).slice(0, Math.max(1, playedTake()?.lines.length));
   const ready = starts.filter((start) => start < player.samples);
   return ready.length ? ready : [0];
 }
@@ -1571,7 +1597,7 @@ function useAgain(take) {
     byId("device").value = "";
     missing.push("the device it was calculated by");
   }
-  if (wish.voice && !catalog.voices.some((voice) => voice.id === wish.voice)) {
+  if (wish.voice && !allVoices().some((voice) => voice.id === wish.voice)) {
     missing.push(`the voice ${voiceName(wish.voice)}`);
     showVoices("");
   } else {
@@ -1604,6 +1630,7 @@ function showTab(name) {
   byId("edit-button").hidden = !speaks || byId("spoken-text").hidden;
   setText(byId("voice-label"), speaks ? "Voice" : "New voice");
   showWhatIsMissing();
+  showVoices();
   describePhrase();
   placeLiquid();
   showError("");
@@ -1769,7 +1796,7 @@ function requestedSpeech(text) {
     seed: byId("seed").value.trim(),
     source: "",
     way: model().both ? chosenWay : "",
-    device: byId("device").value,
+    device: hasOwnVoices() ? "" : byId("device").value,
     settings: Object.entries(settings).map(([name, value]) => ({ name, value })),
   };
 }
@@ -1818,6 +1845,9 @@ function checkSize(file) {
 }
 
 async function addVoice(file) {
+  if (hasOwnVoices()) {
+    throw new Error(`${model().name} has only its own voices. Another model can use a recording.`);
+  }
   checkSize(file);
   setText(byId("voice-note"), `Looking at ${file.name}`);
   try {
@@ -2136,7 +2166,7 @@ function listenToTabs() {
 
 function listenToSettings() {
   byId("voice").addEventListener("change", () => {
-    showVoices();
+    showVoices(byId("voice").value);
     setText(byId("voice-note"), "");
   });
   byId("model").addEventListener("change", showModel);
@@ -2426,7 +2456,6 @@ function listenToWindow() {
 function showDevices() {
   const automatic = { id: "", name: `The program chooses: ${catalog.takes_itself}` };
   fillSelect(byId("device"), [automatic, ...catalog.devices], remembered("device"));
-  byId("device-group").hidden = catalog.devices.length < 2;
 }
 
 async function lookForNewModels() {
@@ -2457,7 +2486,7 @@ function showHints() {
       element("p", {
         textContent:
           "Each one carries the inaudible watermark of Resemble AI, " +
-          "which marks sound as made by a machine.",
+          "which marks sound as made by a machine. Speech of Phonon has none.",
       }),
     ),
   );

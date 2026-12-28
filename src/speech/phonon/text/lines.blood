@@ -1,0 +1,67 @@
+namespace witness.speech.phonon.text
+
+fn paragraphs(raw: str) -> Vec<str> {
+    let out: Vec<str> = [""]
+    let text = witness.speech.text.sentences.flowing(raw.replace("\r\n", "\n"))
+    for l in text.split("\n") {
+        let line = without_marker(l.trim())
+        let last = out.len() - 1
+        if line.is_empty() {
+            out.push("")
+        } else if out[last].is_empty() {
+            out[last] = line
+        } else {
+            out[last] = "${out[last]}${mark_between(out[last], line)} ${line}"
+        }
+    }
+    out
+}
+
+priv fn without_marker(line: str) -> str {
+    let (mark, rest) = halves(line, " ") ?? return line.clone()
+    if mark.ends_with(".") || mark.ends_with(")") {
+        let n = mark[0..mark.len() - 1]
+        if number_up_to(n, 2).is_some() { return "${n}, ${rest}" }
+    }
+    if mark == "-" || is_only(mark, { b => b == '#' }) { rest } else { line.clone() }
+}
+
+priv fn mark_between(line: str, next: str) -> str {
+    let end = line.len()
+    while end > 0 {
+        let c = last_scalar(line[0..end])
+        if is_alphanumeric(c) { break }
+        if has(".!?,;:…", c) { return "" }
+        end = end - std.text.from_scalar(c).len()
+    }
+    if is_small(next.byte(0)) { "," } else { "." }
+}
+
+const SHOUTED_WORDS: u64 = 3
+
+fn without_shouting(words: Vec<str>) -> Vec<str> {
+    let out = words.clone()
+    let from = 0u64
+    let shouted = 0u64
+    for i in 0..words.len() {
+        let word = bare(words[i])
+        if is_shouted(word) && word.len() > 1 { shouted += 1 }
+        let goes_on = is_shouted(word) || is_digits(word)
+        if goes_on && word == words[i] && i + 1 < words.len() { continue }
+        if shouted >= SHOUTED_WORDS {
+            for k in from..=i {
+                if is_shouted(words[k]) && bare(words[k]) != "I" {
+                    out[k] = std.text.lower(words[k])
+                }
+            }
+        }
+        from = i + 1
+        shouted = 0
+    }
+    out
+}
+
+priv fn is_shouted(word: str) -> bool {
+    let has_letter = !is_only(word, { b => !is_capital(b) })
+    has_letter && is_only(word, { b => is_capital(b) || is_ascii_mark(b) })
+}

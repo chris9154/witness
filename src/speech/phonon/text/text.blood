@@ -1,0 +1,151 @@
+namespace witness.speech.phonon.text
+
+@derive(std.Json)
+pub struct Piece {
+    pub ids: Vec<i32>,
+    pub frames_after_end: u64,
+    pub most_frames: u64,
+    pub begins_paragraph: bool = false,
+}
+
+const TOKENS_IN_A_PIECE: u64 = 50
+const MOST_TOKENS_IN_A_PIECE: u64 = 200
+const FRAMES_PER_SECOND: f64 = 12.5
+const TOKENS_PER_SECOND: f64 = 3.0
+const SPARE_SECONDS: f64 = 2.0
+const WORDS_IN_A_SHORT_TEXT: u64 = 4
+const FRAMES_AFTER_A_SHORT_TEXT: u64 = 3
+const FRAMES_AFTER_A_TEXT: u64 = 1
+
+pub fn pieces(tok: Tokenizer, raw: str, first_soon: bool) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for paragraph in paragraphs(raw) {
+        let first = out.len()
+        let parts: Vec<str> = [normalized(paragraph)]
+        if first_soon && first == 0 { parts = first_sentence_alone(parts[0]) }
+        for part in parts {
+            for text in sentences_together(tok, part) { push_fitting(tok, text, mut out) }
+        }
+        if first > 0 && first < out.len() { out[first].begins_paragraph = true }
+    }
+    out
+}
+
+fn first_sentence_alone(text: str) -> Vec<str> {
+    let words = words_of(text)
+    if words.is_empty() { return [] }
+    let s = prompt(words)
+    let end = witness.speech.text.sentences.split(s, true)[0].len()
+    [s[0..end].clone(), s[end..].clone()]
+}
+
+fn words_of(s: str) -> Vec<str> { [w.clone() for w in s.split(" ") if !w.is_empty()] }
+
+fn prompt(words: Vec<str>) -> str {
+    let s = std.text.join(words, " ")
+    let first = std.text.scalar_len(s.byte(0))
+    let first_letter = std.text.from_scalar(std.text.scalar_at(s, 0))
+    let out = "${witness.speech.text.initial(first_letter)}${s[first..]}"
+    if is_alphanumeric(last_scalar(out)) { out.push(".") }
+    out
+}
+
+fn sentences_together(tok: Tokenizer, text: str) -> Vec<str> {
+    let words = words_of(text)
+    if words.is_empty() { return [] }
+    let s = prompt(words)
+    let tokens = encode(tok, s)
+    let out: Vec<str> = []
+    let piece = ""
+    let held = 0u64
+    let first = 0u64
+    let from = 0u64
+    for i in 1..=tokens.len() {
+        let is_cut = i == tokens.len()
+            || tok.ends_sentence(tokens[i - 1].id) && !tok.ends_sentence(tokens[i].id)
+        if !is_cut { continue }
+        let count = i - first
+        if held > 0 && held + count > TOKENS_IN_A_PIECE {
+            out.push(std.mem.take(mut piece))
+            held = 0
+        }
+        if held > 0 { piece.push(" ") }
+        let end = tokens[i - 1].end
+        piece.push(s[from..end])
+        held += count
+        first = i
+        from = end
+    }
+    out.push(piece)
+    out
+}
+
+fn push_fitting(tok: Tokenizer, text: str, mut out: Vec<Piece>) -> () {
+    let words = words_of(text)
+    let ids = [t.id for t in encode(tok, prompt(words))]
+    if ids.len() > MOST_TOKENS_IN_A_PIECE {
+        let (before, after) = if words.len() > 1 {
+            let at = cut(tok, words)
+            (
+                std.text.join(words.slice(0, at), " "),
+                std.text.join(words.slice(at, words.len()), " "),
+            )
+        } else {
+            let t = witness.speech.lang.unicode.points(words[0])
+            let at = t.len() / 2
+            (
+                witness.speech.lang.unicode.text(t.view_of()[0..at]),
+                witness.speech.lang.unicode.text(t.view_of()[at..]),
+            )
+        }
+        push_fitting(tok, before, mut out)
+        push_fitting(tok, after, mut out)
+        return ()
+    }
+    let seconds = ids.len().to_f64() / TOKENS_PER_SECOND + SPARE_SECONDS
+    out.push(Piece {
+        frames_after_end: if words.len() <= WORDS_IN_A_SHORT_TEXT {
+            FRAMES_AFTER_A_SHORT_TEXT
+        } else {
+            FRAMES_AFTER_A_TEXT
+        },
+        most_frames: std.f64.ceil(seconds * FRAMES_PER_SECOND).to_u64(),
+        ids: move ids,
+    })
+}
+
+fn cut(tok: Tokenizer, words: [str]) -> u64 {
+    let ends: Vec<u64> = []
+    let total = 0u64
+    for w in words {
+        total += encode(tok, w).len()
+        ends.push(total)
+    }
+    nearest_middle(words, ends, ".!?")
+        ?? nearest_middle(words, ends, ",;:")
+        ?? nearest_middle(words, ends, "")
+        ?? 1
+}
+
+fn nearest_middle(words: [str], ends: [u64], marks: str) -> Option<u64> {
+    let total = ends[ends.len() - 1]
+    let least = if marks.is_empty() { 0 } else { MOST_TOKENS_IN_A_PIECE / 4 }
+    let best: Option<u64> = .None
+    let smallest = total + 1
+    for i in 0..words.len() - 1 {
+        let (before, after) = (ends[i], total - ends[i])
+        let gap = if before > after { before - after } else { after - before }
+        let is_marked = marks.is_empty() || ends_with_mark(words[i], marks)
+        if is_marked && before >= least && after >= least && gap < smallest {
+            best = .Some(i + 1)
+            smallest = gap
+        }
+    }
+    best
+}
+
+fn ends_with_mark(word: str, marks: str) -> bool {
+    let end = word.len()
+    while end > 0 && is_one_of("\"')]", word.byte(end - 1)) { end = end - 1 }
+    end > 0 && is_one_of(marks, word.byte(end - 1))
+}

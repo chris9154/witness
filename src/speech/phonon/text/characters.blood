@@ -1,0 +1,343 @@
+namespace witness.speech.phonon.text
+
+const DOUBLE_QUOTES: str = "»«‹›“”„‟″‶⹂❝❞❠〝〞〟＂"
+const SINGLE_QUOTES: str = "‘’‚‛′‵❛❜❟＇ʼʻʹ´`"
+const HYPHENS: str = "‐‑‒―"
+const PAUSES: str = ";:()"
+const GAPS: str = "–*—[]{}•‣◦·→←↑↓➡➜"
+const SIGNS: [(str, str); 14] = [
+    ("×", "times"), ("÷", "divided by"), ("≤", "less than or equal to"),
+    ("≥", "greater than or equal to"), ("≠", "is not equal to"), ("≈", "approximately"),
+    ("√", "square root of"), ("∞", "infinity"), ("∑", "sigma"), ("‰", "per mille"),
+    ("±", "plus or minus"), ("=", "equals"), ("❤", "love"), ("♥", "love"),
+]
+const FRACTIONS: [(str, str); 3] = [("¼", "a quarter"), ("½", "a half"), ("¾", "three quarters")]
+const GREEK: [str; 25] = [
+    "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
+    "lambda", "mu", "nu", "xi", "omicron", "pi", "rho", "sigma", "sigma", "tau", "upsilon", "phi", "chi",
+    "psi", "omega",
+]
+const SMALL_ALPHA: u32 = 945
+const CAPITAL_ALPHA: u32 = 913
+const SUPERSCRIPTS: str = "⁰¹²³⁴⁵⁶⁷⁸⁹⁻"
+const SUBSCRIPTS: str = "₀₁₂₃₄₅₆₇₈₉"
+const PLAIN_DIGITS: str = "0123456789-"
+const LETTERS_WITH_A_TOKEN: str = "ÍÎÑÓÔÕÖÙÚÛÜàáâãäåçèéêíîñóôõöùúûü"
+
+fn has(marks: str, c: u32) -> bool { witness.speech.lang.unicode.is_one_of(marks, c) }
+
+fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_latin(c: u32) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+priv fn is_punctuation(c: u32) -> bool {
+    c > ' ' && c < 127 && !is_digit(c) && !is_latin(c)
+}
+
+priv fn is_unseen(c: u32) -> bool {
+    c == 0x200E
+        || c == 0x200F
+        || c >= 0x202A && c <= 0x202E
+        || c >= 0x2066 && c <= 0x2069
+        || c == 0xFEFF
+}
+
+priv fn is_gap(c: u32) -> bool {
+    c < 32
+        || c >= 127 && c < 160
+        || witness.speech.lang.unicode.is_space(c)
+        || c >= 0x1F000 && c <= 0x1FAFF
+        || c >= 0x2600 && c <= 0x27BF
+        || c >= 0x2B00 && c <= 0x2BFF
+        || c == 0xFE0F
+        || c == 0x200D
+        || has(GAPS, c)
+}
+
+struct Line { t: Vec<u32> }
+
+priv fn Line.last(l: Line, back: u64) -> u32 {
+    if l.t.len() > back { l.t[l.t.len() - 1 - back] } else { 0 }
+}
+
+priv fn Line.stays_before_a_stop(l: Line) -> bool {
+    let c = l.last(0)
+    has("\"'@+%#&", c) || c == '$' && is_digit(l.last(1))
+}
+
+fn Line.put(mut l: Line, c: u32) -> () {
+    if c == '.' || c == ',' {
+        loop {
+            let last = l.last(0)
+            if last != ' ' && !(is_punctuation(last) && !l.stays_before_a_stop()) { break }
+            let _ = l.t.pop() ?? 0
+        }
+    }
+    l.t.push(c)
+}
+
+fn Line.put_text(mut l: Line, s: str) -> () {
+    for c in witness.speech.lang.unicode.points(s) { l.put(c) }
+}
+
+priv fn Line.gap(mut l: Line) -> () {
+    if !l.t.is_empty() && l.last(0) != ' ' { l.t.push(' ') }
+}
+
+priv fn Line.close_gap(mut l: Line) -> () {
+    if l.last(0) == ' ' { let _ = l.t.pop() ?? 0 }
+}
+
+fn Line.say(mut l: Line, s: str) -> () {
+    l.gap()
+    l.put_text(s)
+    l.gap()
+}
+
+fn Line.text(mut l: Line) -> str {
+    l.close_gap()
+    witness.speech.lang.unicode.text(l.t)
+}
+
+priv fn Line.last_word(l: Line) -> [u32] {
+    let from = l.t.len()
+    while from > 0 && l.t[from - 1] != ' ' { from = from - 1 }
+    l.t.view_of()[from..]
+}
+
+priv fn Line.ends_with_one(l: Line) -> bool {
+    let at = if l.last(0) == ' ' { 1 } else { 0 }
+    l.last(at) == '1' && !is_digit(l.last(at + 1)) && !has(".,", l.last(at + 1))
+}
+
+priv fn Line.ends_with_n(l: Line) -> bool {
+    let at = if l.last(0) == '.' { 1 } else { 0 }
+    has("nN", l.last(at)) && !is_alphanumeric(l.last(at + 1))
+}
+
+priv fn Line.can_start_a_range(l: Line) -> bool {
+    let word = l.last_word()
+    if is_clock(witness.speech.lang.unicode.text(word)) { return true }
+    let point = word.len()
+    for i in 0..word.len() {
+        if word[i] == '.' && point == word.len() {
+            point = i
+        } else if !is_digit(word[i]) {
+            return false
+        }
+    }
+    if point == word.len() { return point > 0 }
+    let decimals = word.len() - point - 1
+    point >= 1 && point <= 3 && decimals >= 1 && decimals <= 3
+}
+
+priv fn at_or_none(t: [u32], at: u64) -> u32 { if at < t.len() { t[at] } else { 0 } }
+
+priv fn digits_end(t: [u32], from: u64) -> u64 {
+    let at = from
+    while at < t.len() && is_digit(t[at]) { at += 1 }
+    at
+}
+
+priv fn is_numbered(t: [u32], from: u64) -> bool {
+    let end = digits_end(t, from)
+    let next = at_or_none(t, end)
+    if end > from && !is_alphanumeric(next) && !has("-/", next) { return true }
+    let code = ""
+    for c in t[from..] {
+        if !is_digit(c) && !is_latin(c) && c != '-' { break }
+        std.text.push_scalar(mut code, c)
+    }
+    let has_digit = false
+    let has_letter = false
+    for i in 0..code.len() {
+        has_digit = has_digit || is_digit(code.byte(i).to_u32())
+        has_letter = has_letter || is_latin(code.byte(i).to_u32())
+    }
+    has_digit && !code.starts_with("-") && (has_letter || code.contains("-0"))
+}
+
+priv fn digit_of(scripts: str, c: u32) -> u32 {
+    let i = 0u64
+    for s in scripts.chars() {
+        if s == c { return PLAIN_DIGITS.byte(i).to_u32() }
+        i += 1
+    }
+    0
+}
+
+priv fn without_accent(c: u32) -> u32 {
+    if c < 0xCC || c >= 0x2000 || has(LETTERS_WITH_A_TOKEN, c) { return c }
+    let parts = witness.speech.lang.unicode.nfkd([c])
+    if parts.len() > 1 && is_latin(parts[0]) && parts[1] >= 0x300 { parts[0] } else { c }
+}
+
+fn power(n: str) -> str {
+    match n {
+        "2" => "squared",
+        "3" => "cubed",
+        _ => "to the power of ${n}",
+    }
+}
+
+fn area(unit: str, n: str) -> Option<str> {
+    match "${unit}${n}" {
+        "m2" => .Some("square meters"),
+        "km2" => .Some("square kilometers"),
+        "cm2" => .Some("square centimeters"),
+        "mm2" => .Some("square millimeters"),
+        "mi2" => .Some("square miles"),
+        "m3" => .Some("cubic meters"),
+        "cm3" => .Some("cubic centimeters"),
+        _ => .None,
+    }
+}
+
+priv fn Line.put_power(mut l: Line, n: str, before: u32) -> () {
+    let start = l.t.len()
+    while start > 0 && is_latin(l.t[start - 1]) { start = start - 1 }
+    let unit = witness.speech.lang.unicode.text(l.t.view_of()[start..])
+    let amount_end = if start > 0 && l.t[start - 1] == ' ' { start - 1 } else { start }
+    if amount_end > 0 && is_digit(l.t[amount_end - 1]) {
+        if area(unit, n) is .Some(name) {
+            l.t.truncate(start)
+            l.put_text(name)
+            return ()
+        }
+    }
+    if is_alphanumeric(before) || before == ')' { l.say(power(n)) } else { l.put_text(n) }
+}
+
+priv fn Line.put_stars(mut l: Line, t: [u32], from: u64) -> u64 {
+    let (at, full) = (from, 0u64)
+    while has("★☆", at_or_none(t, at)) {
+        if has("★", t[at]) { full += 1 }
+        at += 1
+    }
+    let all = at - from
+    let is_half = has("½", at_or_none(t, at))
+    let n = if is_half { "${full}.5" } else { "${full}" }
+    let of = if is_half { all + 1 } else { all }
+    l.say(if full < all { "${n} out of ${of} stars" } else { "${n} stars" })
+    if is_half { at + 1 } else { at }
+}
+
+priv fn Line.put_degrees(mut l: Line, t: [u32], at: u64) -> u64 {
+    l.say(if l.ends_with_one() { "degree" } else { "degrees" })
+    let letter = if has("°", t[at]) { at_or_none(t, at + 1) } else { 0 }
+    let end = if has("CF", letter) { at + 2 } else { at + 1 }
+    let next = at_or_none(t, end)
+    if is_digit(next) || is_latin(next) { return at + 1 }
+    if letter == 'C' || has("℃", t[at]) { l.put_text("Celsius") }
+    if letter == 'F' || has("℉", t[at]) { l.put_text("Fahrenheit") }
+    end
+}
+
+priv fn said(signs: [(str, str)], c: u32) -> Option<str> {
+    for (sign, name) in signs {
+        if has(sign, c) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+priv fn greek(c: u32) -> Option<str> {
+    let alpha = if c >= SMALL_ALPHA { SMALL_ALPHA } else { CAPITAL_ALPHA }
+    if c < alpha || c - alpha >= GREEK.len().to_u32() { return .None }
+    .Some(GREEK[(c - alpha).to_u64()].clone())
+}
+
+priv fn Line.read(mut l: Line, t: [u32], at: u64) -> u64 {
+    let c = t[at]
+    let before = if at > 0 { t[at - 1] } else { ' ' }
+    let next = at_or_none(t, at + 1)
+    let starts_word = witness.speech.lang.unicode.is_space(before)
+    let is_before_digit = is_digit(next)
+    if has(DOUBLE_QUOTES, c) {
+        l.put('"')
+    } else if has(SINGLE_QUOTES, c) {
+        l.put('\'')
+    } else if has(HYPHENS, c) || has("–", c) && is_before_digit && l.can_start_a_range() {
+        l.put('-')
+    } else if has("★☆", c) {
+        return l.put_stars(t, at)
+    } else if has("°º", c) && l.ends_with_n() {
+        if l.last(0) == '.' { let _ = l.t.pop() ?? 0 }
+        let n = l.t.pop() ?? 0
+        l.say(if n == 'N' { "Number" } else { "number" })
+    } else if has("°℃℉", c) {
+        return l.put_degrees(t, at)
+    } else if is_unseen(c) {
+        return at + 1
+    } else if has(SUBSCRIPTS, c) {
+        l.put(digit_of(SUBSCRIPTS, c))
+    } else if has(SUPERSCRIPTS, c) {
+        let end = at
+        let n = ""
+        while has(SUPERSCRIPTS, at_or_none(t, end)) {
+            std.text.push_scalar(mut n, digit_of(SUPERSCRIPTS, t[end]))
+            end += 1
+        }
+        l.put_power(n, before)
+        return end
+    } else if greek(c) is .Some(name) {
+        l.say(name)
+    } else if said(SIGNS, c) is .Some(name) {
+        l.say(name)
+    } else if said(FRACTIONS, c) is .Some(name) {
+        l.say(if is_digit(before) { "and ${name}" } else { name })
+    } else if c == '#' && is_numbered(t, at + 1) {
+        l.say("number")
+    } else if has("<>", c) && starts_word && is_digit(first_after_spaces(t, at + 1)) {
+        l.say(if c == '<' { "less than" } else { "greater than" })
+    } else if c == '~' && is_before_digit {
+        l.say("about")
+    } else if c == '*' && is_before_digit && starts_word {
+        l.say("star")
+    } else if c == '-' && next == '-' {
+        let end = at
+        while at_or_none(t, end) == '-' { end += 1 }
+        l.gap()
+        return end
+    } else if is_currency(c) && l.last(0) == ' ' && is_digit(l.last(1)) && !is_before_digit {
+        l.close_gap()
+        l.put(c)
+    } else if is_currency(c) && !is_latin(before) && amount_follows_a_space(t, at) {
+        l.put(c)
+        return at + 2
+    } else if has("…", c) {
+        l.put('.')
+    } else if c == ':' && !starts_word && next != 0 && !witness.speech.lang.unicode.is_space(next) {
+        l.put(':')
+    } else if has(PAUSES, c) {
+        l.close_gap()
+        l.put(',')
+        l.gap()
+    } else if is_gap(c) {
+        l.gap()
+    } else {
+        l.put(without_accent(c))
+    }
+    at + 1
+}
+
+priv fn first_after_spaces(t: [u32], from: u64) -> u32 {
+    let at = from
+    while at_or_none(t, at) == ' ' { at += 1 }
+    at_or_none(t, at)
+}
+
+priv fn amount_follows_a_space(t: [u32], at: u64) -> bool {
+    witness.speech.lang.unicode.is_space(at_or_none(t, at + 1))
+        && is_digit(at_or_none(t, at + 2))
+        && at_or_none(t, digits_end(t, at + 2)) != '-'
+}
+
+fn plain_characters(raw: str) -> str {
+    let t = witness.speech.lang.unicode.points(raw)
+    let l = Line { t: [] }
+    let at = 0u64
+    while at < t.len() { at = l.read(t, at) }
+    let s = l.text()
+    if !s.ends_with(",") { return s }
+    std.text.trim_end(s[0..s.len() - 1])
+}

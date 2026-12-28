@@ -1,0 +1,118 @@
+namespace witness.speech.phonon
+
+pub const DIM: u64 = 512
+priv const WIDE: u64 = 2048
+priv const MADE: u64 = 1536
+
+@derive(Copy)
+priv struct Layer {
+    norm1: Before,
+    qkv: Matrix,
+    out: Matrix,
+    norm2: Before,
+    up: Matrix,
+    down: Matrix,
+}
+
+priv fn normed(p: witness.pack.Pack, name: str, epsilon: f32) -> Before
+    fails { witness.pack.PackError }
+{
+    Before {
+        kind: witness.cpu.phonon.NORMED,
+        norm: p.tensor("${name}.weight")?,
+        norm_bias: p.tensor("${name}.bias")?,
+        epsilon: epsilon,
+    }
+}
+
+priv fn matrix(p: witness.pack.Pack, name: str, columns: u64, outputs: u64, taps: u64 = 1) -> Matrix
+    fails { witness.pack.PackError }
+{
+    Matrix {
+        weights: p.tensor("${name}.weight")?,
+        bias: if p.has("${name}.bias") { p.tensor("${name}.bias")? } else { NONE },
+        columns: columns,
+        taps: taps,
+        outputs: outputs,
+    }
+}
+
+priv fn layers(p: witness.pack.Pack, name: str, count: u64) -> Vec<Layer>
+    fails { witness.pack.PackError }
+{
+    let all: Vec<Layer> = []
+    for i in 0..count {
+        let l = "${name}.layers.${i}"
+        all.push(Layer {
+            norm1: normed(p, "${l}.norm1", EPSILON)?,
+            qkv: matrix(p, "${l}.self_attn.in_proj", DIM, MADE)?,
+            out: matrix(p, "${l}.self_attn.out_proj", DIM, DIM)?,
+            norm2: normed(p, "${l}.norm2", EPSILON)?,
+            up: matrix(p, "${l}.linear1", DIM, WIDE)?,
+            down: matrix(p, "${l}.linear2", WIDE, DIM)?,
+        })
+    }
+    all
+}
+
+@derive(Copy)
+priv struct Memory {
+    keys: witness.device.DevPtr,
+    values: witness.device.DevPtr,
+    slots: u64,
+    window: u64,
+    position: witness.device.DevPtr,
+    made: witness.device.DevPtr,
+    heard: witness.device.DevPtr,
+    wide: witness.device.DevPtr,
+}
+
+priv fn memory(
+    mut s: witness.device.Space,
+    layers: u64,
+    slots: u64,
+    window: u64,
+    rows: u64,
+) -> Memory {
+    Memory {
+        keys: s.take(layers * slots * DIM * 4),
+        values: s.take(layers * slots * DIM * 4),
+        slots: slots,
+        window: window,
+        position: s.take(4),
+        made: s.take(rows * MADE * 4),
+        heard: s.take(rows * DIM * 4),
+        wide: s.take(rows * WIDE * 4),
+    }
+}
+
+priv fn transform(
+    k: Kernels,
+    mut list: Vec<Launch>,
+    layers: Vec<Layer>,
+    m: Memory,
+    x: witness.device.DevPtr,
+    rows: u64,
+) -> () {
+    let adds = After { residual: x }
+    for i in 0..layers.len() {
+        let l = layers[i]
+        multiply(k, mut list, m.made, x, rows, l.qkv, l.norm1)
+        let a = witness.device.Args.with_capacity(52)
+        a.ptr(m.heard)
+        a.ptr(m.made)
+        a.ptr(floats(m.keys, i * m.slots * DIM))
+        a.ptr(floats(m.values, i * m.slots * DIM))
+        a.int(m.slots)
+        a.int(m.window)
+        a.ptr(m.position)
+        a.int(rows)
+        list.push(Launch { kernel: k.attend, units: rows, args: a })
+        multiply(k, mut list, x, m.heard, rows, l.out, PLAIN, adds)
+        multiply(
+            k,
+            mut list, m.wide, x, rows, l.up, l.norm2, After { kind: witness.cpu.phonon.GELU }
+        )
+        multiply(k, mut list, x, m.wide, rows, l.down, PLAIN, adds)
+    }
+}

@@ -1,0 +1,19 @@
+namespace witness.cli
+
+priv fn run_voices(args: Vec<str>) -> () needs { std.sys.Stdio } fails { Stop } {
+    let line = command_line(args)?
+    if !line.texts.is_empty() { fail usage("voices takes nothing else, not ${line.texts[0]}") }
+    let rows = [
+        "${padded(v.name, 28)}${padded(v.accent, 10)}${v.kind}"
+        for v in witness.get.list.phonon_voices()
+    ]
+    let _ = say_result(
+        "The voices of --model phonon, for --voice. Without it ${witness.speech.phonon.USUAL_VOICE} speaks:\n\n${std.text.join(rows, "\n")}"
+    )
+}
+
+priv fn padded(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}

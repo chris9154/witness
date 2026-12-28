@@ -1,0 +1,148 @@
+namespace witness.speech.phonon.text
+
+pub struct Tokenizer {
+    priv pieces: Map<str, Scored>,
+    priv longest: u64,
+    priv unknown: f64,
+    priv first_byte: i32,
+    priv sentence_ends: Vec<i32>,
+}
+
+@derive(Copy)
+priv struct Scored { id: i32, score: f64 }
+
+@derive(Copy)
+struct Token { id: i32, end: u64 }
+
+const WORD_START: str = "▁"
+const UNKNOWN_PENALTY: f64 = 10.0
+const NORMAL: u8 = 1
+const BYTE: u8 = 6
+
+priv struct Reader { bytes: Vec<u8>, at: u64 }
+
+priv fn Reader.byte(mut r: Reader) -> u8 {
+    r.at += 1
+    r.bytes[r.at - 1]
+}
+
+priv fn Reader.length(mut r: Reader) -> u64 {
+    let n = 0u64
+    let shift = 0u64
+    loop {
+        let b = r.byte().to_u64()
+        n += (b & 127) << shift
+        if b < 128 { return n }
+        shift += 7
+    }
+}
+
+const PIECE: u8 = 10
+const TEXT: u8 = 10
+const SCORE: u8 = 21
+const KIND: u8 = 24
+
+pub fn parse(model: [u8]) -> Tokenizer fails { std.Malformed } {
+    let t = Tokenizer {
+        pieces: Map.new<str, Scored>(),
+        longest: 0,
+        unknown: 0.0,
+        first_byte: -1,
+        sentence_ends: [],
+    }
+    let r = Reader { bytes: model.to_vec(), at: 0 }
+    let id = 0i32
+    while r.bytes[r.at] == PIECE {
+        r.at += 1
+        let size = r.length()
+        let end = r.at + size
+        let (text, score, kind) = ("", 0.0f64, NORMAL)
+        while r.at < end {
+            match r.byte() {
+                TEXT => {
+                    let n = r.length()
+                    text = std.text.from_utf8_slice(r.bytes.view_of()[r.at..r.at + n])?
+                    r.at += n
+                }
+                SCORE => {
+                    score = std.f32.from_bits(std.bytes.load_u32_le(r.bytes, r.at)).to_f64()
+                    r.at += 4
+                }
+                KIND => { kind = r.byte() }
+                _ => fail std.Malformed { at: r.at }
+            }
+        }
+        t.unknown = std.num.min(t.unknown, score)
+        if kind == BYTE && t.first_byte < 0 { t.first_byte = id }
+        if kind == NORMAL {
+            if " . ! ? ... ".contains(" ${text} ") { t.sentence_ends.push(id) }
+            t.longest = std.num.max(t.longest, text.len())
+            t.pieces.insert(move text, Scored { id: id, score: score })
+        }
+        id += 1
+    }
+    t.unknown -= UNKNOWN_PENALTY
+    t
+}
+
+fn Tokenizer.ends_sentence(t: Tokenizer, id: i32) -> bool { t.sentence_ends.contains(id) }
+
+fn encode(t: Tokenizer, s: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let start = 0u64
+    for word in s.split(" ") {
+        push_word(t, "${WORD_START}${word}", start, mut out)
+        start += word.len() + 1
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Step { from: u64, id: i32, score: f64 }
+
+const UNREACHED: i32 = -2
+const UNKNOWN: i32 = -1
+
+priv fn push_word(t: Tokenizer, s: str, start: u64, mut out: Vec<Token>) -> () {
+    let steps = [Step { from: 0, id: UNREACHED, score: 0.0 } for _ in 0..=s.len()]
+    let at = 0u64
+    while at < s.len() {
+        let so_far = steps[at].score
+        let single = at + std.text.scalar_len(s.byte(at))
+        let end = single
+        let is_known = false
+        while end <= s.len() && end - at <= t.longest {
+            if t.pieces.lookup(s[at..end]) is .Some(p) {
+                improve(mut steps, end, Step { from: at, id: p.id, score: so_far + p.score })
+                is_known = is_known || end == single
+            }
+            if end == s.len() { break }
+            end += std.text.scalar_len(s.byte(end))
+        }
+        if !is_known {
+            improve(mut steps, single, Step { from: at, id: UNKNOWN, score: so_far + t.unknown })
+        }
+        at = single
+    }
+    let path: Vec<u64> = []
+    while at > 0 {
+        path.push(at)
+        at = steps[at].from
+    }
+    path.reverse()
+    for end in path {
+        let step = steps[end]
+        let in_text = start + std.num.max(end, WORD_START.len()) - WORD_START.len()
+        if step.id != UNKNOWN {
+            out.push(Token { id: step.id, end: in_text })
+            continue
+        }
+        for i in step.from..end {
+            out.push(Token { id: t.first_byte + s.byte(i).to_i32(), end: in_text })
+        }
+    }
+}
+
+priv fn improve(mut steps: Vec<Step>, end: u64, step: Step) -> () {
+    if steps[end].id == UNREACHED || step.score > steps[end].score { steps[end] = step }
+}
