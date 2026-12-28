@@ -232,7 +232,7 @@ fn Model.latents(
     temperature: f64,
     most_frames: u64,
     frames_after_end: u64,
-) -> Vec<f32>
+) -> (Vec<f32>, bool)
     needs { std.tasks.Tasks }
 {
     let spread = std.f64.to_f32(std.f64.sqrt(temperature))
@@ -248,10 +248,10 @@ fn Model.latents(
         let (latent, score) = words.latent(m, noise)
         all.append_copy(latent)
         if left is .None && score > 4.0 { left = .Some(frames_after_end) }
-        if left == .Some(0) { return all }
+        if left == .Some(0) { return (all, true) }
         if left is .Some(n) { left = .Some(n - 1) }
     }
-    all
+    (all, left is .Some(_))
 }
 
 pub fn Model.speak(
@@ -265,7 +265,14 @@ pub fn Model.speak(
 ) -> Vec<f32>
     needs { std.tasks.Tasks }
 {
-    let latents = m.latents(voice, ids, seed, temperature, most_frames, frames_after_end)
+    let latents: Vec<f32> = []
+    for take in 0..3 {
+        let (all, has_ended) = m.latents(
+            voice, ids, seed.wrapping_add(take * 4294967296), temperature, most_frames, frames_after_end
+        )
+        latents = all
+        if has_ended { break }
+    }
     let d = decoder()
     let samples: Vec<f32> = []
     let from = 0u64

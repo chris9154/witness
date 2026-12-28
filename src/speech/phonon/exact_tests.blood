@@ -286,7 +286,7 @@ fn fast_speech(
                 break
             }
             if sounds.make(cpu)? { continue }
-            for _ in 0..1 + d.below(6) { sounds.take(speech.step(cpu, t.pieces)?) }
+            for _ in 0..1 + d.below(6) { sounds.take(cpu, speech.step(cpu, t.pieces)?)? }
         }
     }
     all
@@ -335,11 +335,13 @@ fn fast_beside(
             for i in 0..pieces.len() {
                 for _ in 0..d.below(12) {
                     if given[i] == pieces[i].len() { break }
-                    sounds.take([witness.speech.phonon.Heard {
+                    let heard = witness.speech.phonon.Heard {
                         piece: i,
                         latent: pieces[i].slice(given[i], given[i] + 32),
+                        is_first: given[i] == 0,
                         is_last: given[i] + 32 == pieces[i].len(),
-                    }])
+                    }
+                    sounds.take(cpu, [heard])?
                     given[i] += 32
                 }
             }
@@ -564,7 +566,7 @@ test "two pieces after each other sound like the plain loops" {
     provide { std.Unsafe } {
         provide { std.sys.Host, witness.device.Drivers, witness.os.Io, std.tasks.PoolTasks } {
             let cases: Vec<Case> = [.Speech { seed: 1, pieces: 2, frames: 1 }]
-            assert check([2, 0], cases, 6222791398386323754)? == ""
+            assert check([2, 0], cases, 13115677561888549499)? == ""
         }
     }
 }
@@ -663,7 +665,7 @@ test "speeches of several pieces sound like the plain loops" {
                 .Speech { seed: i, pieces: 1 + i % 4, frames: 1 + i }
                 for i in 0..24
             ]
-            assert check(MANY, cases, 6430362828918402419)? == ""
+            assert check(MANY, cases, 14180507531870647702)? == ""
         }
     }
 }

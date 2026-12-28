@@ -221,7 +221,7 @@ priv fn write_pieces(
                 if news.len() == 0 && sounds.make(cpu)? { continue }
                 let heard = next_sounds(cpu, lecture, mut speech, news)?
                 if heard.is_empty() { return samples }
-                sounds.take(heard)
+                sounds.take(cpu, heard)?
             }
             tl.add(witness.base.timeline.SPEECH, at)
             if !r.is_raw() && samples + sound.len() > witness.sound.wav.MOST { fail too_long() }

@@ -2,6 +2,8 @@ namespace witness.speech.phonon
 
 pub const TEMPERATURE: f64 = 0.3
 priv const END_THRESHOLD: f32 = 4.0
+priv const MOST_TIMES_AGAIN: u64 = 2
+priv const SEEDS_BETWEEN_TAKES: u64 = 4294967296
 pub const USUAL_VOICE: str = "Preston"
 pub const VOICE: str = "speaker_wavs"
 pub fn voice_tensor(name: str) -> str { "${VOICE}.${name}" }
@@ -35,6 +37,7 @@ pub struct Speech {
     priv latents: Vec<Vec<f32>> = [],
     priv ends: Vec<u64> = [],
     priv has_ended: Vec<bool> = [],
+    priv times_again: Vec<u64> = [],
     priv first: u64 = 0,
     priv next: u64 = 0,
 }
@@ -48,7 +51,7 @@ pub fn speech(move words: Words, seed: u64, temperature: f64, first_alone: bool)
     }
 }
 
-pub struct Heard { pub piece: u64, pub latent: Vec<f32>, pub is_last: bool }
+pub struct Heard { pub piece: u64, pub latent: Vec<f32>, pub is_first: bool, pub is_last: bool }
 
 priv fn Speech.frames(s: Speech, i: u64) -> u64 { s.latents[i].len() / LATENT }
 
@@ -67,7 +70,8 @@ pub fn Speech.step(
     }
     let (noise, last): (Vec<f32>, Vec<f32>) = ([], [])
     for p in s.speaking {
-        let own = s.seed.wrapping_add(s.first + p.piece)
+        let take = s.times_again[p.piece] * SEEDS_BETWEEN_TAKES
+        let own = s.seed.wrapping_add(s.first + p.piece + take)
         let all: view Vec<f32> = s.latents[p.piece]
         for n in witness.cpu.math.noise.normals(own, 0, all.len()) { noise.push(n * s.spread) }
         for v in all.view_of()[all.len() - LATENT..all.len()] { last.push(v) }
@@ -85,7 +89,15 @@ pub fn Speech.step(
                 s.ends[i], s.frames(i) + pieces[s.first + i].frames_after_end
             )
         }
-        heard.push(Heard { piece: s.first + i, latent, is_last: s.frames(i) >= s.ends[i] })
+        let is_last = s.frames(i) >= s.ends[i]
+        if is_last && !s.has_ended[i] && s.times_again[i] < MOST_TIMES_AGAIN {
+            s.times_again[i] += 1
+            s.speaking[r].position -= s.frames(i) - 1
+            s.latents[i] = QUIET_START.to_vec()
+            heard.push(quiet_start(s.first + i, false))
+            continue
+        }
+        heard.push(Heard { piece: s.first + i, latent, is_first: false, is_last })
     }
     heard
 }
@@ -105,9 +117,11 @@ priv fn Speech.begin(
     s.speaking = s.words.hear(cpu, own)?
     s.ends = [p.most_frames for p in own]
     s.has_ended = [false for _ in own]
+    s.times_again = [0 for _ in own]
     s.latents = [QUIET_START.to_vec() for _ in own]
-    [
-        Heard { piece: s.first + i, latent: QUIET_START.to_vec(), is_last: s.ends[i] <= 1 }
-        for i in 0..own.len()
-    ]
+    [quiet_start(s.first + i, s.ends[i] <= 1) for i in 0..own.len()]
+}
+
+priv fn quiet_start(piece: u64, is_last: bool) -> Heard {
+    Heard { piece, latent: QUIET_START.to_vec(), is_first: true, is_last }
 }

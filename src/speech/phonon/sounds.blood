@@ -43,8 +43,17 @@ pub fn sounds(
     }
 }
 
-pub fn Sounds.take(mut s: Sounds, heard: Vec<Heard>) -> () {
+pub fn Sounds.take(mut s: Sounds, cpu: witness.device.Device, heard: Vec<Heard>) -> ()
+    needs { witness.device.Drivers }
+    fails { witness.device.Error }
+{
     for h in heard {
+        if h.is_first {
+            s.pieces[h.piece] = Piece {}
+            for place in 0..s.places.len() {
+                if s.places[place] == .Some(h.piece) { s.decoder.begin(cpu, place)? }
+            }
+        }
         s.pieces[h.piece].latents.append_copy(h.latent)
         if h.is_last { s.pieces[h.piece].is_whole = true }
     }
