@@ -502,8 +502,8 @@ as in Chatterbox.
 | v2 | 23 languages | 3.33 GB | 3.33 GB |
 | english | English | 2.20 GB | 2.62 GB |
 | turbo | English, with tags | 2.64 GB | 2.96 GB |
-| nano | English, with tags, smallest | 1.70 GB | 1.80 GB |
-| phonon | English, 42 voices | 0.17 GB | 0.17 GB |
+| nano | English, with tags | 1.70 GB | 1.80 GB |
+| phonon | English, 42 voices, smallest | 0.11 GB | 0.11 GB |
 | zh-cmn | Mandarin Chinese | 3.31 GB | 3.31 GB |
 | hi | Hindi | 3.26 GB | 3.26 GB |
 | es-es | Spanish of Spain | 3.26 GB | 3.26 GB |
