@@ -51,6 +51,7 @@ WITNESS_TEST_GPU=1 WITNESS_KERNELS=../kernels blood test --tag gpu --skip-tag mo
 ## Where the tests are
 
 - `src/**/*_tests.blood` stand beside the code they test. Their longer inputs and expected values are in `tests/data`.
+- `src/cpu/phonon/plain_tests.blood` and `src/speech/phonon/plain_tests.blood` hold Phonon's arithmetic in simple loops, one number after the other. The fast code has to give the same bits.
 - `tests/program` starts the whole program with tiny made-up models. It needs neither a graphics card nor a download, because the packages in `tests/standins` play the part of Vulkan, Metal and the system's signals.
 - `tests/program/work.txt` holds the work of each way to speak: launches, operations, and bytes read and written. The test fails if a change makes it more or less, and writes a new list. Put that in place only if the change is meant.
 - `tools/packs` has the tests that compare the program's list of models with the text of their page in `tools/packs/page`, without the network. Run `blood test` in the root of the repository, not in that folder.

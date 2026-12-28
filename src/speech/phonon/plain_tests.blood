@@ -1,0 +1,282 @@
+namespace witness.speech.phonon.plain
+
+const DIM: u64 = 512
+const EPSILON: f32 = 0.00001
+const EPSILON_OF_HEAD: f32 = 0.000001
+const LM: str = "flow_lm"
+const CONDITIONS: str = "flow_lm.condition_provider.conditioners"
+const HEAD: str = "flow_lm.flow_net"
+const DECODER: str = "mimi.decoder.model"
+
+pub struct Model { pub tables: Map<str, Vec<f32>>, none: Vec<f32> = [] }
+
+fn Model.numbers(m: Model, name: str) -> [f32] {
+    if m.tables.get_view(name) is .Some(v) { v.view_of() } else { m.none.view_of() }
+}
+
+fn Model.table(m: Model, name: str, inputs: u64) -> witness.cpu.phonon.plain.Table {
+    witness.cpu.phonon.plain.Table {
+        weights: m.numbers("${name}.weight"),
+        bias: m.numbers("${name}.bias"),
+        inputs: inputs,
+    }
+}
+
+fn Model.normed(m: Model, name: str, x: [f32], epsilon: f32) -> Vec<f32> {
+    let y: Vec<f32> = []
+    for r in 0..x.len() / DIM {
+        let row = witness.cpu.phonon.plain.norm(x[r * DIM..(r + 1) * DIM], epsilon)
+        y.append_copy(witness.cpu.phonon.plain.affine(
+            row, m.numbers("${name}.weight"), m.numbers("${name}.bias")
+        ))
+    }
+    y
+}
+
+fn Model.transform(
+    m: Model,
+    name: str,
+    mut memories: Vec<witness.cpu.phonon.plain.Memory>,
+    from: [f32],
+    position: u64,
+) -> Vec<f32>
+    needs { std.tasks.Tasks }
+{
+    let x = from.to_vec()
+    for i in 0..memories.len() {
+        let l = "${name}.layers.${i}"
+        let made = witness.cpu.phonon.plain.product(
+            m.normed("${l}.norm1", x, EPSILON), DIM, m.table("${l}.self_attn.in_proj", DIM)
+        )
+        let heard = memories[i].attend(made, position)
+        x = witness.cpu.phonon.plain.sum(
+            witness.cpu.phonon.plain.product(heard, DIM, m.table("${l}.self_attn.out_proj", DIM)), x
+        )
+        let wide = witness.cpu.phonon.plain.product(
+            m.normed("${l}.norm2", x, EPSILON), DIM, m.table("${l}.linear1", DIM), .Gelu
+        )
+        x = witness.cpu.phonon.plain.sum(
+            witness.cpu.phonon.plain.product(wide, 4 * DIM, m.table("${l}.linear2", 4 * DIM)), x
+        )
+    }
+    x
+}
+
+pub struct Words {
+    memories: Vec<witness.cpu.phonon.plain.Memory>,
+    position: u64,
+    row: Vec<f32>,
+}
+
+fn latent_row(m: Model, latent: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let t = m.table("${LM}.input_linear", 32)
+    witness.cpu.phonon.plain.product(latent, 32, witness.cpu.phonon.plain.Table {
+        bias: m.numbers("${LM}.condition"),
+        ..t
+    })
+}
+
+pub fn Model.hear(m: Model, voice: [f32], tokens: [i32]) -> Words needs { std.tasks.Tasks } {
+    let x = witness.cpu.phonon.plain.product(
+        voice, DIM, m.table("${CONDITIONS}.speaker_wavs.output_proj", DIM)
+    )
+    let meanings = m.numbers("${CONDITIONS}.transcript_in_segment.embed.weight")
+    for t in tokens { x.append_copy(meanings[t.to_u64() * DIM..(t.to_u64() + 1) * DIM].to_vec()) }
+    x.append_copy(latent_row(m, m.numbers("${LM}.bos_emb")))
+    let rows = x.len() / DIM
+    let memories = [witness.cpu.phonon.plain.memory(rows + 4096, rows + 4096) for _ in 0..6]
+    let y = m.transform("${LM}.transformer", mut memories, x, 0)
+    Words {
+        memories: memories,
+        position: rows,
+        row: y.view_of()[(rows - 1) * DIM..].to_vec(),
+    }
+}
+
+pub fn Words.next(mut w: Words, m: Model, latent: [f32]) -> () needs { std.tasks.Tasks } {
+    w.row = m.transform("${LM}.transformer", mut w.memories, latent_row(m, latent), w.position)
+    w.position += 1
+}
+
+pub fn Words.latent(w: Words, m: Model, noise: [f32]) -> (Vec<f32>, f32)
+    needs { std.tasks.Tasks }
+{
+    let state = m.normed("${LM}.out_norm", w.row, EPSILON)
+    let end = m.table("${LM}.out_eos", DIM)
+    let score = witness.cpu.phonon.plain.dot(state, end.weights, end.bias[0])
+    let t = m.table("${HEAD}.cond_embed", DIM)
+    let condition = witness.cpu.phonon.plain.product(
+        state,
+        DIM,
+        witness.cpu.phonon.plain.Table {
+            bias: m.numbers("${HEAD}.cond_embed.bias_in_one_step"),
+            ..t
+        },
+        .Silu,
+    )
+    let hidden = witness.cpu.phonon.plain.product(noise, 32, m.table("${HEAD}.input_proj", 32))
+    for i in 0..6 {
+        let b = "${HEAD}.res_blocks.${i}"
+        let changes = witness.cpu.phonon.plain.product(
+            condition, DIM, m.table("${b}.adaLN_modulation.1", DIM)
+        )
+        let x = witness.cpu.phonon.plain.shifted(
+            m.normed("${b}.in_ln", hidden, EPSILON_OF_HEAD), changes
+        )
+        let turned = witness.cpu.phonon.plain.product(x, DIM, m.table("${b}.mlp.0", DIM), .Silu)
+        let more = witness.cpu.phonon.plain.product(turned, DIM, m.table("${b}.mlp.2", DIM))
+        hidden = witness.cpu.phonon.plain.sum(
+            witness.cpu.phonon.plain.gated(more, changes.view_of()[2 * DIM..]), hidden
+        )
+    }
+    let last = "${HEAD}.final_layer"
+    let changes = witness.cpu.phonon.plain.product(
+        condition, DIM, m.table("${last}.adaLN_modulation.1", DIM)
+    )
+    let x = witness.cpu.phonon.plain.shifted(
+        witness.cpu.phonon.plain.norm(hidden, EPSILON_OF_HEAD), changes
+    )
+    let way = witness.cpu.phonon.plain.product(x, DIM, m.table("${last}.linear", DIM))
+    (witness.cpu.phonon.plain.sum(way, noise), score)
+}
+
+pub struct Track { kept: Vec<f32> }
+
+fn track(rows: u64, columns: u64) -> Track { Track { kept: Vec.filled(rows * columns, 0.0) } }
+
+fn Track.with(mut t: Track, rows: [f32]) -> Vec<f32> {
+    let all = t.kept.clone()
+    all.append_copy(rows.to_vec())
+    t.kept = all.view_of()[rows.len()..].to_vec()
+    all
+}
+
+pub struct Decoder {
+    memories: Vec<witness.cpu.phonon.plain.Memory>,
+    position: u64,
+    low: Track,
+    raised: Track,
+    stretched: Vec<Track>,
+    out: Vec<Track>,
+}
+
+pub fn decoder() -> Decoder {
+    Decoder {
+        memories: [witness.cpu.phonon.plain.memory(384, 250) for _ in 0..2],
+        position: 0,
+        low: track(1, DIM),
+        raised: track(6, DIM),
+        stretched: [track(2, 256), track(2, 128), track(2, 64)],
+        out: [track(1, 512), track(1, 256), track(1, 128), track(2, 64)],
+    }
+}
+
+fn elus(x: [f32]) -> Vec<f32> { [witness.cpu.phonon.plain.elu(v) for v in x] }
+
+pub fn Decoder.sound(mut d: Decoder, m: Model, latents: [f32]) -> Vec<f32>
+    needs { std.tasks.Tasks }
+{
+    let (mean, spread) = (m.numbers("${LM}.emb_mean"), m.numbers("${LM}.emb_std"))
+    let x = [latents[i] * spread[i % 32] + mean[i % 32] for i in 0..latents.len()]
+    let low = d.low.with(
+        witness.cpu.phonon.plain.product(x, 32, m.table("mimi.quantizer.output_proj", 32))
+    )
+    let raised = m.transform(
+        "mimi.decoder_transformer.transformer",
+        mut d.memories,
+        witness.cpu.phonon.plain.raise(low, m.numbers("mimi.upsample.convtr.convtr.weight"), DIM),
+        d.position,
+    )
+    d.position += raised.len() / DIM
+    let x = witness.cpu.phonon.plain.product(
+        d.raised.with(raised), DIM, m.table("${DECODER}.0.conv", 7 * DIM)
+    )
+    let columns = DIM
+    for i in 0..3 {
+        let from = elus(d.out[i].with(x))
+        let up = m.table("${DECODER}.${3 * i + 2}.convtr", 2 * columns)
+        let stretched = witness.cpu.phonon.plain.product(from, columns, up)
+        columns = columns / 2
+        let block = "${DECODER}.${3 * i + 3}.block"
+        let narrow = witness.cpu.phonon.plain.product(
+            elus(d.stretched[i].with(stretched)),
+            columns,
+            m.table("${block}.1.conv", 3 * columns),
+        )
+        let more = witness.cpu.phonon.plain.product(
+            elus(narrow), columns / 2, m.table("${block}.3.conv", columns / 2)
+        )
+        x = witness.cpu.phonon.plain.sum(more, stretched)
+    }
+    let from = elus(d.out[3].with(x))
+    let last = m.table("${DECODER}.11.conv", 3 * columns)
+    [
+        witness.cpu.phonon.plain.dot(
+            from.view_of()[r * columns..(r + 3) * columns], last.weights, last.bias[0]
+        )
+        for r in 0..x.len() / columns
+    ]
+}
+
+const QUIET_START: [f32; 32] = [
+    0.26, -0.33, 1.33, -0.03, -0.12, -0.05, 0.42, 0.13, 0.62, -0.25, 0.44,
+    -0.55, -0.06, 0.02, 0.14, -0.48, -8.52, 0.81, -0.07, 0.48, -0.38, 0.06,
+    0.27, 0.64, 0.20, 0.02, 0.94, -0.56, -1.06, 0.14, 0.36, -0.50,
+]
+
+fn Model.latents(
+    m: Model,
+    voice: [f32],
+    ids: [i32],
+    seed: u64,
+    temperature: f64,
+    most_frames: u64,
+    frames_after_end: u64,
+) -> Vec<f32>
+    needs { std.tasks.Tasks }
+{
+    let spread = std.f64.to_f32(std.f64.sqrt(temperature))
+    let all = QUIET_START.to_vec()
+    let words = m.hear(voice, ids)
+    let left: Option<u64> = .None
+    for frame in 1..most_frames {
+        words.next(m, all.view_of()[(frame - 1) * 32..])
+        let noise = [
+            witness.cpu.phonon.plain.noise(seed, frame * 32 + i) * spread
+            for i in 0..32
+        ]
+        let (latent, score) = words.latent(m, noise)
+        all.append_copy(latent)
+        if left is .None && score > 4.0 { left = .Some(frames_after_end) }
+        if left == .Some(0) { return all }
+        if left is .Some(n) { left = .Some(n - 1) }
+    }
+    all
+}
+
+pub fn Model.speak(
+    m: Model,
+    voice: [f32],
+    ids: [i32],
+    seed: u64,
+    temperature: f64,
+    most_frames: u64,
+    frames_after_end: u64,
+) -> Vec<f32>
+    needs { std.tasks.Tasks }
+{
+    let latents = m.latents(voice, ids, seed, temperature, most_frames, frames_after_end)
+    let d = decoder()
+    let samples: Vec<f32> = []
+    let from = 0u64
+    while from < latents.len() {
+        let end = std.num.min(from + 8 * 32, latents.len())
+        samples.append_copy(d.sound(m, latents.view_of()[from..end]))
+        from = end
+    }
+    for i in 0..480 {
+        let turn = 3.141592653589793 * i.to_f64() / 480.0
+        samples[i] = samples[i] * std.f64.to_f32(0.5 - 0.5 * std.f64.cos(turn))
+    }
+    samples
+}

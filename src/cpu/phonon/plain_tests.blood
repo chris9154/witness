@@ -1,0 +1,287 @@
+namespace witness.cpu.phonon.plain
+
+@derive(Copy)
+pub struct Table { pub weights: [f32], pub bias: [f32] = [], pub inputs: u64 }
+
+@derive(Copy)
+pub enum Curve { None, Gelu, Silu }
+
+pub fn times_plus(a: f32, b: f32, c: f32) -> f32 { std.f32.fma(a, b, c) }
+
+pub fn exp(x: f32) -> f32 { witness.cpu.math.exp(witness.cpu.math.c(x)).lane(0) }
+
+fn polynomial(x: f32, factors: [f32]) -> f32 {
+    let y = factors[0]
+    for f in factors[1..] { y = times_plus(x, y, f) }
+    y
+}
+
+fn with_sign_of(x: f32, s: f32) -> f32 {
+    std.f32.from_bits(x.to_bits() | s.to_bits() & 2147483648)
+}
+
+pub fn gelu(x: f32) -> f32 {
+    let z = x * 0.70710677
+    let a = std.f32.abs(z)
+    let erf = if a < 1.0 {
+        let t = a * a
+        times_plus(
+            a,
+            polynomial(
+                t, [-0.0005618018, 0.004913816, -0.026707515, 0.11280011, -0.37612295, 0.1283791]
+            ),
+            a,
+        )
+    } else {
+        let p = polynomial(a, [
+            0.00001699881, -0.00037867785, 0.0038578159, -0.024181698, 0.10666826, 0.6349333,
+            0.12868941,
+        ])
+        1.0 - exp(0.0 - times_plus(a, p, a))
+    }
+    x * 0.5 * (with_sign_of(erf, z) + 1.0)
+}
+
+pub fn silu(x: f32) -> f32 { x / (exp(0.0 - x) + 1.0) }
+
+const TO_WHOLE: f32 = 12582912.0
+const TO_WHOLE_BITS: u32 = 1262485504
+
+@overflow(wrap)
+pub fn elu(x: f32) -> f32 {
+    if x > 0.0 { return x }
+    if x < -17.0 { return -1.0 }
+    let k = x * 1.442695 + TO_WHOLE
+    let n = k - TO_WHOLE
+    let t = times_plus(n, 0.0000000019046542, times_plus(n, -0.6931472, x))
+    let q = polynomial(t, [
+        0.0001995105, 0.00139305, 0.0083332, 0.04166651, 0.16666667, 0.5,
+    ])
+    let power = std.f32.from_bits((k.to_bits() - TO_WHOLE_BITS + 127) << 23)
+    times_plus(power, times_plus(t, t * q, t), power - 1.0)
+}
+
+@overflow(wrap)
+fn wave(x: f32, quarters: u32) -> f32 {
+    let k = x * 0.63661975 + TO_WHOLE
+    let n = k - TO_WHOLE
+    let r = times_plus(
+        n,
+        -0.0000000000000053903025,
+        times_plus(n, -0.000000075497894, times_plus(n, -1.5707963, x)),
+    )
+    let t = r * r
+    let quarter = k.to_bits() - TO_WHOLE_BITS + quarters & 3
+    let y = if quarter % 2 == 0 {
+        times_plus(r, t * polynomial(t, [-0.00019464458, 0.00833172, -0.16666646]), r)
+    } else {
+        polynomial(t, [0.000025668742, -0.001390911, 0.041667905, -0.50000024, 1.0])
+    }
+    if quarter < 2 { y } else { 0.0 - y }
+}
+
+pub fn sin(x: f32) -> f32 { wave(x, 0) }
+
+pub fn cos(x: f32) -> f32 { wave(x, 1) }
+
+fn total(lanes: [f32; 32]) -> f32 {
+    let sum = (lanes[0] + lanes[8]) + (lanes[16] + lanes[24])
+    for l in 1..8 { sum += (lanes[l] + lanes[8 + l]) + (lanes[16 + l] + lanes[24 + l]) }
+    sum
+}
+
+pub fn dot(x: [f32], w: [f32], bias: f32) -> f32 {
+    let lanes = [0.0f32; 32]
+    for i in 0..x.len() { lanes[i % 32] = times_plus(x[i], w[i], lanes[i % 32]) }
+    total(lanes) + bias
+}
+
+pub fn norm(x: [f32], epsilon: f32) -> Vec<f32> {
+    let by = 1.0 / x.len().to_f32()
+    let sums = [0.0f32; 32]
+    for i in 0..x.len() { sums[i % 32] = sums[i % 32] + x[i] }
+    let mean = total(sums) * by
+    let squares = [0.0f32; 32]
+    for i in 0..x.len() {
+        squares[i % 32] = times_plus(x[i] - mean, x[i] - mean, squares[i % 32])
+    }
+    let scale = 1.0 / std.f32.sqrt(total(squares) * by + epsilon)
+    [(v - mean) * scale for v in x]
+}
+
+pub fn affine(x: [f32], weight: [f32], bias: [f32]) -> Vec<f32> {
+    [times_plus(x[i], weight[i], bias[i]) for i in 0..x.len()]
+}
+
+pub fn shifted(x: [f32], shift: [f32]) -> Vec<f32> {
+    [times_plus(x[i], shift[x.len() + i] + 1.0, shift[i]) for i in 0..x.len()]
+}
+
+pub fn output(x: [f32], t: Table, n: u64, curve: Curve) -> f32 {
+    let sum = 0.0f32
+    for i in 0..t.inputs { sum = times_plus(x[i], t.weights[n * t.inputs + i], sum) }
+    if t.bias.len() > 0 { sum = sum + t.bias[n] }
+    match curve {
+        .None => sum,
+        .Gelu => gelu(sum),
+        .Silu => silu(sum),
+    }
+}
+
+pub fn product(x: [f32], hop: u64, t: Table, curve: Curve = .None) -> Vec<f32>
+    needs { std.tasks.Tasks }
+{
+    let outputs = t.weights.len() / t.inputs
+    let y: Vec<f32> = Vec.filled(((x.len() - t.inputs) / hop + 1) * outputs, 0.0)
+    std.tasks.par_for_chunks_mut(mut y, 64, { part, mut some =>
+        for i in 0..some.len() {
+            let (row, n) = ((part * 64 + i) / outputs, (part * 64 + i) % outputs)
+            some[i] = output(x[row * hop..row * hop + t.inputs], t, n, curve)
+        }
+    })
+    y
+}
+
+pub fn gated(x: [f32], gate: [f32]) -> Vec<f32> {
+    [x[i] * gate[i % gate.len()] for i in 0..x.len()]
+}
+
+pub fn sum(x: [f32], y: [f32]) -> Vec<f32> { [x[i] + y[i] for i in 0..x.len()] }
+
+pub fn raise(x: [f32], w: [f32], columns: u64) -> Vec<f32> {
+    let y: Vec<f32> = []
+    for frame in 0..x.len() / columns - 1 {
+        let (before, now) = (x[frame * columns..], x[(frame + 1) * columns..])
+        for r in 0..RAISED {
+            for c in 0..columns {
+                let later = now[c] * w[(RAISED + r) * columns + c]
+                y.push(times_plus(before[c], w[r * columns + c], later))
+            }
+        }
+    }
+    y
+}
+
+pub const RAISED: u64 = 16
+pub const HEADS: u64 = 8
+pub const WIDTH: u64 = 64
+
+pub struct Memory {
+    pub keys: Vec<f32>,
+    pub values: Vec<f32>,
+    pub slots: u64,
+    pub window: u64,
+}
+
+pub fn memory(slots: u64, window: u64) -> Memory {
+    Memory {
+        keys: Vec.filled(slots * HEADS * WIDTH, 0.0),
+        values: Vec.filled(slots * HEADS * WIDTH, 0.0),
+        slots: slots,
+        window: window,
+    }
+}
+
+fn turned(x: [f32], position: u64) -> Vec<f32> {
+    let y: Vec<f32> = []
+    let frequency = 1.0f64
+    for i in 0..WIDTH / 2 {
+        let angle = position.to_f32() * std.f64.to_f32(frequency)
+        let (a, b) = (x[2 * i], x[2 * i + 1])
+        y.push(a * cos(angle) - b * sin(angle))
+        y.push(a * sin(angle) + b * cos(angle))
+        frequency = frequency * 0.7498942093324559
+    }
+    y
+}
+
+fn shares(scores: Vec<f32>) -> Vec<f32> {
+    let most = std.f32.NEG_INFINITY
+    for s in scores { most = std.f32.max(most, s) }
+    let powers = [exp(s - most) for s in scores]
+    let sums = [0.0f32; 32]
+    for i in 0..powers.len() { sums[i % 32] = sums[i % 32] + powers[i] }
+    let half = 16u64
+    while half > 0 {
+        for i in 0..half { sums[i] = sums[i] + sums[i + half] }
+        half = half / 2
+    }
+    [p / sums[0] for p in powers]
+}
+
+fn cut(made: [f32], row: u64, part: u64, head: u64) -> [f32] {
+    let first = ((row * 3 + part) * HEADS + head) * WIDTH
+    made[first..first + WIDTH]
+}
+
+pub fn Memory.attend(mut m: Memory, made: [f32], position: u64) -> Vec<f32> {
+    let rows = made.len() / (3 * HEADS * WIDTH)
+    for r in 0..rows {
+        for head in 0..HEADS { m.keep(made, r, head, position + r) }
+    }
+    let heard: Vec<f32> = []
+    for r in 0..rows {
+        for head in 0..HEADS { heard.append_copy(m.hear(made, r, head, position + r)) }
+    }
+    heard
+}
+
+fn Memory.keep(mut m: Memory, made: [f32], row: u64, head: u64, position: u64) -> () {
+    let key = turned(cut(made, row, 1, head), position)
+    let value = cut(made, row, 2, head)
+    let own = (head * m.slots + position % m.slots) * WIDTH
+    for i in 0..WIDTH {
+        m.keys[own + i] = key[i] * 0.125
+        m.values[own + i] = value[i]
+    }
+}
+
+fn Memory.hear(m: Memory, made: [f32], row: u64, head: u64, position: u64) -> Vec<f32> {
+    let query = turned(cut(made, row, 0, head), position)
+    let first = head * m.slots * WIDTH
+    let scores: Vec<f32> = []
+    for slot in 0..std.num.min(position + 1, m.slots) {
+        let ago = (position + m.slots - slot) % m.slots
+        let score = 0.0f32
+        for i in 0..WIDTH {
+            score = times_plus(m.keys[first + slot * WIDTH + i], query[i], score)
+        }
+        scores.push(if ago < m.window { score } else { std.f32.NEG_INFINITY })
+    }
+    let heard: Vec<f32> = Vec.filled(WIDTH, 0.0)
+    let by = shares(scores)
+    for slot in 0..by.len() {
+        for i in 0..WIDTH {
+            heard[i] = times_plus(by[slot], m.values[first + slot * WIDTH + i], heard[i])
+        }
+    }
+    heard
+}
+
+@overflow(wrap)
+fn draw(seed: u64, i: u64) -> (u32, u32) {
+    let c = [0u32, 0, i.to_u32(), 0]
+    let (low, high) = ((seed & 4294967295).to_u32(), (seed >> 32).to_u32())
+    for _ in 0..10 {
+        let (a, b) = (3528531795 * c[0].to_u64(), 3449720151 * c[2].to_u64())
+        c = [
+            (b >> 32).to_u32() ^ c[1] ^ low,
+            (b & 4294967295).to_u32(),
+            (a >> 32).to_u32() ^ c[3] ^ high,
+            (a & 4294967295).to_u32(),
+        ]
+        low = low + 2654435769
+        high = high + 3144134277
+    }
+    (c[0], c[1])
+}
+
+pub fn noise(seed: u64, i: u64) -> f32 {
+    let (a, b) = draw(seed, i)
+    let u = times_plus(a.to_f32(), 0.00000000023283064365386963, 0.00000000023283064365386963)
+    let turn = times_plus(b.to_f32(), 0.00000000146291807, 0.00000000146291807) * 0.15915494
+    let l = witness.cpu.reference.log2_one(u)
+    let p = l * 0.6931471
+    let log = p + times_plus(l, 0.00000005769999, times_plus(l, 0.6931471, 0.0 - p))
+    std.f32.sqrt(log * -2.0) * witness.cpu.reference.turn_one(turn, false)
+}

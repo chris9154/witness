@@ -1,0 +1,92 @@
+namespace witness.cpu.phonon
+
+@derive(Copy, std.Show)
+enum Curve { Elu, Gelu, Silu, Sine, Cosine }
+
+fn plain_of(f: Curve, x: f32) -> f32 {
+    match f {
+        .Elu => plain.elu(x),
+        .Gelu => plain.gelu(x),
+        .Silu => plain.silu(x),
+        .Sine => plain.sin(x),
+        .Cosine => plain.cos(x),
+    }
+}
+
+const MOST_ANGLE: u32 = 1199570944
+
+fn curve_difference(f: Curve, first: u64, step: u64) -> str {
+    let (x, y) = ([0.0f32; 1024], [0.0f32; 1024])
+    for i in 0..1024 {
+        let b = (first + i * step).to_u32()
+        if f is .Sine | .Cosine { b = std.num.min(b, MOST_ANGLE) }
+        x[i] = std.f32.from_bits(b)
+        if x[i] != x[i] { x[i] = 0.0 }
+    }
+    match f {
+        .Elu => {
+            for i in 0..128 {
+                let v = at(x, i * 8)
+                witness.cpu.math.pick(v > c(0.0), v, witness.cpu.math.expm1(v)).store_slice(
+                    mut y, i * 8
+                )
+            }
+        },
+        .Gelu => witness.cpu.math.gelus(mut y, x, []),
+        .Silu => witness.cpu.math.silus(mut y, x, []),
+        .Sine => {
+            for i in 0..128 { witness.cpu.math.sin(at(x, i * 8)).store_slice(mut y, i * 8) }
+        },
+        .Cosine => {
+            for i in 0..128 { witness.cpu.math.cos(at(x, i * 8)).store_slice(mut y, i * 8) }
+        },
+    }
+    for i in 0..1024 {
+        let want = plain_of(f, x[i])
+        if y[i].to_bits() != want.to_bits() {
+            return "${std.text.show(f)} of ${x[i]} (${x[i].to_bits()}) is ${y[i]}, not ${want}"
+        }
+    }
+    ""
+}
+
+fn curves(step: u64) -> str needs { std.tasks.Tasks } {
+    for f in [Curve.Elu, .Gelu, .Silu, .Sine, .Cosine] {
+        let blocks = if f is .Sine | .Cosine { MOST_ANGLE.to_u64() } else { 4294967296 }
+            / (1024 * step)
+        let wrong = std.tasks.par_map([i for i in 0..256u64], { part =>
+            let wrong = ""
+            for b in part * blocks / 256..(part + 1) * blocks / 256 {
+                if wrong == "" { wrong = curve_difference(f, b * 1024 * step, step) }
+            }
+            wrong
+        })
+        for w in wrong {
+            if w != "" { return w.clone() }
+        }
+    }
+    ""
+}
+
+test "the curves have the bits of the plain ones" {
+    provide { std.tasks.PoolTasks } { assert curves(4099) == "" }
+}
+
+@tag("slow") @timeout(secs: 3600)
+test "the curves have the bits of the plain ones for every float" {
+    provide { std.tasks.PoolTasks } { assert curves(1) == "" }
+}
+
+test "the noise of 32 numbers at once is that of one after the other" {
+    let d = witness.speech.phonon.made_up.Dice { x: 5 }
+    for i in 0..400 {
+        let seed = d.next().to_u64() << 32 | d.next().to_u64()
+        if i % 2 == 0 { seed = i }
+        let first = d.below(1599) * 32
+        let many = witness.cpu.math.noise.normals(seed, 0, first)
+        for l in 0..32 {
+            let one = plain.noise(seed, first + l)
+            assert many[l].to_bits() == one.to_bits()
+        }
+    }
+}

@@ -1,0 +1,167 @@
+namespace witness.speech.phonon.made_up
+
+@derive(Copy)
+pub struct Dice { pub x: u64 }
+
+@overflow(wrap)
+fn Dice.next(mut d: Dice) -> u32 {
+    d.x = d.x * 6364136223846793005 + 1442695040888963407
+    (d.x >> 32).to_u32()
+}
+
+pub fn Dice.below(mut d: Dice, n: u64) -> u64 { d.next().to_u64() * n >> 32 }
+
+pub fn Dice.one(mut d: Dice, most: f32) -> f32 {
+    (d.next().to_f32() / 2147483648.0 - 1.0) * most
+}
+
+pub fn Dice.many(mut d: Dice, n: u64, most: f32) -> Vec<f32> { [d.one(most) for _ in 0..n] }
+
+pub const SIZES: [f32; 6] = [
+    1.0, 1.0, 30.0, 0.0001, 1000000000000.0, 0.00000000000000000000000000000000000001,
+]
+
+const ODD: [u32; 6] = [0, 2147483648, 1, 2147483649, 8388607, 8388608]
+
+pub fn Dice.mixed(mut d: Dice, n: u64, most: f32) -> Vec<f32> {
+    let x = d.many(n, most)
+    for _ in 0..n / 16 + 1 {
+        x[d.below(n)] = std.f32.from_bits(ODD[d.below(ODD.len())])
+    }
+    x
+}
+
+pub fn strips(x: [f32], inputs: u64) -> Vec<f32> {
+    let y: Vec<f32> = Vec.with_capacity(x.len())
+    for s in 0..x.len() / inputs / 32 {
+        for i in 0..inputs {
+            for l in 0..32 { y.push(x[(s * 32 + l) * inputs + i]) }
+        }
+    }
+    y
+}
+
+struct Making {
+    dice: Dice,
+    pack: witness.get.file.Out,
+    tables: Map<str, Vec<f32>>,
+    upper_halves: bool,
+}
+
+fn Making.numbers(mut m: Making, n: u64, most: f32) -> Vec<f32> {
+    let x = m.dice.many(n, most)
+    if m.upper_halves {
+        for v in mut x { v = std.f32.from_bits(v.to_bits() & 4294901760) }
+    }
+    x
+}
+
+fn Making.row(mut m: Making, name: str, n: u64, most: f32) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let x = m.numbers(n, most)
+    m.pack.begin(name, "f32", [n])
+    m.pack.put(x)?
+    m.tables.insert(name.clone(), move x)
+}
+
+fn Making.matrix(mut m: Making, name: str, inputs: u64, outputs: u64, has_bias: bool = true) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let x = m.numbers(inputs * outputs, 1.7 / std.f32.sqrt(inputs.to_f32()))
+    m.pack.begin("${name}.weight", "f32", [outputs / 32, inputs, 32])
+    m.pack.put(strips(x, inputs))?
+    m.tables.insert("${name}.weight", move x)
+    if has_bias { m.row("${name}.bias", outputs, 0.2)? }
+}
+
+fn Making.norm(mut m: Making, name: str) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    m.row("${name}.weight", 512, 1.5)?
+    m.row("${name}.bias", 512, 0.2)?
+}
+
+fn Making.layers(mut m: Making, name: str, count: u64) -> ()
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    for i in 0..count {
+        let l = "${name}.layers.${i}"
+        m.norm("${l}.norm1")?
+        m.matrix("${l}.self_attn.in_proj", 512, 1536, false)?
+        m.matrix("${l}.self_attn.out_proj", 512, 512, false)?
+        m.norm("${l}.norm2")?
+        m.matrix("${l}.linear1", 512, 2048, false)?
+        m.matrix("${l}.linear2", 2048, 512, false)?
+    }
+}
+
+fn Making.words(mut m: Making) -> () needs { std.sys.Fs } fails { witness.get.file.Failed } {
+    let (lm, head) = ("flow_lm", "flow_lm.flow_net")
+    let conditions = "${lm}.condition_provider.conditioners"
+    m.row("${conditions}.transcript_in_segment.embed.weight", TOKENS * 512, 1.0)?
+    m.matrix("${conditions}.speaker_wavs.output_proj", 512, 512, false)?
+    m.matrix("${lm}.input_linear", 32, 512, false)?
+    m.row("${lm}.condition", 512, 0.3)?
+    m.row("${lm}.bos_emb", 32, 1.0)?
+    m.norm("${lm}.out_norm")?
+    m.row("${lm}.out_eos.weight", 512, 0.2)?
+    m.row("${lm}.out_eos.bias", 1, 1.0)?
+    m.layers("${lm}.transformer", 6)?
+    m.matrix("${head}.cond_embed", 512, 512, false)?
+    m.row("${head}.cond_embed.bias_in_one_step", 512, 0.5)?
+    m.matrix("${head}.input_proj", 32, 512)?
+    for i in 0..6 {
+        let b = "${head}.res_blocks.${i}"
+        m.matrix("${b}.adaLN_modulation.1", 512, 1536)?
+        m.norm("${b}.in_ln")?
+        m.matrix("${b}.mlp.0", 512, 512)?
+        m.matrix("${b}.mlp.2", 512, 512)?
+    }
+    m.matrix("${head}.final_layer.adaLN_modulation.1", 512, 1024)?
+    m.matrix("${head}.final_layer.linear", 512, 32)?
+}
+
+fn Making.decoder(mut m: Making) -> () needs { std.sys.Fs } fails { witness.get.file.Failed } {
+    m.matrix("mimi.quantizer.output_proj", 32, 512, false)?
+    m.row("mimi.upsample.convtr.convtr.weight", 32 * 512, 1.0)?
+    m.layers("mimi.decoder_transformer.transformer", 2)?
+    let decoder = "mimi.decoder.model"
+    m.matrix("${decoder}.0.conv", 7 * 512, 512)?
+    let columns = 512u64
+    for (i, ratio) in [(0u64, 6u64), (1, 5), (2, 4)] {
+        let half = columns / 2
+        m.matrix("${decoder}.${3 * i + 2}.convtr", 2 * columns, ratio * half)?
+        m.matrix("${decoder}.${3 * i + 3}.block.1.conv", 3 * half, half / 2)?
+        m.matrix("${decoder}.${3 * i + 3}.block.3.conv", half / 2, half)?
+        columns = half
+    }
+    m.row("${decoder}.11.conv.weight", 3 * columns, 0.1)?
+    m.row("${decoder}.11.conv.bias", 1, 0.1)?
+}
+
+pub const TOKENS: u64 = 40
+
+pub fn model(path: str, seed: u64, words: bool, decoder: bool) -> witness.speech.phonon.plain.Model
+    needs { std.sys.Fs }
+    fails { witness.get.file.Failed }
+{
+    let m = Making {
+        dice: Dice { x: seed },
+        pack: witness.get.file.out(path)?,
+        tables: Map.new(),
+        upper_halves: true,
+    }
+    m.row("flow_lm.emb_mean", 32, 0.5)?
+    m.row("flow_lm.emb_std", 32, 1.5)?
+    if words { m.words()? }
+    m.upper_halves = false
+    if decoder { m.decoder()? }
+    let Making { pack, tables, .. } = move m
+    pack.seal()?
+    witness.speech.phonon.plain.Model { tables: move tables }
+}
