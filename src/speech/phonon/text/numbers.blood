@@ -253,6 +253,19 @@ fn ending_in_code(before: str, words: Vec<str>, i: u64) -> Option<Reading> {
     if is_code { .Some(Reading { text: "in ${spelled(body)}${end}", used: 2 }) } else { .None }
 }
 
+const BEFORE_A_CODE: str = " pin code passcode "
+
+fn code_after(out: Vec<str>, word: str) -> Option<str> {
+    let (body, end) = parted(word)
+    if !is_digits(body) || body.len() != 4 { return .None }
+    let at = out.len()
+    if at > 1 && out[at - 1] == "is" { at = at - 1 }
+    if at == 0 || !BEFORE_A_CODE.contains(" ${std.text.lower(bare(out[at - 1]))} ") {
+        return .None
+    }
+    .Some("${letters_apart(body)}${end}")
+}
+
 fn dashed_digits(word: str) -> Option<str> {
     let (body, end) = parted(word)
     if !is_only(body, { b => is_figure(b) || is_one_of("-_", b) }) { return .None }

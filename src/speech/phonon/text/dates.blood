@@ -5,6 +5,7 @@ const MONTHS: [(str, u64); 12] = [
     ("July", 31), ("August", 31), ("September", 30), ("October", 31), ("November", 30),
     ("December", 31),
 ]
+const SIXTEENTHS: u64 = 16
 const BEFORE_A_TIME: str = " at by until till before after since from between "
 const TIME_ZONES: str = " CET CEST UTC GMT BST EST EDT PST PDT CST CDT MST MDT IST JST AEST AEDT "
 
@@ -24,13 +25,22 @@ priv fn Date.read(d: Date) -> str {
         3 | 23 => "rd",
         _ => "th",
     }
-    let year = if d.year.is_empty() { "" } else { " ${d.year}" }
-    "the ${d.day}${ending} of ${MONTHS[d.month - 1].0}${year}"
+    let year = if d.year.is_empty() { "" } else { ", ${d.year}" }
+    "${MONTHS[d.month - 1].0} ${d.day}${ending}${year}"
 }
 
-priv fn Date.is_surely_day_first(d: Date) -> bool { d.day > 12 || d.day == d.month }
+priv fn month_or_day_first(a: str, b: str, year: str) -> Option<Date> {
+    .Some(day_of_year(b, a, year) ?? day_of_year(a, b, year) ?? return .None)
+}
 
 priv fn day_and_month(body: str) -> Option<Date> {
+    let (a, b) = halves(body, "/") ?? return .None
+    let (first, second) = (number_up_to(a, 2) ?? 0, number_up_to(b, 2) ?? 0)
+    let is_date = second > 12 && second != SIXTEENTHS || first > 12 && b.len() == 2
+    if is_date { month_or_day_first(a, b, "") } else { .None }
+}
+
+priv fn day_first(body: str) -> Option<Date> {
     let (day, month) = halves(body, "/") ?? return .None
     if month.len() == 2 { day_of_year(day, month, "") } else { .None }
 }
@@ -45,8 +55,9 @@ priv fn full_date(body: str) -> Option<Date> {
         && is_digits(year)
         && (year.starts_with(first) || year.starts_with(second))
     if !is_year || is_iso && (parts[1].len() != 2 || parts[2].len() != 2) { return .None }
-    let d = day_of_year(if is_iso { parts[2] } else { parts[0] }, parts[1], year) ?? return .None
-    if body.contains("/") && !d.is_surely_day_first() { .None } else { .Some(d) }
+    if is_iso { return day_of_year(parts[2], parts[1], year) }
+    if body.contains(".") { return day_of_year(parts[0], parts[1], year) }
+    month_or_day_first(parts[0], parts[1], year)
 }
 
 priv fn is_half_of_day(s: str) -> bool {
@@ -82,10 +93,7 @@ fn date(word: str) -> Option<str> {
             return .Some("${number_up_to(time.0, 2) ?? 0} ${time.1}${end}")
         }
     }
-    if day_and_month(body) is .Some(d) {
-        if d.is_surely_day_first() { return .Some("${d.read()}${end}") }
-    }
-    let d = full_date(body) ?? return .None
+    let d = day_and_month(body) ?? full_date(body) ?? return .None
     .Some("${d.read()}${end}")
 }
 
@@ -97,11 +105,11 @@ fn time_or_dates(before: str, words: Vec<str>, i: u64) -> Option<Reading> {
         return .Some(Reading { text: "${number_up_to(hour, 2) ?? 0}", used: 1 })
     }
     if time(before, words, i) is .Some(r) { return .Some(r) }
-    let from = day_and_month(words[i]) ?? return .None
+    let from = day_first(words[i]) ?? return .None
     let to = bare(word_at(words, i + 1))
     if to != "to" && to != "until" { return .None }
     let (last, end) = parted(word_at(words, i + 2))
-    let until = day_and_month(last) ?? return .None
+    let until = day_first(last) ?? return .None
     if until.day <= 12 { return .None }
     .Some(Reading { text: "${from.read()} ${to} ${until.read()}${end}", used: 3 })
 }

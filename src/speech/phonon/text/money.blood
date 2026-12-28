@@ -83,6 +83,14 @@ priv fn with_cents(m: Money) -> Option<str> {
     )
 }
 
+fn repeats_a_currency(before: str, word: str) -> bool {
+    let name = std.text.lower(bare(word))
+    for (_, one, many) in CURRENCIES {
+        if (name == one || name == many) && before.ends_with(" ${name}") { return true }
+    }
+    false
+}
+
 fn scaled_money(words: Vec<str>, i: u64) -> Option<Reading> {
     let (scale, end) = parted(word_at(words, i + 1))
     if !" thousand million billion trillion ".contains(" ${scale} ") { return .None }

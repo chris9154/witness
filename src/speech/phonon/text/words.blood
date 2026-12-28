@@ -12,6 +12,17 @@ fn rewritten(s: str) -> str {
     let i = 0u64
     while i < words.len() {
         let before = if out.is_empty() { "" } else { out[out.len() - 1].clone() }
+        if repeats_a_currency(before, words[i]) {
+            let _ = out.pop() ?? ""
+            out.push("${before}${parted(words[i]).1}")
+            i += 1
+            continue
+        }
+        if code_after(out, words[i]) is .Some(code) {
+            out.push(code)
+            i += 1
+            continue
+        }
         if unit_or_fraction(before, words[i]) is .Some(read) {
             out.push(read)
             i += 1
@@ -70,6 +81,14 @@ priv fn is_slashed_unit(s: str) -> bool {
     false
 }
 
+const PER: str = " person night hour day week month year "
+
+priv fn per(word: str) -> Option<str> {
+    let (amount, unit) = halves(word, "/") ?? return .None
+    if amount.is_empty() || !PER.contains(" ${bare(unit)} ") { return .None }
+    .Some("${amount} per ${unit}")
+}
+
 priv fn words_between_slashes(word: str) -> Option<str> {
     let end = word.len()
     while end > 0 && word.byte(end - 1) != '/' && is_ascii_mark(word.byte(end - 1)) {
@@ -86,7 +105,7 @@ priv fn words_between_slashes(word: str) -> Option<str> {
 }
 
 priv fn with_spoken_signs(word: str) -> str {
-    let text = words_between_slashes(word) ?? with_at_and_plus(word)
+    let text = per(word) ?? words_between_slashes(word) ?? with_at_and_plus(word)
     std.text.join([claimed(w) ?? w.clone() for w in text.split(" ")], " ")
 }
 

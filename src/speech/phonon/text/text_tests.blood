@@ -30,6 +30,12 @@ test "Phonon text: read as a person would, where the original does not" {
         ("DO NOT OPEN 2 DOORS!", "do not open 2 doors!"),
         ("The FBI, CIA and NSA met.", "The FBI, CIA and NSA met."),
         ("# To buy\n- 2 eggs\n- milk", "To buy. 2 eggs, milk"),
+        ("Due 12/25/2026 or 25/12/2026.", "Due December 25th, 2026 or December 25th, 2026."),
+        ("On 10/31 we lost 7/4.", "On October 31st we lost 7/4."),
+        ("It is ¥1000 yen, or $15/hour.", "It is 1 thousand yen, or 15 dollars per hour."),
+        ("The PIN is 2580.", "The PIN is 2 5 8 0."),
+        ("Drink 8 glasses/day.", "Drink 8 glasses per day."),
+        ("See example.com/help?page=2.", "See example dot com slash help."),
         ("To do:\n1. Call\n2) Write", "To do, 1, Call. 2, Write"),
     ] {
         assert normalized(paragraphs(typed)[0]) == said

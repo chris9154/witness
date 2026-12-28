@@ -92,11 +92,12 @@ fn web_address(word: str) -> Option<str> {
         if !has_more { break }
         at += 1
     }
-    let path = word[at..run_end(word, at, "-/")].clone()
-    let end = word[at + path.len()..].clone()
+    let (body, end) = parted(word)
+    let path = word[at..std.num.max(at, run_end(body, at, "-/"))].clone()
+    let query = at + path.len()
+    if query < body.len() && !is_one_of("?#", body.byte(query)) { return .None }
     let top = labels[labels.len() - 1].clone()
     if labels.len() < 2 || !is_top_domain(top) { return .None }
-    if !is_only(end, { b => is_one_of(STOPS, b) }) { return .None }
     let is_mixed = std.text.lower(top) != top && std.text.upper(top) != top
     if is_mixed && !has_scheme && std.text.lower(labels[0]) != "www" { return .None }
     for k in 0..labels.len() {

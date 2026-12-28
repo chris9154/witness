@@ -5,11 +5,11 @@ const SINGLE_QUOTES: str = "‘’‚‛′‵❛❜❟＇ʼʻʹ´`"
 const HYPHENS: str = "‐‑‒―"
 const PAUSES: str = ";:()"
 const GAPS: str = "–*—[]{}•‣◦·→←↑↓➡➜"
-const SIGNS: [(str, str); 14] = [
+const SIGNS: [(str, str); 12] = [
     ("×", "times"), ("÷", "divided by"), ("≤", "less than or equal to"),
     ("≥", "greater than or equal to"), ("≠", "is not equal to"), ("≈", "approximately"),
     ("√", "square root of"), ("∞", "infinity"), ("∑", "sigma"), ("‰", "per mille"),
-    ("±", "plus or minus"), ("=", "equals"), ("❤", "love"), ("♥", "love"),
+    ("±", "plus or minus"), ("=", "equals"),
 ]
 const FRACTIONS: [(str, str); 3] = [("¼", "a quarter"), ("½", "a half"), ("¾", "three quarters")]
 const GREEK: [str; 25] = [
@@ -103,6 +103,11 @@ priv fn Line.last_word(l: Line) -> [u32] {
     let from = l.t.len()
     while from > 0 && l.t[from - 1] != ' ' { from = from - 1 }
     l.t.view_of()[from..]
+}
+
+priv fn is_in_a_query(word: [u32]) -> bool {
+    for c in word { if c == '?' { return true } }
+    false
 }
 
 priv fn Line.ends_with_one(l: Line) -> bool {
@@ -281,6 +286,8 @@ priv fn Line.read(mut l: Line, t: [u32], at: u64) -> u64 {
         return end
     } else if greek(c) is .Some(name) {
         l.say(name)
+    } else if c == '=' && is_in_a_query(l.last_word()) {
+        l.put(c)
     } else if said(SIGNS, c) is .Some(name) {
         l.say(name)
     } else if said(FRACTIONS, c) is .Some(name) {
