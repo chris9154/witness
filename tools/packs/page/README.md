@@ -48,13 +48,13 @@ language:
 
 # Models for Witness
 
-These models are the work of [Resemble AI](https://huggingface.co/ResembleAI), who made Chatterbox, and of [Gradium](https://huggingface.co/gradium), who made Phonon and its voices. This page holds them in the form that the program Witness reads. It is not affiliated with either of them.
+These models are the work of [Resemble AI](https://huggingface.co/ResembleAI), who made Chatterbox, and of [Gradium](https://huggingface.co/gradium), who made Phonon and its voices. This page holds them in the form that the program [Witness](https://github.com/chris9154/witness) reads. It is not affiliated with either of them.
 
 All speech made with Chatterbox in Witness carries Resemble AI's watermark, [Perth](https://github.com/resemble-ai/Perth).
 
 ## Use
 
-Witness loads what it needs itself:
+[Install Witness](https://github.com/chris9154/witness#install). It loads what it needs itself:
 
 ```sh
 witness get v3

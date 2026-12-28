@@ -8,7 +8,7 @@ pub struct Pack {
     pub small: Vec<str>,
 }
 
-const REVISION: str = "f1d3825c34876db5c1496d07dc36e2a760682d05"
+const REVISION: str = "35d661d551658d4acaa8c3313195ea3cd63a3fdc"
 
 pub fn Pack.url(p: Pack) -> str {
     "https://huggingface.co/Chrissstopher/witness/resolve/${REVISION}/${p.name}"
@@ -312,8 +312,8 @@ pub fn vocabularies() -> Vec<Pack> {
 pub fn notice() -> Pack {
     made(
         "LICENSES.txt",
-        31593,
-        "b78048b206e0ee09f6d8e23dbdb7c13badb7feea2b390d990a763b001150006a",
+        31585,
+        "c19e31cbe480e9c576c4dbe4af7cec7c7b1283fed59ab22c009f8b86852f4e0a",
         "",
         "",
     )

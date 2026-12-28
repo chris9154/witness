@@ -372,8 +372,8 @@ phonon.cbw.
 
 The model phonon-31m-en, https://huggingface.co/gradium/phonon-31m-en, and 42 of the voices in phonon-voices,
 https://huggingface.co/gradium/phonon-voices, by Gradium, under the Apache License, Version 2.0 (section 10).
-They were changed: the weights and voices are in another file format and another order, as 32-bit numbers.
-A few of the weights are multiplied or added up in advance, and what speaking does not need is left out.
+They were changed: the weights and voices are in another file format and another order. Some of the numbers are
+multiplied, added up or calculated in advance, and what speaking does not need is left out.
 
 Phonon builds on Pocket TTS, https://github.com/kyutai-labs/pocket-tts, and the Mimi codec, developed by Kyutai.
 

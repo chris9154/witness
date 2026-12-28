@@ -37,4 +37,4 @@ voices/turbo/default.cbv  192512  d38c35ae0773e26a7179f2e0314e5bce48b07055fbe810
 phonon.cbw  111747072  0746833670abdc86a6e8172f792b56db3e73cb0ff5be31e306124ae01ca3958a  phonon
 from/tokenizer.json  25470  d71e3a44eabb1784df9a68e9f95b251ecbf1a7af6a9f50835856b2ca9d8c14a5  --from
 from/grapheme_mtl_merged_expanded_v1.json  69989  69632f47220a788a52ce2661d096453c5655e9bf25289d89a8d832c46ee07dbf  --from
-LICENSES.txt  31593  b78048b206e0ee09f6d8e23dbdb7c13badb7feea2b390d990a763b001150006a  all
+LICENSES.txt  31585  c19e31cbe480e9c576c4dbe4af7cec7c7b1283fed59ab22c009f8b86852f4e0a  all
