@@ -3,12 +3,13 @@ namespace golden
 test "every case names a checksum and one way to speak" {
     provide { std.sys.Host } {
         let seen: Vec<str> = []
-        for file in ["english", "settings", "multilingual", "pace", "sound", "turbo", "convert"] {
+        for file in ["english", "settings", "multilingual", "pace", "sound", "turbo", "convert", "phonon"] {
             for c in read(repo()?, file)? {
                 assert !seen.contains(c.id)
                 assert c.sha256.len() == 64 && c.args.contains("--seed")
                 let ways = [a.clone() for a in c.args if a == "--exact" || a == "--sound"]
-                assert ways.len() == (if c.speech is .Some(_) { 0 } else { 1 })
+                let has_one_way = c.speech is .Some(_) || file == "phonon"
+                assert ways.len() == (if has_one_way { 0 } else { 1 })
                 assert c.sha256_processor is .None
                     || c.args.contains("--sound")
                     || c.speech is .Some(_)
@@ -72,6 +73,11 @@ test "sound on the processor" {
 @tag("models") @timeout(secs: 86400)
 test "turbo on the processor" {
     provide { std.sys.Host } { assert differing("turbo", .Processor)?.is_empty() }
+}
+
+@tag("models") @timeout(secs: 86400)
+test "phonon on the processor" {
+    provide { std.sys.Host } { assert differing("phonon", .Processor)?.is_empty() }
 }
 
 @tag("models") @timeout(secs: 86400)

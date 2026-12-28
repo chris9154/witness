@@ -58,7 +58,7 @@ WITNESS_TEST_GPU=1 WITNESS_KERNELS=../kernels blood test --tag gpu --skip-tag mo
 - `tests/golden` compares whole WAV files by their SHA-256. Run `tools/build.sh`, then `blood test` in that folder, with `models` and `gpu` as above.
 - `tests/standins/vulkan` and `python/tests` have tests of their own, and `tests/install` tries the installers without the network, and with `stop.py` whether Stop on the page ends the download on Windows. [checks.yml](.github/workflows/checks.yml) shows how all of them are started.
 
-The sums in `tests/golden/cases` for `--exact` at the usual pace come from Chatterbox itself, run in PyTorch 2.9.1. Those with `--pace` or `--sound`, and the one for `convert`, come from this program itself, because Chatterbox has no such thing or its bytes are not promised. Never change an expected value just to make a test pass. If it has to change, say where the new one comes from.
+The sums in `tests/golden/cases` for `--exact` at the usual pace come from Chatterbox itself, run in PyTorch 2.9.1. Those with `--pace` or `--sound`, those of `phonon`, and the one for `convert`, come from this program itself, because Chatterbox has no such thing or its bytes are not promised. Never change an expected value just to make a test pass. If it has to change, say where the new one comes from.
 
 ## House rules
 
