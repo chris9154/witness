@@ -1,5 +1,22 @@
 # Speed and size
 
+## Phonon
+
+Phonon is the default model and speaks on the processor only. Seconds from starting the program to the finished WAV, on an Apple M4 Pro, in English:
+
+| Length of the speech | Model file not in memory | Model file in memory |
+|---|---:|---:|
+| 6 s | 0.10 | 0.06 |
+| 22 s | 0.20 | 0.16 |
+| 61 s | 0.32 | 0.30 |
+| 101 s | 0.46 | 0.44 |
+
+These are medians of seven runs on 28 December 2026.
+
+An M4 has a unit for matrices that Phonon uses and that the M1, M2 and M3 don't have. We haven't measured on those. With the unit switched off, the M4 Pro takes about 0.10 s for 6 seconds of speech and 1.2 s for 101.
+
+## Chatterbox's models
+
 Seconds from starting the program to the finished WAV, on an Apple M4 Pro with `v3`, in English:
 
 | Device | Length of the speech | Chatterbox | `--exact` | `--fast` |
@@ -17,7 +34,7 @@ Chatterbox's times include starting Python and loading the model. We used the fa
 
 On the GPU, `--exact` takes longer for 25 seconds than for 61. It speaks the shorter text in one piece, as Chatterbox does, and splits the longer one into sentences, which the GPU computes together.
 
-## On a PC
+### On a PC
 
 The two shorter texts again, with `v3`, on a PC with Linux:
 
@@ -32,22 +49,7 @@ These too are medians of three runs, except for Chatterbox's 25 seconds, which a
 
 Chatterbox ran in PyTorch 2.9.1 with ROCm on the graphics card, where we replaced two of PyTorch's calls with equivalent, faster ones. On the processor it ran in PyTorch 2.6.0, with the number of threads it chooses itself.
 
-## With Phonon
-
-Phonon speaks on the processor only. Seconds from starting the program to the finished WAV, on the same M4 Pro:
-
-| Length of the speech | Model file not in memory | Model file in memory |
-|---|---:|---:|
-| 6 s | 0.10 | 0.06 |
-| 22 s | 0.20 | 0.16 |
-| 61 s | 0.32 | 0.30 |
-| 101 s | 0.46 | 0.44 |
-
-These are medians of seven runs on 28 December 2026.
-
-An M4 has a unit for matrices that Phonon uses and that the M1, M2 and M3 don't have. We haven't measured on those. With the unit switched off, the M4 Pro takes about 0.10 s for 6 seconds of speech and 1.2 s for 101.
-
-## With Chatterbox kept loaded
+### With Chatterbox kept loaded
 
 In a Python program that keeps Chatterbox loaded, each further sentence of five seconds takes about 6 s on the GPU of the M4 Pro. With the [Python package](manual.md#python) of Witness it takes about 1 s, even though the program starts anew each time.
 
