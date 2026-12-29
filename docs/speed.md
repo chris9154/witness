@@ -55,7 +55,7 @@ In a Python program that keeps Chatterbox loaded, each further sentence of five 
 
 ## Size
 
-What you download before the voice model, which both need:
+What you download before any voice model:
 
 | System | Chatterbox | Witness |
 |---|---:|---:|

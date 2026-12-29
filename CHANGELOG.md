@@ -10,6 +10,7 @@ The form is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The page offers Phonon first, a download of 112 MB. It loads the models of Chatterbox only if you choose one.
 - `witness get` without a name loads Phonon.
 - `/v1/audio/speech` follows the same rule if a request names no model or one of OpenAI's.
+- A recording in your folder of voices comes before a voice of Phonon with the same name.
 - `WITNESS_EXACT=1` also means V3 if no model is named.
 - If files for `convert` are missing, the message suggests `witness get convert`.
 - If a model is missing, the message says why it is needed and how large the download is.
@@ -19,6 +20,20 @@ The form is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `witness "Hello." -o hello.wav` needs Phonon now. Load it with `witness get`, or add `--model v3` to hear V3 as before.
 - Scripts that rely on V3 for plain English should name it with `--model v3`, and requests to the server with `"model": "v3"`.
 - Commands with another language, a recording or `--exact` work as before. So does the Python package.
+
+### Verified
+
+| Device | Phonon | Models of Chatterbox |
+|---|---:|---:|
+| x86-64 processor, Linux | 64 of 64 | 196 of 196 |
+| AMD graphics card with Vulkan, Linux | – | 196 of 196 |
+| Apple M4 Pro, processor | 64 of 64 | not repeated |
+
+### Known limits
+
+- Phonon hasn't been measured on an M1, M2 or M3.
+- <!-- CONFIRM: what the check on Windows Server showed for Phonon --> On Windows,
+- No NVIDIA graphics card has been tested, and no graphics card on Windows.
 
 ## [0.2.0] - 2026-12-28
 
@@ -77,5 +92,6 @@ Metal has fewer cases because it does not run `convert`.
 - No NVIDIA graphics card has been tested.
 - Of Intel's graphics, only the chip in one laptop has been tested, with Linux and five cases with `--exact`. They passed, but the laptop's processor was about three times faster.
 
+[0.3.0]: https://github.com/chris9154/witness/releases/tag/v0.3.0
 [0.2.0]: https://github.com/chris9154/witness/releases/tag/v0.2.0
 [0.1.0]: https://github.com/chris9154/witness/releases/tag/v0.1.0
