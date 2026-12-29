@@ -51,7 +51,7 @@ You need a Mac with Apple silicon and macOS 15 or later, or an Intel or AMD PC f
 
 - **Fast.** A minute of speech takes 0.3 seconds on an M4 Pro, without the GPU.
 - **Private.** Your text, your voice and your recordings stay on your computer. No account, no key.
-- **Small.** The program is under 10 MB and the voice model 112 MB. No PyTorch, no CUDA.
+- **Small.** The download is under 10 MB, and the voice model is 112 MB. No PyTorch, no CUDA.
 - **Copies a voice and speaks 23 languages,** once you add Chatterbox's `v3`, a second download of 3.2 to 4.8 GB.
 
 ## Use

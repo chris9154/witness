@@ -2,7 +2,7 @@
 
 The form is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.3.0] - unreleased
+## [0.3.0] - 2026-12-28
 
 ### Changed
 
@@ -32,7 +32,7 @@ The form is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Known limits
 
 - Phonon hasn't been measured on an M1, M2 or M3.
-- <!-- CONFIRM: what the check on Windows Server showed for Phonon --> On Windows,
+- On Windows, Phonon has only been tested with one sentence, on Windows Server 2025. It gave the same bytes as on the other systems.
 - No NVIDIA graphics card has been tested, and no graphics card on Windows.
 
 ## [0.2.0] - 2026-12-28
