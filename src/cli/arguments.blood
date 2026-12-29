@@ -192,7 +192,16 @@ priv fn text_from_input() -> str needs { std.sys.Stdio } fails { std.sys.IoError
     std.bytes.to_str(bytes.view_of())?
 }
 
-priv fn request_of(args: Vec<str>, models: Models, always_exact: bool = false) -> Request
+priv struct Surroundings { voices: str = "", always_exact: bool = false }
+
+priv fn surroundings() -> Surroundings needs { witness.os.Machine, std.sys.Env } {
+    Surroundings {
+        voices: witness.os.places.voices(),
+        always_exact: witness.speech.mode.from_environment() ?? false,
+    }
+}
+
+priv fn request_of(args: Vec<str>, models: Models, around: Surroundings = Surroundings {}) -> Request
     needs { std.sys.Fs, std.sys.Stdio }
     fails { Stop }
 {
@@ -201,7 +210,7 @@ priv fn request_of(args: Vec<str>, models: Models, always_exact: bool = false) -
     let texts = line.texts.clone()
     let names = [o.name.clone() for o in line.options]
     set_options(mut r, line.options, mut texts)?
-    if !r.model_named { choose_model(mut r, names, always_exact) }
+    if !r.model_named { choose_model(mut r, names, around) }
     if r.is_phonon() { check_phonon(mut r, names)? }
     if names.contains("--exact") && names.contains("--fast") {
         fail usage("--exact and --fast are the two ways to speak, so take one of them")
@@ -227,15 +236,16 @@ priv fn request_of(args: Vec<str>, models: Models, always_exact: bool = false) -
     r
 }
 
-priv fn choose_model(mut r: Request, names: Vec<str>, always_exact: bool) -> ()
+priv fn choose_model(mut r: Request, names: Vec<str>, around: Surroundings) -> ()
     needs { std.sys.Fs }
 {
     let others = [n.clone() for n in names if !has_word(OPTIONS_OF_PHONON, n)]
-    if always_exact { others.push(witness.get.list.EXACT_IN_ENVIRONMENT.clone()) }
+    if around.always_exact { others.push(witness.get.list.EXACT_IN_ENVIRONMENT.clone()) }
     let usual = witness.get.list.usual_model(witness.get.list.Wish {
         speaks: r.speaks(),
         is_fine_tuned: r.models.are_fine_tuned(),
         voice: r.voice.clone(),
+        is_recording: !r.voice.is_empty() && is_file(voice_path(r.voice, around.voices)),
         language: r.language.clone(),
         device: r.device.clone(),
         not_for_phonon: if others.is_empty() { "" } else { others[0].clone() },

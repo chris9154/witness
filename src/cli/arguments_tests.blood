@@ -237,9 +237,9 @@ test "phonon speaks if nobody names a model, and v3 does what phonon cannot" {
         ] {
             let args: Vec<str> = ["Hi."]
             for o in options.split(" ") { args.push(o.clone()) }
-            assert request_of(args, NO_MODELS, true)?.model == model
+            assert request_of(args, NO_MODELS, Surroundings { always_exact: true })?.model == model
         }
-        assert request_of(["Hi.", "-o", "x.wav"], NO_MODELS, true)?.why_v3
+        assert request_of(["Hi.", "-o", "x.wav"], NO_MODELS, Surroundings { always_exact: true })?.why_v3
             == "WITNESS_EXACT=1 is not for phonon"
         for args in [["convert", "a.wav", "-o", "x.wav"], ["voice", "a.wav", "-o", "x.pt"]] {
             assert request(args.to_vec())?.model == "v3"
@@ -247,6 +247,23 @@ test "phonon speaks if nobody names a model, and v3 does what phonon cannot" {
         assert request(["Hi.", "-o", "x.wav"])?.voice == "Preston"
         assert request(["--check"])?.is_phonon() && request(["--load-only"])?.is_phonon()
         assert request(speaking_with("--model v3 --voice Preston"))?.model == "v3"
+    }
+}
+
+test "a recording comes before the voice of phonon with the same name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        std.sys.Fs.write("${dir.path()}/miles.wav", [])?
+        let around = Surroundings { voices: dir.path().clone() }
+        for (options, model, why) in [
+            ("--voice miles", "v3", "miles is a recording of yours"),
+            ("--voice Maeve", "phonon", ""), ("--model phonon --voice miles", "phonon", ""),
+            ("--voice anna", "v3", "phonon copies no recording"),
+        ] {
+            let r = request_of(speaking_with(options), NO_MODELS, around)?
+            assert r.model == model && r.why_v3 == why
+        }
     }
 }
 

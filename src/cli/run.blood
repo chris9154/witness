@@ -10,9 +10,7 @@ priv fn run(args: Vec<str>, tl: witness.base.timeline.Timeline) -> ()
         .Get => run_get(args)?,
         .Serve => run_serve(args)?,
         _ => {
-            let r = request_of(
-                args, usual_models(), witness.speech.mode.from_environment() ?? false
-            )?
+            let r = request_of(args, usual_models(), surroundings())?
             try { run_request(r, tl)? } catch {
                 witness.pack.PackError { path, msg } => fail missing_pack(r, path, msg),
                 _ => ?,

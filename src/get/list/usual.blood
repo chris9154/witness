@@ -8,6 +8,7 @@ pub struct Wish {
     pub speaks: bool = true,
     pub is_fine_tuned: bool = false,
     pub voice: str = "",
+    pub is_recording: bool = false,
     pub language: str = "",
     pub device: str = "",
     pub not_for_phonon: str = "",
@@ -20,7 +21,9 @@ pub fn usual_model(w: Wish) -> Usual {
         "phonon only speaks"
     } else if w.is_fine_tuned {
         "fine-tuned weights are for the models of Chatterbox"
-    } else if !w.voice.is_empty() && phonon_voice(w.voice) is .None {
+    } else if w.is_recording && phonon_voice(w.voice) is .Some(_) {
+        "${w.voice} is a recording of yours"
+    } else if w.is_recording || !w.voice.is_empty() && phonon_voice(w.voice) is .None {
         "phonon copies no recording"
     } else if !w.language.is_empty() && w.language != "en" {
         "phonon speaks English only"

@@ -192,9 +192,7 @@ To speak a single word that is also a command, put it after
 
   Without
   `--model`,
-  a name that both a voice of Phonon and a recording have means the voice of
-  Phonon.
-  Give the path of the recording to hear that.
+  a name that both a recording and a voice of Phonon have means the recording.
 
 - `--seed` *n*<br>
   Start the random numbers from

@@ -118,12 +118,12 @@ test "a request without a model is for phonon, and for v3 if it asks for more" {
         for folder in ["models", "voices", "page/voices"] {
             std.sys.Fs.make_dir_all("${dir.path()}/${folder}")?
         }
-        for voice in ["Anna", "nova"] { std.sys.Fs.write("${s.saved_voices}/${voice}.wav", [])? }
+        for voice in ["Anna", "Miles", "nova"] { std.sys.Fs.write("${s.saved_voices}/${voice}.wav", [])? }
         for file in witness.get.list.of("v3", .Cpu) ?? [] {
             if !file.contains("/") { std.sys.Fs.write("${s.models}/${file}", [])? }
         }
         assert chosen_for(s, "").starts_with(
-            "The model phonon is not here yet. This brings it (0.11 GB): witness get phonon. These are here: v3"
+            "The model phonon is not here yet. This brings it (0.11 GB): witness get phonon. These are here: v3. Or name one that is here: \"model\": \"v3\""
         )
         std.sys.Fs.write("${s.models}/phonon.cbw", [])?
         for (fields, model) in [
@@ -133,7 +133,9 @@ test "a request without a model is for phonon, and for v3 if it asks for more" {
             (", \"voice\": \"phonon/Maeve\"", "phonon"), (", \"language\": \"EN\"", "phonon"),
             (", \"speed\": 1, \"exact\": false", "phonon"), (", \"device\": \"cpu\"", "phonon"),
             (", \"voice\": \"Anna\"", "v3"), (", \"voice\": \"saved/Anna.wav\"", "v3"),
-            (", \"voice\": \"nova\"", "v3"), (", \"language\": \"de\"", "v3"),
+            (", \"voice\": \"nova\"", "v3"), (", \"voice\": \"Miles\"", "v3"),
+            (", \"voice\": \"phonon/Miles\"", "phonon"),
+            (", \"model\": \"phonon\", \"voice\": \"Miles\"", "phonon"), (", \"language\": \"de\"", "v3"),
             (", \"model\": \"tts-1\", \"language\": \"de\"", "v3"), (", \"speed\": 0.8", "v3"),
             (", \"exact\": true", "v3"), (", \"device\": \"metal\"", "v3"),
             (", \"model\": \"v3\"", "v3"),
@@ -150,7 +152,7 @@ test "a request without a model is for phonon, and for v3 if it asks for more" {
         }
         s.way = ""
         let unknown = chosen_for(s, ", \"voice\": \"Milo\"")
-        assert unknown.starts_with("There is no voice Milo here. These are: default, Anna, nova, Preston, ")
+        assert unknown.starts_with("There is no voice Milo here. These are: default, Anna, Miles, nova, Preston, ")
         std.sys.Fs.remove("${s.models}/flow.cbw")?
         assert chosen_for(s, ", \"language\": \"de\"").starts_with(
             "This needs v3, because phonon speaks English only. The model v3 is not here yet. This brings it ("

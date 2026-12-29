@@ -23,9 +23,11 @@ fn Config.usual_model(s: Config, o: Order) -> witness.get.list.Usual
     needs { std.sys.Fs }
     fails { Refusal }
 {
+    let (voice, is_recording) = s.voice_for_any_model(o.voice)?
     witness.get.list.usual_model(witness.get.list.Wish {
         is_fine_tuned: exists("${s.models}/${witness.get.OWN}"),
-        voice: s.voice_for_any_model(o.voice)?,
+        voice: voice,
+        is_recording: is_recording,
         language: o.language.clone(),
         device: o.device.clone(),
         not_for_phonon: if (o.speed ?? 1.0) != 1.0 {
@@ -40,20 +42,20 @@ fn Config.usual_model(s: Config, o: Order) -> witness.get.list.Usual
     })
 }
 
-fn Config.voice_for_any_model(s: Config, name: str) -> str
+fn Config.voice_for_any_model(s: Config, name: str) -> (str, bool)
     needs { std.sys.Fs }
     fails { Refusal }
 {
-    if name.is_empty() || name == BUILT_IN { return "" }
+    if name.is_empty() || name == BUILT_IN { return ("", false) }
     for v in witness.get.list.phonon_voices() {
-        if id_of_phonon_voice(v) == name { return v.name.clone() }
+        if id_of_phonon_voice(v) == name { return (v.name.clone(), false) }
     }
-    if witness.get.list.phonon_voice(name) is .Some(v) { return v.name.clone() }
     let recordings = s.voices()
     for v in recordings {
-        if v.name == name || v.id == name { return name.clone() }
+        if v.name == name || v.id == name { return (name.clone(), true) }
     }
-    if is_openai_voice(name) { return "" }
+    if witness.get.list.phonon_voice(name) is .Some(v) { return (v.name.clone(), false) }
+    if is_openai_voice(name) { return ("", false) }
     let names: Vec<str> = [BUILT_IN]
     for v in recordings { names.push(v.name.clone()) }
     for v in witness.get.list.phonon_voices() { names.push(v.name.clone()) }
@@ -67,10 +69,13 @@ fn no_voice(name: str, names: Vec<str>) -> Refusal {
     }
 }
 
+fn Order.leaves_model_open(o: Order) -> bool {
+    o.model.is_empty() || openai_model(o.model) is .Some(_)
+}
+
 fn Config.model_for(s: Config, o: Order) -> Model needs { std.sys.Fs } fails { Refusal } {
     let name = o.model.clone()
-    let is_default = name.is_empty() || openai_model(name) is .Some(_)
-    let usual = if is_default {
+    let usual = if o.leaves_model_open() {
         s.usual_model(o)?
     } else {
         witness.get.list.Usual { model: witness.get.list.short(name) }
@@ -88,9 +93,15 @@ fn Config.model_for(s: Config, o: Order) -> Model needs { std.sys.Fs } fails { R
         } else {
             ". This brings it (${witness.get.size(s.to_load(m.id).bytes)}): ${m.get}"
         }
+        let can_name_other = o.leaves_model_open() && usual.why.is_empty() && !there.is_empty()
+        let way_out = if can_name_other {
+            ". Or name one that is here: \"model\": \"${there[0]}\""
+        } else {
+            ""
+        }
         fail Refusal {
             field: "model",
-            why: "${because}The model ${short} is not here yet${how}. These are here: ${here}",
+            why: "${because}The model ${short} is not here yet${how}. These are here: ${here}${way_out}",
         }
     }
     fail Refusal { field: "model", why: "There is no model ${name} here. These are: ${here}" }
@@ -157,7 +168,12 @@ fn Server.speech_job(server: Server, body: std.bytes.Bytes) -> SpeechJob
 {
     let o = read(body.view_of())?
     let format = format(o.format)?
-    let model = server.config.model_for(o)?
+    let model = try { server.config.model_for(o)? } catch {
+        Refusal { field, why } => {
+            if o.leaves_model_open() && field == "model" { server.say_once(why) }
+            fail Refusal { field, why }
+        },
+    }
     let short = witness.get.list.short(model.id)
     let language = model.language_for(o.language)?
     server.config.check_device(o.device)?

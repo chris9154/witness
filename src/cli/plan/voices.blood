@@ -34,11 +34,7 @@ priv fn built_in_voice(r: Request) -> str {
 
 priv fn voice_of(r: Request) -> VoiceSource needs { std.sys.Fs, std.sys.Env } fails { Stop } {
     if r.voice.is_empty() { return .Pack { path: built_in_voice(r) } }
-    let path = if exists(r.voice) || r.voice.contains("/") {
-        r.voice.clone()
-    } else {
-        "${witness.os.places.voices()}/${r.voice}.wav"
-    }
+    let path = voice_path(r.voice, witness.os.places.voices())
     let bytes = try {
         std.sys.Fs.read(path)?
     } catch {
@@ -61,6 +57,14 @@ priv fn voice_of(r: Request) -> VoiceSource needs { std.sys.Fs, std.sys.Env } fa
     }
     if is_cached { return .Pack { path: pack } }
     .Recording { path: path, bytes: move bytes, pack: pack }
+}
+
+priv fn voice_path(voice: str, folder: str) -> str needs { std.sys.Fs } {
+    if exists(voice) || voice.contains("/") { voice.clone() } else { "${folder}/${voice}.wav" }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind == .File } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn unreadable_voice(r: Request, path: str) -> str needs { std.sys.Fs, std.sys.Env } {

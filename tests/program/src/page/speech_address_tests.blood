@@ -39,12 +39,13 @@ test "speech address: OpenAI's names mean the usual model and voice" {
         let r = post_speech(p, order("tts-1", hello, "alloy", ", \"exact\": false"))?
         assert r.status == 400
             && text(r).contains(
-                "The model phonon is not here yet. This brings it (0.11 GB): witness get phonon. These are here: v3",
+                "The model phonon is not here yet. This brings it (0.11 GB): witness get phonon. These are here: v3. Or name one that is here: \\\"model\\\": \\\"v3\\\"",
             )
         assert keeps_nothing(p)?
         let server = close(move p, program_tests.proc.TERM)?
         assert server.code == 0
         for line in [
+            "The model phonon is not here yet. ",
             "tts-1 is a name of OpenAI's. Here it means the model v3",
             "gpt-4o-mini-tts is a name of OpenAI's. Here it means the model v3",
             "alloy is a name of OpenAI's. Here it means the built-in voice",
