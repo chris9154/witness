@@ -2,19 +2,56 @@ namespace witness.cli
 
 priv const MOST_LINES_IN_BATCH: u64 = 16
 
-priv fn require_named_model(r: Request) -> () needs { std.sys.Fs } fails { Stop } {
-    if r.model_named || r.converts() || r.models.has(r.model) { return () }
-    let others: Vec<str> = [
+priv fn require_chosen_model(r: Request) -> ()
+    needs { witness.device.Drivers, std.sys.Fs, std.sys.Env }
+    fails { Stop }
+{
+    if r.model_named || r.converts() { return () }
+    if !r.voice.is_empty() && !r.is_phonon() { let _ = voice_of(r)? }
+    if r.models.has(r.model) { return () }
+    let dir = r.models.folder
+    let there: Vec<str> = [
         m.clone()
         for m in witness.get.list.MODELS.split(", ")
         if r.models.has(m)
     ]
-    let last = others.pop() ?? return ()
-    let named = if others.is_empty() { last } else { "${std.text.join(others, ", ")} or ${last}" }
-    let device = if r.device.is_empty() { "" } else { " --device ${r.device}" }
-    fail Stop {
-        msg: "${witness.get.list.DEFAULT}, which speaks if --model names no other, is not in ${r.models.folder}. Load it (witness get ${witness.get.list.DEFAULT}${device}), or take a model that is there: --model ${named}",
+    if r.models.are_fine_tuned() && !there.is_empty() {
+        fail Stop {
+            msg: "The fine-tuned model in ${dir} is not ${r.model}, so name it: --model ${listed(there, "or")}",
+        }
     }
+    let device = if r.device.is_empty() || r.is_phonon() { "" } else { " --device ${r.device}" }
+    let bring = "${r.model} is not in ${dir}. This downloads it (${size_of_download(r)}): witness get ${r.model}${device}"
+    fail Stop {
+        msg: if r.is_phonon() {
+            let way_out = if there.is_empty() {
+                ""
+            } else {
+                ". Or take a model that is there: --model ${listed(there, "or")}"
+            }
+            "Without --model, ${r.model} speaks. ${bring}${way_out}"
+        } else {
+            let others = if there.is_empty() { "" } else { ". Already there: ${listed(there, "and")}" }
+            "This needs the model ${r.model}, because ${r.why_v3}. ${bring}${others}"
+        },
+    }
+}
+
+priv fn listed(names: Vec<str>, last_word: str) -> str {
+    let last = names[names.len() - 1].clone()
+    if names.len() == 1 { return last }
+    "${std.text.join(names.slice(0, names.len() - 1), ", ")} ${last_word} ${last}"
+}
+
+priv fn size_of_download(r: Request) -> str needs { witness.device.Drivers, std.sys.Fs } {
+    let kind = if witness.device.named(r.device) is .Some(named) {
+        named
+    } else {
+        try { witness.device.choice.choose(r.device, r.card)?.on.kind } catch {
+            witness.device.Error { .. } => .Cpu,
+        }
+    }
+    witness.get.size(witness.get.arrival(r.model, kind, r.models.published()).bytes())
 }
 
 priv fn require_files(r: Request) -> ()

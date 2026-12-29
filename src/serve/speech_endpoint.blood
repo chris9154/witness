@@ -19,19 +19,76 @@ fn general_error(status: u64, why: str) -> Answer {
     error_answer(status, Refusal { field: "", why: why.clone() })
 }
 
-fn Config.model_for(s: Config, name: str) -> Model needs { std.sys.Fs } fails { Refusal } {
+fn Config.usual_model(s: Config, o: Order) -> witness.get.list.Usual
+    needs { std.sys.Fs }
+    fails { Refusal }
+{
+    witness.get.list.usual_model(witness.get.list.Wish {
+        is_fine_tuned: exists("${s.models}/${witness.get.OWN}"),
+        voice: s.voice_for_any_model(o.voice)?,
+        language: o.language.clone(),
+        device: o.device.clone(),
+        not_for_phonon: if (o.speed ?? 1.0) != 1.0 {
+            "speed"
+        } else if o.exact ?? false {
+            "exact"
+        } else {
+            ""
+        },
+    })
+}
+
+fn Config.voice_for_any_model(s: Config, name: str) -> str
+    needs { std.sys.Fs }
+    fails { Refusal }
+{
+    if name.is_empty() || name == BUILT_IN { return "" }
+    for v in witness.get.list.phonon_voices() {
+        if id_of_phonon_voice(v) == name { return v.name.clone() }
+    }
+    if witness.get.list.phonon_voice(name) is .Some(v) { return v.name.clone() }
+    let recordings = s.voices()
+    for v in recordings {
+        if v.name == name || v.id == name { return name.clone() }
+    }
+    if is_openai_voice(name) { return "" }
+    let names: Vec<str> = [BUILT_IN]
+    for v in recordings { names.push(v.name.clone()) }
+    for v in witness.get.list.phonon_voices() { names.push(v.name.clone()) }
+    fail no_voice(name, names)
+}
+
+fn no_voice(name: str, names: Vec<str>) -> Refusal {
+    Refusal {
+        field: "voice",
+        why: "There is no voice ${name} here. These are: ${std.text.join(names, ", ")}",
+    }
+}
+
+fn Config.model_for(s: Config, o: Order) -> Model needs { std.sys.Fs } fails { Refusal } {
+    let name = o.model.clone()
     let is_default = name.is_empty() || openai_model(name) is .Some(_)
-    let short = witness.get.list.short(if is_default { witness.get.list.DEFAULT } else { name })
+    let usual = if is_default {
+        s.usual_model(o)?
+    } else {
+        witness.get.list.Usual { model: witness.get.list.short(name) }
+    }
+    let short = usual.model.clone()
+    let because = if usual.why.is_empty() { "" } else { "This needs ${short}, because ${usual.why}. " }
     let models = s.models_to_choose()
     let there = [witness.get.list.short(m.id) for m in models if m.there]
     let here = if there.is_empty() { "none" } else { std.text.join(there, ", ") }
     for m in models {
         if witness.get.list.short(m.id) != short { continue }
         if m.there { return m.clone() }
-        let how = if m.get.is_empty() { "" } else { ". This brings it: ${m.get}" }
+        let how = if m.get.is_empty() {
+            ""
+        } else {
+            ". This brings it (${witness.get.size(s.to_load(m.id).bytes)}): ${m.get}"
+        }
         fail Refusal {
             field: "model",
-            why: "The model ${short} is not here yet${how}. These are here: ${here}",
+            why: "${because}The model ${short} is not here yet${how}. These are here: ${here}",
         }
     }
     fail Refusal { field: "model", why: "There is no model ${name} here. These are: ${here}" }
@@ -66,10 +123,11 @@ fn Config.voice_for(s: Config, name: str, model: Model) -> str needs { std.sys.F
     if is_openai_voice(name) { return "" }
     let names: Vec<str> = [BUILT_IN]
     for v in voices { names.push(v.name.clone()) }
-    fail Refusal {
-        field: "voice",
-        why: "There is no voice ${name} here. These are: ${std.text.join(names, ", ")}",
+    let refusal = no_voice(name, names)
+    if witness.get.list.phonon_voice(name) is .Some(v) {
+        refusal.why = "${refusal.why}. ${v.name} is a voice of the model phonon"
     }
+    fail refusal
 }
 
 fn Config.check_device(s: Config, name: str) -> () fails { Refusal } {
@@ -97,7 +155,7 @@ fn Server.speech_job(server: Server, body: std.bytes.Bytes) -> SpeechJob
 {
     let o = read(body.view_of())?
     let format = format(o.format)?
-    let model = server.config.model_for(o.model)?
+    let model = server.config.model_for(o)?
     let short = witness.get.list.short(model.id)
     let language = model.language_for(o.language)?
     server.config.check_device(o.device)?

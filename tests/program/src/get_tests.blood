@@ -298,12 +298,23 @@ test "get: wrong files are never used" {
     }
 }
 
+test "get: without a name it loads Phonon alone" {
+    provide { program_tests.stage.Host } {
+        let d = place("unnamed")?
+        let r = get(d, "", "cut")?
+        assert r.code == 1
+            && r.err.contains("phonon: loads 0.11 GB into ${d}/models\n")
+            && asked(d).contains("/phonon.cbw")
+            && !asked(d).contains("t3-v3")
+    }
+}
+
 test "get: wrong options and missing curl" {
     provide { program_tests.stage.Host } {
         let d = place("mistakes")?
         for (args, said) in [
-            ("", "say which model to get: v3, english, turbo, nano"),
-            ("chatterbox", "get knows v3, english, turbo, nano"),
+            ("--from x", "say which model to make of these files: phonon, v3, english"),
+            ("chatterbox", "get knows phonon, v3, english, turbo, nano"),
             ("english --voice", "get takes --device, --from and --fast, not --voice"),
             ("english nano --from x", "--from is for one model"),
             ("English --device toaster", "--device is vulkan, metal or cpu, not toaster"),
@@ -568,16 +579,20 @@ test "get: a first try with no files at all names the one command" {
         let bare = "${program_tests.stage.dir()}/get-bare"
         std.sys.Fs.make_dir_all(bare)?
         for (name, args, said) in [
-            ("speak", ["Hello.", "--seed", "1"].to_vec(), "The model v3 is not in ${bare}"),
+            (
+                "speak",
+                ["Hello.", "--seed", "1"].to_vec(),
+                "Without --model, phonon speaks. phonon is not in ${bare}. This downloads it (0.11 GB): witness get phonon",
+            ),
             (
                 "german",
                 ["Hallo.", "--language", "de", "--seed", "1"].to_vec(),
-                "The model v3 is not in ${bare}",
+                "This needs the model v3, because phonon speaks English only. v3 is not in ${bare}. This downloads it (3.19 GB): witness get v3",
             ),
             (
                 "convert",
                 ["convert", "a.wav", "--seed", "1"].to_vec(),
-                "voices/default.cbv is not in ${bare}",
+                "voices/default.cbv is not in ${bare}. This downloads it: witness get v3",
             ),
         ] {
             let argv = args.clone()
@@ -592,8 +607,7 @@ test "get: a first try with no files at all names the one command" {
             )?
             assert r.code == 1
                 && r.started_no_device()
-                && r.last_line()
-                    == "${said}. This downloads it: witness get v3"
+                && r.last_line() == said
         }
         let r = program_tests.program.run(
             "get-bare-hindi",
@@ -612,7 +626,8 @@ test "get: --check names the command for each missing model" {
     provide { program_tests.stage.Host } {
         let r = program_tests.program.run("get-check", ["--check"], [])?
         assert r.code == 0
-            && r.err.contains("models      v3 is not there: witness get v3\n")
+            && r.err.contains("models      phonon is not there: witness get phonon\n")
+            && r.err.contains("            v3 is not there: witness get v3\n")
             && r.err.contains("            english\n")
             && r.err.contains("            v2 lacks zh.cbw ja.cbw: witness get v2\n")
     }

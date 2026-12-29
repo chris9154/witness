@@ -42,7 +42,7 @@ priv fn voice_of(r: Request) -> VoiceSource needs { std.sys.Fs, std.sys.Env } fa
     let bytes = try {
         std.sys.Fs.read(path)?
     } catch {
-        std.sys.IoError { .. } => fail Stop { msg: unreadable_voice(r.voice, path) },
+        std.sys.IoError { .. } => fail Stop { msg: unreadable_voice(r, path) },
     }
     if witness.pack.is_pack(bytes) { return .Pack { path: path } }
     let is_voice_file = witness.speech.voice.conds.is_archive(bytes)
@@ -63,13 +63,21 @@ priv fn voice_of(r: Request) -> VoiceSource needs { std.sys.Fs, std.sys.Env } fa
     .Recording { path: path, bytes: move bytes, pack: pack }
 }
 
-priv fn unreadable_voice(asked: str, path: str) -> str needs { std.sys.Fs } {
+priv fn unreadable_voice(r: Request, path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let asked = r.voice.clone()
     if exists(path) {
         "Cannot read the recording ${path}"
     } else if path == asked {
         "There is no recording ${path}"
     } else if witness.get.list.phonon_voice(asked) is .Some(v) {
-        "There is no recording ${asked} here, and no ${path}. ${v.name} is a voice of --model phonon"
+        let why = if r.why_v3.is_empty() || !r.speaks() { "" } else { ", but ${r.why_v3}" }
+        "There is no recording ${asked} here, and no ${path}. ${v.name} is a voice of --model phonon${why}"
+    } else if !r.model_named && r.speaks() {
+        if asked.contains(".") {
+            "There is no recording ${asked} here. `witness voices` shows the voices of phonon"
+        } else {
+            "There is no voice ${asked}. `witness voices` shows those of phonon. A recording goes by its path, or by its name if it is in ${witness.os.places.voices()} as ${asked}.wav"
+        }
     } else {
         "There is no recording ${asked} here, and no ${path}"
     }

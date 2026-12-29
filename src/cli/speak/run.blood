@@ -94,7 +94,7 @@ priv fn run_speech(asked: Request, tl: witness.base.timeline.Timeline) -> ()
         r.output = absolute(r.output)
         check_output(r.output, [".wav", ".f32"])?
     }
-    require_named_model(r)?
+    require_chosen_model(r)?
     if r.is_small() {
         let warning = turbo_warning(r.model, r.given_settings)
         if !warning.is_empty() { std.sys.Stdio.eprintln(warning) }

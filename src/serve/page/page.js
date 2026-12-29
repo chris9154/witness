@@ -2187,6 +2187,7 @@ function listenToSettings() {
   byId("use-other").addEventListener("click", () => {
     showModels(catalog.models.find((m) => m.there).id);
   });
+  byId("use-v3").addEventListener("click", () => showModels("multilingual-v3"));
   document.querySelectorAll(".panel").forEach(listenToPanel);
 }
 

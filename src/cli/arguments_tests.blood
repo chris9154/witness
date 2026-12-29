@@ -54,12 +54,12 @@ test "seed_of takes every seed of 64 bits" {
 
 test "a text may start with a dash" {
     provide { std.sys.Host } {
-        assert read(["-5 degrees outside", "-o", "x.wav"]) == "-5 degrees outside|0||x.wav"
-        assert read(["-o", "x.wav", "- Hello"]) == "- Hello|0||x.wav"
-        assert read(["-5", "-o", "x.wav"]) == "-5|0||x.wav"
-        assert read(["-3.5", "-o", "x.wav"]) == "-3.5|0||x.wav"
+        assert read(["-5 degrees outside", "-o", "x.wav"]) == "-5 degrees outside|0|Preston|x.wav"
+        assert read(["-o", "x.wav", "- Hello"]) == "- Hello|0|Preston|x.wav"
+        assert read(["-5", "-o", "x.wav"]) == "-5|0|Preston|x.wav"
+        assert read(["-3.5", "-o", "x.wav"]) == "-3.5|0|Preston|x.wav"
         assert read(["--", "--voice", "-o"]).starts_with("witness: these are 2 texts")
-        assert read(["-o", "x.wav", "--", "-hello"]) == "-hello|0||x.wav"
+        assert read(["-o", "x.wav", "--", "-hello"]) == "-hello|0|Preston|x.wav"
         assert read(["-hello", "-o", "x.wav"])
             == "witness: unknown option -hello. If it is the text to speak, put -- before it"
         assert read(["--sed=1", "Hi.", "-o", "x.wav"])
@@ -71,8 +71,8 @@ test "a text may start with a dash" {
         assert read(["Hi.", "you", "-o", "x.wav"]).starts_with(
             "witness: these are 2 texts, and it takes one. A text of several words needs quotation marks",
         )
-        assert read(["-o", "x.wav", "--", "convert"]) == "convert|0||x.wav"
-        assert read(["-o", "x.wav", "convert"]) == "convert|0||x.wav"
+        assert read(["-o", "x.wav", "--", "convert"]) == "convert|0|Preston|x.wav"
+        assert read(["-o", "x.wav", "convert"]) == "convert|0|Preston|x.wav"
         assert read(["convert", "-o", "x.wav"]) == "witness: give one recording to convert"
         assert read(["convert", "a.wav", "--temperature", "1", "-o", "x.wav"])
             == "witness: convert takes --voice, --seed, --device, --card, --threads and -o, not --temperature"
@@ -87,7 +87,7 @@ test "a text may start with a dash" {
             == "witness: convert takes --voice, --seed, --device, --card, --threads and -o, not --sound"
         assert read(["watermark"]) == "witness: give one recording to look for the watermark in"
         assert read(["watermark", "a.wav", "-o", "x.wav"]) == "witness: watermark takes no -o"
-        assert read(["-o", "x.wav", "watermark"]) == "watermark|0||x.wav"
+        assert read(["-o", "x.wav", "watermark"]) == "watermark|0|Preston|x.wav"
         assert request(["Hi.", "-o", "x.F32"])?.is_raw()
             && !request(["Hi.", "-o", "x.wav"])?.is_raw()
     }
@@ -127,7 +127,6 @@ test "--pace takes a number from 0.6 to 1.5" {
 
 test "models, languages and vocoders" {
     provide { std.sys.Host } {
-        assert packs_of(["Hi.", "-o", "x.wav"]) == "t3-v3 flow vocoder watermark|en"
         for (given, want) in [
             ("--language EN --vocoder v3", "t3-v3 flow vocoder-v3 watermark|en"),
             ("--language de", "t3-v3 flow vocoder watermark|de"),
@@ -187,7 +186,69 @@ test "models, languages and vocoders" {
             assert packs_of(speaking_with(given)) == want
         }
         assert model_files("zh-cmn").voice == "zh-cmn"
-            && model_files(witness.get.list.DEFAULT).voice == "default"
+            && model_files(witness.get.list.V3).voice == "default"
+    }
+}
+
+test "phonon speaks if nobody names a model, and v3 does what phonon cannot" {
+    provide { std.sys.Host } {
+        for given in [
+            "--voice Preston", "--voice mAEVE", "--voice elodie-rose", "--language en",
+            "--language EN", "--device cpu", "--device=cpu --threads 4", "--seed 7",
+            "--temperature 0.8", "--first-soon", "--events --timeline",
+        ] {
+            let r = request(speaking_with(given))?
+            assert r.is_phonon() && r.why_v3.is_empty()
+        }
+        for (given, why) in [
+            ("--voice me.wav", "phonon copies no recording"),
+            ("--voice voices/Preston", "phonon copies no recording"),
+            ("--voice me.pt", "phonon copies no recording"),
+            ("--voice narrator", "phonon copies no recording"),
+            ("--language none", "phonon speaks English only"),
+            ("--voice Preston --language de", "phonon speaks English only"),
+            ("--device metal", "phonon speaks on the processor only"),
+            ("--device vulkan", "phonon speaks on the processor only"),
+            ("--exact", "--exact is not for phonon"), ("--fast", "--fast is not for phonon"),
+            ("--pace 0.9", "--pace is not for phonon"),
+            ("--sound fast", "--sound is not for phonon"),
+            ("--exaggeration 0.7", "--exaggeration is not for phonon"),
+            ("--cfg-weight 0.3", "--cfg-weight is not for phonon"),
+            ("--repetition-penalty 1.1", "--repetition-penalty is not for phonon"),
+            ("--min-p 0.1", "--min-p is not for phonon"),
+            ("--top-p 0.9", "--top-p is not for phonon"),
+            ("--card Radeon", "--card is not for phonon"),
+            ("--weights tuned", "--weights is not for phonon"),
+            ("--vocoder v1", "--vocoder is not for phonon"),
+            ("--whole", "--whole is not for phonon"),
+        ] {
+            let r = request(speaking_with(given))?
+            assert r.model == "v3" && r.why_v3 == why
+        }
+        for l in witness.speech.lang.NAMES {
+            assert request(speaking_with("--language ${l}"))?.is_phonon() == (l == "en")
+        }
+        for v in witness.get.list.phonon_voices() {
+            let r = request(["Hi.", "-o", "x.wav", "--voice", v.name.clone()])?
+            assert r.is_phonon() && r.voice == v.name
+        }
+        for args in [["convert", "a.wav", "-o", "x.wav"], ["voice", "a.wav", "-o", "x.pt"]] {
+            assert request(args.to_vec())?.model == "v3"
+        }
+        assert request(["Hi.", "-o", "x.wav"])?.voice == "Preston"
+        assert request(["--check"])?.is_phonon() && request(["--load-only"])?.is_phonon()
+        assert request(speaking_with("--model v3 --voice Preston"))?.model == "v3"
+    }
+}
+
+test "a folder with fine-tuned weights is not for phonon" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let models = Models { folder: dir.path().clone() }
+        assert request_of(["Hi.", "-o", "x.wav"], models)?.is_phonon()
+        std.sys.Fs.write("${dir.path()}/${witness.get.OWN}", [])?
+        assert request_of(["Hi.", "-o", "x.wav"], models)?.model == "v3"
     }
 }
 

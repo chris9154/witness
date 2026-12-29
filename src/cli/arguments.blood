@@ -201,6 +201,7 @@ priv fn request_of(args: Vec<str>, models: Models) -> Request
     let texts = line.texts.clone()
     let names = [o.name.clone() for o in line.options]
     set_options(mut r, line.options, mut texts)?
+    if !r.model_named { choose_model(mut r, names) }
     if r.is_phonon() { check_phonon(mut r, names)? }
     if names.contains("--exact") && names.contains("--fast") {
         fail usage("--exact and --fast are the two ways to speak, so take one of them")
@@ -224,6 +225,20 @@ priv fn request_of(args: Vec<str>, models: Models) -> Request
         fail usage("say which file to make: -o ${example}")
     }
     r
+}
+
+priv fn choose_model(mut r: Request, names: Vec<str>) -> () needs { std.sys.Fs } {
+    let others = [n.clone() for n in names if !has_word(OPTIONS_OF_PHONON, n)]
+    let usual = witness.get.list.usual_model(witness.get.list.Wish {
+        speaks: r.speaks(),
+        is_fine_tuned: r.models.are_fine_tuned(),
+        voice: r.voice.clone(),
+        language: r.language.clone(),
+        device: r.device.clone(),
+        not_for_phonon: if others.is_empty() { "" } else { others[0].clone() },
+    })
+    r.model = usual.model.clone()
+    r.why_v3 = usual.why.clone()
 }
 
 priv fn set_options(mut r: Request, options: Vec<Given>, mut texts: Vec<str>) -> ()
@@ -339,7 +354,7 @@ priv fn check_phonon(mut r: Request, names: Vec<str>) -> () fails { Stop } {
     let .Some(voice) = witness.get.list.phonon_voice(r.voice) else {
         fail usage(
             if r.voice.contains("/") || r.voice.contains(".") {
-                "--voice ${r.voice} is a recording, and --model phonon has only its own voices. ${witness.get.list.DEFAULT} copies a recording: leave out --model phonon"
+                "--voice ${r.voice} is a recording, and --model phonon has only its own voices. ${witness.get.list.V3} copies a recording: leave out --model phonon"
             } else {
                 "--voice ${r.voice} is none of the voices of --model phonon. This shows them: witness voices"
             },
@@ -392,7 +407,7 @@ priv fn check_large_model(mut r: Request) -> () fails { Stop } {
     if r.model == "english" {
         if r.language != "" && r.language != "en" {
             fail usage(
-                "--model english speaks English only. Without --model, ${witness.get.list.DEFAULT} speaks 23 languages",
+                "--model english speaks English only. Without --model, ${witness.get.list.V3} speaks 23 languages",
             )
         }
         r.language = ""

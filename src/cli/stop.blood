@@ -104,7 +104,7 @@ priv fn missing_pack(r: Request, path: str, msg: str) -> Stop needs { std.sys.Fs
     let model = if r.model_named {
         r.model.clone()
     } else if present.is_empty() {
-        witness.get.list.DEFAULT.clone()
+        r.model.clone()
     } else {
         present[0].clone()
     }

@@ -14,7 +14,12 @@ priv fn run_get(args: Vec<str>) -> () needs { Commands } fails { Stop, witness.d
             fail usage("get knows ${witness.get.list.MODELS} and convert, not ${name}")
         }
     }
-    if names.is_empty() { fail usage("say which model to get: ${witness.get.list.MODELS}") }
+    if names.is_empty() {
+        if !from.is_empty() {
+            fail usage("say which model to make of these files: ${witness.get.list.MODELS}")
+        }
+        names.push(witness.get.list.DEFAULT.clone())
+    }
     let on = if witness.device.named(r.device) == .Some(witness.device.Kind.Metal) {
         witness.device.choice.Seen { kind: .Metal }
     } else {

@@ -167,19 +167,19 @@ fn Config.models_with_sizes(s: Config) -> Vec<Model> needs { std.sys.Fs } {
 
 fn Config.models_to_choose(s: Config) -> Vec<Model> needs { std.sys.Fs } {
     let english = if s.kind.is_card() {
-        "Only English. Faster than V3, most of all with a long text"
+        "Only English, and it can copy a voice. Faster than V3"
     } else {
-        "Only English, the first Chatterbox"
+        "Only English, and it can copy a voice"
     }
     [
         s.model(id, name, about)
         for (id, name, about) in [
-            ("multilingual-v3", "Multilingual V3", "The newest model, for 23 languages"),
+            (witness.get.list.PHONON, "Phonon", "English in 42 voices, small and quick"),
+            ("multilingual-v3", "Multilingual V3", "23 languages, and it can copy a voice"),
             ("english", "English", english),
-            ("turbo", "Turbo", "Only English, with laughs, sighs and other sounds"),
+            ("turbo", "Turbo", "Only English, with laughs and sighs, and it can copy a voice"),
             ("nano", "Nano", "Like Turbo, but a smaller model"),
-            (witness.get.list.PHONON, "Phonon", "Only English, with 42 voices of its own"),
-            ("multilingual-v2", "Multilingual V2", "23 languages, the model before V3"),
+            ("multilingual-v2", "Multilingual V2", "The model before V3"),
             ("zh-cmn", "Mandarin", "V3 trained further for Mandarin"),
             ("hi", "Hindi", "V3 trained further for Hindi"),
             ("es-es", "Spanish (Spain)", "V3 trained further for Spain"),

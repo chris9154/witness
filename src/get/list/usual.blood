@@ -1,0 +1,34 @@
+namespace witness.get.list
+
+pub const DEFAULT: str = "phonon"
+pub const V3: str = "v3"
+
+pub struct Wish {
+    pub speaks: bool = true,
+    pub is_fine_tuned: bool = false,
+    pub voice: str = "",
+    pub language: str = "",
+    pub device: str = "",
+    pub not_for_phonon: str = "",
+}
+
+pub struct Usual { pub model: str, pub why: str = "" }
+
+pub fn usual_model(w: Wish) -> Usual {
+    let why = if !w.speaks {
+        "phonon only speaks"
+    } else if w.is_fine_tuned {
+        "fine-tuned weights are for the models of Chatterbox"
+    } else if !w.voice.is_empty() && phonon_voice(w.voice) is .None {
+        "phonon copies no recording"
+    } else if !w.language.is_empty() && w.language != "en" {
+        "phonon speaks English only"
+    } else if !w.device.is_empty() && w.device != "cpu" {
+        "phonon speaks on the processor only"
+    } else if !w.not_for_phonon.is_empty() {
+        "${w.not_for_phonon} is not for phonon"
+    } else {
+        return Usual { model: DEFAULT.clone() }
+    }
+    Usual { model: V3.clone(), why: why.clone() }
+}

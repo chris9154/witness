@@ -84,3 +84,67 @@ test "formats and error bodies" {
         "\"type\":\"server_error\",\"param\":null"
     )
 }
+
+fn config_over(dir: str) -> Config {
+    Config {
+        program: "",
+        env: [],
+        folder: "${dir}/page",
+        folder_to_show: "",
+        models: "${dir}/models",
+        saved_voices: "${dir}/voices",
+        kind: .Cpu,
+        hardware: Hardware { device: "", card: "" },
+        devices: [],
+        chosen_device: "",
+        way: "",
+        port: 0,
+        page_policy: "",
+    }
+}
+
+fn chosen_for(s: Config, fields: str) -> str needs { std.sys.Fs } {
+    try {
+        let m = s.model_for(read(std.bytes.of_str("{\"input\": \"Hi.\"${fields}}"))?)?
+        "${witness.get.list.short(m.id)} speaks"
+    } catch { Refusal { why, .. } => why }
+}
+
+test "a request without a model is for phonon, and for v3 if it asks for more" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let s = config_over(dir.path())
+        for folder in ["models", "voices", "page/voices"] {
+            std.sys.Fs.make_dir_all("${dir.path()}/${folder}")?
+        }
+        for voice in ["Anna", "nova"] { std.sys.Fs.write("${s.saved_voices}/${voice}.wav", [])? }
+        for file in witness.get.list.of("v3", .Cpu) ?? [] {
+            if !file.contains("/") { std.sys.Fs.write("${s.models}/${file}", [])? }
+        }
+        assert chosen_for(s, "").starts_with(
+            "The model phonon is not here yet. This brings it (0.11 GB): witness get phonon. These are here: v3"
+        )
+        std.sys.Fs.write("${s.models}/phonon.cbw", [])?
+        for (fields, model) in [
+            ("", "phonon"), (", \"model\": \"tts-1\"", "phonon"),
+            (", \"model\": \"gpt-4o-mini-tts\", \"voice\": \"alloy\"", "phonon"),
+            (", \"voice\": \"default\"", "phonon"), (", \"voice\": \"MAEVE\"", "phonon"),
+            (", \"voice\": \"phonon/Maeve\"", "phonon"), (", \"language\": \"EN\"", "phonon"),
+            (", \"speed\": 1, \"exact\": false", "phonon"), (", \"device\": \"cpu\"", "phonon"),
+            (", \"voice\": \"Anna\"", "v3"), (", \"voice\": \"saved/Anna.wav\"", "v3"),
+            (", \"voice\": \"nova\"", "v3"), (", \"language\": \"de\"", "v3"),
+            (", \"model\": \"tts-1\", \"language\": \"de\"", "v3"), (", \"speed\": 0.8", "v3"),
+            (", \"exact\": true", "v3"), (", \"device\": \"metal\"", "v3"),
+            (", \"model\": \"v3\"", "v3"),
+        ] {
+            assert chosen_for(s, fields) == "${model} speaks"
+        }
+        let unknown = chosen_for(s, ", \"voice\": \"Milo\"")
+        assert unknown.starts_with("There is no voice Milo here. These are: default, Anna, nova, Preston, ")
+        std.sys.Fs.remove("${s.models}/flow.cbw")?
+        assert chosen_for(s, ", \"language\": \"de\"").starts_with(
+            "This needs v3, because phonon speaks English only. The model v3 is not here yet. This brings it ("
+        )
+    }
+}

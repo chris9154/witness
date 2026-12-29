@@ -15,6 +15,7 @@ priv fn run_phonon(asked: Request, tl: witness.base.timeline.Timeline) -> ()
         r.output = absolute(r.output)
         check_output(r.output, [".wav", ".f32"])?
     }
+    require_chosen_model(r)?
     tl.add(witness.base.timeline.ARGS, 1)
     defer {
         if r.timeline { std.sys.Stdio.eprintln(tl.report()) }
@@ -262,6 +263,7 @@ priv fn check_files_of_phonon(r: Request) -> ()
     let on = witness.device.choice.Seen { kind: kind }
     say_device(witness.device.choice.Choice { on: on, why: "" }, r.threads)
     say_models(r.models, kind)
+    require_chosen_model(r)?
     r.models.require(r.model)?
     std.sys.Stdio.eprintln("speaks      ${r.model}")
     require_sums(r.models, r.model, [r.models.pack(r.model)])?

@@ -48,14 +48,14 @@ priv fn as_text_tokens(letters: str) -> str {
     std.enc.hex_str(out.view_of())
 }
 
-test "default model: V3 in English" {
+test "default model: V3 speaks what Phonon cannot, and every name of it means the same" {
     provide { program_tests.stage.Host } {
         let d = program_tests.draft.models("default", program_tests.packs.FORM)?
         link(d, ["t3.cbw", "t3-v2.cbw"])?
         let made: Vec<Vec<u8>> = []
         let ways = [
-            "",
-            "--language en",
+            "--pace 1",
+            "--model v3 --language en",
             "--model v3",
             "--model multilingual-v3 --language EN",
             "--model english",
@@ -97,12 +97,12 @@ test "default model: V3 in English" {
     }
 }
 
-test "default model: --check looks at V3" {
+test "default model: --check looks at the model that would speak" {
     provide { program_tests.stage.Host } {
         let d = program_tests.draft.models("default-check", program_tests.packs.FORM)?
         link(d, ["t3.cbw", "voice.cbw"])?
         for (i, how, says) in [
-            (0u64, "", "v3, language en"),
+            (0u64, "--pace 1", "v3, language en"),
             (1, "--language ko", "v3, language ko"),
             (2, "--model english", "english"),
             (3, "--model v3 --language none", "v3, language none"),
@@ -117,7 +117,7 @@ test "default model: --check looks at V3" {
         program_tests.stage.write("${d}/broken", "")?
         std.sys.Fs.remove("${d}/t3-v3-split.cbw")?
         program_tests.stage.write("${d}/t3-v3-split.cbw", "no pack")?
-        let r = went("default-check-broken", d, ["--check"], [])?
+        let r = went("default-check-broken", d, ["--check", "--model", "v3"], [])?
         assert r.code == 1
             && r.last_line().starts_with("${d}/t3-v3-split.cbw: ")
             && r.last_line().ends_with(" restores it: witness get v3")
@@ -125,48 +125,67 @@ test "default model: --check looks at V3" {
     }
 }
 
-test "default model: missing V3 names two ways out" {
+test "default model: a model that is missing says why it is needed and what brings it" {
     provide { program_tests.stage.Host } {
         let s = program_tests.stage.dir()
-        let (one, three, none) = ("${s}/default-one", "${s}/default-three", "${s}/default-none")
-        let all: Vec<str> = ["flow.cbw", "vocoder.cbw", "watermark.cbw", "voices"]
-        for (dir, more) in [
-            (one.clone(), ["t3.cbw"].to_vec()),
-            (three.clone(), ["t3.cbw", "turbo.cbw", "t3-v2.cbw"].to_vec()),
-            (none.clone(), all.clone()),
+        for (name, more, options, said) in [
+            (
+                "one",
+                "t3-v3-split.cbw",
+                "",
+                "Without --model, phonon speaks. phonon is not in @. This downloads it (0.11 GB): witness get phonon. Or take a model that is there: --model v3",
+            ),
+            (
+                "three",
+                "t3.cbw turbo.cbw t3-v2.cbw",
+                "--voice Maeve",
+                "Without --model, phonon speaks. phonon is not in @. This downloads it (0.11 GB): witness get phonon. Or take a model that is there: --model english, turbo or v2",
+            ),
+            (
+                "none",
+                "",
+                "",
+                "Without --model, phonon speaks. phonon is not in @. This downloads it (0.11 GB): witness get phonon",
+            ),
+            (
+                "german",
+                "phonon.cbw t3.cbw",
+                "--language de",
+                "This needs the model v3, because phonon speaks English only. v3 is not in @. This downloads it (3.19 GB): witness get v3. Already there: phonon and english",
+            ),
+            (
+                "recording",
+                "phonon.cbw",
+                "--voice SpeakerB --device cpu",
+                "This needs the model v3, because phonon copies no recording. v3 is not in @. This downloads it (4.80 GB): witness get v3 --device cpu. Already there: phonon",
+            ),
+            (
+                "unknown",
+                "phonon.cbw",
+                "--voice Milo",
+                "There is no voice Milo. `witness voices` shows those of phonon. A recording goes by its path, or by its name if it is in ",
+            ),
         ] {
-            link(dir, all)?
-            link(dir, more)?
-        }
-        for (name, dir, option, bring, take) in [
-            ("one", one.clone(), "", "v3", "english"),
-            ("three", three.clone(), "", "v3", "english, turbo or v2"),
-            ("cpu", one.clone(), "cpu", "v3 --device cpu", "english"),
-        ] {
-            let said = "v3, which speaks if --model names no other, is not in ${dir}. Load it (witness get ${bring}), or take a model that is there: --model ${take}\n"
-            let out = program_tests.stage.out("default-not-${name}")
+            let dir = "${s}/default-lacks-${name}"
+            std.sys.Fs.make_dir_all(dir)?
+            for file in more.split(" ") {
+                if file == "phonon.cbw" {
+                    program_tests.stage.write("${dir}/${file}", "")?
+                } else if !file.is_empty() {
+                    link(dir, [file.clone()])?
+                }
+            }
+            let out = program_tests.stage.out("default-lacks-${name}")
             for first in [["Hello.", "-o", out.clone()].to_vec(), ["--check"].to_vec()] {
                 let args = first.clone()
-                if !option.is_empty() {
-                    args.push("--device")
-                    args.push(option.clone())
+                for o in options.split(" ") {
+                    if !o.is_empty() { args.push(o.clone()) }
                 }
-                let r = went("default-not-${name}-${args.len()}", dir, args, [])?
+                let r = went("default-lacks-${name}-${first.len()}", dir, args, [])?
                 assert r.code == 1 && r.started_no_device() && !program_tests.stage.exists(out)
-                assert if first.len() == 1 { r.err.ends_with("\n${said}") } else { r.err == said }
+                assert r.last_line().starts_with(said.replace("@", dir))
             }
         }
-        let r = went(
-            "default-none",
-            none,
-            ["Hello.", "--seed", "1", "-o", program_tests.stage.out("default-none")],
-            [],
-        )?
-        assert r.code == 1
-            && r.started_no_device()
-            && r.err.ends_with(
-                "The model v3 is not in ${none}. This downloads it: witness get v3\n",
-            )
     }
 }
 

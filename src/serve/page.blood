@@ -1312,7 +1312,7 @@ details .seed {
         </p>
         <p class=\"links\">
           <span class=\"made-by\">
-            <span id=\"model-group\"><button type=\"button\" class=\"pick\" id=\"pick-model\" popovertarget=\"panel-model\">Multilingual V3</button></span>
+            <span id=\"model-group\"><button type=\"button\" class=\"pick\" id=\"pick-model\" popovertarget=\"panel-model\">Phonon</button></span>
             <span id=\"device-group\" hidden><span id=\"device-lead\">on</span> <button type=\"button\" class=\"pick\" id=\"pick-device\" popovertarget=\"panel-device\">the GPU</button></span>
           </span>
           <button type=\"button\" class=\"text-button\" id=\"pick-tune\" popovertarget=\"panel-tune\">Fine-tune</button>
@@ -1329,7 +1329,7 @@ details .seed {
           <div class=\"panel-body\">
             <select id=\"voice\" hidden></select>
             <div class=\"options\" data-of=\"voice\"></div>
-            <p id=\"own-voices\" hidden>These voices belong to Phonon. To use a recording, choose another model.</p>
+            <p id=\"own-voices\" hidden>These voices are Phonon’s, and they speak English. To speak in your own voice or in another language, <button type=\"button\" class=\"text-button\" id=\"use-v3\">use Multilingual V3</button>.</p>
             <div class=\"links\">
               <button type=\"button\" class=\"text-button\" id=\"add-voice\">Add a recording</button>
               <button type=\"button\" class=\"text-button\" id=\"record-voice\">Record one</button>
@@ -4391,6 +4391,7 @@ function listenToSettings() {
   byId(\"use-other\").addEventListener(\"click\", () => {
     showModels(catalog.models.find((m) => m.there).id);
   });
+  byId(\"use-v3\").addEventListener(\"click\", () => showModels(\"multilingual-v3\"));
   document.querySelectorAll(\".panel\").forEach(listenToPanel);
 }
 

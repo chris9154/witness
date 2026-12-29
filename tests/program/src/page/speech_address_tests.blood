@@ -19,7 +19,7 @@ test "speech address: OpenAI's names mean the usual model and voice" {
                     model,
                     hello,
                     voice,
-                    ", \"instructions\": \"Cheerful\", \"speed\": 1.0, \"response_format\": \"wav\"",
+                    ", \"instructions\": \"Cheerful\", \"speed\": 1.0, \"device\": \"vulkan\", \"response_format\": \"wav\"",
                 ),
             )?
             assert r.status == 200 && r.whole && r.body == file
@@ -34,8 +34,12 @@ test "speech address: OpenAI's names mean the usual model and voice" {
         }
         let r = post_speech(p, order("english", hello, ""))?
         assert r.status == 400
+            && text(r).contains("The model english is not here yet. This brings it (")
+            && text(r).contains(" GB): witness get english. These are here: v3")
+        let r = post_speech(p, order("tts-1", hello, "alloy"))?
+        assert r.status == 400
             && text(r).contains(
-                "The model english is not here yet. This brings it: witness get english. These are here: v3",
+                "The model phonon is not here yet. This brings it (0.11 GB): witness get phonon. These are here: v3",
             )
         assert keeps_nothing(p)?
         let server = close(move p, program_tests.proc.TERM)?

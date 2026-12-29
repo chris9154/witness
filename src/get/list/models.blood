@@ -1,6 +1,5 @@
 namespace witness.get.list
 
-pub const DEFAULT: str = "v3"
 pub const SMALL: str = "t3-v3-small turbo-small nano-small"
 
 pub fn small_speaks(small: str) -> bool { !small.is_empty() && SMALL.split(" ").contains(small) }
@@ -56,7 +55,7 @@ pub fn of(model: str, device: witness.device.Kind, light: bool = false) -> Optio
 
 pub fn sixteen(pack: str) -> str { "${pack.replace(".cbw", "")}-16.cbw" }
 
-pub const MODELS: str = "v3, english, turbo, nano, phonon, v2, zh-cmn, hi, es-es, es-mx-latam, pt-br, pt-pt"
+pub const MODELS: str = "phonon, v3, english, turbo, nano, v2, zh-cmn, hi, es-es, es-mx-latam, pt-br, pt-pt"
 
 pub fn short(model: str) -> str {
     match model {

@@ -19,7 +19,7 @@ priv fn run_check(r: Request, move reading: Reading) -> ()
     let kind = choice.on.kind
     say_device(choice, r.threads)
     say_models(r.models, kind)
-    require_named_model(r)?
+    require_chosen_model(r)?
     require_files(r)?
     let language = if r.language.is_empty() { "" } else { ", language ${r.language}" }
     std.sys.Stdio.eprintln("speaks      ${r.model}${language}")
