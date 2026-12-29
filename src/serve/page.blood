@@ -603,6 +603,10 @@ code {
   color: var(--bone-faint);
 }
 
+#own-voices {
+  margin: 0 0 .9rem;
+}
+
 .panel p:empty {
   display: none;
 }
