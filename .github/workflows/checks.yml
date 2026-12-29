@@ -164,6 +164,14 @@ jobs:
           grep -F "commit ${GITHUB_SHA::12}" version.txt
           ./witness.exe --help
           ./witness.exe devices
+      - name: Get the default model
+        run: build/witness/witness.exe get
+      - name: Speak a sentence and compare it with the reference case
+        run: |
+          jq -r '.[] | select(.id == "unnamed-preston-1").text' tests/golden/cases/phonon.json | tr -d '\r' > text.txt
+          build/witness/witness.exe --seed 1 --file text.txt -o speech.wav
+          sum="$(jq -r '.[] | select(.id == "unnamed-preston-1").sha256' tests/golden/cases/phonon.json | tr -d '\r')"
+          echo "$sum  speech.wav" | sha256sum --check
       - name: Test that Stop on the page ends the download
         run: python tests/install/stop.py build/witness/witness.exe
   speaks:
