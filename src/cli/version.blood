@@ -1,6 +1,6 @@
 namespace witness.cli.version
 
-pub const NUMBER: str = "0.2.0"
+pub const NUMBER: str = "0.3.0"
 
 pub fn text() -> str {
     let commit = if witness.cli.commit.COMMIT.is_empty() {
