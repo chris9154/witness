@@ -2,6 +2,22 @@
 
 The form is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.0] - unreleased
+
+### Changed
+
+- Phonon is the default model. Without `--model`, V3 speaks only if the command asks for something Phonon can't do: another language, a recording or a voice file as the voice, a graphics card, or an option such as `--exact`, `--fast` or `--pace`.
+- The page offers Phonon first, a download of 112 MB. It loads the models of Chatterbox only if you choose one.
+- `witness get` without a name loads Phonon.
+- `/v1/audio/speech` follows the same rule if a request names no model or one of OpenAI's.
+- If a model is missing, the message says why it is needed and how large the download is.
+
+### If you update from 0.2.0
+
+- `witness "Hello." -o hello.wav` needs Phonon now. Load it with `witness get`, or add `--model v3` to hear V3 as before.
+- Scripts that rely on V3 for plain English should name it with `--model v3`, and requests to the server with `"model": "v3"`.
+- Commands with another language, a recording or `--exact` work as before. So does the Python package.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

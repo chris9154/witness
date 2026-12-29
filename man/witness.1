@@ -43,7 +43,7 @@
 .Op Fl Fl device Ar device
 .Op Fl Fl fast
 .Op Fl Fl events
-.Ar model ...
+.Op Ar model ...
 .Nm
 .Cm get
 .Fl Fl from Ar path
@@ -117,7 +117,9 @@ silence.
 The detector can also print 1.0 for a recording without the watermark.
 A recording shorter than about 33 milliseconds is refused.
 .It Cm get
-Download a model.
+Download a model, or
+.Cm phonon
+if none is named.
 See
 .Sx MODELS .
 .It Cm serve
@@ -176,7 +178,18 @@ With
 .Fl Fl file Cm -
 the text is read from standard input.
 .It Fl Fl voice Ar voice
-Speak in this voice:
+Speak in this voice.
+Without this option you hear the model's own voice.
+.Pp
+With
+.Cm phonon
+it is the name of one of its voices, in capitals or not.
+The default is Preston, and
+.Nm Cm voices
+shows the others.
+Phonon cannot copy a recording.
+.Pp
+With the other models it is
 a recording, a voice file, or the name of a recording in the folder of voices,
 so that
 .Ar narrator
@@ -186,17 +199,12 @@ there.
 Use about ten seconds of clear speech by one person.
 Turbo and Nano need more than 5 seconds and use up to 15.
 The rest of a longer recording still has a small influence on the voice.
-Without this option you hear the built-in voice.
 .Pp
-With
-.Cm phonon
-it is the name of one of its own voices, in capitals or not.
-The default is Preston, and
-.Nm Cm voices
-shows the others.
-Phonon cannot copy a recording;
-.Cm v3
-can.
+Without
+.Fl Fl model ,
+a name that both a voice of Phonon and a recording have means the voice of
+Phonon.
+Give the path of the recording to hear that.
 .It Fl Fl seed Ar n
 Start the random numbers from
 .Ar n ,
@@ -211,8 +219,28 @@ Without this option the program picks a seed and prints it.
 .It Fl Fl model Ar model
 Speak with
 .Ar model .
-The default is
-.Cm v3 .
+Without this option
+.Cm phonon
+speaks, unless the command asks for something that it cannot do.
+Then
+.Cm v3
+speaks.
+That is so for a
+.Fl Fl voice
+that is not one of Phonon's, for a
+.Fl Fl language
+other than
+.Cm en ,
+for a
+.Fl Fl device
+other than
+.Cm cpu ,
+for a folder of models with fine-tuned weights, and for the options that Phonon
+does not take, such as
+.Fl Fl exact ,
+.Fl Fl fast
+and
+.Fl Fl pace .
 See
 .Sx MODELS .
 .It Fl Fl language Ar code
@@ -296,6 +324,7 @@ Without
 and
 .Fl Fl fast ,
 English is spoken the fast way and every other language the exact way.
+Phonon has only one way.
 .Ss Speech
 .Bl -tag -width Ds
 .It Fl Fl pace Ar x
@@ -480,14 +509,14 @@ Do not open the browser.
 The device to use unless the page or a request names another.
 .El
 .Sh MODELS
-.Bl -column "es-mx-latam" "English, 42 voices, smallest" "For a GPU" "For the processor" -compact
+.Bl -column "es-mx-latam" "English, 42 voices, the default" "For a GPU" "For the processor" -compact
 .It Sy Name Ta Sy Speaks Ta Sy "For a GPU" Ta Sy "For the processor"
-.It v3 Ta 23 languages, the default Ta 3.19 GB Ta 4.80 GB
+.It phonon Ta English, 42 voices, the default Ta 0.11 GB Ta 0.11 GB
+.It v3 Ta 23 languages, copies a voice Ta 3.19 GB Ta 4.80 GB
 .It v2 Ta 23 languages Ta 3.33 GB Ta 3.33 GB
 .It english Ta English Ta 2.20 GB Ta 2.62 GB
 .It turbo Ta English, with tags Ta 2.64 GB Ta 2.96 GB
 .It nano Ta English, with tags Ta 1.70 GB Ta 1.80 GB
-.It phonon Ta English, 42 voices, smallest Ta 0.11 GB Ta 0.11 GB
 .It zh-cmn Ta Mandarin Chinese Ta 3.31 GB Ta 3.31 GB
 .It hi Ta Hindi Ta 3.26 GB Ta 3.26 GB
 .It es-es Ta Spanish of Spain Ta 3.26 GB Ta 3.26 GB
@@ -667,19 +696,22 @@ A model as for
 .Ql tts-1-hd
 and
 .Ql gpt-4o-mini-tts ,
-also with a date behind them, mean the default model, and so does no
-.Cm model .
+also with a date behind them, mean the same as no
+.Cm model :
+.Cm phonon ,
+or
+.Cm v3
+if the request asks for something that Phonon cannot do, as without
+.Fl Fl model .
 .It Cm voice
-The name of a recording in the folder of voices, or of one that was added on the
-page.
+One of the voices of Phonon, which
+.Nm Cm voices
+shows, or for the other models the name of a recording in the folder of voices
+or of one that was added on the page.
 Without it, or with
 .Ql default ,
 the built-in voice speaks.
-With
-.Cm phonon
-it is one of the voices that
-.Nm Cm voices
-shows, and the built-in voice is Preston.
+That of Phonon is Preston.
 OpenAI's names, such as
 .Ql alloy ,
 mean the built-in voice too, unless a recording has that name.
@@ -699,7 +731,8 @@ or
 is 16 bits, little-endian, 24000 samples per second, without a header.
 .It Cm speed
 The pace, from 0.6 to 1.5.
-The default is 1, and Phonon has no other.
+The default is 1.
+Phonon has no other.
 .It Cm language
 A language code.
 .It Cm seed
@@ -907,7 +940,8 @@ beside the program.
 If it is missing, the processor speaks and a message says so.
 .It Ev WITNESS_DEVICE
 As
-.Fl Fl device .
+.Fl Fl device ,
+but Phonon speaks on the processor all the same.
 .Cm auto
 is the default.
 .It Ev WITNESS_CARD
@@ -920,6 +954,7 @@ As
 1 is
 .Fl Fl exact .
 0 is the fast way, also for other languages than English.
+Phonon has neither way, and this variable does not choose another model.
 .It Ev WITNESS_WHOLE
 0 speaks sentence by sentence also with
 .Fl Fl exact .
@@ -1010,12 +1045,13 @@ ends with 0 instead.
 .Sh EXAMPLES
 Download the default model and speak:
 .Bd -literal -offset indent
-witness get v3
+witness get
 witness "The ferry leaves at seven." -o ferry.wav
 .Ed
 .Pp
 Get Chatterbox's own bytes:
 .Bd -literal -offset indent
+witness get v3
 witness --exact --seed 42 "Hello." -o hello.wav
 .Ed
 .Pp
@@ -1036,16 +1072,14 @@ witness get turbo
 witness --model turbo '[laugh] We won!' -o won.wav
 .Ed
 .Pp
-Speak with a voice of Phonon:
+Speak with another voice of Phonon:
 .Bd -literal -offset indent
-witness get phonon
-witness --model phonon --voice Maeve "Good morning." -o maeve.wav
+witness --voice Maeve "Good morning." -o maeve.wav
 .Ed
 .Pp
-Speak a book on the processor with four threads:
+Speak a book with four threads:
 .Bd -literal -offset indent
-witness get v3 --device cpu
-witness --file book.txt --device cpu --threads 4 -o book.wav
+witness --file book.txt --threads 4 -o book.wav
 .Ed
 .Pp
 Speak with a fine-tuned English model:

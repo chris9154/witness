@@ -8,7 +8,7 @@ priv const USAGE: str = "usage: witness TEXT -o OUT.wav [options]               
        witness voice RECORDING|NAME -o VOICE.pt [--model MODEL] [--exaggeration 0.5]
                                                a voice file that Chatterbox reads too
        witness watermark RECORDING             1.0 if Perth's detector finds its watermark, else 0.0, and nan for silence
-       witness get MODEL ... [--fast]          downloads the files that this computer needs
+       witness get [MODEL ...] [--fast]        downloads the files that this computer needs, for ${witness.get.list.DEFAULT} if you name none
        witness get MODEL --from FOLDER         the same with files you have, also fine-tuned ones
        witness serve [--port 7860] [--no-open]                a page in your browser, for this computer only
        witness voices                          the voices of Phonon, with accent
@@ -17,10 +17,12 @@ priv const USAGE: str = "usage: witness TEXT -o OUT.wav [options]               
        witness --load-only [options]           loads the models and says nothing
        witness --version
 
-VOICE is a recording (turbo and nano: more than 5 seconds), the name of one in your folder of voices (NAME.wav), or a voice file:
-Chatterbox's (.pt) or this program's (.cbv).
-MODEL is ${witness.get.list.DEFAULT} if you name none, or one of ${witness.speech.text.multilingual.MODELS}, english, ${witness.speech.turbo.MODELS}, ${witness.get.list.PHONON}.
-`get` knows ${witness.get.list.MODELS}, and convert, for speech in another voice.${witness.get.list.light_said()}
+VOICE is one of `witness voices`, which phonon speaks. For the other models it is a recording (turbo and nano: more than 5 seconds),
+the name of one in your folder of voices (NAME.wav), or a voice file: Chatterbox's (.pt) or this program's (.cbv).
+MODEL is one of ${witness.get.list.MODELS}.
+If you name none, ${witness.get.list.DEFAULT} speaks. It speaks English on the processor and copies no recording. If the command asks for something it cannot do,
+such as another language, a recording as the voice, or --exact, ${witness.get.list.V3} speaks instead.
+`get` also knows convert, for speech in another voice.${witness.get.list.light_said()}
 DEVICE is vulkan (a graphics card), metal (a Mac's GPU) or cpu (the processor). Without it the program takes the first of these that works.
 If that one fails, the processor does the work.
 OUT.f32 in place of OUT.wav gives float32 samples, little-endian, 24000 per second, without a header.
@@ -28,7 +30,7 @@ The exit code is 0 if all went well, 1 for an error, 2 for wrong arguments, and 
 
 options:
   --voice VOICE              the model's own voice if you name none
-  --model MODEL              ${witness.get.list.DEFAULT}
+  --model MODEL              ${witness.get.list.DEFAULT}, or ${witness.get.list.V3} for what ${witness.get.list.DEFAULT} cannot do
   --language CODE            en, for v3 and v2: ${std.text.join([n.clone() for n in witness.speech.lang.NAMES], " ")}
   --seed N                   a new one each time
   --device DEVICE            for all commands but watermark and voices
@@ -40,13 +42,13 @@ options:
   --events                   what happens as JSON, one object in a line of standard error
   --first-soon               the first sentence as soon as it can be, for whoever listens meanwhile; the whole text can take longer then
 
-two ways to speak. Without either, English is spoken the fast way and every other language the exact way:
+two ways to speak for all models but phonon. Without either, English is spoken the fast way and every other language the exact way:
   --exact                    the original's bytes with the built-in voices, in one piece; not for Japanese.
                              A text that takes longer than 40 seconds is spoken in parts, and a line says so
   --fast                     for English: the same text in the same voice, sooner, with other bytes
   --sound WAY                only how the sound is made: ${witness.speech.flow.WAYS}
 
-settings, with what they are if not given:
+settings of all models but phonon, with what they are if not given:
   --exaggeration 0.5         how expressive; 0.25 is calm, 1 and more is dramatic
   --cfg-weight 0.5           how strongly the text guides the speech; 0 is no guidance
   --temperature 0.8          how much varies from seed to seed
@@ -59,8 +61,7 @@ settings, with what they are if not given:
 settings of turbo and nano: --temperature 0.8 --top-k 1000 --top-p 0.95 --repetition-penalty 1.2, and
   --no-norm-loudness         leaves the loudness of a new voice as it is
 
-phonon speaks English on the processor, with voices of its own: --voice NAME, one of `witness voices`. It copies no recording,
-and of the settings it takes --temperature, which is ${witness.speech.phonon.TEMPERATURE} there.
+setting of phonon: --temperature ${witness.speech.phonon.TEMPERATURE}
 
 The man page has the rest.
 "

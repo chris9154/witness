@@ -38,7 +38,7 @@ witness voice [--model model] [--exaggeration x] [--no-norm-loudness]
         [--device device] [--card name] [--threads n] [--events] -o out.pt
         recording
 witness watermark recording
-witness get [--device device] [--fast] [--events] model ...
+witness get [--device device] [--fast] [--events] [model ...]
 witness get --from path [--device device] [--events] model
 witness serve [--port n] [--device device] [--card name] [--no-open]
 witness voices
@@ -98,7 +98,9 @@ The commands are:
   A recording shorter than about 33 milliseconds is refused.
 
 - `get`<br>
-  Download a model.
+  Download a model, or
+  `phonon`
+  if none is named.
   See
   [Models](#models).
 
@@ -166,7 +168,18 @@ To speak a single word that is also a command, put it after
   the text is read from standard input.
 
 - `--voice` *voice*<br>
-  Speak in this voice:
+  Speak in this voice.
+  Without this option you hear the model's own voice.
+
+  With
+  `phonon`
+  it is the name of one of its voices, in capitals or not.
+  The default is Preston, and
+  `witness voices`
+  shows the others.
+  Phonon cannot copy a recording.
+
+  With the other models it is
   a recording, a voice file, or the name of a recording in the folder of voices,
   so that
   *narrator*
@@ -176,17 +189,12 @@ To speak a single word that is also a command, put it after
   Use about ten seconds of clear speech by one person.
   Turbo and Nano need more than 5 seconds and use up to 15.
   The rest of a longer recording still has a small influence on the voice.
-  Without this option you hear the built-in voice.
 
-  With
-  `phonon`
-  it is the name of one of its own voices, in capitals or not.
-  The default is Preston, and
-  `witness voices`
-  shows the others.
-  Phonon cannot copy a recording;
-  `v3`
-  can.
+  Without
+  `--model`,
+  a name that both a voice of Phonon and a recording have means the voice of
+  Phonon.
+  Give the path of the recording to hear that.
 
 - `--seed` *n*<br>
   Start the random numbers from
@@ -202,8 +210,28 @@ To speak a single word that is also a command, put it after
 - `--model` *model*<br>
   Speak with
   *model*.
-  The default is
-  `v3`.
+  Without this option
+  `phonon`
+  speaks, unless the command asks for something that it cannot do.
+  Then
+  `v3`
+  speaks.
+  That is so for a
+  `--voice`
+  that is not one of Phonon's, for a
+  `--language`
+  other than
+  `en`,
+  for a
+  `--device`
+  other than
+  `cpu`,
+  for a folder of models with fine-tuned weights, and for the options that Phonon
+  does not take, such as
+  `--exact`,
+  `--fast`
+  and
+  `--pace`.
   See
   [Models](#models).
 
@@ -291,6 +319,7 @@ Without
 and
 `--fast`,
 English is spoken the fast way and every other language the exact way.
+Phonon has only one way.
 
 ### Speech
 
@@ -498,12 +527,12 @@ as in Chatterbox.
 
 | Name | Speaks | For a GPU | For the processor |
 |---|---|---|---|
-| v3 | 23 languages, the default | 3.19 GB | 4.80 GB |
+| phonon | English, 42 voices, the default | 0.11 GB | 0.11 GB |
+| v3 | 23 languages, copies a voice | 3.19 GB | 4.80 GB |
 | v2 | 23 languages | 3.33 GB | 3.33 GB |
 | english | English | 2.20 GB | 2.62 GB |
 | turbo | English, with tags | 2.64 GB | 2.96 GB |
 | nano | English, with tags | 1.70 GB | 1.80 GB |
-| phonon | English, 42 voices, smallest | 0.11 GB | 0.11 GB |
 | zh-cmn | Mandarin Chinese | 3.31 GB | 3.31 GB |
 | hi | Hindi | 3.26 GB | 3.26 GB |
 | es-es | Spanish of Spain | 3.26 GB | 3.26 GB |
@@ -684,20 +713,23 @@ with a JSON object:
   `tts-1-hd`
   and
   `gpt-4o-mini-tts`,
-  also with a date behind them, mean the default model, and so does no
-  `model`.
+  also with a date behind them, mean the same as no
+  `model`:
+  `phonon`,
+  or
+  `v3`
+  if the request asks for something that Phonon cannot do, as without
+  `--model`.
 
 - `voice`<br>
-  The name of a recording in the folder of voices, or of one that was added on the
-  page.
+  One of the voices of Phonon, which
+  `witness voices`
+  shows, or for the other models the name of a recording in the folder of voices
+  or of one that was added on the page.
   Without it, or with
   `default`,
   the built-in voice speaks.
-  With
-  `phonon`
-  it is one of the voices that
-  `witness voices`
-  shows, and the built-in voice is Preston.
+  That of Phonon is Preston.
   OpenAI's names, such as
   `alloy`,
   mean the built-in voice too, unless a recording has that name.
@@ -719,7 +751,8 @@ with a JSON object:
 
 - `speed`<br>
   The pace, from 0.6 to 1.5.
-  The default is 1, and Phonon has no other.
+  The default is 1.
+  Phonon has no other.
 
 - `language`<br>
   A language code.
@@ -931,7 +964,8 @@ Options override these variables.
 
 - `WITNESS_DEVICE`<br>
   As
-  `--device`.
+  `--device`,
+  but Phonon speaks on the processor all the same.
   `auto`
   is the default.
 
@@ -947,6 +981,7 @@ Options override these variables.
   1 is
   `--exact`.
   0 is the fast way, also for other languages than English.
+  Phonon has neither way, and this variable does not choose another model.
 
 - `WITNESS_WHOLE`<br>
   0 speaks sentence by sentence also with
@@ -1054,13 +1089,14 @@ in
 Download the default model and speak:
 
 ```sh
-witness get v3
+witness get
 witness "The ferry leaves at seven." -o ferry.wav
 ```
 
 Get Chatterbox's own bytes:
 
 ```sh
+witness get v3
 witness --exact --seed 42 "Hello." -o hello.wav
 ```
 
@@ -1083,18 +1119,16 @@ witness get turbo
 witness --model turbo '[laugh] We won!' -o won.wav
 ```
 
-Speak with a voice of Phonon:
+Speak with another voice of Phonon:
 
 ```sh
-witness get phonon
-witness --model phonon --voice Maeve "Good morning." -o maeve.wav
+witness --voice Maeve "Good morning." -o maeve.wav
 ```
 
-Speak a book on the processor with four threads:
+Speak a book with four threads:
 
 ```sh
-witness get v3 --device cpu
-witness --file book.txt --device cpu --threads 4 -o book.wav
+witness --file book.txt --threads 4 -o book.wav
 ```
 
 Speak with a fine-tuned English model:
