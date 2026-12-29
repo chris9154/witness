@@ -32,6 +32,8 @@ fn Config.usual_model(s: Config, o: Order) -> witness.get.list.Usual
             "speed"
         } else if o.exact ?? false {
             "exact"
+        } else if o.exact is .None && s.is_exact_by_default() {
+            witness.get.list.EXACT_IN_ENVIRONMENT
         } else {
             ""
         },

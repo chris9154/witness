@@ -79,7 +79,8 @@ priv fn environment(c: Case) -> Vec<str> needs { std.sys.Env } {
         for (name, value) in std.sys.Env.vars()
         if !name.starts_with("WITNESS_") || name == "WITNESS_MODELS"
     ]
-    out.push("WITNESS_EXACT=1")
+    let names_its_model = c.args.contains("--model") || c.speech is .Some(_)
+    if names_its_model { out.push("WITNESS_EXACT=1") }
     if !c.args.contains("--whole") { out.push("WITNESS_WHOLE=0") }
     out
 }

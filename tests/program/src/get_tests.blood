@@ -592,7 +592,7 @@ test "get: a first try with no files at all names the one command" {
             (
                 "convert",
                 ["convert", "a.wav", "--seed", "1"].to_vec(),
-                "voices/default.cbv is not in ${bare}. This downloads it: witness get v3",
+                "voices/default.cbv is not in ${bare}. This downloads it: witness get convert",
             ),
         ] {
             let argv = args.clone()
@@ -601,7 +601,7 @@ test "get: a first try with no files at all names the one command" {
             let r = program_tests.program.Run.end(
                 program_tests.program.start("get-bare-${name}", program_tests.program.Options {
                     args: argv,
-                    env: [("WITNESS_MODELS", bare.clone())],
+                    env: [("WITNESS_MODELS", bare.clone()), ("WITNESS_EXACT", "0")],
                     model: program_tests.program.PROGRAM_CHOOSES,
                 })?,
             )?

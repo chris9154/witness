@@ -981,7 +981,10 @@ Options override these variables.
   1 is
   `--exact`.
   0 is the fast way, also for other languages than English.
-  Phonon has neither way, and this variable does not choose another model.
+  With 1,
+  `v3`
+  speaks if no model is named.
+  Phonon has neither way and ignores this variable.
 
 - `WITNESS_WHOLE`<br>
   0 speaks sentence by sentence also with

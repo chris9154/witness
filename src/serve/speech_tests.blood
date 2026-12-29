@@ -140,6 +140,15 @@ test "a request without a model is for phonon, and for v3 if it asks for more" {
         ] {
             assert chosen_for(s, fields) == "${model} speaks"
         }
+        for (way, fields, model) in [
+            ("exact", "", "v3"), ("exact", ", \"model\": \"tts-1\"", "v3"),
+            ("exact", ", \"model\": \"phonon\"", "phonon"), ("exact", ", \"exact\": false", "phonon"),
+            ("fast", "", "phonon"),
+        ] {
+            s.way = way.clone()
+            assert chosen_for(s, fields) == "${model} speaks"
+        }
+        s.way = ""
         let unknown = chosen_for(s, ", \"voice\": \"Milo\"")
         assert unknown.starts_with("There is no voice Milo here. These are: default, Anna, nova, Preston, ")
         std.sys.Fs.remove("${s.models}/flow.cbw")?

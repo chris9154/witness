@@ -10,6 +10,8 @@ The form is that of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The page offers Phonon first, a download of 112 MB. It loads the models of Chatterbox only if you choose one.
 - `witness get` without a name loads Phonon.
 - `/v1/audio/speech` follows the same rule if a request names no model or one of OpenAI's.
+- `WITNESS_EXACT=1` also means V3 if no model is named.
+- If files for `convert` are missing, the message suggests `witness get convert`.
 - If a model is missing, the message says why it is needed and how large the download is.
 
 ### If you update from 0.2.0

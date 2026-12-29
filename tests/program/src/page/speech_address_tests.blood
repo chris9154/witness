@@ -36,7 +36,7 @@ test "speech address: OpenAI's names mean the usual model and voice" {
         assert r.status == 400
             && text(r).contains("The model english is not here yet. This brings it (")
             && text(r).contains(" GB): witness get english. These are here: v3")
-        let r = post_speech(p, order("tts-1", hello, "alloy"))?
+        let r = post_speech(p, order("tts-1", hello, "alloy", ", \"exact\": false"))?
         assert r.status == 400
             && text(r).contains(
                 "The model phonon is not here yet. This brings it (0.11 GB): witness get phonon. These are here: v3",

@@ -181,11 +181,27 @@ test "default model: a model that is missing says why it is needed and what brin
                 for o in options.split(" ") {
                     if !o.is_empty() { args.push(o.clone()) }
                 }
-                let r = went("default-lacks-${name}-${first.len()}", dir, args, [])?
+                let r = went(
+                    "default-lacks-${name}-${first.len()}", dir, args, [("WITNESS_EXACT", "0")]
+                )?
                 assert r.code == 1 && r.started_no_device() && !program_tests.stage.exists(out)
                 assert r.last_line().starts_with(said.replace("@", dir))
             }
         }
+    }
+}
+
+test "default model: WITNESS_EXACT=1 means V3" {
+    provide { program_tests.stage.Host } {
+        let dir = "${program_tests.stage.dir()}/default-always-exact"
+        std.sys.Fs.make_dir_all(dir)?
+        program_tests.stage.write("${dir}/phonon.cbw", "")?
+        let args: Vec<str> = ["Hello.", "-o", program_tests.stage.out("default-always-exact")]
+        let r = went("default-always-exact", dir, args, [("WITNESS_EXACT", "1")])?
+        assert r.code == 1
+            && r.last_line().starts_with(
+                "This needs the model v3, because WITNESS_EXACT=1 is not for phonon. v3 is not in ${dir}. "
+            )
     }
 }
 
@@ -288,7 +304,7 @@ test "default model: a missing small file comes from the model that is there" {
             ("two", "t3.cbw t3-v2.cbw", "english"),
             ("turbo", "turbo.cbw", "turbo"),
             ("v2", "t3-v2.cbw", "v2"),
-            ("no", "", "v3"),
+            ("no", "", "convert"),
         ] {
             let dir = "${s}/default-short-${name}"
             link(dir, ["flow.cbw", "vocoder.cbw", "watermark.cbw", "voices", "voice.cbw"])?

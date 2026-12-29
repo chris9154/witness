@@ -2,6 +2,7 @@ namespace witness.get.list
 
 pub const DEFAULT: str = "phonon"
 pub const V3: str = "v3"
+pub const EXACT_IN_ENVIRONMENT: str = "WITNESS_EXACT=1"
 
 pub struct Wish {
     pub speaks: bool = true,

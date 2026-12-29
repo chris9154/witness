@@ -124,7 +124,9 @@ priv fn missing_pack(r: Request, path: str, msg: str) -> Stop needs { std.sys.Fs
             msg: "The model ${short} is not in ${dir}. This downloads it: witness get ${short}${device}",
         }
     }
-    let wanted = if owners.contains(short) {
+    let wanted = if r.converts() && present.is_empty() {
+        "convert"
+    } else if owners.contains(short) {
         short
     } else if witness.get.list.of(name, .Cpu) is .Some(_) {
         name
