@@ -198,7 +198,7 @@ test "every model has a sentence for the proof" {
         if m == witness.get.list.PHONON { continue }
         assert witness.device.proof.sample(m) is .Some(_)
     }
-    for (name, long) in [(witness.get.list.DEFAULT, "multilingual-v3"), ("v2", "multilingual-v2"), (
+    for (name, long) in [(witness.get.list.V3, "multilingual-v3"), ("v2", "multilingual-v2"), (
         "multilingual",
         "multilingual-v2",
     )] {
